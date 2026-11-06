@@ -46,7 +46,11 @@ enum Word : U {
     WordCount
 };
 constexpr U kVersion = 1;
-enum Kind : uint16_t { KindPort, KindDiffTeam, KindForeign, KindUnsupported, KindFault };
+constexpr U kStockAvoidBitsetBytes = 0x2004u, kStockAvoidSerialCap = (kStockAvoidBitsetBytes / 4u) * 32u; // 65,568
+constexpr U kAvoidBitsetBytes = 0x8004u, kAvoidSerialCap = (kAvoidBitsetBytes / 4u) * 32u;               // 262,176
+constexpr U kAvoidTrailerBytes = 16u, kAvoidAllocBytes = kAvoidBitsetBytes + kAvoidTrailerBytes;         // 0x8014
+constexpr U kAvoidTrailerMagic = 0x4E545732u, kAvoidTrailerXor = 0xA5C35A3Cu;
+enum Kind : uint16_t { KindPort, KindDiffTeam, KindForeign, KindUnsupported, KindFault, KindSerialOutOfBounds };
 enum Flag : uint16_t {
     FlagRUnit = 1,        // R+0x1F0 != 0 (S-side tracker appends R's key)
     FlagSUnit = 2,        // S+0x1F0 != 0 (R-side tracker appends S's key)
@@ -59,12 +63,12 @@ enum Flag : uint16_t {
     FlagBitR = 0x100,     // stage-entry manager+0x90 bit of R+0x2C
     FlagBitS = 0x200      // stage-entry manager+0x90 bit of S+0x2C
 };
-// trackerX = X+0x388 ? X+0x388+0x74C : 0; keyX = low 16 bits of X+0x2C.
-struct Plan { U trackerR, trackerS; uint16_t keyR, keyS, flags, kind; };
-static_assert(sizeof(Plan) == 16, "plan stays one 16-byte row per contact");
+// trackerX = X+0x388 ? X+0x388+0x74C : 0; keys retain the complete X+0x2C serial.
+struct Plan { U trackerR, trackerS, keyR, keyS; uint16_t flags, kind; };
+static_assert(sizeof(Plan) == 20, "plan retains both full serials");
 // Stage-entry constants and identities, captured on the owner by BeginStage.
 struct Stage {
-    U delta, model, avoid, combat, avoidBits;
+    U delta, model, avoid, combat, avoidBits, avoidSerialCap;
     U callback40, thunk44, stubFalse, stubTrue, stubOwner, leaf;
     uint16_t headingBias, angleGate;
     float two, one, angleScale, minDistance, headingFactor, half, dominance, lead;
@@ -86,10 +90,34 @@ void CountPlan(const Plan& plan);   // owner-side census of one plan
 // wallUs: QPC around the plan dispatch; threadUs: per-chunk QPC occupancy (elapsed inside each
 // chunk, including preemption; not CPU time) summed over owner+workers.
 void AddPlanTime(U wallUs, U threadUs);
-// Owner, in contact order. Both return false iff the original callback/replay faulted.
+// Owner, in contact order. Both return false iff the original callback/replay faulted or the
+// plan exceeds the active bitmap's serial contract; an out-of-contract original is never called.
 bool Shadow(const Stage& stage, const Plan& plan, U index, void* r, void* s, Original original, void* context);
 bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original original, void* context);
 void Sample(U out[WordCount]);
+// Avoidance bitset (model+0xC4, shared at combat+0x90 and avoid+0x90) enlargement hooks and counters.
+// AllocBitset/FreeBitset replace the model ctor/dtor allocator calls. AllocBitset requests 0x8014
+// bytes (0x8004 bitmap + validated identity trailer), zeroes the bitmap and records its generation.
+// Identity requires the current owning native heap allocation to span the trailer: old addresses and
+// trailers alone are never trusted. FreeBitset supplies the matched stock/enlarged allocation size.
+// AdoptModelBitset upgrades a preconstructed model, updates every shared owner, and is idempotent
+// within a generation. ClearAvoidRegistry is stop-only, after callbacks drain; a later adoption
+// re-enlarges surviving blocks without losing high-serial bits.
+void ConfigureAvoidHooks(U image_delta);
+// Before publishing creation/writer entry guards, configure the shared nonreturning runtime failure
+// handler. The checks preserve native in-range behavior; a violation never resumes the native body.
+void SetAvoidCapacityFailure(void (__cdecl* failure)(U));
+void __cdecl CheckCreationSerial(U context_ref); // 0x7EB610 first stack argument (pointer to env)
+void __cdecl CheckAvoidWrite(U group, U agent);  // 0x629180 / 0x65FF20 this and first stack argument
+void ResetAvoidCounters();
+void ClearAvoidRegistry();
+void* __cdecl AllocBitset(U requested_bytes);
+void __cdecl FreeBitset(void* block, U passed_bytes);
+bool IsEnlargedBitset(U bits_address);
+bool AdoptModelBitset(U model);
+void SampleAvoidWords(U& allocs, U& frees, U& serial_refusals, U& active_bytes);
+// Highest native G+0x1F0 NEXT creation serial sampled at adoption/stage/free, retained until reset.
+U AvoidSerialHighWater();
 
 // Decision helpers, exposed for the mapped-original oracle. Addresses are live (relocated).
 namespace port {
@@ -103,9 +131,9 @@ bool Far(U agent, float x, float z);                       // 0x81BD10
 float Facing(const Stage&, U difference);                  // 0x7FA690 (low 16 bits)
 void Facings(const Stage&, U r, U s, float out[4]);        // 0x7E4BB0
 U Classify(const Stage&, U r, U s, bool& supported);       // 0x62F1A0 with mode 0
-bool Available(U manager, U agent);                        // 0x6795D0
+bool Available(U manager, U agent, U serial_cap = kStockAvoidSerialCap); // 0x6795D0
 bool Overlap(const Stage&, U r, U s);                      // 0x7FA590
-bool Avoid(const Stage&, U manager, U r, U s, bool& supported); // 0x664010
+bool Avoid(const Stage&, U manager, U r, U s, bool& supported, U serial_cap = kStockAvoidSerialCap); // 0x664010
 bool TrackerDistance(const Stage&, U a, U b);              // 0x52EDB0 distance gate
 }
 }

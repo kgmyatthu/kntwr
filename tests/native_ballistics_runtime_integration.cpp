@@ -44,6 +44,8 @@
 #include "native_ballistics_abi.h"
 #include "native_worker_dispatch.h"
 #include "clones/kntwr_clones.h"
+#include "clones/kntwr_clone_specs.inc"
+#include "collision/native_query_identity.h"
 #pragma comment(lib, "bcrypt.lib")
 #pragma fenv_access(on)
 static_assert(sizeof(void*) == 4, "native x86 only");
@@ -186,6 +188,7 @@ alignas(64) static ntw_pool pool{};
 static bal_job job{};
 static bal_record records[2048];
 static U boundRoot,boundModel;
+static U queryDepth;
 static U pureTable[16],opaqueTable[16];
 static void __declspec(naked) UnexpectedBinding() { __asm { int 3 } }
 static void BuildClones() {
@@ -197,25 +200,11 @@ static void BuildClones() {
     bindings[KNTWR_BIND_QUERY_GATHER]=Fn(&nqc_gather_hook);
     bindings[KNTWR_BIND_QUERY_UNIT]=Fn(&nqc_unit_hook);
     bindings[KNTWR_BIND_QUERY]=Fn(&nqc_query_hook);
+    bindings[KNTWR_BIND_QUERY_MANAGER]=Fn(&kntwr_query_identity::manager);
+    bindings[KNTWR_BIND_QUERY_DEPTH]=Addr(&queryDepth);
+    bindings[KNTWR_BIND_QUERY_SEEN]=Fn(&kntwr_query_seen);
     U detail=0; U e=kntwr_build_clones(Addr(image),bindings,&clones,&detail);
     REQUIRE(e==0,"kntwr_build_clones error %u detail %08X",e,detail);
-    const auto call=[](U field,U target) {
-        REQUIRE(Get<B>(Ptr(field-1),0)==0xe8 && field+4+Get<U>(Ptr(field),0)==target,"generated call seam %08X -> %08X",field,target);
-    };
-    call(clones.entries[KNTWR_CLONE_QUERY]+0x639581-0x6392c0+1,Fn(&nqc_gather_hook));
-    call(clones.entries[KNTWR_CLONE_QUERY]+0x639699-0x6392c0+1,Fn(&nqc_unit_hook));
-    call(clones.entries[KNTWR_CLONE_QUERY_WRAPPER]+0x84,Fn(&nqc_query_hook));
-    call(clones.entries[KNTWR_CLONE_BAL_MANAGER]+0x48,Fn(&bal_stage));
-    call(clones.entries[KNTWR_CLONE_BAL_MANAGER]+0x61,clones.entries[KNTWR_CLONE_BAL_STEP]);
-    // BAL_STEP is a tail jmp, not a call.
-    const U step=clones.entries[KNTWR_CLONE_BAL_STEP];
-    REQUIRE(Get<B>(Ptr(step),5)==0xe9 && step+10+Get<U>(Ptr(step),6)==Fn(&bal_step),"generated manager step tail seam");
-    REQUIRE(Get<U>(Ptr(step),1)==Addr(&job),"generated manager job binding");
-    call(clones.entries[KNTWR_CLONE_BAL_ITEM]+0x659,clones.entries[KNTWR_CLONE_QUERY_WRAPPER]);
-    const U table=clones.entries[KNTWR_CLONE_QUERY_TABLE];
-    REQUIRE(Get<U>(Ptr(clones.entries[KNTWR_CLONE_QUERY]),0x639661-0x6392c0+3)==table,"private query jump table reference");
-    const U targets[]={0x639668,0x639670,0x639670,0x639668};
-    for (U i=0;i<4;++i) REQUIRE(Get<U>(Ptr(table),i*4)==clones.entries[KNTWR_CLONE_QUERY]+targets[i]-0x6392c0,"private query table target");
     job.abi=BAL_ABI_VERSION; job.capacity=2048; job.records=records;
     job.prefix_entry=clones.entries[KNTWR_CLONE_BAL_PREFIX];
     job.orig_item=clones.entries[KNTWR_CLONE_BAL_ITEM];
@@ -230,10 +219,14 @@ static void StartPool(U workers) {
     c.api.create_thread=Fn(&CreateThread); c.api.worker_entry=Fn(&ntw_pool_worker_start);
     REQUIRE(ntw_pool_init(&pool,&c)==NTW_POOL_OK,"host pool initialization");
 }
-static void StartCache(U root,U model,U capacity=8192) {
-    nqc_config c={NQC_ABI,sizeof(c),delta,root,model,capacity,32,Fn(&ntw_pool_dispatch),Addr(&pool),
+static nqc_config CacheConfig(U root,U model,U capacity=8192) {
+    return {NQC_ABI,sizeof(nqc_config),delta,root,model,capacity,32,Fn(&ntw_pool_dispatch),Addr(&pool),
         clones.entries[KNTWR_CLONE_QUERY],Native(0x10e8500),Native(0x10e7030),Native(0x10e83e0),Native(0x5db450),
-        clones.entries[KNTWR_CLONE_UNIT_HIT],Native(0x809c00)};
+        clones.entries[KNTWR_CLONE_UNIT_HIT],Native(0x809c00),
+        Fn(&kntwr_query_identity::manager),Fn(&kntwr_query_seen)};
+}
+static void StartCache(U root,U model,U capacity=8192) {
+    nqc_config c=CacheConfig(root,model,capacity);
     U e=nqc_initialize(&c); REQUIRE(e==0,"cache start class=%u detail=%X",NQC_ERR_CLASS(e),NQC_ERR_DETAIL(e));
     REQUIRE(nqc_state[NQC_S_ENABLED] && !nqc_state[NQC_S_BUSY] && !nqc_state[NQC_S_OWNER_THREAD],"cache start state");
     boundRoot=root; boundModel=model;
@@ -242,6 +235,72 @@ static void StopCache() {
     REQUIRE(nqc_stop(nullptr)==NQC_OK,"cache stop");
     REQUIRE(!nqc_state[NQC_S_ENABLED] && !nqc_state[NQC_S_BUSY] && !nqc_state[NQC_S_OWNER_THREAD],"cache stop state");
     REQUIRE(pool.state==NTW_POOL_S_READY,"cache stopped its host-owned pool");
+}
+
+static void RejectCorruption(nqc_config& c,U address,U detail,const char* label) {
+    const U storageBefore=nqc_state[NQC_S_STORAGE_BYTES];
+    auto* p=static_cast<B*>(Ptr(address));
+    DWORD old,ignored;
+    REQUIRE(VirtualProtect(p,1,PAGE_EXECUTE_READWRITE,&old),"protect %s",label);
+    const B saved=*p; *p^=1;
+    REQUIRE(FlushInstructionCache(GetCurrentProcess(),p,1),"flush corruption %s",label);
+    const U e=nqc_initialize(&c);
+    *p=saved;
+    REQUIRE(FlushInstructionCache(GetCurrentProcess(),p,1) && VirtualProtect(p,1,old,&ignored),"restore %s",label);
+    REQUIRE(NQC_ERR_CLASS(e)==NQC_E_CLONE && (NQC_ERR_DETAIL(e)&0xffu)==detail,
+        "%s admitted or wrong refusal: class=%u detail=%X",label,NQC_ERR_CLASS(e),NQC_ERR_DETAIL(e));
+    REQUIRE(!nqc_state[NQC_S_ENABLED] && !nqc_state[NQC_S_BUSY] &&
+        !nqc_state[NQC_S_OWNER_THREAD] && nqc_state[NQC_S_STORAGE_BYTES]==storageBefore,
+        "%s published rejected cache/storage",label);
+}
+static void CheckAdmission(U root,U model) {
+    // Establish real successful admission before rejection cases. Stop retains
+    // reusable storage; each rejected start must leave its publication unchanged.
+    StartCache(root,model);
+    StopCache();
+    nqc_config c=CacheConfig(root,model);
+    const auto& spec=kntwr_specs[KNTWR_CLONE_QUERY];
+    const U query=c.queryClone;
+    RejectCorruption(c,query,2,"copied query prologue");
+    RejectCorruption(c,query+kntwr_query_gather_field,5,"mapped gather call");
+    RejectCorruption(c,query+kntwr_query_unit_field,6,"mapped unit call");
+    U tails=0,managers=0,seen=0,imageOperands=0,copiedOperands=0;
+    for (U i=0;i<spec.operation_count;++i) {
+        const auto& op=spec.operations[i];
+        if (op.kind==KNTWR_COPY && !copiedOperands) {
+            const auto& source=kntwr_sources[op.source];
+            for (U j=0;j<source.relocation_count;++j) {
+                const U r=source.relocations[j];
+                if (r<op.offset || r+4>op.offset+op.size) continue;
+                const U field=op.destination+r-op.offset;
+                bool explicitFixup=false;
+                for (U k=0;k<spec.operation_count;++k) {
+                    const auto& fix=spec.operations[k];
+                    if ((fix.kind==KNTWR_ABSOLUTE || fix.kind==KNTWR_RELATIVE) && fix.destination==field)
+                        explicitFixup=true;
+                }
+                if (explicitFixup) continue;
+                RejectCorruption(c,query+field,2,"copied PE relocation operand");
+                ++copiedOperands;
+                break;
+            }
+        }
+        if (op.kind==KNTWR_LITERAL && op.size>16) {
+            RejectCorruption(c,query+op.destination,2,"authored identity gate"); ++tails;
+        }
+        if (op.kind!=KNTWR_ABSOLUTE && op.kind!=KNTWR_RELATIVE) continue;
+        if (op.source==KNTWR_TARGET_BINDING && op.offset==KNTWR_BIND_QUERY_MANAGER) {
+            RejectCorruption(c,query+op.destination,3,"exact identity manager slot"); ++managers;
+        }
+        if (op.source==KNTWR_TARGET_BINDING && op.offset==KNTWR_BIND_QUERY_SEEN) {
+            RejectCorruption(c,query+op.destination,3,"exact identity helper binding"); ++seen;
+        }
+        if (op.source==KNTWR_TARGET_IMAGE && !imageOperands++)
+            RejectCorruption(c,query+op.destination,3,"relocated image operand");
+    }
+    REQUIRE(tails && managers && seen && imageOperands && copiedOperands,
+        "identity-aware admission exercised no identity/image/copied-relocation operations");
+    RejectCorruption(c,clones.entries[KNTWR_CLONE_QUERY_TABLE],4,"mapped private table");
 }
 enum Action { None, MutateUnit, StopInGetter };
 struct World {
@@ -444,7 +503,7 @@ int main(int argc,char** argv) {
     for (U& p:opaqueTable) p=Fn(&UnexpectedBinding);
     pureTable[6]=Native(0x461180); opaqueTable[6]=Fn(&OpaqueGetter);
     World a,b; ManagerWorld manager;
-    MakeWorld(a,2048,0); StartCache(Addr(a.root),Addr(a.model));
+    MakeWorld(a,2048,0); CheckAdmission(Addr(a.root),Addr(a.model)); StartCache(Addr(a.root),Addr(a.model));
     Result hit=Compare(a,"generated query positive/mixed");
     REQUIRE(!hit.outputs.empty() && hit.hits>0,"generated query never produced and consumed native hits");
     Result repeated=Compare(a,"repeat query"); REQUIRE(repeated.hits>0,"repeat cache consumption");

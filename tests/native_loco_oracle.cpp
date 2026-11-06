@@ -3353,6 +3353,10 @@ static void OwnedCombinedRestartCase() {
     std::vector<U> ids;
     for (U i = 0; i < sc.agents.size(); ++i) ids.push_back(i);
     firstRegistry.Set(ids, {}); secondRegistry.Set(ids, {});
+    // Combined collision fixtures use realizable live serials inside the supported creation domain.
+    for (U i=0;i<sc.agents.size();++i) {
+        firstRegistry.Serial(i,i); secondRegistry.Serial(i,i);
+    }
     U previousGeneration = 0;
     for (World* world : {&first, &second}) {
         auto binding = MakeBinding();
@@ -3380,6 +3384,32 @@ static void OwnedCombinedRestartCase() {
         EqU("activation never faults outside the owner capture", load[loco::OwnedLoadException], 0);
         PrepareStagingFixture(); cur = world; vlog = &world->log; ResetFp();
         Put(world->model.p(), 0x58, U(1));
+        Put(world->mgr.p(),0x25c,U(world->list.size()));
+        Put(world->mgr.p(),0x1f0,U(world->agents.size()));
+        std::vector<U> collisionFlags;
+        std::vector<B> collisionProcessed;
+        for (auto& agent:world->agents) {
+            collisionFlags.push_back(Get<U>(agent->b.p(),0x38));
+            collisionProcessed.push_back(Get<B>(agent->b.p(),0x40));
+            Put(agent->b.p(),0x38,U(0));
+        }
+        Require(loco::ReadGrid()==nullptr,"first collision precedes the first movement publication");
+        Require(kntwr_collide::Stage(world->mgr.p())==0,"first collision executes the actual owned stage");
+        const auto firstGrid=GridStatus();
+        EqU("first collision lazily captures once",firstGrid[loco::GridCaptures],1);
+        EqU("first collision capture does not refuse",firstGrid[loco::GridRefusals],0);
+        U firstSource[kntwr_collide::SourceWordCount]{};
+        kntwr_collide::SampleSource(firstSource);
+        EqU("first collision uses its real owned capture",firstSource[kntwr_collide::Source],kntwr_collide::SourceOwned);
+        EqU("first collision never falls back for missing publication",firstSource[kntwr_collide::OwnedRefusals],0);
+        const auto* firstView=loco::ReadGridForCollision(world->mgr.p());
+        Require(firstView!=nullptr,"first collision leaves a published matching grid");
+        Require(loco::ReadGridForCollision(world->mgr.p())==firstView,"same generation reuses the captured publication");
+        EqU("re-reading first publication does not recapture",GridStatus()[loco::GridCaptures],1);
+        for (U i=0;i<world->agents.size();++i) {
+            Put(world->agents[i]->b.p(),0x38,collisionFlags[i]);
+            Put(world->agents[i]->b.p(),0x40,collisionProcessed[i]);
+        }
         CallStageModule(world->mgr.p()); FpOk();
         const auto* view = loco::ReadGrid();
         Require(view && view->generation > previousGeneration, "new generation publishes its own grid");
@@ -3401,6 +3431,26 @@ static void OwnedCombinedRestartCase() {
         MEMORY_BASIC_INFORMATION released{};
         Require(VirtualQuery(gridBase, &released, sizeof(released)) == sizeof(released) && released.State == MEM_FREE,
             "stop releases the generation's grid allocation without retention");
+        // A failed initial capture is attempted once, not silently retried after repair.
+        activationBoundaryFixture=&boundary;
+        Put(world->model.p(),0xA8,U(0)); Put(world->model.p(),0xC0,U(0));
+        Require(loco::Start(binding) &&
+            loco::ActivateOwned(world->model.p(),FixtureCapacity(*world,kFixtureSlots)),
+            "fresh refusal generation activates actual owned storage");
+        Put(world->model.p(),0xA8,boundary.grid); Put(world->model.p(),0xC0,boundary.tree);
+        activationBoundaryFixture=nullptr;
+        const U shift=Get<U>(world->soft.p(),8);
+        Put(world->soft.p(),8,U(32));
+        Require(loco::ReadGridForCollision(world->mgr.p())==nullptr,
+            "unsupported live grid refuses its first real lazy capture");
+        const auto refusedGrid=GridStatus();
+        EqU("first lazy capture refusal is observed",refusedGrid[loco::GridRefusals],1);
+        EqU("failed lazy capture never publishes",refusedGrid[loco::GridCaptures],0);
+        Put(world->soft.p(),8,shift);
+        Require(loco::ReadGridForCollision(world->mgr.p())==nullptr,
+            "input repair alone does not retry a refused first publication");
+        EqU("refused publication does not retry each collision",GridStatus()[loco::GridRefusals],1);
+        CallStop();
         ++cases;
     }
 }
@@ -3447,10 +3497,13 @@ static void OwnedCapacityStorageCases() {
     Require(eight.activated < 32u * 1024 * 1024, "eight lanes stay far below the old fixed 32-participant arena");
     for (const Bytes& b : {one, four, eight}) Require(b.activated > b.started, "heavy contexts are created by activation, not Start");
     Require(four.activated - four.started >= 4u * 16 * 1024, "activation adds one scratch context per actual participant");
-    const Bytes doubled = measure(4, 48, 1024), wideRecords = measure(4, 24, 8192);
+    const Bytes doubled = measure(4, 48, 1024), wideRecords = measure(4, 24, 146432);
+    const Bytes merged = measure(4, 129792, 146432);
     EqU("movement slots are exactly capacity.primary * (slot + state + worklist entry)",
         doubled.activated - four.activated, 24u * (loco::kOwnedSlotBytes + 1u + 4u));
     EqU("movement storage is independent of the grid record capacity", wideRecords.activated, four.activated);
+    EqU("captured merged capacity still sizes movement by primary alone",
+        merged.activated - four.activated, (129792u - 24u) * (loco::kOwnedSlotBytes + 5u));
     EqU("Start is independent of every capacity", doubled.started, four.started);
     {
         currentCase = "replay-sized combined allocation accounting";
@@ -3793,6 +3846,88 @@ static void ServiceAbiCases() {
 #include "native_loco_relink_cases.h"
 #include "native_loco_classwrap_cases.h"
 
+// The captured 120k-field-entity workload rounds to 129792 primary slots and 146432 merged records.
+// Exercise actual records, native memberships and both grid layouts, not just admission of a larger constant.
+static void GridMergedCapacityCases() {
+    for (bool incremental : {false, true}) {
+        currentCase = "merged records exceed the primary ceiling without widening primary work";
+        bulk::FpMode fp(0);
+        const U lanes = incremental ? 9u : 1u;
+        bulk::Sequence sequence{incremental, true, lanes, false, false, 0, false};
+        bulk::Config cfg; cfg.primary = 129792; cfg.secondary = 16640; cfg.spare = 0;
+        bulk::SequenceRun run(sequence, cfg);
+        bulk::World& w = run.w;
+        // Fill the bulk fixture's usual holes and aliases so the full merged capacity is genuinely occupied.
+        for (U i = 0; i < cfg.primary; ++i) w.primary[i] = w.Addr(i);
+        for (U i = 0; i < cfg.secondary; ++i) w.secondary[i] = w.Addr(cfg.primary + i);
+        const auto capacity = w.Capacity();
+        EqU("captured primary capacity", capacity.primary, 129792);
+        EqU("captured merged capacity", capacity.records, 146432);
+        bulk::g_bulkLanes = lanes; bulk::g_bulkReversed = bulk::g_bulkConcurrent = false;
+        Require(loco::Start(bulk::GridBinding(&bulk::BulkDispatch, lanes, incremental, true)),
+            "merged-capacity grid starts");
+        EqU("Start reserves no merged-capacity grid", loco::StorageBytes(), 0);
+        for (U field = 0; field < 4; ++field) {
+            auto invalid = capacity;
+            if (field == 0) invalid.primary = 131073;
+            else if (field == 1) invalid.records = 262145;
+            else if (field == 2) invalid.cells = 1048577;
+            else invalid.memberships = 2097153;
+            EqU("out-of-domain capacity has no estimate", loco::EstimateActivationBytes(invalid), UINT32_MAX);
+            Require(!loco::ActivateOwned(w.Model(), invalid), "out-of-domain capacity refuses activation");
+            EqU("out-of-domain activation allocates nothing", loco::StorageBytes(), 0);
+            Require(loco::ReadGrid() == nullptr, "out-of-domain activation publishes nothing");
+        }
+        const unsigned long long plain = ExpectedGridBytes(capacity, lanes);
+        const unsigned long long mainBytes = plain + (incremental ?
+            GridPad(capacity.cells) + 3 * GridPad(capacity.records) : 0);
+        const unsigned long long mainAllocation = (mainBytes + 4095) & ~4095ull;
+        const U allocation = U(mainAllocation + (incremental ? (plain + 4095) & ~4095ull : 0));
+        EqU("merged-capacity estimate sizes every real grid store",
+            loco::EstimateActivationBytes(capacity), allocation);
+        Require(loco::ActivateOwned(w.Model(), capacity), "merged-capacity grid activates");
+        EqU("merged-capacity allocation matches the independent formula", loco::StorageBytes(), allocation);
+        EqU("main grid byte count follows merged records", GridStatus()[loco::GridBytes], U(mainBytes));
+        run.Capture("merged-capacity first publication matches independent reference", bulk::ExpectFirst);
+        const U high = capacity.records - 1;
+        auto checkHigh = [&]() {
+            const loco::GridView& view = *loco::ReadGrid();
+            EqU("all merged slots really participate", view.count, capacity.records);
+            EqU("last secondary record retains its high slot", view.record[high], w.Addr(high));
+            EqU("last secondary serial survives the identity hash", view.serial[high], w.e[high].serial);
+            const U inserted = Get<U>(w.Rec(high), 0xac);
+            Require(inserted != 0, "high secondary record has real native memberships");
+            EqU("high secondary slot participates in CSR membership", U(std::count(
+                view.occupants, view.occupants + view.memberships, high)), inserted);
+            CheckCsrOrder(view);
+        };
+        checkHigh();
+        MEMORY_BASIC_INFORMATION region{};
+        Require(VirtualQuery(loco::ReadGrid()->record, &region, sizeof(region)) == sizeof(region),
+            "merged-capacity record allocation is queryable");
+        Require(VirtualQuery(region.AllocationBase, &region, sizeof(region)) == sizeof(region),
+            "merged-capacity allocation base is queryable");
+        EqU("real merged-capacity reservation matches the carved main block", U(region.RegionSize), U(mainAllocation));
+        const U incarnation = loco::ReadGrid()->incarnation[high];
+        w.Reserial(high, w.e[high].serial + 1);
+        run.Capture("high secondary reuse matches independent reference", bulk::AnyKind);
+        checkHigh();
+        Require(loco::ReadGrid()->incarnation[high] != incarnation,
+            "high secondary serial reuse receives a new incarnation");
+        run.Capture("merged-capacity stable publication matches independent reference", bulk::AnyKind);
+        checkHigh();
+        EqU("merged-capacity captures do not grow storage", loco::StorageBytes(), allocation);
+        if (incremental) {
+            EqU("all merged-capacity builds compare the independent full shadow",
+                bulk::BuildWords()[loco::GridBuildShadowCompares], run.built);
+            EqU("merged-capacity shadow remains mismatch-free", bulk::BuildWords()[loco::GridBuildShadowMismatches], 0);
+        }
+        CallStop();
+        EqU("merged-capacity Stop releases every store", loco::StorageBytes(), 0);
+        ++cases;
+    }
+}
+
 namespace kntwr_loco { void DebugGrid(long long*); } // per-phase chunk CPU accumulators, compiled only into this oracle
 static U gBenchMoving = 100;
 static void __fastcall NullChunk(void*, U) {}
@@ -3841,7 +3976,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 3 && !std::strcmp(argv[2], "--grid-cases")) { // the multi-stage bulk grid equality cases alone
-        bulk::GridSequenceCases(); bulk::GridRealisticEquality();
+        GridMergedCapacityCases(); bulk::GridSequenceCases(); bulk::GridRealisticEquality();
         std::printf("PASS bulk grid cases=%u checks=%u\n", cases, checks);
         return 0;
     }
@@ -3884,7 +4019,7 @@ int main(int argc, char** argv) {
     OwnedCapacityStorageCases(); OwnedFootprintLayoutCases(); OwnedFootprintMutationCases();
     OwnedCombinedRestartCase();
     relinkcase::RelinkCases(); relinkcase::RelinkStubAbiCase(); relinkcase::OwnedRelinkCases();
-    bulk::GridSequenceCases(); bulk::GridRealisticEquality();
+    GridMergedCapacityCases(); bulk::GridSequenceCases(); bulk::GridRealisticEquality();
     classwrap::ClassWrapperCases();
     std::printf("PASS native loco oracle cases=%u checks=%u allocations=%zu frees=%zu\n", cases, checks, g_allocs.size(), g_frees.size());
     return 0;

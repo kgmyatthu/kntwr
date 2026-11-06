@@ -168,6 +168,14 @@ enum kntwr_va_word {
 #define KNTWR_LOCO_CW_WORDS 32u /* loco_cw_words; labels KNTWR_LOCO_CW_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_GRID_BUILD_WORDS 16u /* loco_grid_build_words; labels KNTWR_LOCO_GRID_BUILD_LABELS in src/loco/native_loco.h */
 #define KNTWR_COLLIDE_SOURCE_WORDS 4u
+#define KNTWR_CAPACITY_WORDS 9u
+#define KNTWR_CAPACITY_LABELS "primary_highwater", "secondary_highwater", "work_highwater", "next_serial_highwater", \
+    "primary_last", "secondary_last", "work_last", "guard_active_bits", "next_serial_last"
+enum kntwr_capacity_word {
+    KNTWR_CAP_PRIMARY_HIGH, KNTWR_CAP_SECONDARY_HIGH, KNTWR_CAP_WORK_HIGH, KNTWR_CAP_NEXT_SERIAL_HIGH,
+    KNTWR_CAP_PRIMARY_LAST, KNTWR_CAP_SECONDARY_LAST, KNTWR_CAP_WORK_LAST, KNTWR_CAP_GUARD_ACTIVE_BITS,
+    KNTWR_CAP_NEXT_SERIAL_LAST
+};
 #define KNTWR_COLLIDE_CONTACT_WORDS 48u /* collide_contact_words; labels/layout KNTWR_COLLIDE_CONTACT_WORD_LABELS in src/collision/native_contact.h */
 #define KNTWR_COLLIDE_CONTACT_SHADOW 0x1u /* kntwr_config::collide_flags (launcher --collide-contact-shadow): plan every solver contact callback on pool workers from stage-entry state and compare each plan with the original callback the owner still runs. Requires KNTWR_COLLIDE; excludes KNTWR_COLLIDE_CONTACT_WORKERS. */
 #define KNTWR_COLLIDE_CONTACT_WORKERS 0x2u /* collide_flags (--collide-contact-workers): same-team LAND contacts are decided on pool workers; the owner replays their tracker/+0x13C/avoidance effects in contact order, every other contact runs the original callback in place. Requires KNTWR_COLLIDE. */
@@ -233,6 +241,8 @@ enum kntwr_memory_word {
 #define KNTWR_ALLOCATOR_WORDS (KNTWR_ALLOCATOR_THREADS * KNTWR_ALLOCATOR_ROW_WORDS)
 #define KNTWR_ERROR_ALLOCATOR 14u
 #define KNTWR_ERROR_VA_BUDGET 15u
+#define KNTWR_ERROR_CAPACITY 16u /* terminal unsupported capacity or refused live high-domain detach; detail 0xCA...... */
+#define KNTWR_CAPACITY_FATAL_EXCEPTION 0xE0421200u /* no safe native tick-unwind contract; never used for a successful fallback */
 /* Accepted optimization selection (`--features all`); launcher default additionally enables CAVALRY_ORBIT.
    Reference stack (dn-cwlive/dn-cwlive2): loco owned+grid incremental+cw workers, collide Phase B + contact workers.
    Profiling/sampling, PATH, FORMATION, BALLISTICS, BRAIN2, COLLIDE_LOD, AI_CTRL and BRAIN remain opt-in. */
@@ -357,10 +367,15 @@ enum kntwr_memory_word {
    loops (categories 0x330..0x338, mapped by man_common_fragment in every man animation table). Men whose clips carry no FACE events (all non-musket/
    sabre families) stay static by construction. SHARED-SIMULATION change: all multiplayer peers must run the same setting. Publishes wounded_words. */
 #define KNTWR_WOUNDED 0x2u
+/* --large-battle: explicit, immutable pre-battle full-width entity identity schema.
+   Default OFF, never implied by --features all. All multiplayer peers require the
+   same mode. Normal mode refuses creation of shared entity serial 65536; large
+   mode supports assigned serials through 262175, including secondary entities. */
+#define KNTWR_LARGE_BATTLE 0x4u
 #define KNTWR_WOUNDED_PCT_SHIFT 8u
 #define KNTWR_WOUNDED_PCT_MASK (0x7Fu << KNTWR_WOUNDED_PCT_SHIFT) /* percent 1..100 in bits 8..14; nonzero requires KNTWR_WOUNDED */
 #define KNTWR_WOUNDED_PCT_DEFAULT 33u
-#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_WOUNDED_PCT_MASK)
+#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK)
 #define KNTWR_WOUNDED_WORDS 16u /* wounded_words (kntwr_wounded_hook::Word, labels KNTWR_WOUNDED_LABELS; last_cat is a last-value word, the rest are counters; word 15 reserved zero) */
 #define KNTWR_WOUNDED_LABELS \
     "version", "requested", "installed", "calls", "native_knockdown", "static_candidates", "eligible", "flipped", \
@@ -754,7 +769,8 @@ typedef struct kntwr_status {
        20 numeric regions entered, 21 stage calls, 22 maximum returned ID-list length,
        23 timed-site stack overflows (nonzero invalidates census completeness),
        24 0x64CC70 forwarding to a different vt+40 target, 25 other direct vt+44 targets,
-       26 oriented-helper calls; 27..31 reserved. Recursive callbacks inside native callback bodies are
+       26 oriented-helper calls, 27 guarded rebuild attempts, 28 avoidance allocations, 29 avoidance frees,
+       30 avoidance serial refusals, 31 active avoidance bitmap bytes. Recursive callbacks inside native callback bodies are
        included in time, not counted again. Sites 106..109 time query/append/helper/callback respectively.
        Times sum raw QPC deltas before conversion (unlike trace's per-call integer-us rounding).
        All measurements include instrumentation perturbation; 17..19 nest within 13..15, not extra time. */
@@ -1159,6 +1175,12 @@ typedef struct kntwr_status {
     uint32_t drag_ladder_words[KNTWR_DRAG_LADDER_WORDS];
     /* --wounded (appended after drag_ladder_words; owner module src/animation/kntwr_wounded_hook.*, labels KNTWR_WOUNDED_LABELS). Reset at monitor start, retained after stop; all zero without KNTWR_WOUNDED. */
     uint32_t wounded_words[KNTWR_WOUNDED_WORDS];
+    /* Universal capacity guards, including feature opt-outs and VA retirement. Counts are collision registry records,
+       NOT men or total gameplay entities. next_serial is the next creation serial (max assigned + 1); highwater is retained,
+       last is the latest observed value (zeroed on confirmed destruction). guard_active_bits: bit 0 = stage gate,
+       bit 1 = all five avoidance lifecycle slots, bit 2 = full-32-bit native-chain audit (unsafe narrow-ID LOD thinning/native-query
+       census bypassed; outer PROFILE timing retained), bit 3 = immutable large-battle schema. Reset at Start, retained on Stop. */
+    uint32_t capacity_words[KNTWR_CAPACITY_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1456,13 +1478,18 @@ typedef struct kntwr_trace_ring {
 
 /* Undecorated DLL export names. Both functions use the x86 WINAPI thread-entry
    convention. Start copies config, starts one monitor, and returns promptly.
-   Stop disables/restores owned hooks and joins the monitor. Private code stays
-   resident; arenas are reclaimed or reused only after their owners quiesce. */
+   Ordinary Stop restores owned hooks and joins the monitor; after that verified
+   Stop the caller may unload its LoadLibrary reference. Large-battle Start and
+   pre-entry bootstrap pin the DLL for process lifetime: successful Stop ends
+   monitoring but is not full detachment, because cached wide visual handles
+   still require the resident native schema and failure callback. */
 typedef uint32_t (__stdcall *kntwr_start_fn)(void *config);
 typedef uint32_t (__stdcall *kntwr_stop_fn)(void *unused);
+/* Large-battle pre-entry schema installation. The argument is the native image base, not a config pointer. */
+typedef uint32_t (__stdcall *kntwr_variant_bootstrap_fn)(void *image_base);
 /* Diagnostic export (oracles): the callee currently bound behind timed site `site` of the private clones, 0 beyond KNTWR_TIMED_SITES.
    Site 6 is BrainKernelGate while a BRAIN2 generation is active, original 0x585D10 otherwise.
-   Site 5 is the host stage gate in PROFILE/COLLIDE/COLLIDE_LOD generations, original 0x57DC30 outside those generations.
+   Site 5 is the host capacity-safe stage gate in every active generation, original 0x57DC30 outside active generations.
    Site 33 is the controller job gate only in AI_CTRL generations (requires AI_ASYNC), the AI_ASYNC2 join thunk (joins an in-flight
    think, then the original controller) in AI_ASYNC2 generations, original 0x7C8BD0 otherwise. Site 34 is the AI_ASYNC2 dispatch gate in
    AI_ASYNC2 generations, the same-call AI gate in other AI_ASYNC generations.
@@ -1628,10 +1655,11 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,anim_guard_words) + KNTWR_ANIM_GUARD_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_residual_words) &&
               offsetof(kntwr_status,army_residual_words) + KNTWR_FORMATION_RESIDUAL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,drag_ladder_words) &&
               offsetof(kntwr_status,drag_ladder_words) + KNTWR_DRAG_LADDER_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,wounded_words) &&
-              offsetof(kntwr_status,wounded_words) + KNTWR_WOUNDED_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,wounded_words) + KNTWR_WOUNDED_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,capacity_words) &&
+              offsetof(kntwr_status,capacity_words) + KNTWR_CAPACITY_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
-              KNTWR_GAMEPLAY_FLAGS_VALID == (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_WOUNDED_PCT_MASK) &&
+              KNTWR_GAMEPLAY_FLAGS_VALID == (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK) &&
               KNTWR_ANIM_GUARD_WORDS == 8u &&
               KNTWR_FORMATION_RESIDUAL_WORDS == 832u &&
               KNTWR_ENGAGE_CENSUS_WORDS == 6832u &&

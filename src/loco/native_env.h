@@ -26,16 +26,17 @@ struct AgentView {
 };
 // Shadow geometry addresses are borrowed views valid for this occurrence.
 // Workers use generation-frozen owner planes/rings/adjacency and live pure
-// policies, low-u16 visit IDs, and phase-stable read-only terrain.
+// policies, serial visit IDs, and phase-stable read-only terrain.
 struct PolicyRead { uint32_t receiver, target, value, position[3]; };
 struct Scene { std::vector<uint32_t> candidates; std::vector<PolicyRead> policies; bool capture_policies = false; size_t policy_cursor = 0; };
-// Exactly one queue entry per low-u16 ID; no allocation in graph traversal.
+// Exactly one queue entry per serial (low-u16 only in legacy mode).
 struct WorkerScratch {
  uint32_t visited[2048]{};
  std::vector<uint32_t> fifo;
  std::vector<uint16_t> touched;
  uint32_t count = 0, read = 0, touched_count = 0;
- // Exact min(distinct owner count,65536) storage; replaces prior-build capacity.
+ kntwr_query_identity::Visited fullVisited;
+ // Exact distinct-owner storage; replaces prior-build capacity.
  void Prepare(size_t ownerCapacity);
  void Clear();
 };

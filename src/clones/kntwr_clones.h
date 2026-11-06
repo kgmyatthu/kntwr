@@ -194,6 +194,10 @@ enum kntwr_binding {
        (thiscall ECX = command, four stack arguments, callee ret 0x10). CMD_PERMAN replaces 573727's call of 55F160 (thiscall ECX = command, five stack arguments, callee ret 0x14).
        Each gate forwards exactly one original with its register/stack/RET contract. */
     KNTWR_BIND_CMD_ENTER, KNTWR_BIND_CMD_ASSIGN, KNTWR_BIND_CMD_PERMAN,
+    KNTWR_BIND_AVOID_ALLOC, KNTWR_BIND_AVOID_FREE,
+    KNTWR_BIND_QUERY_MANAGER, KNTWR_BIND_QUERY_SEEN,
+    KNTWR_BIND_QUERY_CREATION_GUARD, KNTWR_BIND_QUERY_WRITE_GUARD, KNTWR_BIND_QUERY_SCHEMA_GUARD,
+    KNTWR_BIND_QUERY_DEPTH,
     KNTWR_BIND_COUNT
 };
 enum kntwr_clone_id {
@@ -363,6 +367,16 @@ enum kntwr_clone_id {
        wrapper 0x10FC370 (ECX = command + 0x18, AL result) and step 0x10FBBD0 (ECX = wrapper, AL result; the state-enter virtual call is KNTWR_BIND_CMD_ENTER), the state-enter thunk 0x4F84C0 (one
        stack argument, ret 4) and 0x5736B0 (ECX = command; 57B000 / 55F160 are KNTWR_BIND_CMD_ASSIGN / CMD_PERMAN). Entered only by the census queue port's routed dispatch. */
     KNTWR_CLONE_CMD_581CA0, KNTWR_CLONE_CMD_10FC370, KNTWR_CLONE_CMD_10FBBD0, KNTWR_CLONE_CMD_4F84C0, KNTWR_CLONE_CMD_5736B0,
+    KNTWR_CLONE_AVOID_506C00, KNTWR_CLONE_AVOID_51F150, KNTWR_CLONE_AVOID_593BD0,
+    KNTWR_CLONE_AVOID_5472C0, KNTWR_CLONE_AVOID_5B9140, KNTWR_CLONE_AVOID_5B9200,
+    KNTWR_CLONE_AVOID_5A8A60, KNTWR_CLONE_AVOID_5A8E60, KNTWR_CLONE_AVOID_5ACE90,
+    KNTWR_CLONE_AVOID_5BD6E0, KNTWR_CLONE_AVOID_5ACEC0,
+    KNTWR_CLONE_QUERY_ID, KNTWR_CLONE_QUERY_ID_TABLE,
+    KNTWR_CLONE_QUERY_649560, KNTWR_CLONE_QUERY_6F6620, KNTWR_CLONE_QUERY_7F1ED0,
+    KNTWR_CLONE_QUERY_801140, KNTWR_CLONE_QUERY_804690, KNTWR_CLONE_QUERY_81AE40, KNTWR_CLONE_QUERY_52EDB0,
+    KNTWR_CLONE_QUERY_CREATE_7EB610, KNTWR_CLONE_QUERY_WRITE_629180, KNTWR_CLONE_QUERY_WRITE_65FF20,
+    /* AVOID_5A8A60 joins the native pending task before entering this prologue-free body. */
+    KNTWR_CLONE_AVOID_5A8A60_BODY,
     KNTWR_CLONE_COUNT
 };
 /* Offset inside CLONE_BAL_ITEM of original 0x6F5936 (the BAL_PREFIX tail entry; BAL_ITEM spans 0x6F54E0..0x6F6617 and
@@ -416,6 +430,8 @@ typedef struct kntwr_clone_set {
 typedef struct kntwr_grid_reader_spec { uint32_t va, end; } kntwr_grid_reader_spec;
 typedef struct kntwr_grid_edge_spec { uint32_t reader, site, clone, field; } kntwr_grid_edge_spec;
 typedef struct kntwr_grid_range_spec { uint32_t reader, clone, begin, end; } kntwr_grid_range_spec;
+typedef struct kntwr_exclusion_clone_site { uint32_t clone, offset, source_va; } kntwr_exclusion_clone_site;
+const kntwr_exclusion_clone_site* kntwr_exclusion_clone_sites(uint32_t* count);
 const kntwr_grid_reader_spec* kntwr_grid_reader_specs(uint32_t* count);
 const kntwr_grid_edge_spec* kntwr_grid_edge_specs(uint32_t* count);
 /* Monitor-only, before building unpublished clones. Zero keeps the old layout

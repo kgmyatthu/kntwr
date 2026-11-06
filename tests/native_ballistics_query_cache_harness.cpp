@@ -485,6 +485,8 @@ static nqc_config MakeCfg(u32 capacity, u32 minParallel) {
     c.kWall = g_workerKit.wall;
     c.kUnitHit = g_workerKit.unit_hit;
     c.kUnitInside = g_workerKit.unit_inside;
+    c.queryManager = 0;  // genuine source-layout producer has no identity bindings
+    c.querySeen = 0;
     return c;
 }
 static void ModuleStart(u32 capacity, u32 minParallel) {
@@ -1425,6 +1427,8 @@ int main(int argc, char** argv) {
         std::vector<Bad> bad;
         auto add = [&](const char* what, nqc_config c) { bad.push_back(Bad{what, c}); };
         nqc_config c = MakeCfg(64, 1); c.abi = NQC_ABI + 1; add("abi", c);
+        c = MakeCfg(64, 1); c.abi = 1; add("old ABI 1", c);
+        c = MakeCfg(64, 1); c.size = 64; add("old ABI 1 size", c);
         c = MakeCfg(64, 1); c.size = 60; add("size", c);
         c = MakeCfg(0, 1); add("capacity 0", c);
         c = MakeCfg(NQC_MAX_CAPACITY + 1, 1); add("capacity max+1", c);

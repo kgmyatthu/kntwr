@@ -155,6 +155,7 @@ set(KNTWR_EXPORTS_RENDER_BATCH
   /EXPORT:batch_contract,DATA)
 set(KNTWR_EXPORTS_RUNTIME_ABI
   /EXPORT:kntwr_start=_kntwr_start@4
+  /EXPORT:kntwr_variant_bootstrap=_kntwr_variant_bootstrap@4
   /EXPORT:kntwr_stop=_kntwr_stop@4
   /EXPORT:kntwr_site_callee=_kntwr_site_callee@4
   /EXPORT:kntwr_activation_boundary=_kntwr_activation_boundary@4
@@ -197,7 +198,8 @@ if(KNTWR_BUILD_RUNTIME)
   set(KNTWR_RUNTIME_LINK_ORDER
     core/kntwr_runtime.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
     ai/kntwr_ai_deferred.cpp ai/kntwr_walk_memo.cpp
-    collision/native_collision_solver.cpp collision/native_contact.cpp brain2/native_brain2.cpp loco/native_loco.cpp
+    collision/native_collision_solver.cpp collision/native_contact.cpp
+    collision/native_query_identity.cpp collision/native_exclusion_identity.cpp brain2/native_brain2.cpp loco/native_loco.cpp
     loco/native_move_delta.cpp loco/native_relink.cpp loco/native_grid_probation.cpp
     brain2/native_node.cpp brain2/native_node_projection.cpp brain2/native_fire.cpp brain2/native_finalizer.cpp
     brain2/native_move_node.cpp brain2/native_brain_workers.cpp brain2/native_unit_brain.cpp
@@ -209,6 +211,7 @@ if(KNTWR_BUILD_RUNTIME)
     loco/native_sweep.cpp loco/native_resolve.cpp loco/native_env.cpp
     brain2/native_unit_select.cpp brain2/native_unit_policy.cpp brain2/native_unit_fatigue.cpp ai/kntwr_planner_search.cpp
     ai/kntwr_spiral.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp
+    render/native_variant_identity.cpp
     ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp ai/kntwr_engage_census.cpp
     animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_formation_census.cpp formation/kntwr_drag_ladder_hook.cpp)
   get_property(_kntwr_registered GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)

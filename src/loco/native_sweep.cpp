@@ -83,6 +83,7 @@ U Coordinate(float value,const Scene& s) {
     return result<s.upper ? result:s.upper;
 }
 bool Mark(Work& w,U set,U owner,U offset) {
+    if(w.fullSerials) return w.fullVisited[set].Mark(D(owner+offset),true);
     uint16_t id=static_cast<uint16_t>(D(owner+offset));
     U bit=1u<<(id&31),&word=w.visited[set][id>>5];
     if(word&bit) return false;
@@ -90,6 +91,7 @@ bool Mark(Work& w,U set,U owner,U offset) {
     word|=bit; w.touched[set][w.touchedCount[set]++]=id; return true;
 }
 void Clear(Work& w,U set) {
+    w.fullVisited[set].Clear();
     for(U i=0;i<w.touchedCount[set];++i) w.visited[set][w.touched[set][i]>>5]=0;
     w.touchedCount[set]=0;
 }
@@ -177,8 +179,8 @@ bool CaptureImpl(Scene& s,U model,U generation,WorkerScene* checks) {
         else s.cells.push_back({cell,cell,head});
     }
     capture.Tree(D(D(model+0xC0)+0x4C)+0xC);
-    s.gridOwners=static_cast<U>((std::min)(capture.gridOwners.size(),size_t(65536)));
-    s.capsuleOwners=static_cast<U>((std::min)(capture.capsuleOwners.size(),size_t(65536)));
+    s.gridOwners=static_cast<U>(capture.gridOwners.size());
+    s.capsuleOwners=static_cast<U>(capture.capsuleOwners.size());
     Compact(s.cells); Compact(s.type); Compact(s.payload); Compact(s.owner);
     Compact(s.linkNode); Compact(s.linkNext); Compact(s.treeIdentity); Compact(s.treeHead); Compact(s.treeBounds);
     for(auto& child:s.child) Compact(child);
@@ -253,19 +255,21 @@ void AfterImpl() {
 }
 void CandidateCapacities(const Scene& s,size_t ownerCapacity,size_t output[3]) {
     // IDs are live, so count distinct owner addresses, not their activation-time
-    // low-u16 values. Aliases may split later without increasing these bounds.
-    output[0]=size_t(s.gridOwners)+s.treeCandidates+(std::min)(ownerCapacity,size_t(65536));
+    // identities. The full serial mode must not discard owners above 65536.
+    output[0]=size_t(s.gridOwners)+s.treeCandidates+ownerCapacity;
     output[1]=s.capsuleOwners;
     output[2]=s.wallCandidates;
 }
 void Work::Prepare(const Scene& s,size_t ownerCapacity,size_t prefixCapacity) {
-    ownerCapacity=(std::min)(ownerCapacity,size_t(65536));
     // Exact fresh sizes also shed the previous generation's high-water capacity.
     // Value initialization prefaults every append slot during activation.
     std::vector<U>(s.hitCapacity).swap(hits); hits.clear();
-    std::vector<uint16_t>(s.gridOwners).swap(touched[0]);
-    std::vector<uint16_t>(s.capsuleOwners).swap(touched[1]);
-    std::vector<uint16_t>(ownerCapacity).swap(touched[2]);
+    std::vector<uint16_t>((std::min)(size_t(s.gridOwners),size_t(65536))).swap(touched[0]);
+    std::vector<uint16_t>((std::min)(size_t(s.capsuleOwners),size_t(65536))).swap(touched[1]);
+    std::vector<uint16_t>((std::min)(ownerCapacity,size_t(65536))).swap(touched[2]);
+    fullVisited[0].Prepare(s.gridOwners);
+    fullVisited[1].Prepare(s.capsuleOwners);
+    fullVisited[2].Prepare(ownerCapacity);
     std::vector<U>(ownerCapacity).swap(queue);
     size_t capacity[3]; CandidateCapacities(s,ownerCapacity,capacity);
     for(U i=0;i<3;++i) {
@@ -275,6 +279,7 @@ void Work::Prepare(const Scene& s,size_t ownerCapacity,size_t prefixCapacity) {
 }
 bool Capture(Scene& s,U model,U generation) { return CaptureImpl(s,model,generation,nullptr); }
 void Run(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w) {
+    w.fullSerials=kntwr_query_identity::FullSerials();
     U z0=Coordinate(b.minZ,s),x0=Coordinate(b.minX,s);
     U z1=Coordinate(b.maxZ,s)+1,x1=Coordinate(b.maxX,s)+1;
     if(mode&0x15) Grid(s,x0,x1,z0,z1,[&](U n) {
@@ -398,6 +403,7 @@ bool FrozenPlane(const WorkerOwner& o,const AgentView& a) {
     return a.extent>std::fabs(Sub(Mul(sum,factor),a.y));
 }
 bool MarkId(Work& w,U set,U id) {
+    if(w.fullSerials) return w.fullVisited[set].Mark(id,true);
     id=static_cast<uint16_t>(id);
     U& word=w.visited[set][id>>5]; const U bit=1u<<(id&31);
     if(word&bit) return false;
@@ -485,6 +491,7 @@ void PrepareSceneImpl(WorkerScene& s,U model,U delta,U generation) {
 bool WorkerSweepImpl(WorkerContext& c,const void* agent,U identity,void* scratch,const Aabb& b,U mode) {
     if(!c.scene || !c.scene->built || c.build!=c.scene->build) return false;
     const WorkerScene& s=*c.scene; const Scene& t=s.topology; Work& w=c.work; const U p=Address(agent);
+    w.fullSerials=kntwr_query_identity::FullSerials();
     const AgentView a{identity,D(p+0x10),F(p+0x48),F(p+0x4C),F(p+0x50),F(p+0x54)};
     for(auto& out:w.output) out.clear();
     const U z0=Coordinate(b.minZ,t),x0=Coordinate(b.minX,t),z1=Coordinate(b.maxZ,t)+1,x1=Coordinate(b.maxX,t)+1;
@@ -585,6 +592,7 @@ size_t HeapBytes(const WorkerContext& c) {
     const Work& w=c.work;
     size_t bytes=(w.queue.capacity()+w.hits.capacity())*sizeof(U);
     for(const auto& touched:w.touched) bytes+=touched.capacity()*sizeof(uint16_t);
+    for(const auto& visited:w.fullVisited) bytes+=visited.HeapBytes();
     for(const auto& output:w.output) bytes+=output.capacity()*sizeof(U);
     return bytes;
 }

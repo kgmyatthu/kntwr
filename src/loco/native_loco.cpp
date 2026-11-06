@@ -64,7 +64,7 @@ volatile LONG g_timingSequence; // owner writes; monitor snapshots must not tear
 // Sanity ceilings for ActivateOwned arguments ONLY: nothing is reserved at these sizes. Every real buffer is
 // derived from the activation Capacity (movement slots from capacity.primary, grid from records/cells/memberships)
 // and from the actual workers+caller count.
-constexpr U kMaxRecords = 131072, kMaxCells = 1048576, kMaxMembers = 2097152;
+constexpr U kMaxPrimary = 131072, kMaxRecords = 262144, kMaxCells = 1048576, kMaxMembers = 2097152;
 constexpr U kParallelRun = 256, kParallelChunks = 32, kPrivateBytes = 0x1DC;
 // Owned-grid build geometry. The native cell id is (z << shift) + x, so z rows are contiguous cell ranges. The z rows
 // are split into at most kGridStrips equal strips; a strip is the unit of ownership of both the per-chunk membership
@@ -451,7 +451,7 @@ U HashSizeFor(U records) { U size = 16; while (size < records + records / 2 + 1)
 // Smallest b >= 1 with 2^b >= values.
 U BitsFor(U values) { U bits = 1; while (bits < 31 && (1u << bits) < values) ++bits; return bits; }
 bool ValidCapacity(const kntwr_workload::Capacity& c) {
-    return c.primary && c.records >= c.primary && c.cells && c.memberships &&
+    return c.primary && c.primary <= kMaxPrimary && c.records >= c.primary && c.cells && c.memberships &&
         c.records <= kMaxRecords && c.cells <= kMaxCells && c.memberships <= kMaxMembers;
 }
 // Carves (or, with base==null, only sizes) the single grid block. Each array is padded to 64 bytes.
@@ -3237,6 +3237,12 @@ bool CaptureGrid(void* manager) {
 const GridView* ReadGrid() { return g_started && g_gridValid ? &g_gridView : nullptr; }
 const GridView* ReadGridForCollision(void* manager) {
     const GridView* view = ReadGrid();
+    // Collision site 5 precedes movement site 13 on the first generation tick. Import the
+    // real registry once, before any movement stage; stale or refused views are never retried
+    // here every tick (the collision guard supplies the independent safe fallback).
+    if (!view && !g_stage && g_grid && !g_gridWords[GridCaptures] && !g_gridWords[GridRefusals]) {
+        CaptureGrid(manager); view = ReadGrid();
+    }
     if (!view || g_stage || view->manager != Address(manager)) return nullptr;
     __try {
         const U m = Address(manager), root = D(m), model = root ? D(root + 8) : 0;
@@ -3245,7 +3251,7 @@ const GridView* ReadGridForCollision(void* manager) {
             D(m + 0x250) != view->primary_registry || D(m + 0x27C) != view->secondary_registry) return nullptr;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
     // The collision adapter additionally checks every identity and live geometry
-    // before any solver writes; no chain import or lazy rebuild occurs here.
+    // before any solver writes; later reads never rebuild an existing publication.
     return view;
 }
 void SampleServices(U words[ServiceWordCount]) {

@@ -3,6 +3,8 @@
    Requires kntwr_clones.h (and <stdint.h>) to be included first.
    Contains source metadata and our own authored literals only; no original executable bytes. */
 
+#include "../core/kntwr_root_join.h"
+
 #define KNTWR_SRC_TICK 0u
 #define KNTWR_SRC_TASK 1u
 #define KNTWR_SRC_MANAGER 2u
@@ -275,6 +277,27 @@
 #define KNTWR_SRC_CMD_581CA0 269u
 #define KNTWR_SRC_CMD_4F84C0 270u
 #define KNTWR_SRC_CMD_5736B0 271u
+#define KNTWR_SRC_AVOID_506C00 272u
+#define KNTWR_SRC_AVOID_51F150 273u
+#define KNTWR_SRC_AVOID_593BD0 274u
+#define KNTWR_SRC_AVOID_5472C0 275u
+#define KNTWR_SRC_AVOID_5B9140 276u
+#define KNTWR_SRC_AVOID_5B9200 277u
+#define KNTWR_SRC_AVOID_5A8A60_BODY 278u
+#define KNTWR_SRC_AVOID_5A8E60 279u
+#define KNTWR_SRC_AVOID_5ACE90 280u
+#define KNTWR_SRC_AVOID_5BD6E0 281u
+#define KNTWR_SRC_AVOID_5ACEC0 282u
+#define KNTWR_SRC_QUERY_649560 283u
+#define KNTWR_SRC_QUERY_6F6620 284u
+#define KNTWR_SRC_QUERY_7F1ED0 285u
+#define KNTWR_SRC_QUERY_801140 286u
+#define KNTWR_SRC_QUERY_804690 287u
+#define KNTWR_SRC_QUERY_81AE40 288u
+#define KNTWR_SRC_QUERY_52EDB0 289u
+#define KNTWR_SRC_QUERY_CREATE_7EB610 290u
+#define KNTWR_SRC_QUERY_WRITE_629180 291u
+#define KNTWR_SRC_QUERY_WRITE_65FF20 292u
 
 static const uint32_t kntwr_reloc_TICK[] = {
     0xF8u, 0x108u, 0x14Au, 0x15Au
@@ -729,6 +752,98 @@ static const uint32_t kntwr_reloc_SOLVER_584E10[] = {
     0x11Fu, 0x129u, 0x140u, 0x19Du, 0x2A5u, 0x35Cu, 0x366u, 0x376u,
     0x3BAu, 0x517u, 0x664u, 0x87Fu
 };
+static const uint32_t kntwr_reloc_AVOID_506C00[] = {
+    0xB6u, 0xC3u, 0xCBu, 0xD8u, 0xE0u, 0x28Fu, 0x32Bu, 0x389u,
+    0x3D7u, 0x43Cu, 0x4A5u, 0x4FEu, 0x557u, 0x5B9u, 0x607u, 0x662u,
+    0x6CCu, 0x71Du, 0x77Fu, 0x7BBu, 0x7F4u, 0x82Du, 0x8B9u, 0x916u,
+    0x96Du, 0x9DDu, 0xA58u, 0xA7Fu, 0xAA5u, 0xAADu, 0xAEBu, 0xB39u,
+    0xB87u, 0xBD5u, 0xC01u, 0xC8Au, 0xCC3u, 0xCFCu, 0xD51u
+};
+static const uint32_t kntwr_reloc_AVOID_51F150[] = {
+    0x9u, 0x1Bu, 0x2Cu, 0x46u, 0x51u, 0x60u, 0x65u, 0x73u,
+    0xA8u, 0xB7u, 0xF3u, 0x110u, 0x117u, 0x12Eu, 0x160u, 0x17Du,
+    0x198u, 0x389u
+};
+static const uint32_t kntwr_reloc_AVOID_593BD0[] = {
+    0x53u, 0x314u, 0x367u, 0x445u, 0x44Fu, 0x457u, 0x514u, 0x51Eu,
+    0x526u, 0x5D5u, 0x5E4u, 0x5ECu, 0x5F1u, 0x5FAu, 0x618u, 0x6EFu,
+    0x756u, 0x770u, 0x780u, 0x790u, 0x846u, 0x88Eu, 0x959u, 0x963u,
+    0x96Bu, 0xA6Du, 0xA77u, 0xA7Fu, 0xBCAu, 0xBD4u, 0xBDCu, 0xD42u,
+    0xD4Cu, 0xD54u, 0xDD0u, 0xE73u, 0xE7Du, 0xE85u, 0xEECu, 0xF3Fu,
+    0xFFBu, 0x1005u, 0x100Du, 0x1152u, 0x115Cu, 0x1164u, 0x11FFu, 0x1239u,
+    0x1275u, 0x1308u, 0x1375u, 0x137Fu, 0x1387u, 0x1474u, 0x147Eu, 0x1486u,
+    0x15FCu, 0x1606u, 0x160Eu, 0x16B0u, 0x171Fu, 0x1729u, 0x1731u, 0x190Cu,
+    0x1924u, 0x198Du, 0x19A1u, 0x1A37u, 0x1A41u, 0x1A49u, 0x1C49u, 0x1C53u,
+    0x1C5Bu, 0x1DC6u, 0x1DD0u, 0x1DD8u, 0x1ED4u, 0x1EDEu, 0x1EE6u
+};
+static const uint32_t kntwr_reloc_AVOID_5B9200[] = {
+    0x42u
+};
+static const uint32_t kntwr_reloc_AVOID_5A8A60_BODY[] = {
+    0x38u, 0x9Fu, 0x119u
+};
+static const uint32_t kntwr_reloc_AVOID_5A8E60[] = {
+    0xCu
+};
+static const uint32_t kntwr_reloc_AVOID_5ACEC0[] = {
+    0x8u, 0x22u
+};
+static const uint32_t kntwr_reloc_QUERY_649560[] = {
+    0x18u, 0x20u, 0x94u, 0xB5u, 0xBBu, 0x166u, 0x179u, 0x187u,
+    0x193u, 0x19Du
+};
+static const uint32_t kntwr_reloc_QUERY_6F6620[] = {
+    0x151u, 0x17Eu, 0x203u, 0x224u, 0x22Au, 0x46Cu, 0x48Fu, 0x54Fu,
+    0x55Fu, 0x56Du, 0x579u, 0x583u
+};
+static const uint32_t kntwr_reloc_QUERY_7F1ED0[] = {
+    0x1u, 0x1Du, 0x37u, 0x48u, 0x4Eu, 0x55u, 0x6Bu, 0x70u,
+    0x7Du, 0x83u, 0x8Bu, 0x91u, 0x9Bu, 0xA0u, 0xB1u, 0xBBu,
+    0xC1u, 0xD0u, 0xE7u, 0x108u, 0x10Eu, 0x198u, 0x19Fu, 0x1A5u,
+    0x1ACu, 0x1C2u, 0x1C7u, 0x1D0u, 0x1D6u, 0x1DDu, 0x1E6u, 0x1F8u,
+    0x1FEu, 0x20Du, 0x218u, 0x227u, 0x22Du, 0x232u, 0x247u, 0x250u,
+    0x25Eu, 0x26Au, 0x274u, 0x286u, 0x294u, 0x2A0u, 0x2AAu
+};
+static const uint32_t kntwr_reloc_QUERY_801140[] = {
+    0x140u, 0x148u, 0x160u, 0x168u, 0x212u, 0x22Bu, 0x231u, 0x263u,
+    0x356u, 0x36Fu, 0x375u, 0x53Eu, 0x548u, 0x565u, 0x56Du, 0x582u,
+    0x5A7u, 0x5AFu, 0x612u, 0x6C9u, 0x6CFu, 0x6EFu, 0x715u, 0x71Du,
+    0x737u, 0x748u, 0x751u, 0x758u, 0x76Eu, 0x773u, 0x77Cu, 0x782u,
+    0x789u, 0x792u, 0x7AEu, 0x7B8u, 0x7C2u, 0x7CDu, 0x7E2u, 0x7E8u,
+    0x7F7u, 0x7FFu, 0x80Cu, 0x83Eu, 0x888u, 0x88Eu, 0x895u, 0x8ABu,
+    0x8B0u, 0x8B9u, 0x8BFu, 0x8C6u, 0x8CFu, 0x8EEu, 0x8F8u, 0x902u,
+    0x97Cu, 0xA1Eu, 0xA31u, 0xA45u, 0xA53u, 0xA5Fu, 0xA69u, 0xA7Bu,
+    0xA89u, 0xA95u, 0xA9Fu, 0xAB1u, 0xABFu, 0xACBu, 0xAD5u, 0xAE7u,
+    0xAF5u, 0xB01u, 0xB0Bu, 0xB1Du, 0xB2Bu, 0xB37u, 0xB41u
+};
+static const uint32_t kntwr_reloc_QUERY_804690[] = {
+    0xCu, 0x1Au, 0x79u, 0x92u, 0x98u, 0xABu, 0xBCu, 0xC2u,
+    0xC9u, 0xDFu, 0xE4u, 0xEDu, 0xF3u, 0xFAu, 0x103u, 0x18Fu,
+    0x1A2u, 0x1A8u, 0x1B2u, 0x1B8u, 0x1C5u, 0x202u, 0x220u, 0x22Bu,
+    0x277u, 0x27Du, 0x284u, 0x29Au, 0x29Fu, 0x2A8u, 0x2AEu, 0x2B5u,
+    0x2BEu, 0x366u, 0x374u, 0x3A7u, 0x3B5u, 0x3C3u, 0x3CFu, 0x3D9u,
+    0x3EBu, 0x3F9u, 0x405u, 0x40Fu
+};
+static const uint32_t kntwr_reloc_QUERY_81AE40[] = {
+    0xA8u, 0xC6u, 0xECu, 0xFDu, 0x191u, 0x199u, 0x1B3u, 0x1D0u,
+    0x1E8u, 0x1EFu, 0x205u, 0x20Au, 0x217u, 0x21Du, 0x224u, 0x22Du,
+    0x249u, 0x253u, 0x25Du, 0x268u, 0x280u, 0x286u, 0x290u, 0x296u,
+    0x2A3u, 0x313u, 0x31Eu, 0x324u, 0x32Bu, 0x341u, 0x346u, 0x353u,
+    0x359u, 0x360u, 0x369u, 0x384u, 0x38Eu, 0x398u, 0x435u, 0x472u,
+    0x490u, 0x4FAu, 0x585u, 0x58Cu, 0x59Du, 0x5A9u, 0x5F5u, 0x5FFu,
+    0x605u, 0x61Eu, 0x624u, 0x629u, 0x69Du, 0x7D1u, 0x81Cu, 0x82Au,
+    0x836u, 0x840u, 0x84Au, 0x85Cu, 0x86Au, 0x876u, 0x880u, 0x88Au
+};
+static const uint32_t kntwr_reloc_QUERY_52EDB0[] = {
+    0x9Bu
+};
+static const uint32_t kntwr_reloc_QUERY_CREATE_7EB610[] = {
+    0x1Bu, 0x34u, 0x48u, 0x7Du, 0x84u, 0x8Bu, 0xB0u, 0xB8u,
+    0xC0u, 0xCDu, 0xFBu, 0x103u, 0x123u, 0x130u, 0x13Du, 0x145u,
+    0x152u, 0x15Fu, 0x16Fu, 0x189u, 0x191u, 0x199u, 0x23Eu, 0x24Eu,
+    0x25Eu, 0x26Eu, 0x27Eu, 0x28Eu, 0x2A5u, 0x2ADu, 0x2B5u, 0x2D8u,
+    0x2E7u, 0x2FAu
+};
 
 static const kntwr_source_spec kntwr_sources[] = {
     { 0x57DF40u, 0x1C5u, 0xC6F9BAB0D5EF051Aull, kntwr_reloc_TICK, 4u }, /* TICK clone */
@@ -1003,6 +1118,27 @@ static const kntwr_source_spec kntwr_sources[] = {
     { 0x581CA0u, 0x28u, 0x46B82B8304611EE4ull, 0, 0u }, /* CMD_581CA0 private */
     { 0x4F84C0u, 0x15u, 0x52D0397764D9842Full, 0, 0u }, /* CMD_4F84C0 private */
     { 0x5736B0u, 0x94u, 0xD200DB66EE346CEAull, 0, 0u }, /* CMD_5736B0 private */
+    { 0x506C00u, 0xDB1u, 0x2C3C0D2661F9524Cull, kntwr_reloc_AVOID_506C00, 39u }, /* AVOID_506C00 private */
+    { 0x51F150u, 0x56Fu, 0x7109858A7028E50Eull, kntwr_reloc_AVOID_51F150, 18u }, /* AVOID_51F150 private */
+    { 0x593BD0u, 0x1FF0u, 0x240B7786DFC8680Cull, kntwr_reloc_AVOID_593BD0, 79u }, /* AVOID_593BD0 private */
+    { 0x5472C0u, 0x7Du, 0xB29A7B95592E9139ull, 0, 0u }, /* AVOID_5472C0 private */
+    { 0x5B9140u, 0xB5u, 0x1E56F904BE2AF7F1ull, 0, 0u }, /* AVOID_5B9140 private */
+    { 0x5B9200u, 0x117u, 0xAFC6D82AC301947Full, kntwr_reloc_AVOID_5B9200, 1u }, /* AVOID_5B9200 private */
+    { 0x5A8A66u, 0x331u, 0x0AA15E9C2394B38Aull, kntwr_reloc_AVOID_5A8A60_BODY, 3u }, /* AVOID_5A8A60_BODY private */
+    { 0x5A8E60u, 0x4Eu, 0xB019412B14DEDF42ull, kntwr_reloc_AVOID_5A8E60, 1u }, /* AVOID_5A8E60 private */
+    { 0x5ACE90u, 0x23u, 0xFF0F6942EC1678B0ull, 0, 0u }, /* AVOID_5ACE90 private */
+    { 0x5BD6E0u, 0x1Cu, 0xF72C2BD4032DF786ull, 0, 0u }, /* AVOID_5BD6E0 private */
+    { 0x5ACEC0u, 0x43u, 0xBB2A8A7C60AB6DCDull, kntwr_reloc_AVOID_5ACEC0, 2u }, /* AVOID_5ACEC0 private */
+    { 0x649560u, 0x1AEu, 0x16296E779EF62A11ull, kntwr_reloc_QUERY_649560, 10u }, /* QUERY_649560 private */
+    { 0x6F6620u, 0x594u, 0xB869EAA00E77070Full, kntwr_reloc_QUERY_6F6620, 12u }, /* QUERY_6F6620 private */
+    { 0x7F1ED0u, 0x2BBu, 0xDB31163A6E48AC9Cull, kntwr_reloc_QUERY_7F1ED0, 47u }, /* QUERY_7F1ED0 private */
+    { 0x801140u, 0xB52u, 0x4A39709413081359ull, kntwr_reloc_QUERY_801140, 79u }, /* QUERY_801140 private */
+    { 0x804690u, 0x420u, 0x4619C7335E4368E7ull, kntwr_reloc_QUERY_804690, 44u }, /* QUERY_804690 private */
+    { 0x81AE40u, 0x89Bu, 0x2BD7E7AED7635F87ull, kntwr_reloc_QUERY_81AE40, 64u }, /* QUERY_81AE40 private */
+    { 0x52EDB0u, 0x1BEu, 0x24DF6337BC6A9362ull, kntwr_reloc_QUERY_52EDB0, 1u }, /* QUERY_52EDB0 private */
+    { 0x7EB610u, 0x34Bu, 0x200C437970D1649Bull, kntwr_reloc_QUERY_CREATE_7EB610, 34u }, /* QUERY_CREATE_7EB610 private */
+    { 0x629180u, 0x59u, 0xA9FA2FE46359EFB5ull, 0, 0u }, /* QUERY_WRITE_629180 private */
+    { 0x65FF20u, 0x37u, 0xE10996DD993281A3ull, 0, 0u }, /* QUERY_WRITE_65FF20 private */
 };
 static const uint32_t kntwr_source_count = (uint32_t)(sizeof(kntwr_sources) / sizeof(kntwr_sources[0]));
 
@@ -1147,53 +1283,294 @@ static const kntwr_clone_op kntwr_ops_BAL_ITEM[] = {
     { KNTWR_RELATIVE, 0x112Bu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
 };
 
+static const uint8_t kntwr_literal_QUERY_0[] = {
+    0xB5, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_1[] = {
+    0xDD, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_2[] = {
+    0x0B, 0x08, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_3[] = {
+    0x39, 0x08, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_4[] = {
+    0xF6, 0x04, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_5[] = {
+    0x1E, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6[] = {
+    0x16, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7[] = {
+    0xEF, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_8[] = {
+    0xD4, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_9[] = {
+    0xC2, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_10[] = {
+    0x66, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_11[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_12[] = {
+    0x86, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_13[] = {
+    0x50, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_14[] = {
+    0x37, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_15[] = {
+    0x0E, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_16[] = {
+    0x9C, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_17[] = {
+    0x51, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_18[] = {
+    0x80, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_19[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_20[] = {
+    0x19, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_21[] = {
+    0xB1, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_22[] = {
+    0xB4, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_23[] = {
+    0x9C, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_24[] = {
+    0xE5, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_25[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_26[] = {
+    0x90
+};
+static const uint8_t kntwr_literal_QUERY_27[] = {
+    0x3E, 0xFF, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_28[] = {
+    0xF9, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_29[] = {
+    0xAF, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_30[] = {
+    0xCD, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_31[] = {
+    0xAD, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_32[] = {
+    0x2F, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_33[] = {
+    0x31, 0xF8, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_34[] = {
+    0xF6, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_35[] = {
+    0x09, 0xF8, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_36[] = {
+    0xCF, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_37[] = {
+    0xDB, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_38[] = {
+    0xA1, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_39[] = {
+    0xAF, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_40[] = {
+    0x74, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_41[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xC4, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const uint8_t kntwr_literal_QUERY_42[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xC0, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const uint8_t kntwr_literal_QUERY_43[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xBC, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
 static const kntwr_clone_op kntwr_ops_QUERY[] = {
-    { KNTWR_COPY, 0x0u, 0x93Cu, KNTWR_SRC_QUERY, 0x0u, 0, 0 },
+    { KNTWR_COPY, 0x0u, 0x3Fu, KNTWR_SRC_QUERY, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x3Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_0 },
+    { KNTWR_COPY, 0x43u, 0x29u, KNTWR_SRC_QUERY, 0x43u, 0, 0 },
+    { KNTWR_LITERAL, 0x6Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_1 },
+    { KNTWR_COPY, 0x70u, 0x22u, KNTWR_SRC_QUERY, 0x70u, 0, 0 },
+    { KNTWR_LITERAL, 0x92u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_2 },
+    { KNTWR_COPY, 0x96u, 0x22u, KNTWR_SRC_QUERY, 0x96u, 0, 0 },
+    { KNTWR_LITERAL, 0xB8u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_3 },
+    { KNTWR_COPY, 0xBCu, 0x217u, KNTWR_SRC_QUERY, 0xBCu, 0, 0 },
+    { KNTWR_LITERAL, 0x2D3u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_4 },
+    { KNTWR_COPY, 0x2D7u, 0x20u, KNTWR_SRC_QUERY, 0x2D7u, 0, 0 },
+    { KNTWR_LITERAL, 0x2F7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_5 },
+    { KNTWR_COPY, 0x2FBu, 0x4u, KNTWR_SRC_QUERY, 0x2FBu, 0, 0 },
+    { KNTWR_LITERAL, 0x2FFu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6 },
+    { KNTWR_COPY, 0x303u, 0x14u, KNTWR_SRC_QUERY, 0x303u, 0, 0 },
+    { KNTWR_LITERAL, 0x317u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7 },
+    { KNTWR_COPY, 0x31Bu, 0x9u, KNTWR_SRC_QUERY, 0x31Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x324u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_8 },
+    { KNTWR_COPY, 0x328u, 0xBu, KNTWR_SRC_QUERY, 0x328u, 0, 0 },
+    { KNTWR_LITERAL, 0x333u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_9 },
+    { KNTWR_COPY, 0x337u, 0x7u, KNTWR_SRC_QUERY, 0x337u, 0, 0 },
+    { KNTWR_LITERAL, 0x33Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_10 },
+    { KNTWR_COPY, 0x342u, 0x23u, KNTWR_SRC_QUERY, 0x342u, 0, 0 },
+    { KNTWR_LITERAL, 0x365u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_11 },
+    { KNTWR_COPY, 0x36Au, 0x2u, KNTWR_SRC_QUERY, 0x365u, 0, 0 },
+    { KNTWR_LITERAL, 0x36Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_12 },
+    { KNTWR_COPY, 0x370u, 0x32u, KNTWR_SRC_QUERY, 0x36Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x3A2u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_13 },
+    { KNTWR_COPY, 0x3A6u, 0x15u, KNTWR_SRC_QUERY, 0x3A1u, 0, 0 },
+    { KNTWR_LITERAL, 0x3BBu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_14 },
+    { KNTWR_COPY, 0x3BFu, 0x28u, KNTWR_SRC_QUERY, 0x3BAu, 0, 0 },
+    { KNTWR_LITERAL, 0x3E7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_15 },
+    { KNTWR_COPY, 0x3EBu, 0x6Eu, KNTWR_SRC_QUERY, 0x3E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x459u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_16 },
+    { KNTWR_COPY, 0x45Du, 0x47u, KNTWR_SRC_QUERY, 0x458u, 0, 0 },
+    { KNTWR_LITERAL, 0x4A4u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_17 },
+    { KNTWR_COPY, 0x4A8u, 0x5u, KNTWR_SRC_QUERY, 0x4A3u, 0, 0 },
+    { KNTWR_LITERAL, 0x4ADu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_18 },
+    { KNTWR_COPY, 0x4B1u, 0x23u, KNTWR_SRC_QUERY, 0x4ACu, 0, 0 },
+    { KNTWR_LITERAL, 0x4D4u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_19 },
+    { KNTWR_COPY, 0x4D9u, 0x12Au, KNTWR_SRC_QUERY, 0x4CFu, 0, 0 },
+    { KNTWR_LITERAL, 0x603u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_20 },
+    { KNTWR_COPY, 0x607u, 0xEu, KNTWR_SRC_QUERY, 0x5FDu, 0, 0 },
+    { KNTWR_LITERAL, 0x615u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_21 },
+    { KNTWR_COPY, 0x619u, 0xFu, KNTWR_SRC_QUERY, 0x60Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x628u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_22 },
+    { KNTWR_COPY, 0x62Cu, 0x1u, KNTWR_SRC_QUERY, 0x622u, 0, 0 },
+    { KNTWR_LITERAL, 0x62Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_23 },
+    { KNTWR_COPY, 0x631u, 0x7u, KNTWR_SRC_QUERY, 0x627u, 0, 0 },
+    { KNTWR_LITERAL, 0x638u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_24 },
+    { KNTWR_COPY, 0x63Cu, 0x23u, KNTWR_SRC_QUERY, 0x632u, 0, 0 },
+    { KNTWR_LITERAL, 0x65Fu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_25 },
+    { KNTWR_COPY, 0x664u, 0x1u, KNTWR_SRC_QUERY, 0x655u, 0, 0 },
+    { KNTWR_LITERAL, 0x665u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_26 },
+    { KNTWR_COPY, 0x666u, 0x4Eu, KNTWR_SRC_QUERY, 0x657u, 0, 0 },
+    { KNTWR_LITERAL, 0x6B4u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_27 },
+    { KNTWR_COPY, 0x6B8u, 0x41u, KNTWR_SRC_QUERY, 0x6A9u, 0, 0 },
+    { KNTWR_LITERAL, 0x6F9u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_28 },
+    { KNTWR_COPY, 0x6FDu, 0x20u, KNTWR_SRC_QUERY, 0x6EEu, 0, 0 },
+    { KNTWR_LITERAL, 0x71Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_29 },
+    { KNTWR_COPY, 0x721u, 0x7u, KNTWR_SRC_QUERY, 0x712u, 0, 0 },
+    { KNTWR_LITERAL, 0x728u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_30 },
+    { KNTWR_COPY, 0x72Cu, 0x1Cu, KNTWR_SRC_QUERY, 0x71Du, 0, 0 },
+    { KNTWR_LITERAL, 0x748u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_31 },
+    { KNTWR_COPY, 0x74Cu, 0x7Au, KNTWR_SRC_QUERY, 0x73Du, 0, 0 },
+    { KNTWR_LITERAL, 0x7C6u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_32 },
+    { KNTWR_COPY, 0x7CAu, 0x44u, KNTWR_SRC_QUERY, 0x7BBu, 0, 0 },
+    { KNTWR_LITERAL, 0x80Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_33 },
+    { KNTWR_COPY, 0x812u, 0x37u, KNTWR_SRC_QUERY, 0x803u, 0, 0 },
+    { KNTWR_LITERAL, 0x849u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_34 },
+    { KNTWR_COPY, 0x84Du, 0x16u, KNTWR_SRC_QUERY, 0x83Eu, 0, 0 },
+    { KNTWR_LITERAL, 0x863u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_35 },
+    { KNTWR_COPY, 0x867u, 0x36u, KNTWR_SRC_QUERY, 0x858u, 0, 0 },
+    { KNTWR_LITERAL, 0x89Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_36 },
+    { KNTWR_COPY, 0x8A1u, 0x16u, KNTWR_SRC_QUERY, 0x892u, 0, 0 },
+    { KNTWR_LITERAL, 0x8B7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_37 },
+    { KNTWR_COPY, 0x8BBu, 0x36u, KNTWR_SRC_QUERY, 0x8ACu, 0, 0 },
+    { KNTWR_LITERAL, 0x8F1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_38 },
+    { KNTWR_COPY, 0x8F5u, 0x16u, KNTWR_SRC_QUERY, 0x8E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x90Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_39 },
+    { KNTWR_COPY, 0x90Fu, 0x37u, KNTWR_SRC_QUERY, 0x900u, 0, 0 },
+    { KNTWR_LITERAL, 0x946u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_40 },
+    { KNTWR_COPY, 0x94Au, 0x1u, KNTWR_SRC_QUERY, 0x93Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x94Bu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_41 },
+    { KNTWR_LITERAL, 0x99Cu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_42 },
+    { KNTWR_LITERAL, 0x9EDu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_43 },
     { KNTWR_RELATIVE, 0x15u, 4u, KNTWR_TARGET_IMAGE, 0x5F3550u, 0, 0 },
     { KNTWR_RELATIVE, 0x14Cu, 4u, KNTWR_TARGET_IMAGE, 0x10D0900u, 0, 0 },
     { KNTWR_RELATIVE, 0x2C2u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_GATHER, 0, 0 },
     { KNTWR_RELATIVE, 0x32Bu, 4u, KNTWR_TARGET_IMAGE, 0x6DC9A0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x389u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
-    { KNTWR_ABSOLUTE, 0x3A4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_TABLE, 0, 0 },
-    { KNTWR_RELATIVE, 0x3DAu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_UNIT, 0, 0 },
-    { KNTWR_RELATIVE, 0x44Cu, 4u, KNTWR_TARGET_IMAGE, 0x809C00u, 0, 0 },
-    { KNTWR_RELATIVE, 0x496u, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
-    { KNTWR_RELATIVE, 0x4F3u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
-    { KNTWR_RELATIVE, 0x527u, 4u, KNTWR_TARGET_IMAGE, 0x10E8500u, 0, 0 },
-    { KNTWR_RELATIVE, 0x59Eu, 4u, KNTWR_TARGET_IMAGE, 0x10E7030u, 0, 0 },
-    { KNTWR_RELATIVE, 0x5E4u, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
-    { KNTWR_RELATIVE, 0x675u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
-    { KNTWR_RELATIVE, 0x69Du, 4u, KNTWR_TARGET_IMAGE, 0x10E83E0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x6E2u, 4u, KNTWR_TARGET_IMAGE, 0x6F06A0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x731u, 4u, KNTWR_TARGET_IMAGE, 0x5DB450u, 0, 0 },
-    { KNTWR_RELATIVE, 0x7AEu, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
-    { KNTWR_RELATIVE, 0x7C9u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x7D1u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x7D9u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x7EFu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
-    { KNTWR_RELATIVE, 0x813u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
-    { KNTWR_RELATIVE, 0x828u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
-    { KNTWR_RELATIVE, 0x832u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
-    { KNTWR_RELATIVE, 0x844u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
-    { KNTWR_RELATIVE, 0x867u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
-    { KNTWR_RELATIVE, 0x87Cu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
-    { KNTWR_RELATIVE, 0x886u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
-    { KNTWR_RELATIVE, 0x898u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
-    { KNTWR_RELATIVE, 0x8BBu, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
-    { KNTWR_RELATIVE, 0x8D0u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
-    { KNTWR_RELATIVE, 0x8DAu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
-    { KNTWR_RELATIVE, 0x8ECu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
-    { KNTWR_RELATIVE, 0x913u, 4u, KNTWR_TARGET_IMAGE, 0x4549F0u, 0, 0 },
-    { KNTWR_RELATIVE, 0x925u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
-    { KNTWR_RELATIVE, 0x92Fu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x366u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 2379, 0 },
+    { KNTWR_RELATIVE, 0x38Eu, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x3A9u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_TABLE, 0, 0 },
+    { KNTWR_RELATIVE, 0x3DFu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_UNIT, 0, 0 },
+    { KNTWR_RELATIVE, 0x451u, 4u, KNTWR_TARGET_IMAGE, 0x809C00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x49Bu, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4D5u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 2460, 0 },
+    { KNTWR_RELATIVE, 0x4FDu, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x531u, 4u, KNTWR_TARGET_IMAGE, 0x10E8500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5A8u, 4u, KNTWR_TARGET_IMAGE, 0x10E7030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5EEu, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x660u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 2541, 0 },
+    { KNTWR_RELATIVE, 0x684u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6ACu, 4u, KNTWR_TARGET_IMAGE, 0x10E83E0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6F1u, 4u, KNTWR_TARGET_IMAGE, 0x6F06A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x740u, 4u, KNTWR_TARGET_IMAGE, 0x5DB450u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7BDu, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7D8u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E0u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E8u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7FEu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x822u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x837u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x841u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x853u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x876u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x88Bu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x895u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8A7u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8CAu, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8DFu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8E9u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8FBu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x922u, 4u, KNTWR_TARGET_IMAGE, 0x4549F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x934u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x93Eu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x94Fu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0x985u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x9A0u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0x9D6u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x9F1u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0xA27u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
 };
 
 static const kntwr_clone_op kntwr_ops_QUERY_TABLE[] = {
     { KNTWR_COPY, 0x0u, 0x10u, KNTWR_SRC_QUERY_TABLE, 0x0u, 0, 0 },
-    { KNTWR_ABSOLUTE, 0x0u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 936, 0 },
-    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 944, 0 },
-    { KNTWR_ABSOLUTE, 0x8u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 944, 0 },
-    { KNTWR_ABSOLUTE, 0xCu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 936, 0 },
+    { KNTWR_ABSOLUTE, 0x0u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 941, 0 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 949, 0 },
+    { KNTWR_ABSOLUTE, 0x8u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 949, 0 },
+    { KNTWR_ABSOLUTE, 0xCu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY, 941, 0 },
 };
 
 static const kntwr_clone_op kntwr_ops_QUERY_WRAPPER[] = {
@@ -10605,6 +10982,2079 @@ static const kntwr_clone_op kntwr_ops_CMD_5736B0[] = {
     { KNTWR_RELATIVE, 0x83u, 4u, KNTWR_TARGET_IMAGE, 0x4B4A50u, 0, 0 },
 };
 
+static const uint8_t kntwr_literal_AVOID_506C00_0[] = {
+    0x68, 0x04, 0x80, 0x00, 0x00, 0x6A, 0x00
+};
+static const kntwr_clone_op kntwr_ops_AVOID_506C00[] = {
+    { KNTWR_COPY, 0x0u, 0x89Du, KNTWR_SRC_AVOID_506C00, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x89Du, 0x7u, 0, 0, 0, kntwr_literal_AVOID_506C00_0 },
+    { KNTWR_COPY, 0x8A4u, 0x50Du, KNTWR_SRC_AVOID_506C00, 0x8A4u, 0, 0 },
+    { KNTWR_RELATIVE, 0x64u, 4u, KNTWR_TARGET_IMAGE, 0x4C3920u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12Au, 4u, KNTWR_TARGET_IMAGE, 0x5414C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x235u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x245u, 4u, KNTWR_TARGET_IMAGE, 0x5A3A80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x273u, 4u, KNTWR_TARGET_IMAGE, 0x10D2790u, 0, 0 },
+    { KNTWR_RELATIVE, 0x28Au, 4u, KNTWR_TARGET_IMAGE, 0x10D2790u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2C7u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2D5u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2DEu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2F1u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2FFu, 4u, KNTWR_TARGET_IMAGE, 0x506700u, 0, 0 },
+    { KNTWR_RELATIVE, 0x313u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x322u, 4u, KNTWR_TARGET_IMAGE, 0x515CA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x33Au, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x348u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x351u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x358u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x371u, 4u, KNTWR_TARGET_IMAGE, 0x7E33F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x384u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x392u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3A0u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3A9u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3B0u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3BFu, 4u, KNTWR_TARGET_IMAGE, 0x6918C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3D2u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3E0u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3EEu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3F7u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3FEu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x424u, 4u, KNTWR_TARGET_IMAGE, 0x61E720u, 0, 0 },
+    { KNTWR_RELATIVE, 0x437u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x445u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x453u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x45Cu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x463u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x48Du, 4u, KNTWR_TARGET_IMAGE, 0x61E430u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4A0u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4AEu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4BCu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4C5u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4CCu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4E6u, 4u, KNTWR_TARGET_IMAGE, 0x620AD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4F9u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x507u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x515u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x51Eu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x525u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x53Fu, 4u, KNTWR_TARGET_IMAGE, 0x620AD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x552u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x560u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x56Eu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x577u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x57Eu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x598u, 4u, KNTWR_TARGET_IMAGE, 0x620AD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5ABu, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5C2u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5D0u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5D9u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5E0u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5EFu, 4u, KNTWR_TARGET_IMAGE, 0x691B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x602u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x610u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x61Eu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x627u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x62Eu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x64Au, 4u, KNTWR_TARGET_IMAGE, 0x7E1540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x65Du, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x66Bu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x679u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x682u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x68Cu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6B4u, 4u, KNTWR_TARGET_IMAGE, 0x515340u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6C7u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6D5u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6E3u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6ECu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6F6u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x705u, 4u, KNTWR_TARGET_IMAGE, 0x7E6920u, 0, 0 },
+    { KNTWR_RELATIVE, 0x718u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x726u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x734u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x73Du, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x744u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x767u, 4u, KNTWR_TARGET_IMAGE, 0x61F090u, 0, 0 },
+    { KNTWR_RELATIVE, 0x77Au, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x788u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x796u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x79Fu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7ADu, 4u, KNTWR_TARGET_IMAGE, 0x801F10u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7B6u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7C4u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7D2u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7DBu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E6u, 4u, KNTWR_TARGET_IMAGE, 0x7EF810u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7EFu, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7FDu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x80Bu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x814u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x81Fu, 4u, KNTWR_TARGET_IMAGE, 0x5519B0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x828u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x836u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x844u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x84Du, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x854u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x86Eu, 4u, KNTWR_TARGET_IMAGE, 0x7E1420u, 0, 0 },
+    { KNTWR_RELATIVE, 0x881u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x88Bu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_AVOID_ALLOC, 0, 0 },
+    { KNTWR_RELATIVE, 0x8A6u, 4u, KNTWR_TARGET_IMAGE, 0x12A3320u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8C8u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8D6u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8DFu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8E9u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8FEu, 4u, KNTWR_TARGET_IMAGE, 0x61C760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x911u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x91Fu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x92Du, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x936u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x940u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x955u, 4u, KNTWR_TARGET_IMAGE, 0x61A9C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x968u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x976u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x984u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x98Du, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x994u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9C5u, 4u, KNTWR_TARGET_IMAGE, 0x6886E0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9D8u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9E6u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9F4u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9FDu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA04u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAD3u, 4u, KNTWR_TARGET_IMAGE, 0x5A7AE0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAE6u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAF4u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB02u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB0Bu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB12u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB21u, 4u, KNTWR_TARGET_IMAGE, 0x691300u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB34u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB42u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB50u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB59u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB60u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB6Fu, 4u, KNTWR_TARGET_IMAGE, 0x688340u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB82u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB90u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB9Eu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBA7u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBAEu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBBDu, 4u, KNTWR_TARGET_IMAGE, 0x595FF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBD0u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBDEu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBECu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBF5u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBFAu, 4u, KNTWR_TARGET_IMAGE, 0x10A40E0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC22u, 4u, KNTWR_TARGET_IMAGE, 0x4F0800u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC41u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC48u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC66u, 4u, KNTWR_TARGET_IMAGE, 0x68E2D0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC7Cu, 4u, KNTWR_TARGET_IMAGE, 0x459E30u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC85u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC93u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCA1u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCAAu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCB5u, 4u, KNTWR_TARGET_IMAGE, 0x549F70u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCBEu, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCCCu, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCDAu, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCE3u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCEEu, 4u, KNTWR_TARGET_IMAGE, 0x817D20u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCF7u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD05u, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD13u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD1Cu, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD23u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD39u, 4u, KNTWR_TARGET_IMAGE, 0x694CD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD4Cu, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD5Au, 4u, KNTWR_TARGET_IMAGE, 0x4F5500u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD68u, 4u, KNTWR_TARGET_IMAGE, 0xDB78F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD71u, 4u, KNTWR_TARGET_IMAGE, 0x4F55F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD78u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD87u, 4u, KNTWR_TARGET_IMAGE, 0x58F3B0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD9Au, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+    { KNTWR_RELATIVE, 0xDA3u, 4u, KNTWR_TARGET_IMAGE, 0xDB7A90u, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_AVOID_51F150_0[] = {
+    0x68, 0x04, 0x80, 0x00, 0x00, 0xFF, 0xB7, 0xC4, 0x00, 0x00, 0x00
+};
+static const kntwr_clone_op kntwr_ops_AVOID_51F150[] = {
+    { KNTWR_COPY, 0x0u, 0x2B3u, KNTWR_SRC_AVOID_51F150, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x2B3u, 0xBu, 0, 0, 0, kntwr_literal_AVOID_51F150_0 },
+    { KNTWR_COPY, 0x2BEu, 0x2B1u, KNTWR_SRC_AVOID_51F150, 0x2BEu, 0, 0 },
+    { KNTWR_RELATIVE, 0xEu, 4u, KNTWR_TARGET_IMAGE, 0x527E70u, 0, 0 },
+    { KNTWR_RELATIVE, 0x32u, 4u, KNTWR_TARGET_IMAGE, 0x127E304u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Cu, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5Au, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6Eu, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7Cu, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x86u, 4u, KNTWR_TARGET_IMAGE, 0x10A1DB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x90u, 4u, KNTWR_TARGET_IMAGE, 0x10A1D00u, 0, 0 },
+    { KNTWR_RELATIVE, 0xFCu, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x107u, 4u, KNTWR_TARGET_IMAGE, 0x55C8B0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x120u, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x137u, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x169u, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x186u, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x18Fu, 4u, KNTWR_TARGET_IMAGE, 0x127E3C2u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1A1u, 4u, KNTWR_TARGET_IMAGE, 0xFF7FA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1A6u, 4u, KNTWR_TARGET_IMAGE, 0xFF7E40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B7u, 4u, KNTWR_TARGET_IMAGE, 0x855B90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BFu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D3u, 4u, KNTWR_TARGET_IMAGE, 0x69B780u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1DBu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1EFu, 4u, KNTWR_TARGET_IMAGE, 0x5A8DB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1F7u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x20Bu, 4u, KNTWR_TARGET_IMAGE, 0x69AC20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x213u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x227u, 4u, KNTWR_TARGET_IMAGE, 0x69B950u, 0, 0 },
+    { KNTWR_RELATIVE, 0x22Fu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x244u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x258u, 4u, KNTWR_TARGET_IMAGE, 0x5AA350u, 0, 0 },
+    { KNTWR_RELATIVE, 0x260u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2A4u, 4u, KNTWR_TARGET_IMAGE, 0x444B60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2ACu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2BFu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_AVOID_FREE, 0, 0 },
+    { KNTWR_RELATIVE, 0x2D3u, 4u, KNTWR_TARGET_IMAGE, 0x7EC760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2DBu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x303u, 4u, KNTWR_TARGET_IMAGE, 0x5008A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x318u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x328u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x333u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x348u, 4u, KNTWR_TARGET_IMAGE, 0x520110u, 0, 0 },
+    { KNTWR_RELATIVE, 0x353u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x367u, 4u, KNTWR_TARGET_IMAGE, 0x7ECB00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x372u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x393u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3A7u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3AFu, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3C7u, 4u, KNTWR_TARGET_IMAGE, 0x10D3180u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3DFu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3F8u, 4u, KNTWR_TARGET_IMAGE, 0x10D3180u, 0, 0 },
+    { KNTWR_RELATIVE, 0x410u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x429u, 4u, KNTWR_TARGET_IMAGE, 0x10D3180u, 0, 0 },
+    { KNTWR_RELATIVE, 0x441u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x45Au, 4u, KNTWR_TARGET_IMAGE, 0x10D3180u, 0, 0 },
+    { KNTWR_RELATIVE, 0x472u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x48Cu, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x49Bu, 4u, KNTWR_TARGET_IMAGE, 0x10D3180u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4B3u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4C7u, 4u, KNTWR_TARGET_IMAGE, 0x623C20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4CFu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4E3u, 4u, KNTWR_TARGET_IMAGE, 0x444B60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4EBu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4FFu, 4u, KNTWR_TARGET_IMAGE, 0x69BA20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x507u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x51Bu, 4u, KNTWR_TARGET_IMAGE, 0x528F30u, 0, 0 },
+    { KNTWR_RELATIVE, 0x53Cu, 4u, KNTWR_TARGET_IMAGE, 0x51F000u, 0, 0 },
+    { KNTWR_RELATIVE, 0x547u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x55Au, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x56Bu, 4u, KNTWR_TARGET_IMAGE, 0x51EAC0u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_593BD0[] = {
+    { KNTWR_COPY, 0x0u, 0x1FF0u, KNTWR_SRC_AVOID_593BD0, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x29u, 4u, KNTWR_TARGET_IMAGE, 0x569710u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Du, 4u, KNTWR_TARGET_IMAGE, 0x595D00u, 0, 0 },
+    { KNTWR_RELATIVE, 0xADu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBBu, 4u, KNTWR_TARGET_IMAGE, 0x592990u, 0, 0 },
+    { KNTWR_RELATIVE, 0x109u, 4u, KNTWR_TARGET_IMAGE, 0x510F10u, 0, 0 },
+    { KNTWR_RELATIVE, 0x11Bu, 4u, KNTWR_TARGET_IMAGE, 0x505390u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1C4u, 4u, KNTWR_TARGET_IMAGE, 0x595BC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x308u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x31Bu, 4u, KNTWR_TARGET_IMAGE, 0xDF2E40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x38Fu, 4u, KNTWR_TARGET_IMAGE, 0x444B60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x397u, 4u, KNTWR_TARGET_IMAGE, 0x7952C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3F9u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x410u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x427u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4C8u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4DFu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4F6u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5AAu, 4u, KNTWR_TARGET_IMAGE, 0x5F7000u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5DAu, 4u, KNTWR_TARGET_IMAGE, 0x527E70u, 0, 0 },
+    { KNTWR_RELATIVE, 0x608u, 4u, KNTWR_TARGET_IMAGE, 0x127E304u, 0, 0 },
+    { KNTWR_RELATIVE, 0x61Eu, 4u, KNTWR_TARGET_IMAGE, 0x4C5290u, 0, 0 },
+    { KNTWR_RELATIVE, 0x627u, 4u, KNTWR_TARGET_IMAGE, 0x127E3C2u, 0, 0 },
+    { KNTWR_RELATIVE, 0x631u, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x638u, 4u, KNTWR_TARGET_IMAGE, 0x10F4670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x682u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x691u, 4u, KNTWR_TARGET_IMAGE, 0xDA6230u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6A2u, 4u, KNTWR_TARGET_IMAGE, 0xDAD030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6B2u, 4u, KNTWR_TARGET_IMAGE, 0xDAE3A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6C0u, 4u, KNTWR_TARGET_IMAGE, 0xDAC990u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6F4u, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6FBu, 4u, KNTWR_TARGET_IMAGE, 0x10F4670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x71Fu, 4u, KNTWR_TARGET_IMAGE, 0x545C20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x730u, 4u, KNTWR_TARGET_IMAGE, 0x57D060u, 0, 0 },
+    { KNTWR_RELATIVE, 0x73Bu, 4u, KNTWR_TARGET_IMAGE, 0x53FF80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x74Fu, 4u, KNTWR_TARGET_IMAGE, 0xEAAF20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x75Bu, 4u, KNTWR_TARGET_IMAGE, 0xDACDC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x777u, 4u, KNTWR_TARGET_IMAGE, 0x4F0EA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x787u, 4u, KNTWR_TARGET_IMAGE, 0x4F0EA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x797u, 4u, KNTWR_TARGET_IMAGE, 0x4F0EA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7ACu, 4u, KNTWR_TARGET_IMAGE, 0x5D7090u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7C1u, 4u, KNTWR_TARGET_IMAGE, 0x5D7090u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7DDu, 4u, KNTWR_TARGET_IMAGE, 0x56CBD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E4u, 4u, KNTWR_TARGET_IMAGE, 0x6F0690u, 0, 0 },
+    { KNTWR_RELATIVE, 0x805u, 4u, KNTWR_TARGET_IMAGE, 0x4F0910u, 0, 0 },
+    { KNTWR_RELATIVE, 0x818u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x833u, 4u, KNTWR_TARGET_IMAGE, 0x10586B0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x84Fu, 4u, KNTWR_TARGET_IMAGE, 0x4F05A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x863u, 4u, KNTWR_TARGET_IMAGE, 0x4F0430u, 0, 0 },
+    { KNTWR_RELATIVE, 0x879u, 4u, KNTWR_TARGET_IMAGE, 0x587CC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x896u, 4u, KNTWR_TARGET_IMAGE, 0x4F05A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8AAu, 4u, KNTWR_TARGET_IMAGE, 0x4F0430u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8C0u, 4u, KNTWR_TARGET_IMAGE, 0x587CC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8CCu, 4u, KNTWR_TARGET_IMAGE, 0x45AE00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8D8u, 4u, KNTWR_TARGET_IMAGE, 0x45AE00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8E4u, 4u, KNTWR_TARGET_IMAGE, 0x45AE00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8F0u, 4u, KNTWR_TARGET_IMAGE, 0x45AE00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x90Du, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x924u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x93Bu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA21u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA38u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA4Fu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAF5u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB1Cu, 4u, KNTWR_TARGET_IMAGE, 0x596350u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB7Eu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB95u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBACu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC52u, 4u, KNTWR_TARGET_IMAGE, 0x569710u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC5Bu, 4u, KNTWR_TARGET_IMAGE, 0x10A40E0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC70u, 4u, KNTWR_TARGET_IMAGE, 0x4F0750u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC91u, 4u, KNTWR_TARGET_IMAGE, 0x6AB800u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCA6u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCF6u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD0Du, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD24u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xDCAu, 4u, KNTWR_TARGET_IMAGE, 0xEAAF20u, 0, 0 },
+    { KNTWR_RELATIVE, 0xDD5u, 4u, KNTWR_TARGET_IMAGE, 0xDACDC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xE27u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xE3Eu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xE55u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xEF1u, 4u, KNTWR_TARGET_IMAGE, 0x444B60u, 0, 0 },
+    { KNTWR_RELATIVE, 0xEFBu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xF2Bu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_506C00, 0, 0 },
+    { KNTWR_RELATIVE, 0xF47u, 4u, KNTWR_TARGET_IMAGE, 0x444B60u, 0, 0 },
+    { KNTWR_RELATIVE, 0xF4Eu, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0xF58u, 4u, KNTWR_TARGET_IMAGE, 0x5AFA30u, 0, 0 },
+    { KNTWR_RELATIVE, 0xFAFu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xFC6u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0xFDDu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x10BAu, 4u, KNTWR_TARGET_IMAGE, 0xDAE500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1106u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x111Du, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1134u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1213u, 4u, KNTWR_TARGET_IMAGE, 0xDACE30u, 0, 0 },
+    { KNTWR_RELATIVE, 0x123Eu, 4u, KNTWR_TARGET_IMAGE, 0x4F0800u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1254u, 4u, KNTWR_TARGET_IMAGE, 0x453DB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1263u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x127Au, 4u, KNTWR_TARGET_IMAGE, 0x4F0800u, 0, 0 },
+    { KNTWR_RELATIVE, 0x128Du, 4u, KNTWR_TARGET_IMAGE, 0x453DB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x129Cu, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12A1u, 4u, KNTWR_TARGET_IMAGE, 0xDB8C00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12C4u, 4u, KNTWR_TARGET_IMAGE, 0x4F1200u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12D0u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12E4u, 4u, KNTWR_TARGET_IMAGE, 0xDAC510u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12EDu, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12F6u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1302u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1329u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1340u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1357u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1428u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x143Fu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1456u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x15B0u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x15C7u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x15DEu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1699u, 4u, KNTWR_TARGET_IMAGE, 0x5B6670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x16D3u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x16EAu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1701u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1806u, 4u, KNTWR_TARGET_IMAGE, 0xEB06A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x188Du, 4u, KNTWR_TARGET_IMAGE, 0x5B6670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x18A9u, 4u, KNTWR_TARGET_IMAGE, 0x66BBA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x18BCu, 4u, KNTWR_TARGET_IMAGE, 0x66BB40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1966u, 4u, KNTWR_TARGET_IMAGE, 0x64C5F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x19EBu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1A02u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1A19u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1AE3u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1AF9u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B25u, 4u, KNTWR_TARGET_IMAGE, 0x590020u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B36u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B4Bu, 4u, KNTWR_TARGET_IMAGE, 0x858770u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B74u, 4u, KNTWR_TARGET_IMAGE, 0x5345A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BBEu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BCFu, 4u, KNTWR_TARGET_IMAGE, 0x596160u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BE0u, 4u, KNTWR_TARGET_IMAGE, 0xDACB80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BFDu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1C14u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1C2Bu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D11u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D27u, 4u, KNTWR_TARGET_IMAGE, 0x4F0750u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D39u, 4u, KNTWR_TARGET_IMAGE, 0x61AC40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D5Du, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D7Au, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D91u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1DA8u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1E88u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1E9Fu, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1EB6u, 4u, KNTWR_TARGET_IMAGE, 0x611A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1F7Cu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1F95u, 4u, KNTWR_TARGET_IMAGE, 0x596AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1FA6u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1FBBu, 4u, KNTWR_TARGET_IMAGE, 0x5929B0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1FDDu, 4u, KNTWR_TARGET_IMAGE, 0x483DE0u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5472C0[] = {
+    { KNTWR_COPY, 0x0u, 0x7Du, KNTWR_SRC_AVOID_5472C0, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6u, 4u, KNTWR_TARGET_IMAGE, 0x10F4670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x10u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x51u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_593BD0, 0, 0 },
+    { KNTWR_RELATIVE, 0x5Au, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x65u, 4u, KNTWR_TARGET_IMAGE, 0x5B8FF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6Eu, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x79u, 4u, KNTWR_TARGET_IMAGE, 0x5B8FF0u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5B9140[] = {
+    { KNTWR_COPY, 0x0u, 0xB5u, KNTWR_SRC_AVOID_5B9140, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9u, 4u, KNTWR_TARGET_IMAGE, 0x10F4670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x30u, 4u, KNTWR_TARGET_IMAGE, 0x595C70u, 0, 0 },
+    { KNTWR_RELATIVE, 0x41u, 4u, KNTWR_TARGET_IMAGE, 0x507A80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Au, 4u, KNTWR_TARGET_IMAGE, 0x522F80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x53u, 4u, KNTWR_TARGET_IMAGE, 0x51F6C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5Du, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x88u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_593BD0, 0, 0 },
+    { KNTWR_RELATIVE, 0x95u, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9Fu, 4u, KNTWR_TARGET_IMAGE, 0x5B8FF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAAu, 4u, KNTWR_TARGET_IMAGE, 0x5A8DA0u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5B9200[] = {
+    { KNTWR_COPY, 0x0u, 0x117u, KNTWR_SRC_AVOID_5B9200, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12u, 4u, KNTWR_TARGET_IMAGE, 0x10F4670u, 0, 0 },
+    { KNTWR_RELATIVE, 0x34u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Bu, 4u, KNTWR_TARGET_IMAGE, 0x4F0800u, 0, 0 },
+    { KNTWR_RELATIVE, 0x57u, 4u, KNTWR_TARGET_IMAGE, 0xDA5910u, 0, 0 },
+    { KNTWR_RELATIVE, 0x70u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7Du, 4u, KNTWR_TARGET_IMAGE, 0x507A80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x89u, 4u, KNTWR_TARGET_IMAGE, 0x522F80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x92u, 4u, KNTWR_TARGET_IMAGE, 0x51F6C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9Cu, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_593BD0, 0, 0 },
+    { KNTWR_RELATIVE, 0xEAu, 4u, KNTWR_TARGET_IMAGE, 0x10DAB60u, 0, 0 },
+    { KNTWR_RELATIVE, 0xF1u, 4u, KNTWR_TARGET_IMAGE, 0x10D3140u, 0, 0 },
+    { KNTWR_RELATIVE, 0x101u, 4u, KNTWR_TARGET_IMAGE, 0x596240u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5A8A60[] = {
+    { KNTWR_LITERAL, 0x0u, 0x52u, 0, 0, 0, kntwr_root_join },
+    { KNTWR_RELATIVE, 0x31u, 4u, KNTWR_TARGET_IMAGE, 0x12A7A1Bu, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Eu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_5A8A60_BODY, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5A8E60[] = {
+    { KNTWR_COPY, 0x0u, 0x4Eu, KNTWR_SRC_AVOID_5A8E60, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x17u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_5A8A60, 0, 0 },
+    { KNTWR_RELATIVE, 0x22u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x36u, 4u, KNTWR_TARGET_IMAGE, 0x51F6C0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3Eu, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4Au, 4u, KNTWR_TARGET_IMAGE, 0xDA6D60u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5ACE90[] = {
+    { KNTWR_COPY, 0x0u, 0x23u, KNTWR_SRC_AVOID_5ACE90, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_5A8E60, 0, 0 },
+    { KNTWR_RELATIVE, 0x16u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5BD6E0[] = {
+    { KNTWR_COPY, 0x0u, 0x1Cu, KNTWR_SRC_AVOID_5BD6E0, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_5A8A60, 0, 0 },
+    { KNTWR_RELATIVE, 0x13u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5ACEC0[] = {
+    { KNTWR_COPY, 0x0u, 0x43u, KNTWR_SRC_AVOID_5ACEC0, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xDu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_5BD6E0, 0, 0 },
+    { KNTWR_RELATIVE, 0x27u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x36u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_ID_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_ID_1[] = {
+    0xBE, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_2[] = {
+    0xE6, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_3[] = {
+    0x14, 0x08, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_4[] = {
+    0x42, 0x08, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_5[] = {
+    0xF6, 0x04, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_6[] = {
+    0x1E, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_7[] = {
+    0x16, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_8[] = {
+    0xEF, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_9[] = {
+    0xD4, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_10[] = {
+    0xC2, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_11[] = {
+    0x66, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_12[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_13[] = {
+    0x86, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_14[] = {
+    0x50, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_15[] = {
+    0x37, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_16[] = {
+    0x0E, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_17[] = {
+    0x9C, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_18[] = {
+    0x51, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_19[] = {
+    0x80, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_20[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_21[] = {
+    0x19, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_22[] = {
+    0xB1, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_23[] = {
+    0xB4, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_24[] = {
+    0x9C, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_25[] = {
+    0xE5, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_26[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_ID_27[] = {
+    0x90
+};
+static const uint8_t kntwr_literal_QUERY_ID_28[] = {
+    0x3E, 0xFF, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_29[] = {
+    0xF9, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_30[] = {
+    0xAF, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_31[] = {
+    0xCD, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_32[] = {
+    0xAD, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_33[] = {
+    0x2F, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_34[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_ID_35[] = {
+    0x28, 0xF8, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_36[] = {
+    0xED, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_37[] = {
+    0x00, 0xF8, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_38[] = {
+    0xC6, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_39[] = {
+    0xD2, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_40[] = {
+    0x98, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_41[] = {
+    0xA6, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_42[] = {
+    0x6B, 0xF7, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_ID_43[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xC4, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const uint8_t kntwr_literal_QUERY_ID_44[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xC0, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const uint8_t kntwr_literal_QUERY_ID_45[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0x8B, 0x55, 0xBC, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_ID[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_ID_0 },
+    { KNTWR_COPY, 0x9u, 0x3Fu, KNTWR_SRC_QUERY, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x48u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_1 },
+    { KNTWR_COPY, 0x4Cu, 0x29u, KNTWR_SRC_QUERY, 0x43u, 0, 0 },
+    { KNTWR_LITERAL, 0x75u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_2 },
+    { KNTWR_COPY, 0x79u, 0x22u, KNTWR_SRC_QUERY, 0x70u, 0, 0 },
+    { KNTWR_LITERAL, 0x9Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_3 },
+    { KNTWR_COPY, 0x9Fu, 0x22u, KNTWR_SRC_QUERY, 0x96u, 0, 0 },
+    { KNTWR_LITERAL, 0xC1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_4 },
+    { KNTWR_COPY, 0xC5u, 0x217u, KNTWR_SRC_QUERY, 0xBCu, 0, 0 },
+    { KNTWR_LITERAL, 0x2DCu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_5 },
+    { KNTWR_COPY, 0x2E0u, 0x20u, KNTWR_SRC_QUERY, 0x2D7u, 0, 0 },
+    { KNTWR_LITERAL, 0x300u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_6 },
+    { KNTWR_COPY, 0x304u, 0x4u, KNTWR_SRC_QUERY, 0x2FBu, 0, 0 },
+    { KNTWR_LITERAL, 0x308u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_7 },
+    { KNTWR_COPY, 0x30Cu, 0x14u, KNTWR_SRC_QUERY, 0x303u, 0, 0 },
+    { KNTWR_LITERAL, 0x320u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_8 },
+    { KNTWR_COPY, 0x324u, 0x9u, KNTWR_SRC_QUERY, 0x31Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x32Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_9 },
+    { KNTWR_COPY, 0x331u, 0xBu, KNTWR_SRC_QUERY, 0x328u, 0, 0 },
+    { KNTWR_LITERAL, 0x33Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_10 },
+    { KNTWR_COPY, 0x340u, 0x7u, KNTWR_SRC_QUERY, 0x337u, 0, 0 },
+    { KNTWR_LITERAL, 0x347u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_11 },
+    { KNTWR_COPY, 0x34Bu, 0x23u, KNTWR_SRC_QUERY, 0x342u, 0, 0 },
+    { KNTWR_LITERAL, 0x36Eu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_ID_12 },
+    { KNTWR_COPY, 0x373u, 0x2u, KNTWR_SRC_QUERY, 0x365u, 0, 0 },
+    { KNTWR_LITERAL, 0x375u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_13 },
+    { KNTWR_COPY, 0x379u, 0x32u, KNTWR_SRC_QUERY, 0x36Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x3ABu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_14 },
+    { KNTWR_COPY, 0x3AFu, 0x15u, KNTWR_SRC_QUERY, 0x3A1u, 0, 0 },
+    { KNTWR_LITERAL, 0x3C4u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_15 },
+    { KNTWR_COPY, 0x3C8u, 0x28u, KNTWR_SRC_QUERY, 0x3BAu, 0, 0 },
+    { KNTWR_LITERAL, 0x3F0u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_16 },
+    { KNTWR_COPY, 0x3F4u, 0x6Eu, KNTWR_SRC_QUERY, 0x3E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x462u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_17 },
+    { KNTWR_COPY, 0x466u, 0x47u, KNTWR_SRC_QUERY, 0x458u, 0, 0 },
+    { KNTWR_LITERAL, 0x4ADu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_18 },
+    { KNTWR_COPY, 0x4B1u, 0x5u, KNTWR_SRC_QUERY, 0x4A3u, 0, 0 },
+    { KNTWR_LITERAL, 0x4B6u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_19 },
+    { KNTWR_COPY, 0x4BAu, 0x23u, KNTWR_SRC_QUERY, 0x4ACu, 0, 0 },
+    { KNTWR_LITERAL, 0x4DDu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_ID_20 },
+    { KNTWR_COPY, 0x4E2u, 0x12Au, KNTWR_SRC_QUERY, 0x4CFu, 0, 0 },
+    { KNTWR_LITERAL, 0x60Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_21 },
+    { KNTWR_COPY, 0x610u, 0xEu, KNTWR_SRC_QUERY, 0x5FDu, 0, 0 },
+    { KNTWR_LITERAL, 0x61Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_22 },
+    { KNTWR_COPY, 0x622u, 0xFu, KNTWR_SRC_QUERY, 0x60Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x631u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_23 },
+    { KNTWR_COPY, 0x635u, 0x1u, KNTWR_SRC_QUERY, 0x622u, 0, 0 },
+    { KNTWR_LITERAL, 0x636u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_24 },
+    { KNTWR_COPY, 0x63Au, 0x7u, KNTWR_SRC_QUERY, 0x627u, 0, 0 },
+    { KNTWR_LITERAL, 0x641u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_25 },
+    { KNTWR_COPY, 0x645u, 0x23u, KNTWR_SRC_QUERY, 0x632u, 0, 0 },
+    { KNTWR_LITERAL, 0x668u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_ID_26 },
+    { KNTWR_COPY, 0x66Du, 0x1u, KNTWR_SRC_QUERY, 0x655u, 0, 0 },
+    { KNTWR_LITERAL, 0x66Eu, 0x1u, 0, 0, 0, kntwr_literal_QUERY_ID_27 },
+    { KNTWR_COPY, 0x66Fu, 0x4Eu, KNTWR_SRC_QUERY, 0x657u, 0, 0 },
+    { KNTWR_LITERAL, 0x6BDu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_28 },
+    { KNTWR_COPY, 0x6C1u, 0x41u, KNTWR_SRC_QUERY, 0x6A9u, 0, 0 },
+    { KNTWR_LITERAL, 0x702u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_29 },
+    { KNTWR_COPY, 0x706u, 0x20u, KNTWR_SRC_QUERY, 0x6EEu, 0, 0 },
+    { KNTWR_LITERAL, 0x726u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_30 },
+    { KNTWR_COPY, 0x72Au, 0x7u, KNTWR_SRC_QUERY, 0x712u, 0, 0 },
+    { KNTWR_LITERAL, 0x731u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_31 },
+    { KNTWR_COPY, 0x735u, 0x1Cu, KNTWR_SRC_QUERY, 0x71Du, 0, 0 },
+    { KNTWR_LITERAL, 0x751u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_32 },
+    { KNTWR_COPY, 0x755u, 0x7Au, KNTWR_SRC_QUERY, 0x73Du, 0, 0 },
+    { KNTWR_LITERAL, 0x7CFu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_33 },
+    { KNTWR_COPY, 0x7D3u, 0x2Bu, KNTWR_SRC_QUERY, 0x7BBu, 0, 0 },
+    { KNTWR_LITERAL, 0x7FEu, 0x9u, 0, 0, 0, kntwr_literal_QUERY_ID_34 },
+    { KNTWR_COPY, 0x807u, 0x19u, KNTWR_SRC_QUERY, 0x7E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x820u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_35 },
+    { KNTWR_COPY, 0x824u, 0x37u, KNTWR_SRC_QUERY, 0x803u, 0, 0 },
+    { KNTWR_LITERAL, 0x85Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_36 },
+    { KNTWR_COPY, 0x85Fu, 0x16u, KNTWR_SRC_QUERY, 0x83Eu, 0, 0 },
+    { KNTWR_LITERAL, 0x875u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_37 },
+    { KNTWR_COPY, 0x879u, 0x36u, KNTWR_SRC_QUERY, 0x858u, 0, 0 },
+    { KNTWR_LITERAL, 0x8AFu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_38 },
+    { KNTWR_COPY, 0x8B3u, 0x16u, KNTWR_SRC_QUERY, 0x892u, 0, 0 },
+    { KNTWR_LITERAL, 0x8C9u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_39 },
+    { KNTWR_COPY, 0x8CDu, 0x36u, KNTWR_SRC_QUERY, 0x8ACu, 0, 0 },
+    { KNTWR_LITERAL, 0x903u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_40 },
+    { KNTWR_COPY, 0x907u, 0x16u, KNTWR_SRC_QUERY, 0x8E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x91Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_41 },
+    { KNTWR_COPY, 0x921u, 0x37u, KNTWR_SRC_QUERY, 0x900u, 0, 0 },
+    { KNTWR_LITERAL, 0x958u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_ID_42 },
+    { KNTWR_COPY, 0x95Cu, 0x1u, KNTWR_SRC_QUERY, 0x93Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x95Du, 0x51u, 0, 0, 0, kntwr_literal_QUERY_ID_43 },
+    { KNTWR_LITERAL, 0x9AEu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_ID_44 },
+    { KNTWR_LITERAL, 0x9FFu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_ID_45 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x1Eu, 4u, KNTWR_TARGET_IMAGE, 0x5F3550u, 0, 0 },
+    { KNTWR_RELATIVE, 0x155u, 4u, KNTWR_TARGET_IMAGE, 0x10D0900u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2CBu, 4u, KNTWR_TARGET_IMAGE, 0x10EED80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x334u, 4u, KNTWR_TARGET_IMAGE, 0x6DC9A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x36Fu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 2397, 0 },
+    { KNTWR_RELATIVE, 0x397u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x3B2u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID_TABLE, 0, 0 },
+    { KNTWR_RELATIVE, 0x3E8u, 4u, KNTWR_TARGET_IMAGE, 0x809620u, 0, 0 },
+    { KNTWR_RELATIVE, 0x45Au, 4u, KNTWR_TARGET_IMAGE, 0x809C00u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4A4u, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4DEu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 2478, 0 },
+    { KNTWR_RELATIVE, 0x506u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x53Au, 4u, KNTWR_TARGET_IMAGE, 0x10E8500u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5B1u, 4u, KNTWR_TARGET_IMAGE, 0x10E7030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5F7u, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x669u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 2559, 0 },
+    { KNTWR_RELATIVE, 0x68Du, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6B5u, 4u, KNTWR_TARGET_IMAGE, 0x10E83E0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6FAu, 4u, KNTWR_TARGET_IMAGE, 0x6F06A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x749u, 4u, KNTWR_TARGET_IMAGE, 0x5DB450u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7C6u, 4u, KNTWR_TARGET_IMAGE, 0x5EF540u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E1u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7E9u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7F1u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x802u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x810u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x834u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x849u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x853u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x865u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x888u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x89Du, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8A7u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8B9u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8DCu, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8F1u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8FBu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x90Du, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x934u, 4u, KNTWR_TARGET_IMAGE, 0x4549F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x946u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x950u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x961u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0x997u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x9B2u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0x9E8u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xA03u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0xA39u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_QUERY_ID_TABLE[] = {
+    { KNTWR_COPY, 0x0u, 0x10u, KNTWR_SRC_QUERY_TABLE, 0x0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x0u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 950, 0 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 958, 0 },
+    { KNTWR_ABSOLUTE, 0x8u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 958, 0 },
+    { KNTWR_ABSOLUTE, 0xCu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_ID, 950, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_649560_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_649560_1[] = {
+    0x66, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_2[] = {
+    0x56, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_3[] = {
+    0x1F, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_4[] = {
+    0xDE, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_5[] = {
+    0xC2, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_6[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_649560_7[] = {
+    0x2A, 0xFF, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_649560_8[] = {
+    0xE7, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_649560_9[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_649560_10[] = {
+    0x90, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_649560_11[] = {
+    0x74, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_649560_12[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x46, 0x04, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_649560[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_649560_0 },
+    { KNTWR_COPY, 0x9u, 0xCu, KNTWR_SRC_QUERY_649560, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x15u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_1 },
+    { KNTWR_COPY, 0x19u, 0x1Cu, KNTWR_SRC_QUERY_649560, 0x10u, 0, 0 },
+    { KNTWR_LITERAL, 0x35u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_2 },
+    { KNTWR_COPY, 0x39u, 0x17u, KNTWR_SRC_QUERY_649560, 0x30u, 0, 0 },
+    { KNTWR_LITERAL, 0x50u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_3 },
+    { KNTWR_COPY, 0x54u, 0x24u, KNTWR_SRC_QUERY_649560, 0x4Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x78u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_4 },
+    { KNTWR_COPY, 0x7Cu, 0x5u, KNTWR_SRC_QUERY_649560, 0x73u, 0, 0 },
+    { KNTWR_LITERAL, 0x81u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_5 },
+    { KNTWR_COPY, 0x85u, 0x1Eu, KNTWR_SRC_QUERY_649560, 0x7Cu, 0, 0 },
+    { KNTWR_LITERAL, 0xA3u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_649560_6 },
+    { KNTWR_COPY, 0xA8u, 0xA6u, KNTWR_SRC_QUERY_649560, 0x9Au, 0, 0 },
+    { KNTWR_LITERAL, 0x14Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_7 },
+    { KNTWR_COPY, 0x152u, 0x1Cu, KNTWR_SRC_QUERY_649560, 0x144u, 0, 0 },
+    { KNTWR_LITERAL, 0x16Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_8 },
+    { KNTWR_COPY, 0x172u, 0x11u, KNTWR_SRC_QUERY_649560, 0x164u, 0, 0 },
+    { KNTWR_LITERAL, 0x183u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_649560_9 },
+    { KNTWR_COPY, 0x18Cu, 0x19u, KNTWR_SRC_QUERY_649560, 0x175u, 0, 0 },
+    { KNTWR_LITERAL, 0x1A5u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_10 },
+    { KNTWR_COPY, 0x1A9u, 0x18u, KNTWR_SRC_QUERY_649560, 0x192u, 0, 0 },
+    { KNTWR_LITERAL, 0x1C1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_649560_11 },
+    { KNTWR_LITERAL, 0x1C5u, 0x53u, 0, 0, 0, kntwr_literal_QUERY_649560_12 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0xA4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_649560, 453, 0 },
+    { KNTWR_RELATIVE, 0xCEu, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x179u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x187u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x195u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1AFu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1B9u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x1C9u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x1E9u, 4u, KNTWR_TARGET_IMAGE, 0x14DCC60u, 0, 0 },
+    { KNTWR_RELATIVE, 0x201u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_6F6620_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_1[] = {
+    0xDE, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_2[] = {
+    0x6A, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_3[] = {
+    0x47, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_4[] = {
+    0x06, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_5[] = {
+    0xEE, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_6[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_7[] = {
+    0xFE, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_8[] = {
+    0xC3, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_9[] = {
+    0x9E, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_10[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_11[] = {
+    0x0A, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_12[] = {
+    0xEE, 0xFB, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_6F6620_13[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x47, 0x04, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_6F6620[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_6F6620_0 },
+    { KNTWR_COPY, 0x9u, 0x18Au, KNTWR_SRC_QUERY_6F6620, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x193u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_1 },
+    { KNTWR_COPY, 0x197u, 0x16u, KNTWR_SRC_QUERY_6F6620, 0x18Eu, 0, 0 },
+    { KNTWR_LITERAL, 0x1ADu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_2 },
+    { KNTWR_COPY, 0x1B1u, 0x12u, KNTWR_SRC_QUERY_6F6620, 0x1A8u, 0, 0 },
+    { KNTWR_LITERAL, 0x1C3u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_3 },
+    { KNTWR_COPY, 0x1C7u, 0x20u, KNTWR_SRC_QUERY_6F6620, 0x1BEu, 0, 0 },
+    { KNTWR_LITERAL, 0x1E7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_4 },
+    { KNTWR_COPY, 0x1EBu, 0x5u, KNTWR_SRC_QUERY_6F6620, 0x1E2u, 0, 0 },
+    { KNTWR_LITERAL, 0x1F0u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_5 },
+    { KNTWR_COPY, 0x1F4u, 0x1Eu, KNTWR_SRC_QUERY_6F6620, 0x1EBu, 0, 0 },
+    { KNTWR_LITERAL, 0x212u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_6F6620_6 },
+    { KNTWR_COPY, 0x217u, 0xD2u, KNTWR_SRC_QUERY_6F6620, 0x209u, 0, 0 },
+    { KNTWR_LITERAL, 0x2E9u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_7 },
+    { KNTWR_COPY, 0x2EDu, 0x15u, KNTWR_SRC_QUERY_6F6620, 0x2DFu, 0, 0 },
+    { KNTWR_LITERAL, 0x302u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_8 },
+    { KNTWR_COPY, 0x306u, 0x11u, KNTWR_SRC_QUERY_6F6620, 0x2F8u, 0, 0 },
+    { KNTWR_LITERAL, 0x317u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_9 },
+    { KNTWR_COPY, 0x31Bu, 0x24Cu, KNTWR_SRC_QUERY_6F6620, 0x30Du, 0, 0 },
+    { KNTWR_LITERAL, 0x567u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_6F6620_10 },
+    { KNTWR_COPY, 0x570u, 0x1Bu, KNTWR_SRC_QUERY_6F6620, 0x559u, 0, 0 },
+    { KNTWR_LITERAL, 0x58Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_11 },
+    { KNTWR_COPY, 0x58Fu, 0x18u, KNTWR_SRC_QUERY_6F6620, 0x578u, 0, 0 },
+    { KNTWR_LITERAL, 0x5A7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_6F6620_12 },
+    { KNTWR_LITERAL, 0x5ABu, 0x53u, 0, 0, 0, kntwr_literal_QUERY_6F6620_13 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x12u, 4u, KNTWR_TARGET_IMAGE, 0x6F3C90u, 0, 0 },
+    { KNTWR_RELATIVE, 0x213u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_6F6620, 1451, 0 },
+    { KNTWR_RELATIVE, 0x23Du, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x56Bu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x571u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x57Bu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x595u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x59Fu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x5AFu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x5CFu, 4u, KNTWR_TARGET_IMAGE, 0x15095C8u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5E7u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_7F1ED0_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_1[] = {
+    0x35, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_2[] = {
+    0x51, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_3[] = {
+    0x67, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_4[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_5[] = {
+    0x0E, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_6[] = {
+    0xCF, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_7[] = {
+    0xDE, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_8[] = {
+    0x6F
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_9[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_10[] = {
+    0x45, 0xFF, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_11[] = {
+    0x9D, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_12[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_13[] = {
+    0xB3
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_14[] = {
+    0xB1, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_15[] = {
+    0x95, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_16[] = {
+    0x95, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_17[] = {
+    0x79, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_18[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x43, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_7F1ED0_19[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x47, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x00, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_7F1ED0[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_0 },
+    { KNTWR_COPY, 0x9u, 0x29u, KNTWR_SRC_QUERY_7F1ED0, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x32u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_1 },
+    { KNTWR_COPY, 0x36u, 0x16u, KNTWR_SRC_QUERY_7F1ED0, 0x2Du, 0, 0 },
+    { KNTWR_LITERAL, 0x4Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_2 },
+    { KNTWR_COPY, 0x50u, 0x61u, KNTWR_SRC_QUERY_7F1ED0, 0x47u, 0, 0 },
+    { KNTWR_LITERAL, 0xB1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_3 },
+    { KNTWR_COPY, 0xB5u, 0x41u, KNTWR_SRC_QUERY_7F1ED0, 0xACu, 0, 0 },
+    { KNTWR_LITERAL, 0xF6u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_4 },
+    { KNTWR_COPY, 0xFBu, 0x2u, KNTWR_SRC_QUERY_7F1ED0, 0xEDu, 0, 0 },
+    { KNTWR_LITERAL, 0xFDu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_5 },
+    { KNTWR_COPY, 0x101u, 0x35u, KNTWR_SRC_QUERY_7F1ED0, 0xF3u, 0, 0 },
+    { KNTWR_LITERAL, 0x136u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_6 },
+    { KNTWR_COPY, 0x13Au, 0x45u, KNTWR_SRC_QUERY_7F1ED0, 0x12Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x17Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_7 },
+    { KNTWR_COPY, 0x183u, 0xAu, KNTWR_SRC_QUERY_7F1ED0, 0x175u, 0, 0 },
+    { KNTWR_LITERAL, 0x18Du, 0x1u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_8 },
+    { KNTWR_COPY, 0x18Eu, 0x1Cu, KNTWR_SRC_QUERY_7F1ED0, 0x180u, 0, 0 },
+    { KNTWR_LITERAL, 0x1AAu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_9 },
+    { KNTWR_COPY, 0x1AFu, 0x56u, KNTWR_SRC_QUERY_7F1ED0, 0x19Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x205u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_10 },
+    { KNTWR_COPY, 0x209u, 0xFu, KNTWR_SRC_QUERY_7F1ED0, 0x1F6u, 0, 0 },
+    { KNTWR_LITERAL, 0x218u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_11 },
+    { KNTWR_COPY, 0x21Cu, 0x3Bu, KNTWR_SRC_QUERY_7F1ED0, 0x209u, 0, 0 },
+    { KNTWR_LITERAL, 0x257u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_12 },
+    { KNTWR_COPY, 0x260u, 0xAu, KNTWR_SRC_QUERY_7F1ED0, 0x244u, 0, 0 },
+    { KNTWR_LITERAL, 0x26Au, 0x1u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_13 },
+    { KNTWR_COPY, 0x26Bu, 0x16u, KNTWR_SRC_QUERY_7F1ED0, 0x24Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x281u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_14 },
+    { KNTWR_COPY, 0x285u, 0x18u, KNTWR_SRC_QUERY_7F1ED0, 0x269u, 0, 0 },
+    { KNTWR_LITERAL, 0x29Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_15 },
+    { KNTWR_COPY, 0x2A1u, 0x16u, KNTWR_SRC_QUERY_7F1ED0, 0x285u, 0, 0 },
+    { KNTWR_LITERAL, 0x2B7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_16 },
+    { KNTWR_COPY, 0x2BBu, 0x18u, KNTWR_SRC_QUERY_7F1ED0, 0x29Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x2D3u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_17 },
+    { KNTWR_LITERAL, 0x2D7u, 0x53u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_18 },
+    { KNTWR_LITERAL, 0x32Au, 0x53u, 0, 0, 0, kntwr_literal_QUERY_7F1ED0_19 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x6Eu, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0xF7u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_7F1ED0, 727, 0 },
+    { KNTWR_RELATIVE, 0x121u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x12Eu, 4u, KNTWR_TARGET_IMAGE, 0x10EC150u, 0, 0 },
+    { KNTWR_RELATIVE, 0x140u, 4u, KNTWR_TARGET_IMAGE, 0x7EE9F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x16Bu, 4u, KNTWR_TARGET_IMAGE, 0x10D0900u, 0, 0 },
+    { KNTWR_RELATIVE, 0x177u, 4u, KNTWR_TARGET_IMAGE, 0x559E20u, 0, 0 },
+    { KNTWR_RELATIVE, 0x186u, 4u, KNTWR_TARGET_IMAGE, 0x6B7F50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1ABu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_7F1ED0, 810, 0 },
+    { KNTWR_RELATIVE, 0x1CFu, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x24Au, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x25Bu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x271u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x28Bu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x295u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2A7u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2C1u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2CBu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x2DBu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x2FBu, 4u, KNTWR_TARGET_IMAGE, 0x15ABB30u, 0, 0 },
+    { KNTWR_RELATIVE, 0x313u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x32Eu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x34Eu, 4u, KNTWR_TARGET_IMAGE, 0x15ABB30u, 0, 0 },
+    { KNTWR_RELATIVE, 0x366u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_801140_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_801140_1[] = {
+    0x27, 0x04, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_2[] = {
+    0x0E, 0x09, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_3[] = {
+    0x24, 0x09, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_4[] = {
+    0xC3, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_5[] = {
+    0x9C, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_6[] = {
+    0x51, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_7[] = {
+    0x2B, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_8[] = {
+    0x40, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_9[] = {
+    0x11, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_10[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_11[] = {
+    0xDF, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_12[] = {
+    0x68, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_13[] = {
+    0x3A, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_14[] = {
+    0xDC, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_15[] = {
+    0x18, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_16[] = {
+    0xC8, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_17[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_18[] = {
+    0xB3, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_19[] = {
+    0x70, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_20[] = {
+    0x49, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_21[] = {
+    0x4B, 0x05, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_22[] = {
+    0x4A, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_23[] = {
+    0x3C, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_24[] = {
+    0xD1, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_25[] = {
+    0xED, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_26[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_27[] = {
+    0x61, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_28[] = {
+    0xEF, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_29[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_30[] = {
+    0xC8, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_31[] = {
+    0xB0, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_32[] = {
+    0xA6, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_33[] = {
+    0x98, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_34[] = {
+    0x89, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_35[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_801140_36[] = {
+    0xD4, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_37[] = {
+    0xAC, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_38[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_801140_39[] = {
+    0xD8, 0xF6, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_40[] = {
+    0xBC, 0xF6, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_41[] = {
+    0xC2, 0xF6, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_42[] = {
+    0xA6, 0xF6, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_43[] = {
+    0x9B, 0xFA, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_44[] = {
+    0x7F, 0xFA, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_45[] = {
+    0x15, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_46[] = {
+    0xF9, 0xFB, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_47[] = {
+    0xF9, 0xFB, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_48[] = {
+    0xDD, 0xFB, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_801140_49[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x44, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x34, 0x00, 0x00, 0x00,
+    0x8B, 0x44, 0x24, 0x50, 0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC,
+    0x20, 0x02, 0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE,
+    0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_801140_50[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x44, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x34, 0x00, 0x00, 0x00,
+    0x8B, 0x44, 0x24, 0x50, 0x8B, 0x40, 0x34, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC,
+    0x20, 0x02, 0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE,
+    0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_801140_51[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x39, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x29, 0x00, 0x00, 0x00,
+    0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_801140_52[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x45, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x00, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_801140_53[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x39, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x29, 0x00, 0x00, 0x00,
+    0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_801140[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_801140_0 },
+    { KNTWR_COPY, 0x9u, 0x134u, KNTWR_SRC_QUERY_801140, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x13Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_1 },
+    { KNTWR_COPY, 0x141u, 0x1Cu, KNTWR_SRC_QUERY_801140, 0x138u, 0, 0 },
+    { KNTWR_LITERAL, 0x15Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_2 },
+    { KNTWR_COPY, 0x161u, 0x1Cu, KNTWR_SRC_QUERY_801140, 0x158u, 0, 0 },
+    { KNTWR_LITERAL, 0x17Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_3 },
+    { KNTWR_COPY, 0x181u, 0x8u, KNTWR_SRC_QUERY_801140, 0x178u, 0, 0 },
+    { KNTWR_LITERAL, 0x189u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_4 },
+    { KNTWR_COPY, 0x18Du, 0x14u, KNTWR_SRC_QUERY_801140, 0x184u, 0, 0 },
+    { KNTWR_LITERAL, 0x1A1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_5 },
+    { KNTWR_COPY, 0x1A5u, 0x28u, KNTWR_SRC_QUERY_801140, 0x19Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x1CDu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_6 },
+    { KNTWR_COPY, 0x1D1u, 0xBu, KNTWR_SRC_QUERY_801140, 0x1C8u, 0, 0 },
+    { KNTWR_LITERAL, 0x1DCu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_7 },
+    { KNTWR_COPY, 0x1E0u, 0xBu, KNTWR_SRC_QUERY_801140, 0x1D7u, 0, 0 },
+    { KNTWR_LITERAL, 0x1EBu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_8 },
+    { KNTWR_COPY, 0x1EFu, 0x7u, KNTWR_SRC_QUERY_801140, 0x1E6u, 0, 0 },
+    { KNTWR_LITERAL, 0x1F6u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_9 },
+    { KNTWR_COPY, 0x1FAu, 0x27u, KNTWR_SRC_QUERY_801140, 0x1F1u, 0, 0 },
+    { KNTWR_LITERAL, 0x221u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_801140_10 },
+    { KNTWR_COPY, 0x226u, 0x2u, KNTWR_SRC_QUERY_801140, 0x218u, 0, 0 },
+    { KNTWR_LITERAL, 0x228u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_11 },
+    { KNTWR_COPY, 0x22Cu, 0x73u, KNTWR_SRC_QUERY_801140, 0x21Eu, 0, 0 },
+    { KNTWR_LITERAL, 0x29Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_12 },
+    { KNTWR_COPY, 0x2A3u, 0x2Au, KNTWR_SRC_QUERY_801140, 0x295u, 0, 0 },
+    { KNTWR_LITERAL, 0x2CDu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_13 },
+    { KNTWR_COPY, 0x2D1u, 0x5Au, KNTWR_SRC_QUERY_801140, 0x2C3u, 0, 0 },
+    { KNTWR_LITERAL, 0x32Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_14 },
+    { KNTWR_COPY, 0x32Fu, 0x5u, KNTWR_SRC_QUERY_801140, 0x321u, 0, 0 },
+    { KNTWR_LITERAL, 0x334u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_15 },
+    { KNTWR_COPY, 0x338u, 0x7u, KNTWR_SRC_QUERY_801140, 0x32Au, 0, 0 },
+    { KNTWR_LITERAL, 0x33Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_16 },
+    { KNTWR_COPY, 0x343u, 0x27u, KNTWR_SRC_QUERY_801140, 0x335u, 0, 0 },
+    { KNTWR_LITERAL, 0x36Au, 0x5u, 0, 0, 0, kntwr_literal_QUERY_801140_17 },
+    { KNTWR_COPY, 0x36Fu, 0x1ABu, KNTWR_SRC_QUERY_801140, 0x35Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x51Au, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_18 },
+    { KNTWR_COPY, 0x51Eu, 0x17u, KNTWR_SRC_QUERY_801140, 0x50Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x535u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_19 },
+    { KNTWR_COPY, 0x539u, 0x13u, KNTWR_SRC_QUERY_801140, 0x526u, 0, 0 },
+    { KNTWR_LITERAL, 0x54Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_20 },
+    { KNTWR_COPY, 0x550u, 0x3Cu, KNTWR_SRC_QUERY_801140, 0x53Du, 0, 0 },
+    { KNTWR_LITERAL, 0x58Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_21 },
+    { KNTWR_COPY, 0x590u, 0x17Eu, KNTWR_SRC_QUERY_801140, 0x57Du, 0, 0 },
+    { KNTWR_LITERAL, 0x70Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_22 },
+    { KNTWR_COPY, 0x712u, 0xAu, KNTWR_SRC_QUERY_801140, 0x6FFu, 0, 0 },
+    { KNTWR_LITERAL, 0x71Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_23 },
+    { KNTWR_COPY, 0x720u, 0x1Cu, KNTWR_SRC_QUERY_801140, 0x70Du, 0, 0 },
+    { KNTWR_LITERAL, 0x73Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_24 },
+    { KNTWR_COPY, 0x740u, 0x16u, KNTWR_SRC_QUERY_801140, 0x72Du, 0, 0 },
+    { KNTWR_LITERAL, 0x756u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_25 },
+    { KNTWR_COPY, 0x75Au, 0x52u, KNTWR_SRC_QUERY_801140, 0x747u, 0, 0 },
+    { KNTWR_LITERAL, 0x7ACu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_801140_26 },
+    { KNTWR_COPY, 0x7B1u, 0x3Cu, KNTWR_SRC_QUERY_801140, 0x799u, 0, 0 },
+    { KNTWR_LITERAL, 0x7EDu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_27 },
+    { KNTWR_COPY, 0x7F1u, 0x49u, KNTWR_SRC_QUERY_801140, 0x7D9u, 0, 0 },
+    { KNTWR_LITERAL, 0x83Au, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_28 },
+    { KNTWR_COPY, 0x83Eu, 0x1Cu, KNTWR_SRC_QUERY_801140, 0x826u, 0, 0 },
+    { KNTWR_LITERAL, 0x85Au, 0x5u, 0, 0, 0, kntwr_literal_QUERY_801140_29 },
+    { KNTWR_COPY, 0x85Fu, 0x2u, KNTWR_SRC_QUERY_801140, 0x842u, 0, 0 },
+    { KNTWR_LITERAL, 0x861u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_30 },
+    { KNTWR_COPY, 0x865u, 0x14u, KNTWR_SRC_QUERY_801140, 0x848u, 0, 0 },
+    { KNTWR_LITERAL, 0x879u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_31 },
+    { KNTWR_COPY, 0x87Du, 0x6u, KNTWR_SRC_QUERY_801140, 0x860u, 0, 0 },
+    { KNTWR_LITERAL, 0x883u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_32 },
+    { KNTWR_COPY, 0x887u, 0xAu, KNTWR_SRC_QUERY_801140, 0x86Au, 0, 0 },
+    { KNTWR_LITERAL, 0x891u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_33 },
+    { KNTWR_COPY, 0x895u, 0xBu, KNTWR_SRC_QUERY_801140, 0x878u, 0, 0 },
+    { KNTWR_LITERAL, 0x8A0u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_34 },
+    { KNTWR_COPY, 0x8A4u, 0x52u, KNTWR_SRC_QUERY_801140, 0x887u, 0, 0 },
+    { KNTWR_LITERAL, 0x8F6u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_801140_35 },
+    { KNTWR_COPY, 0x8FBu, 0x58u, KNTWR_SRC_QUERY_801140, 0x8D9u, 0, 0 },
+    { KNTWR_LITERAL, 0x953u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_36 },
+    { KNTWR_COPY, 0x957u, 0xF1u, KNTWR_SRC_QUERY_801140, 0x935u, 0, 0 },
+    { KNTWR_LITERAL, 0xA48u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_37 },
+    { KNTWR_COPY, 0xA4Cu, 0x17u, KNTWR_SRC_QUERY_801140, 0xA2Au, 0, 0 },
+    { KNTWR_LITERAL, 0xA63u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_801140_38 },
+    { KNTWR_COPY, 0xA6Cu, 0x19u, KNTWR_SRC_QUERY_801140, 0xA41u, 0, 0 },
+    { KNTWR_LITERAL, 0xA85u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_39 },
+    { KNTWR_COPY, 0xA89u, 0x18u, KNTWR_SRC_QUERY_801140, 0xA5Eu, 0, 0 },
+    { KNTWR_LITERAL, 0xAA1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_40 },
+    { KNTWR_COPY, 0xAA5u, 0x16u, KNTWR_SRC_QUERY_801140, 0xA7Au, 0, 0 },
+    { KNTWR_LITERAL, 0xABBu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_41 },
+    { KNTWR_COPY, 0xABFu, 0x18u, KNTWR_SRC_QUERY_801140, 0xA94u, 0, 0 },
+    { KNTWR_LITERAL, 0xAD7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_42 },
+    { KNTWR_COPY, 0xADBu, 0x16u, KNTWR_SRC_QUERY_801140, 0xAB0u, 0, 0 },
+    { KNTWR_LITERAL, 0xAF1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_43 },
+    { KNTWR_COPY, 0xAF5u, 0x18u, KNTWR_SRC_QUERY_801140, 0xACAu, 0, 0 },
+    { KNTWR_LITERAL, 0xB0Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_44 },
+    { KNTWR_COPY, 0xB11u, 0x16u, KNTWR_SRC_QUERY_801140, 0xAE6u, 0, 0 },
+    { KNTWR_LITERAL, 0xB27u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_45 },
+    { KNTWR_COPY, 0xB2Bu, 0x18u, KNTWR_SRC_QUERY_801140, 0xB00u, 0, 0 },
+    { KNTWR_LITERAL, 0xB43u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_46 },
+    { KNTWR_COPY, 0xB47u, 0x16u, KNTWR_SRC_QUERY_801140, 0xB1Cu, 0, 0 },
+    { KNTWR_LITERAL, 0xB5Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_47 },
+    { KNTWR_COPY, 0xB61u, 0x18u, KNTWR_SRC_QUERY_801140, 0xB36u, 0, 0 },
+    { KNTWR_LITERAL, 0xB79u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_801140_48 },
+    { KNTWR_LITERAL, 0xB7Du, 0x57u, 0, 0, 0, kntwr_literal_QUERY_801140_49 },
+    { KNTWR_LITERAL, 0xBD4u, 0x57u, 0, 0, 0, kntwr_literal_QUERY_801140_50 },
+    { KNTWR_LITERAL, 0xC2Bu, 0x4Cu, 0, 0, 0, kntwr_literal_QUERY_801140_51 },
+    { KNTWR_LITERAL, 0xC77u, 0x53u, 0, 0, 0, kntwr_literal_QUERY_801140_52 },
+    { KNTWR_LITERAL, 0xCCAu, 0x4Cu, 0, 0, 0, kntwr_literal_QUERY_801140_53 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D4u, 4u, KNTWR_TARGET_IMAGE, 0x6DC9A0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x222u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_801140, 2941, 0 },
+    { KNTWR_RELATIVE, 0x244u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2B5u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2E6u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x313u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x36Bu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_801140, 3028, 0 },
+    { KNTWR_RELATIVE, 0x38Du, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3CEu, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3F4u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x441u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x499u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4B9u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x501u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x556u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x560u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5B4u, 4u, KNTWR_TARGET_IMAGE, 0x809110u, 0, 0 },
+    { KNTWR_RELATIVE, 0x665u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x686u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6B8u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x77Bu, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x7ADu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_801140, 3115, 0 },
+    { KNTWR_RELATIVE, 0x7DFu, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x82Eu, 4u, KNTWR_TARGET_IMAGE, 0x6B7F50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x85Bu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_801140, 3191, 0 },
+    { KNTWR_RELATIVE, 0x8C2u, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8F7u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_801140, 3274, 0 },
+    { KNTWR_RELATIVE, 0x929u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9DEu, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x9FFu, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA2Bu, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA58u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xA67u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0xA75u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA8Fu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0xA99u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAABu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAC5u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0xACFu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAE1u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xAFBu, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB05u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB17u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB31u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB3Bu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB4Du, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB67u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0xB71u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xB81u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xBA5u, 4u, KNTWR_TARGET_IMAGE, 0x15A3920u, 0, 0 },
+    { KNTWR_RELATIVE, 0xBBDu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xBD8u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xBFCu, 4u, KNTWR_TARGET_IMAGE, 0x15A5938u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC14u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xC2Fu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xC4Fu, 4u, KNTWR_TARGET_IMAGE, 0x15A7968u, 0, 0 },
+    { KNTWR_RELATIVE, 0xC67u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xC7Bu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xC9Bu, 4u, KNTWR_TARGET_IMAGE, 0x15A7968u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCB3u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xCCEu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0xCEEu, 4u, KNTWR_TARGET_IMAGE, 0x15A7968u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD06u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_804690_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_804690_1[] = {
+    0x9D, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_2[] = {
+    0x6C, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_3[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_4[] = {
+    0xF8, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_5[] = {
+    0x3D, 0x03, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_6[] = {
+    0xDC, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_7[] = {
+    0x70, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_8[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_804690_9[] = {
+    0x67, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_10[] = {
+    0x29, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_11[] = {
+    0xA3, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_12[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_804690_13[] = {
+    0x49, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_14[] = {
+    0x2D, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_15[] = {
+    0xA9, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_16[] = {
+    0x8D, 0xFC, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_804690_17[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x40, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x30, 0x00, 0x00, 0x00,
+    0x8B, 0x45, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3,
+    0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_804690_18[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x42, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x32, 0x00, 0x00, 0x00,
+    0x8B, 0x07, 0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02,
+    0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00,
+    0x00, 0x00, 0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24,
+    0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_804690[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_804690_0 },
+    { KNTWR_COPY, 0x9u, 0x26u, KNTWR_SRC_QUERY_804690, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x2Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_1 },
+    { KNTWR_COPY, 0x33u, 0x14u, KNTWR_SRC_QUERY_804690, 0x2Au, 0, 0 },
+    { KNTWR_LITERAL, 0x47u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_2 },
+    { KNTWR_COPY, 0x4Bu, 0x3Du, KNTWR_SRC_QUERY_804690, 0x42u, 0, 0 },
+    { KNTWR_LITERAL, 0x88u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_804690_3 },
+    { KNTWR_COPY, 0x8Du, 0x2u, KNTWR_SRC_QUERY_804690, 0x7Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x8Fu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_4 },
+    { KNTWR_COPY, 0x93u, 0x32u, KNTWR_SRC_QUERY_804690, 0x85u, 0, 0 },
+    { KNTWR_LITERAL, 0xC5u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_5 },
+    { KNTWR_COPY, 0xC9u, 0xDCu, KNTWR_SRC_QUERY_804690, 0xBBu, 0, 0 },
+    { KNTWR_LITERAL, 0x1A5u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_6 },
+    { KNTWR_COPY, 0x1A9u, 0x42u, KNTWR_SRC_QUERY_804690, 0x19Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x1EBu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_7 },
+    { KNTWR_COPY, 0x1EFu, 0x27u, KNTWR_SRC_QUERY_804690, 0x1E1u, 0, 0 },
+    { KNTWR_LITERAL, 0x216u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_804690_8 },
+    { KNTWR_COPY, 0x21Bu, 0x158u, KNTWR_SRC_QUERY_804690, 0x208u, 0, 0 },
+    { KNTWR_LITERAL, 0x373u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_9 },
+    { KNTWR_COPY, 0x377u, 0xAu, KNTWR_SRC_QUERY_804690, 0x364u, 0, 0 },
+    { KNTWR_LITERAL, 0x381u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_10 },
+    { KNTWR_COPY, 0x385u, 0x2Du, KNTWR_SRC_QUERY_804690, 0x372u, 0, 0 },
+    { KNTWR_LITERAL, 0x3B2u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_11 },
+    { KNTWR_COPY, 0x3B6u, 0xCu, KNTWR_SRC_QUERY_804690, 0x3A3u, 0, 0 },
+    { KNTWR_LITERAL, 0x3C2u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_804690_12 },
+    { KNTWR_COPY, 0x3CBu, 0x1Bu, KNTWR_SRC_QUERY_804690, 0x3AFu, 0, 0 },
+    { KNTWR_LITERAL, 0x3E6u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_13 },
+    { KNTWR_COPY, 0x3EAu, 0x18u, KNTWR_SRC_QUERY_804690, 0x3CEu, 0, 0 },
+    { KNTWR_LITERAL, 0x402u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_14 },
+    { KNTWR_COPY, 0x406u, 0x16u, KNTWR_SRC_QUERY_804690, 0x3EAu, 0, 0 },
+    { KNTWR_LITERAL, 0x41Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_15 },
+    { KNTWR_COPY, 0x420u, 0x18u, KNTWR_SRC_QUERY_804690, 0x404u, 0, 0 },
+    { KNTWR_LITERAL, 0x438u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_804690_16 },
+    { KNTWR_LITERAL, 0x43Cu, 0x53u, 0, 0, 0, kntwr_literal_QUERY_804690_17 },
+    { KNTWR_LITERAL, 0x48Fu, 0x55u, 0, 0, 0, kntwr_literal_QUERY_804690_18 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x89u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_804690, 1084, 0 },
+    { KNTWR_RELATIVE, 0xABu, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0xE7u, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x136u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x156u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x191u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1E1u, 4u, KNTWR_TARGET_IMAGE, 0x6B7F50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x217u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_804690, 1167, 0 },
+    { KNTWR_RELATIVE, 0x244u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2A7u, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2F8u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x318u, 4u, KNTWR_TARGET_IMAGE, 0x444B40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x355u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x3C6u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x3CCu, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3D6u, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3F0u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3FAu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x40Cu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x426u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x430u, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x440u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x460u, 4u, KNTWR_TARGET_IMAGE, 0x15A9998u, 0, 0 },
+    { KNTWR_RELATIVE, 0x478u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x493u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x4B5u, 4u, KNTWR_TARGET_IMAGE, 0x15A9998u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4CDu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_81AE40_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_1[] = {
+    0x39, 0x06, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_2[] = {
+    0x21, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_3[] = {
+    0xEA, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_4[] = {
+    0x03, 0x07, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_5[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_6[] = {
+    0xAC, 0x06, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_7[] = {
+    0x9D, 0x06, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_8[] = {
+    0xC3, 0x06, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_9[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_10[] = {
+    0x9F, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_11[] = {
+    0x8D, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_12[] = {
+    0x28, 0x02, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_13[] = {
+    0xF2, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_14[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_15[] = {
+    0x65, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_16[] = {
+    0xB7, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_17[] = {
+    0x6B, 0xFD, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_18[] = {
+    0xD7, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_19[] = {
+    0xB2, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_20[] = {
+    0x2C
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_21[] = {
+    0x23
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_22[] = {
+    0x0F, 0x84, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_23[] = {
+    0x90, 0x90
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_24[] = {
+    0x4E, 0xFF, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_25[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_26[] = {
+    0xA4, 0xFE, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_27[] = {
+    0x9A
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_28[] = {
+    0x8A
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_29[] = {
+    0xC0, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_30[] = {
+    0x0F, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_31[] = {
+    0x40
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_32[] = {
+    0x24
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_33[] = {
+    0x1E
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_34[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_35[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_36[] = {
+    0x49, 0xF9, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_37[] = {
+    0x23, 0xF9, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_38[] = {
+    0x23, 0xF9, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_39[] = {
+    0xFD, 0xF8, 0xFF, 0xFF
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_40[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x39, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x29, 0x00, 0x00, 0x00,
+    0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00,
+    0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x0C, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_81AE40_41[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x42, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x32, 0x00, 0x00, 0x00,
+    0x8B, 0x06, 0x8B, 0x40, 0x2C, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02,
+    0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00,
+    0x00, 0x00, 0x83, 0xC4, 0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24,
+    0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_81AE40[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_81AE40_0 },
+    { KNTWR_COPY, 0x9u, 0x34u, KNTWR_SRC_QUERY_81AE40, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x3Du, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_1 },
+    { KNTWR_COPY, 0x41u, 0x7u, KNTWR_SRC_QUERY_81AE40, 0x38u, 0, 0 },
+    { KNTWR_LITERAL, 0x48u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_2 },
+    { KNTWR_COPY, 0x4Cu, 0xDu, KNTWR_SRC_QUERY_81AE40, 0x43u, 0, 0 },
+    { KNTWR_LITERAL, 0x59u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_3 },
+    { KNTWR_COPY, 0x5Du, 0xE3u, KNTWR_SRC_QUERY_81AE40, 0x54u, 0, 0 },
+    { KNTWR_LITERAL, 0x140u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_4 },
+    { KNTWR_COPY, 0x144u, 0x1Du, KNTWR_SRC_QUERY_81AE40, 0x13Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x161u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_81AE40_5 },
+    { KNTWR_COPY, 0x16Au, 0x2Du, KNTWR_SRC_QUERY_81AE40, 0x158u, 0, 0 },
+    { KNTWR_LITERAL, 0x197u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_6 },
+    { KNTWR_COPY, 0x19Bu, 0x1Cu, KNTWR_SRC_QUERY_81AE40, 0x189u, 0, 0 },
+    { KNTWR_LITERAL, 0x1B7u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_7 },
+    { KNTWR_COPY, 0x1BBu, 0x16u, KNTWR_SRC_QUERY_81AE40, 0x1A9u, 0, 0 },
+    { KNTWR_LITERAL, 0x1D1u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_8 },
+    { KNTWR_COPY, 0x1D5u, 0x71u, KNTWR_SRC_QUERY_81AE40, 0x1C3u, 0, 0 },
+    { KNTWR_LITERAL, 0x246u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_81AE40_9 },
+    { KNTWR_COPY, 0x24Bu, 0x3Cu, KNTWR_SRC_QUERY_81AE40, 0x234u, 0, 0 },
+    { KNTWR_LITERAL, 0x287u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_10 },
+    { KNTWR_COPY, 0x28Bu, 0x6u, KNTWR_SRC_QUERY_81AE40, 0x274u, 0, 0 },
+    { KNTWR_LITERAL, 0x291u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_11 },
+    { KNTWR_COPY, 0x295u, 0x3Fu, KNTWR_SRC_QUERY_81AE40, 0x27Eu, 0, 0 },
+    { KNTWR_LITERAL, 0x2D4u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_12 },
+    { KNTWR_COPY, 0x2D8u, 0x32u, KNTWR_SRC_QUERY_81AE40, 0x2C1u, 0, 0 },
+    { KNTWR_LITERAL, 0x30Au, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_13 },
+    { KNTWR_COPY, 0x30Eu, 0x20u, KNTWR_SRC_QUERY_81AE40, 0x2F7u, 0, 0 },
+    { KNTWR_LITERAL, 0x32Eu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_81AE40_14 },
+    { KNTWR_COPY, 0x333u, 0x1C9u, KNTWR_SRC_QUERY_81AE40, 0x317u, 0, 0 },
+    { KNTWR_LITERAL, 0x4FCu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_15 },
+    { KNTWR_COPY, 0x500u, 0xCu, KNTWR_SRC_QUERY_81AE40, 0x4E4u, 0, 0 },
+    { KNTWR_LITERAL, 0x50Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_16 },
+    { KNTWR_COPY, 0x510u, 0xEu, KNTWR_SRC_QUERY_81AE40, 0x4F4u, 0, 0 },
+    { KNTWR_LITERAL, 0x51Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_17 },
+    { KNTWR_COPY, 0x522u, 0x15u, KNTWR_SRC_QUERY_81AE40, 0x506u, 0, 0 },
+    { KNTWR_LITERAL, 0x537u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_18 },
+    { KNTWR_COPY, 0x53Bu, 0x11u, KNTWR_SRC_QUERY_81AE40, 0x51Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x54Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_19 },
+    { KNTWR_COPY, 0x550u, 0x71u, KNTWR_SRC_QUERY_81AE40, 0x534u, 0, 0 },
+    { KNTWR_LITERAL, 0x5C1u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_20 },
+    { KNTWR_COPY, 0x5C2u, 0x8u, KNTWR_SRC_QUERY_81AE40, 0x5A6u, 0, 0 },
+    { KNTWR_LITERAL, 0x5CAu, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_21 },
+    { KNTWR_COPY, 0x5CBu, 0x17u, KNTWR_SRC_QUERY_81AE40, 0x5AFu, 0, 0 },
+    { KNTWR_LITERAL, 0x5E2u, 0x6u, 0, 0, 0, kntwr_literal_QUERY_81AE40_22 },
+    { KNTWR_LITERAL, 0x5E8u, 0x2u, 0, 0, 0, kntwr_literal_QUERY_81AE40_23 },
+    { KNTWR_COPY, 0x5EAu, 0x14u, KNTWR_SRC_QUERY_81AE40, 0x5C8u, 0, 0 },
+    { KNTWR_LITERAL, 0x5FEu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_24 },
+    { KNTWR_COPY, 0x602u, 0x57u, KNTWR_SRC_QUERY_81AE40, 0x5E0u, 0, 0 },
+    { KNTWR_LITERAL, 0x659u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_81AE40_25 },
+    { KNTWR_COPY, 0x662u, 0xAu, KNTWR_SRC_QUERY_81AE40, 0x637u, 0, 0 },
+    { KNTWR_LITERAL, 0x66Cu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_26 },
+    { KNTWR_COPY, 0x670u, 0x7u, KNTWR_SRC_QUERY_81AE40, 0x645u, 0, 0 },
+    { KNTWR_LITERAL, 0x677u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_27 },
+    { KNTWR_COPY, 0x678u, 0x1u, KNTWR_SRC_QUERY_81AE40, 0x64Du, 0, 0 },
+    { KNTWR_LITERAL, 0x679u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_28 },
+    { KNTWR_COPY, 0x67Au, 0x9u, KNTWR_SRC_QUERY_81AE40, 0x64Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x683u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_29 },
+    { KNTWR_COPY, 0x687u, 0x9Fu, KNTWR_SRC_QUERY_81AE40, 0x65Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x726u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_30 },
+    { KNTWR_COPY, 0x72Au, 0xC8u, KNTWR_SRC_QUERY_81AE40, 0x6FFu, 0, 0 },
+    { KNTWR_LITERAL, 0x7F2u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_31 },
+    { KNTWR_COPY, 0x7F3u, 0x1Bu, KNTWR_SRC_QUERY_81AE40, 0x7C8u, 0, 0 },
+    { KNTWR_LITERAL, 0x80Eu, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_32 },
+    { KNTWR_COPY, 0x80Fu, 0x5u, KNTWR_SRC_QUERY_81AE40, 0x7E4u, 0, 0 },
+    { KNTWR_LITERAL, 0x814u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_81AE40_33 },
+    { KNTWR_COPY, 0x815u, 0x12u, KNTWR_SRC_QUERY_81AE40, 0x7EAu, 0, 0 },
+    { KNTWR_LITERAL, 0x827u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_81AE40_34 },
+    { KNTWR_COPY, 0x830u, 0x1Cu, KNTWR_SRC_QUERY_81AE40, 0x7FCu, 0, 0 },
+    { KNTWR_LITERAL, 0x84Cu, 0x9u, 0, 0, 0, kntwr_literal_QUERY_81AE40_35 },
+    { KNTWR_COPY, 0x855u, 0x19u, KNTWR_SRC_QUERY_81AE40, 0x818u, 0, 0 },
+    { KNTWR_LITERAL, 0x86Eu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_36 },
+    { KNTWR_COPY, 0x872u, 0x22u, KNTWR_SRC_QUERY_81AE40, 0x835u, 0, 0 },
+    { KNTWR_LITERAL, 0x894u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_37 },
+    { KNTWR_COPY, 0x898u, 0x16u, KNTWR_SRC_QUERY_81AE40, 0x85Bu, 0, 0 },
+    { KNTWR_LITERAL, 0x8AEu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_38 },
+    { KNTWR_COPY, 0x8B2u, 0x22u, KNTWR_SRC_QUERY_81AE40, 0x875u, 0, 0 },
+    { KNTWR_LITERAL, 0x8D4u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_81AE40_39 },
+    { KNTWR_LITERAL, 0x8D8u, 0x4Cu, 0, 0, 0, kntwr_literal_QUERY_81AE40_40 },
+    { KNTWR_LITERAL, 0x924u, 0x55u, 0, 0, 0, kntwr_literal_QUERY_81AE40_41 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x124u, 4u, KNTWR_TARGET_IMAGE, 0x10E73F0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x165u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x18Fu, 4u, KNTWR_TARGET_IMAGE, 0x10E73F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x211u, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x247u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_81AE40, 2264, 0 },
+    { KNTWR_RELATIVE, 0x279u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2CAu, 4u, KNTWR_TARGET_IMAGE, 0x6B7F50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2E8u, 4u, KNTWR_TARGET_IMAGE, 0x10D0900u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2FFu, 4u, KNTWR_TARGET_IMAGE, 0x10F9A80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x32Fu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_81AE40, 2340, 0 },
+    { KNTWR_RELATIVE, 0x357u, 4u, KNTWR_TARGET_IMAGE, 0x812030u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3B9u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3D0u, 4u, KNTWR_TARGET_IMAGE, 0x10D0900u, 0, 0 },
+    { KNTWR_RELATIVE, 0x3E7u, 4u, KNTWR_TARGET_IMAGE, 0x10F9A80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x4F4u, 4u, KNTWR_TARGET_IMAGE, 0x10E73F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5DCu, 4u, KNTWR_TARGET_IMAGE, 0x10E73F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x5E4u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_81AE40, 1648, 0 },
+    { KNTWR_RELATIVE, 0x650u, 4u, KNTWR_TARGET_IMAGE, 0x542AA0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x65Du, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x6EFu, 4u, KNTWR_TARGET_IMAGE, 0x10E73F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x741u, 4u, KNTWR_TARGET_IMAGE, 0x64C5F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x75Bu, 4u, KNTWR_TARGET_IMAGE, 0x679C50u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x82Bu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x850u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x85Eu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x878u, 4u, KNTWR_TARGET_IMAGE, 0x61A760u, 0, 0 },
+    { KNTWR_RELATIVE, 0x882u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x88Cu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_RELATIVE, 0x89Eu, 4u, KNTWR_TARGET_IMAGE, 0x126DF40u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8B8u, 4u, KNTWR_TARGET_IMAGE, 0x59B8D0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8C2u, 4u, KNTWR_TARGET_IMAGE, 0x126E299u, 0, 0 },
+    { KNTWR_RELATIVE, 0x8CCu, 4u, KNTWR_TARGET_IMAGE, 0x126DEF6u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x8DCu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x8FCu, 4u, KNTWR_TARGET_IMAGE, 0x15A18F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x914u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x928u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x94Au, 4u, KNTWR_TARGET_IMAGE, 0x15A18F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x962u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_52EDB0_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_1[] = {
+    0xB0, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_2[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_3[] = {
+    0x85, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_4[] = {
+    0x48, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_5[] = {
+    0x09, 0x01, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_6[] = {
+    0x2C
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_7[] = {
+    0x87, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_8[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_9[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_52EDB0_10[] = {
+    0x9C, 0x60, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x0F, 0x84, 0x3E, 0x00, 0x00, 0x00,
+    0x81, 0xB9, 0xF0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0F, 0x86, 0x2E, 0x00, 0x00, 0x00,
+    0x8B, 0x47, 0x2C, 0x8D, 0x56, 0x20, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x6A, 0x01, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4,
+    0x0C, 0x85, 0xC0, 0x9C, 0x58, 0x89, 0x43, 0x20, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D,
+    0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_52EDB0[] = {
+    { KNTWR_LITERAL, 0x0u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_0 },
+    { KNTWR_COPY, 0x9u, 0x12u, KNTWR_SRC_QUERY_52EDB0, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x1Bu, 0x4u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_1 },
+    { KNTWR_COPY, 0x1Fu, 0x20u, KNTWR_SRC_QUERY_52EDB0, 0x16u, 0, 0 },
+    { KNTWR_LITERAL, 0x3Fu, 0x5u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_2 },
+    { KNTWR_COPY, 0x44u, 0x2u, KNTWR_SRC_QUERY_52EDB0, 0x36u, 0, 0 },
+    { KNTWR_LITERAL, 0x46u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_3 },
+    { KNTWR_COPY, 0x4Au, 0x39u, KNTWR_SRC_QUERY_52EDB0, 0x3Cu, 0, 0 },
+    { KNTWR_LITERAL, 0x83u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_4 },
+    { KNTWR_COPY, 0x87u, 0x3Bu, KNTWR_SRC_QUERY_52EDB0, 0x79u, 0, 0 },
+    { KNTWR_LITERAL, 0xC2u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_5 },
+    { KNTWR_COPY, 0xC6u, 0x44u, KNTWR_SRC_QUERY_52EDB0, 0xB8u, 0, 0 },
+    { KNTWR_LITERAL, 0x10Au, 0x1u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_6 },
+    { KNTWR_COPY, 0x10Bu, 0x16u, KNTWR_SRC_QUERY_52EDB0, 0xFDu, 0, 0 },
+    { KNTWR_LITERAL, 0x121u, 0x4u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_7 },
+    { KNTWR_COPY, 0x125u, 0x6u, KNTWR_SRC_QUERY_52EDB0, 0x117u, 0, 0 },
+    { KNTWR_LITERAL, 0x12Bu, 0x9u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_8 },
+    { KNTWR_COPY, 0x134u, 0x9Eu, KNTWR_SRC_QUERY_52EDB0, 0x11Du, 0, 0 },
+    { KNTWR_LITERAL, 0x1D2u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_9 },
+    { KNTWR_COPY, 0x1DBu, 0x3u, KNTWR_SRC_QUERY_52EDB0, 0x1BBu, 0, 0 },
+    { KNTWR_LITERAL, 0x1DEu, 0x51u, 0, 0, 0, kntwr_literal_QUERY_52EDB0_10 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x40u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_52EDB0, 478, 0 },
+    { KNTWR_RELATIVE, 0x73u, 4u, KNTWR_TARGET_IMAGE, 0x56EE80u, 0, 0 },
+    { KNTWR_RELATIVE, 0x116u, 4u, KNTWR_TARGET_IMAGE, 0x445A50u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x12Fu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x146u, 4u, KNTWR_TARGET_IMAGE, 0x445A50u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1A5u, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x1D6u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x1E2u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_MANAGER, 0, 0 },
+    { KNTWR_RELATIVE, 0x218u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SEEN, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D, 0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_1[] = {
+    0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_2[] = {
+    0x1C
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_3[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_4[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_5[] = {
+    0x9C, 0x60, 0x8B, 0x44, 0x24, 0x2C, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4,
+    0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x04, 0x0F, 0xAE,
+    0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const uint8_t kntwr_literal_QUERY_CREATE_7EB610_6[] = {
+    0x9C, 0x60, 0x8B, 0xC2, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02, 0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F,
+    0xAE, 0x04, 0x24, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x04, 0x0F, 0xAE, 0x0C, 0x24,
+    0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_CREATE_7EB610[] = {
+    { KNTWR_LITERAL, 0x0u, 0xEu, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_0 },
+    { KNTWR_COPY, 0xEu, 0x63u, KNTWR_SRC_QUERY_CREATE_7EB610, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x71u, 0x5u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_1 },
+    { KNTWR_COPY, 0x76u, 0x2C1u, KNTWR_SRC_QUERY_CREATE_7EB610, 0x63u, 0, 0 },
+    { KNTWR_LITERAL, 0x337u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_2 },
+    { KNTWR_COPY, 0x338u, 0x10u, KNTWR_SRC_QUERY_CREATE_7EB610, 0x325u, 0, 0 },
+    { KNTWR_LITERAL, 0x348u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_3 },
+    { KNTWR_COPY, 0x351u, 0x13u, KNTWR_SRC_QUERY_CREATE_7EB610, 0x335u, 0, 0 },
+    { KNTWR_LITERAL, 0x364u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_4 },
+    { KNTWR_COPY, 0x36Du, 0x3u, KNTWR_SRC_QUERY_CREATE_7EB610, 0x348u, 0, 0 },
+    { KNTWR_LITERAL, 0x370u, 0x27u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_5 },
+    { KNTWR_LITERAL, 0x397u, 0x25u, 0, 0, 0, kntwr_literal_QUERY_CREATE_7EB610_6 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0xAu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_CREATE_7EB610, 880, 0 },
+    { KNTWR_RELATIVE, 0x72u, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_CREATE_7EB610, 919, 0 },
+    { KNTWR_RELATIVE, 0x340u, 4u, KNTWR_TARGET_IMAGE, 0x483D40u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x34Cu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x35Cu, 4u, KNTWR_TARGET_IMAGE, 0x483D40u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x368u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x387u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_CREATION_GUARD, 0, 0 },
+    { KNTWR_RELATIVE, 0x3ACu, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_SCHEMA_GUARD, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D, 0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_1[] = {
+    0x51
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_2[] = {
+    0x49
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_3[] = {
+    0x38
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_4[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_5[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_629180_6[] = {
+    0x9C, 0x60, 0x8B, 0x44, 0x24, 0x2C, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02,
+    0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x08, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_WRITE_629180[] = {
+    { KNTWR_LITERAL, 0x0u, 0xEu, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_0 },
+    { KNTWR_COPY, 0xEu, 0x9u, KNTWR_SRC_QUERY_WRITE_629180, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x17u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_1 },
+    { KNTWR_COPY, 0x18u, 0x7u, KNTWR_SRC_QUERY_WRITE_629180, 0xAu, 0, 0 },
+    { KNTWR_LITERAL, 0x1Fu, 0x1u, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_2 },
+    { KNTWR_COPY, 0x20u, 0x10u, KNTWR_SRC_QUERY_WRITE_629180, 0x12u, 0, 0 },
+    { KNTWR_LITERAL, 0x30u, 0x1u, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_3 },
+    { KNTWR_COPY, 0x31u, 0x2Cu, KNTWR_SRC_QUERY_WRITE_629180, 0x23u, 0, 0 },
+    { KNTWR_LITERAL, 0x5Du, 0x9u, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_4 },
+    { KNTWR_COPY, 0x66u, 0x7u, KNTWR_SRC_QUERY_WRITE_629180, 0x4Fu, 0, 0 },
+    { KNTWR_LITERAL, 0x6Du, 0x9u, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_5 },
+    { KNTWR_COPY, 0x76u, 0x3u, KNTWR_SRC_QUERY_WRITE_629180, 0x56u, 0, 0 },
+    { KNTWR_LITERAL, 0x79u, 0x2Cu, 0, 0, 0, kntwr_literal_QUERY_WRITE_629180_6 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0xAu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_WRITE_629180, 121, 0 },
+    { KNTWR_RELATIVE, 0x29u, 4u, KNTWR_TARGET_IMAGE, 0x6795D0u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x61u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x71u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x95u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_WRITE_GUARD, 0, 0 },
+};
+
+static const uint8_t kntwr_literal_QUERY_WRITE_65FF20_0[] = {
+    0x9C, 0xF0, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9D, 0xE8, 0x00, 0x00, 0x00, 0x00
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_65FF20_1[] = {
+    0x9C, 0xF0, 0xFF, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x9D
+};
+static const uint8_t kntwr_literal_QUERY_WRITE_65FF20_2[] = {
+    0x9C, 0x60, 0x8B, 0x44, 0x24, 0x2C, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0xDC, 0x81, 0xEC, 0x20, 0x02,
+    0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0x50, 0x52, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    0x83, 0xC4, 0x08, 0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE3, 0x61, 0x9D, 0xC3
+};
+static const kntwr_clone_op kntwr_ops_QUERY_WRITE_65FF20[] = {
+    { KNTWR_LITERAL, 0x0u, 0xEu, 0, 0, 0, kntwr_literal_QUERY_WRITE_65FF20_0 },
+    { KNTWR_COPY, 0xEu, 0x34u, KNTWR_SRC_QUERY_WRITE_65FF20, 0x0u, 0, 0 },
+    { KNTWR_LITERAL, 0x42u, 0x9u, 0, 0, 0, kntwr_literal_QUERY_WRITE_65FF20_1 },
+    { KNTWR_COPY, 0x4Bu, 0x3u, KNTWR_SRC_QUERY_WRITE_65FF20, 0x34u, 0, 0 },
+    { KNTWR_LITERAL, 0x4Eu, 0x2Cu, 0, 0, 0, kntwr_literal_QUERY_WRITE_65FF20_2 },
+    { KNTWR_ABSOLUTE, 0x4u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0xAu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_QUERY_WRITE_65FF20, 78, 0 },
+    { KNTWR_RELATIVE, 0x1Eu, 4u, KNTWR_TARGET_IMAGE, 0x63CE20u, 0, 0 },
+    { KNTWR_ABSOLUTE, 0x46u, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_DEPTH, 0, 0 },
+    { KNTWR_RELATIVE, 0x6Au, 4u, KNTWR_TARGET_BINDING, KNTWR_BIND_QUERY_WRITE_GUARD, 0, 0 },
+};
+
+static const kntwr_clone_op kntwr_ops_AVOID_5A8A60_BODY[] = {
+    { KNTWR_COPY, 0x0u, 0x331u, KNTWR_SRC_AVOID_5A8A60_BODY, 0x0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xDu, 4u, KNTWR_TARGET_IMAGE, 0x56CCD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x6Au, 4u, KNTWR_TARGET_IMAGE, 0x56CCD0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x79u, 4u, KNTWR_TARGET_IMAGE, 0x56CCB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xCDu, 4u, KNTWR_TARGET_IMAGE, 0x56CCB0u, 0, 0 },
+    { KNTWR_RELATIVE, 0xD7u, 4u, KNTWR_TARGET_IMAGE, 0x4F0750u, 0, 0 },
+    { KNTWR_RELATIVE, 0xE5u, 4u, KNTWR_TARGET_IMAGE, 0x4F0660u, 0, 0 },
+    { KNTWR_RELATIVE, 0x106u, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x10Fu, 4u, KNTWR_TARGET_IMAGE, 0x4F0930u, 0, 0 },
+    { KNTWR_RELATIVE, 0x137u, 4u, KNTWR_TARGET_IMAGE, 0xE94DC0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x142u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1BCu, 4u, KNTWR_TARGET_IMAGE, 0x5F5F70u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1D6u, 4u, KNTWR_TARGET_IMAGE, 0x5AA600u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1F0u, 4u, KNTWR_TARGET_IMAGE, 0x5B85F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x1FEu, 4u, KNTWR_TARGET_CLONE, KNTWR_CLONE_AVOID_51F150, 0, 0 },
+    { KNTWR_RELATIVE, 0x209u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x21Du, 4u, KNTWR_TARGET_IMAGE, 0x5A8FA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x225u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x239u, 4u, KNTWR_TARGET_IMAGE, 0x10D30F0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x244u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x28Cu, 4u, KNTWR_TARGET_IMAGE, 0xDA6F30u, 0, 0 },
+    { KNTWR_RELATIVE, 0x297u, 4u, KNTWR_TARGET_IMAGE, 0x126E016u, 0, 0 },
+    { KNTWR_RELATIVE, 0x2EFu, 4u, KNTWR_TARGET_IMAGE, 0xFF7EF0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x315u, 4u, KNTWR_TARGET_IMAGE, 0x5A8DA0u, 0, 0 },
+    { KNTWR_RELATIVE, 0x320u, 4u, KNTWR_TARGET_IMAGE, 0x45A100u, 0, 0 },
+    { KNTWR_RELATIVE, 0x32Du, 4u, KNTWR_TARGET_IMAGE, 0x49DC60u, 0, 0 },
+};
+
 static const kntwr_clone_spec kntwr_specs[KNTWR_CLONE_COUNT] = {
     { 0x1C5u, kntwr_ops_TICK, (uint32_t)(sizeof(kntwr_ops_TICK) / sizeof(kntwr_ops_TICK[0])) }, /* KNTWR_CLONE_TICK */
     { 0x46u, kntwr_ops_TASK, (uint32_t)(sizeof(kntwr_ops_TASK) / sizeof(kntwr_ops_TASK[0])) }, /* KNTWR_CLONE_TASK */
@@ -10615,7 +13065,7 @@ static const kntwr_clone_spec kntwr_specs[KNTWR_CLONE_COUNT] = {
     { 0x12Fu, kntwr_ops_BAL_MANAGER, (uint32_t)(sizeof(kntwr_ops_BAL_MANAGER) / sizeof(kntwr_ops_BAL_MANAGER[0])) }, /* KNTWR_CLONE_BAL_MANAGER */
     { 0xAu, kntwr_ops_BAL_STEP, (uint32_t)(sizeof(kntwr_ops_BAL_STEP) / sizeof(kntwr_ops_BAL_STEP[0])) }, /* KNTWR_CLONE_BAL_STEP */
     { 0x1137u, kntwr_ops_BAL_ITEM, (uint32_t)(sizeof(kntwr_ops_BAL_ITEM) / sizeof(kntwr_ops_BAL_ITEM[0])) }, /* KNTWR_CLONE_BAL_ITEM */
-    { 0x93Cu, kntwr_ops_QUERY, (uint32_t)(sizeof(kntwr_ops_QUERY) / sizeof(kntwr_ops_QUERY[0])) }, /* KNTWR_CLONE_QUERY */
+    { 0xA3Eu, kntwr_ops_QUERY, (uint32_t)(sizeof(kntwr_ops_QUERY) / sizeof(kntwr_ops_QUERY[0])) }, /* KNTWR_CLONE_QUERY */
     { 0x10u, kntwr_ops_QUERY_TABLE, (uint32_t)(sizeof(kntwr_ops_QUERY_TABLE) / sizeof(kntwr_ops_QUERY_TABLE[0])) }, /* KNTWR_CLONE_QUERY_TABLE */
     { 0x117u, kntwr_ops_QUERY_WRAPPER, (uint32_t)(sizeof(kntwr_ops_QUERY_WRAPPER) / sizeof(kntwr_ops_QUERY_WRAPPER[0])) }, /* KNTWR_CLONE_QUERY_WRAPPER */
     { 0x9F6u, kntwr_ops_BATCH_CALLEE, (uint32_t)(sizeof(kntwr_ops_BATCH_CALLEE) / sizeof(kntwr_ops_BATCH_CALLEE[0])) }, /* KNTWR_CLONE_BATCH_CALLEE */
@@ -10833,7 +13283,44 @@ static const kntwr_clone_spec kntwr_specs[KNTWR_CLONE_COUNT] = {
     { 0x3Fu, kntwr_ops_CMD_10FBBD0, (uint32_t)(sizeof(kntwr_ops_CMD_10FBBD0) / sizeof(kntwr_ops_CMD_10FBBD0[0])) }, /* KNTWR_CLONE_CMD_10FBBD0 */
     { 0x15u, kntwr_ops_CMD_4F84C0, (uint32_t)(sizeof(kntwr_ops_CMD_4F84C0) / sizeof(kntwr_ops_CMD_4F84C0[0])) }, /* KNTWR_CLONE_CMD_4F84C0 */
     { 0x94u, kntwr_ops_CMD_5736B0, (uint32_t)(sizeof(kntwr_ops_CMD_5736B0) / sizeof(kntwr_ops_CMD_5736B0[0])) }, /* KNTWR_CLONE_CMD_5736B0 */
+    { 0xDB1u, kntwr_ops_AVOID_506C00, (uint32_t)(sizeof(kntwr_ops_AVOID_506C00) / sizeof(kntwr_ops_AVOID_506C00[0])) }, /* KNTWR_CLONE_AVOID_506C00 */
+    { 0x56Fu, kntwr_ops_AVOID_51F150, (uint32_t)(sizeof(kntwr_ops_AVOID_51F150) / sizeof(kntwr_ops_AVOID_51F150[0])) }, /* KNTWR_CLONE_AVOID_51F150 */
+    { 0x1FF0u, kntwr_ops_AVOID_593BD0, (uint32_t)(sizeof(kntwr_ops_AVOID_593BD0) / sizeof(kntwr_ops_AVOID_593BD0[0])) }, /* KNTWR_CLONE_AVOID_593BD0 */
+    { 0x7Du, kntwr_ops_AVOID_5472C0, (uint32_t)(sizeof(kntwr_ops_AVOID_5472C0) / sizeof(kntwr_ops_AVOID_5472C0[0])) }, /* KNTWR_CLONE_AVOID_5472C0 */
+    { 0xB5u, kntwr_ops_AVOID_5B9140, (uint32_t)(sizeof(kntwr_ops_AVOID_5B9140) / sizeof(kntwr_ops_AVOID_5B9140[0])) }, /* KNTWR_CLONE_AVOID_5B9140 */
+    { 0x117u, kntwr_ops_AVOID_5B9200, (uint32_t)(sizeof(kntwr_ops_AVOID_5B9200) / sizeof(kntwr_ops_AVOID_5B9200[0])) }, /* KNTWR_CLONE_AVOID_5B9200 */
+    { 0x52u, kntwr_ops_AVOID_5A8A60, (uint32_t)(sizeof(kntwr_ops_AVOID_5A8A60) / sizeof(kntwr_ops_AVOID_5A8A60[0])) }, /* KNTWR_CLONE_AVOID_5A8A60 */
+    { 0x4Eu, kntwr_ops_AVOID_5A8E60, (uint32_t)(sizeof(kntwr_ops_AVOID_5A8E60) / sizeof(kntwr_ops_AVOID_5A8E60[0])) }, /* KNTWR_CLONE_AVOID_5A8E60 */
+    { 0x23u, kntwr_ops_AVOID_5ACE90, (uint32_t)(sizeof(kntwr_ops_AVOID_5ACE90) / sizeof(kntwr_ops_AVOID_5ACE90[0])) }, /* KNTWR_CLONE_AVOID_5ACE90 */
+    { 0x1Cu, kntwr_ops_AVOID_5BD6E0, (uint32_t)(sizeof(kntwr_ops_AVOID_5BD6E0) / sizeof(kntwr_ops_AVOID_5BD6E0[0])) }, /* KNTWR_CLONE_AVOID_5BD6E0 */
+    { 0x43u, kntwr_ops_AVOID_5ACEC0, (uint32_t)(sizeof(kntwr_ops_AVOID_5ACEC0) / sizeof(kntwr_ops_AVOID_5ACEC0[0])) }, /* KNTWR_CLONE_AVOID_5ACEC0 */
+    { 0xA50u, kntwr_ops_QUERY_ID, (uint32_t)(sizeof(kntwr_ops_QUERY_ID) / sizeof(kntwr_ops_QUERY_ID[0])) }, /* KNTWR_CLONE_QUERY_ID */
+    { 0x10u, kntwr_ops_QUERY_ID_TABLE, (uint32_t)(sizeof(kntwr_ops_QUERY_ID_TABLE) / sizeof(kntwr_ops_QUERY_ID_TABLE[0])) }, /* KNTWR_CLONE_QUERY_ID_TABLE */
+    { 0x218u, kntwr_ops_QUERY_649560, (uint32_t)(sizeof(kntwr_ops_QUERY_649560) / sizeof(kntwr_ops_QUERY_649560[0])) }, /* KNTWR_CLONE_QUERY_649560 */
+    { 0x5FEu, kntwr_ops_QUERY_6F6620, (uint32_t)(sizeof(kntwr_ops_QUERY_6F6620) / sizeof(kntwr_ops_QUERY_6F6620[0])) }, /* KNTWR_CLONE_QUERY_6F6620 */
+    { 0x37Du, kntwr_ops_QUERY_7F1ED0, (uint32_t)(sizeof(kntwr_ops_QUERY_7F1ED0) / sizeof(kntwr_ops_QUERY_7F1ED0[0])) }, /* KNTWR_CLONE_QUERY_7F1ED0 */
+    { 0xD16u, kntwr_ops_QUERY_801140, (uint32_t)(sizeof(kntwr_ops_QUERY_801140) / sizeof(kntwr_ops_QUERY_801140[0])) }, /* KNTWR_CLONE_QUERY_801140 */
+    { 0x4E4u, kntwr_ops_QUERY_804690, (uint32_t)(sizeof(kntwr_ops_QUERY_804690) / sizeof(kntwr_ops_QUERY_804690[0])) }, /* KNTWR_CLONE_QUERY_804690 */
+    { 0x979u, kntwr_ops_QUERY_81AE40, (uint32_t)(sizeof(kntwr_ops_QUERY_81AE40) / sizeof(kntwr_ops_QUERY_81AE40[0])) }, /* KNTWR_CLONE_QUERY_81AE40 */
+    { 0x22Fu, kntwr_ops_QUERY_52EDB0, (uint32_t)(sizeof(kntwr_ops_QUERY_52EDB0) / sizeof(kntwr_ops_QUERY_52EDB0[0])) }, /* KNTWR_CLONE_QUERY_52EDB0 */
+    { 0x3BCu, kntwr_ops_QUERY_CREATE_7EB610, (uint32_t)(sizeof(kntwr_ops_QUERY_CREATE_7EB610) / sizeof(kntwr_ops_QUERY_CREATE_7EB610[0])) }, /* KNTWR_CLONE_QUERY_CREATE_7EB610 */
+    { 0xA5u, kntwr_ops_QUERY_WRITE_629180, (uint32_t)(sizeof(kntwr_ops_QUERY_WRITE_629180) / sizeof(kntwr_ops_QUERY_WRITE_629180[0])) }, /* KNTWR_CLONE_QUERY_WRITE_629180 */
+    { 0x7Au, kntwr_ops_QUERY_WRITE_65FF20, (uint32_t)(sizeof(kntwr_ops_QUERY_WRITE_65FF20) / sizeof(kntwr_ops_QUERY_WRITE_65FF20[0])) }, /* KNTWR_CLONE_QUERY_WRITE_65FF20 */
+    { 0x331u, kntwr_ops_AVOID_5A8A60_BODY, (uint32_t)(sizeof(kntwr_ops_AVOID_5A8A60_BODY) / sizeof(kntwr_ops_AVOID_5A8A60_BODY[0])) }, /* KNTWR_CLONE_AVOID_5A8A60_BODY */
 };
+/* QUERY admission pin excludes exactly the four bytes of each explicit fixup. */
+static const uint64_t kntwr_query_pin = 0xDAD296867814B3A6ull;
+static const uint32_t kntwr_query_gather_field = 0x2C2u;
+static const uint32_t kntwr_query_unit_field = 0x3DFu;
+static const kntwr_exclusion_clone_site kntwr_exclusion_sites[] = {
+    { KNTWR_CLONE_BRAIN, 0x8u, 0x66CE08u },
+    { KNTWR_CLONE_BRAIN_W, 0x8u, 0x66CE08u },
+    { KNTWR_CLONE_BRAIN_W_PARKED, 0x4A9u, 0x67A4F9u },
+    { KNTWR_CLONE_BRAIN_S0, 0x8u, 0x66CE08u },
+    { KNTWR_CLONE_BRAIN_U, 0x8u, 0x66CE08u },
+    { KNTWR_CLONE_QUERY_CREATE_7EB610, 0xB4u, 0x7EB6B1u },
+};
+static const uint32_t kntwr_exclusion_site_count = 6u;
 /* Conservative reader ranges and all surviving direct clone edges. */
 static const kntwr_grid_reader_spec kntwr_grid_readers[] = {
     { 0x53C060u, 0x53C180u },
@@ -10894,10 +13381,15 @@ static const kntwr_grid_edge_spec kntwr_grid_edges[] = {
     { 18u, 0x62A2C1u, KNTWR_CLONE_LOCO_SELECT, 0x32u },
     { 13u, 0x804E4Bu, KNTWR_CLONE_AI2_GATHER, 0x82u },
     { 4u, 0x67704Du, KNTWR_CLONE_STEP_676FD0, 0x7Eu },
+    { 13u, 0x6395EAu, KNTWR_CLONE_QUERY_ID, 0x334u },
+    { 13u, 0x80130Au, KNTWR_CLONE_QUERY_801140, 0x1D4u },
 };
-static const uint32_t kntwr_grid_edge_count = 25u;
+static const uint32_t kntwr_grid_edge_count = 27u;
 static const kntwr_grid_range_spec kntwr_grid_ranges[] = {
-    { 1u, KNTWR_CLONE_QUERY, 0x0u, 0x93Cu },
+    { 1u, KNTWR_CLONE_QUERY, 0x0u, 0x365u },
+    { 1u, KNTWR_CLONE_QUERY, 0x36Au, 0x4D4u },
+    { 1u, KNTWR_CLONE_QUERY, 0x4D9u, 0x65Fu },
+    { 1u, KNTWR_CLONE_QUERY, 0x664u, 0x94Bu },
     { 0u, KNTWR_CLONE_QUERY_WRAPPER, 0x0u, 0x117u },
     { 28u, KNTWR_CLONE_COLLIDE_Q, 0x0u, 0x161u },
     { 28u, KNTWR_CLONE_COLLIDE_Q, 0x166u, 0x26Au },
@@ -10946,7 +13438,19 @@ static const kntwr_grid_range_spec kntwr_grid_ranges[] = {
     { 18u, KNTWR_CLONE_LOCO_MOVE, 0xB0Fu, 0xB14u },
     { 18u, KNTWR_CLONE_LOCO_MOVE, 0xB0Fu, 0xB12u },
     { 18u, KNTWR_CLONE_LOCO_MOVE, 0xB0Fu, 0xB14u },
+    { 1u, KNTWR_CLONE_QUERY_ID, 0x9u, 0x36Eu },
+    { 1u, KNTWR_CLONE_QUERY_ID, 0x373u, 0x4DDu },
+    { 1u, KNTWR_CLONE_QUERY_ID, 0x4E2u, 0x668u },
+    { 1u, KNTWR_CLONE_QUERY_ID, 0x66Du, 0x7FEu },
+    { 1u, KNTWR_CLONE_QUERY_ID, 0x807u, 0x95Du },
+    { 2u, KNTWR_CLONE_QUERY_649560, 0x9u, 0xA3u },
+    { 2u, KNTWR_CLONE_QUERY_649560, 0xA8u, 0x183u },
+    { 2u, KNTWR_CLONE_QUERY_649560, 0x18Cu, 0x1C5u },
+    { 15u, KNTWR_CLONE_QUERY_CREATE_7EB610, 0xEu, 0x71u },
+    { 15u, KNTWR_CLONE_QUERY_CREATE_7EB610, 0x76u, 0x348u },
+    { 15u, KNTWR_CLONE_QUERY_CREATE_7EB610, 0x351u, 0x364u },
+    { 15u, KNTWR_CLONE_QUERY_CREATE_7EB610, 0x36Du, 0x370u },
 };
-static const uint32_t kntwr_grid_range_count = 49u;
+static const uint32_t kntwr_grid_range_count = 64u;
 static const uint32_t kntwr_grid_unresolved_edge_count = 0u;
 

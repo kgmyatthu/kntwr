@@ -32,6 +32,7 @@
 #include <limits>
 #include "native_image_relocation.h"
 #include "native_contact.h"
+#include "native_query_identity.h"
 #pragma fenv_access(on)
 using U = uint32_t;
 using B = unsigned char;
@@ -620,6 +621,274 @@ static void Refusals(World& w) {
     std::memcpy(r, saveR.data(), kAgentBytes); std::memcpy(s, saveS.data(), kAgentBytes);
 }
 
+// Capacity fixtures exercise the production public hooks and pinned native bitmap instructions.
+// Only unrelated group-list unlinking is replaced; original 629180/65FF20/6795D0 stay executable.
+static U capacityAllocBytes, capacityFreeBytes, capacityAllocCalls, capacityFreeCalls, capacityOriginalCalls;
+static void* capacityFreed;
+static bool capacityFailAlloc;
+static HANDLE capacityHeap;
+static U capacityFailureDetail;
+static HANDLE CapacityHeapOf(void* p) {
+    U owner[2] = {};
+    using ResolveOwner = void (__cdecl*)(U*, void*);
+    reinterpret_cast<ResolveOwner>(Va(0xff8950))(owner, p);
+    return reinterpret_cast<HANDLE>(Get<U>(P(owner[1]), 8));
+}
+static void* __cdecl CapacityAllocate(U bytes) {
+    capacityAllocBytes = bytes; ++capacityAllocCalls;
+    if (capacityFailAlloc) { capacityFailAlloc = false; return nullptr; }
+    HANDLE heap = capacityHeap ? capacityHeap : GetProcessHeap();
+    void* p = HeapAlloc(heap, 0, bytes);
+    Require(p != nullptr, "capacity native-provider heap allocation");
+    // Execute real FF8950 against a fixture owner record/page map, exactly as FF7D50 publishes.
+    U id = capacityHeap ? 241u : 240u;
+    Put<B>(At(0x165f508), A(p) >> 12, static_cast<B>(id));
+    B* owner = At(0x17639f8) + id * 12;
+    Put<U>(owner, 0, Va(0x13ede38)); Put<U>(owner, 4, id); Put<U>(owner, 8, A(heap));
+    return p;
+}
+static void __cdecl CapacityRelease(void* p, U bytes) {
+    capacityFreed = p; capacityFreeBytes = bytes; ++capacityFreeCalls;
+    if (p) Require(HeapFree(CapacityHeapOf(p), 0, p) != 0, "capacity owning-heap free");
+}
+static void __cdecl CapacityNativeRelease(void* p) {
+    if (p) Require(HeapFree(CapacityHeapOf(p), 0, p) != 0, "original unsized native owning-heap free");
+}
+static void __fastcall CapacityUnlink(void*, void*, void*) {}
+static bool CapacityOriginal(void*, void*, void*) { ++capacityOriginalCalls; return true; }
+static void __cdecl CapacityFailure(U detail) {
+    capacityFailureDetail = detail;
+    ULONG_PTR arg = detail;
+    RaiseException(0xe0421200u, 0, 1, &arg);
+}
+static bool CapacityCreationFits(U contextRef) {
+    __try { C::CheckCreationSerial(contextRef); return true; }
+    __except (GetExceptionCode() == 0xe0421200u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return false; }
+}
+static bool CapacityWriteFits(U group, U agent) {
+    __try { C::CheckAvoidWrite(group, agent); return true; }
+    __except (GetExceptionCode() == 0xe0421200u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return false; }
+}
+static void BindCapacityBits(World& w, void* bits) {
+    Put<U>(w.model, 0xc4, A(bits)); Put<U>(w.avoid, 0x90, A(bits)); Put<U>(w.combat, 0x90, A(bits));
+}
+static void CapacityRefusal(C::Stage& st, B* r, B* s, U serial) {
+    Put<U>(r, 0x2c, serial);
+    C::Plan plan; C::Predict(st, plan, r, s); C::CountPlan(plan);
+    Require(plan.kind == C::KindSerialOutOfBounds, "full-serial capacity violation classified");
+    U before = capacityOriginalCalls;
+    Require(!C::Replay(st, plan, r, s, &CapacityOriginal, nullptr), "capacity violation refuses owner replay");
+    Require(!C::Shadow(st, plan, 0, r, s, &CapacityOriginal, nullptr), "capacity violation refuses original shadow");
+    Require(capacityOriginalCalls == before, "capacity violation never invokes unsafe native fallback");
+}
+static void AvoidBitsetCapacity(World& w) {
+    currentCase = "avoidance capacity and lifecycle";
+    Reset(w); InstallFp();
+    B nativeFree[16]; std::memcpy(nativeFree, At(0x126e016), sizeof(nativeFree));
+    Jump(0x10d3140, Fn(&CapacityAllocate)); Jump(0x126e016, Fn(&CapacityRelease));
+    Jump(0x63ce20, Fn(&CapacityUnlink));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "flush capacity seams");
+    C::ConfigureAvoidHooks(delta); C::ClearAvoidRegistry(); C::ResetAvoidCounters();
+    C::SetAvoidCapacityFailure(&CapacityFailure);
+    void* zeroed = C::AllocBitset(C::kStockAvoidBitsetBytes);
+    Require(capacityAllocBytes == C::kAvoidAllocBytes && C::IsEnlargedBitset(A(zeroed)), "constructor hook allocates validated full extent");
+    for (U i = 0; i < C::kAvoidBitsetBytes; ++i) Require(static_cast<B*>(zeroed)[i] == 0, "constructor zeroes every bitmap byte");
+    C::FreeBitset(zeroed, C::kStockAvoidBitsetBytes);
+    Require(capacityFreeBytes == C::kAvoidAllocBytes, "constructor allocation uses matched destructor size");
+    std::array<B, 0x200> manager{}; Put<U>(manager.data(), 0x1f0, 120001);
+    Put<U>(w.model, 0xb0, A(manager.data()));
+    U contextRef = A(w.env);
+    for (U next : {65567u, 65568u, 65569u, 119999u, 120000u, C::kAvoidSerialCap - 1}) {
+        Put<U>(manager.data(), 0x1f0, next);
+        Require(CapacityCreationFits(A(&contextRef)) && Get<U>(manager.data(), 0x1f0) == next,
+            "creation guard preserves every supported native next-serial before original increment");
+    }
+    Put<U>(manager.data(), 0x1f0, C::kAvoidSerialCap);
+    Require(!CapacityCreationFits(A(&contextRef)) && capacityFailureDetail == 0xca150002u &&
+        Get<U>(manager.data(), 0x1f0) == C::kAvoidSerialCap, "creation guard fails before unsupported serial increment");
+    Require(!CapacityCreationFits(0) && capacityFailureDetail == 0xca150001u, "invalid creation context fails explicitly");
+    C::ResetAvoidCounters(); Put<U>(manager.data(), 0x1f0, 120001);
+    B *r = w.agents[0], *s = w.agents[1];
+    std::memset(r, 0, kAgentBytes); std::memset(s, 0, kAgentBytes);
+    for (B* a : {r, s}) {
+        Put<U>(a, 0, landTables[0]); Put<U>(a, 0x28, A(w.env));
+        Put<U>(a, 0x44, 1); Put<B>(a, 0xec, 1);
+    }
+    Put<U>(s, 0x2c, 101);
+    void* stock = CapacityAllocate(C::kStockAvoidBitsetBytes);
+    std::memset(stock, 0, C::kStockAvoidBitsetBytes); Put<U>(stock, 68, 0x13579bdf);
+    BindCapacityBits(w, stock);
+    C::Start(delta, C::ModeShadow); C::Stage st;
+    Require(C::BeginStage(st, w.model) && st.avoidSerialCap == C::kStockAvoidSerialCap,
+        "unadopted stock allocation retains its exact capacity");
+    Put<U>(r, 0x2c, 65567); C::Plan stockPlan; C::Predict(st, stockPlan, r, s);
+    Require(stockPlan.kind != C::KindSerialOutOfBounds, "stock last serial is in bounds");
+    for (U serial : {65568u, 65569u, 119999u, 120000u}) {
+        CapacityRefusal(st, r, s, serial);
+        Put<U>(s, 0x44, 2); CapacityRefusal(st, r, s, serial); Put<U>(s, 0x44, 1);
+    }
+    // Adoption must be atomic with respect to all three owner pointers, including failure.
+    Put<U>(w.combat, 0x90, A(stock) + 4);
+    Require(!C::AdoptModelBitset(A(w.model)) && Get<U>(w.model, 0xc4) == A(stock), "inconsistent shared owner refused");
+    Put<U>(w.combat, 0x90, A(stock)); capacityFailAlloc = true;
+    Require(!C::AdoptModelBitset(A(w.model)) && Get<U>(w.model, 0xc4) == A(stock) &&
+        Get<U>(w.avoid, 0x90) == A(stock) && Get<U>(w.combat, 0x90) == A(stock), "allocation failure leaves owners unchanged");
+    Require(C::AdoptModelBitset(A(w.model)), "stock model adopted");
+    B* bits = P(Get<U>(w.model, 0xc4));
+    Require(bits != stock && capacityAllocBytes == C::kAvoidAllocBytes &&
+        capacityFreed == stock && capacityFreeBytes == C::kStockAvoidBitsetBytes, "stock upgrade matches allocation/free sizes");
+    Require(Get<U>(w.avoid, 0x90) == A(bits) && Get<U>(w.combat, 0x90) == A(bits), "all shared owners updated");
+    Require(Get<U>(bits, 68) == 0x13579bdf, "stock low bits preserved");
+    for (U i = C::kStockAvoidBitsetBytes; i < C::kAvoidBitsetBytes; ++i)
+        Require(bits[i] == 0, "entire adopted high tail zeroed");
+    U allocCalls = capacityAllocCalls;
+    Require(C::AdoptModelBitset(A(w.model)) && capacityAllocCalls == allocCalls &&
+        Get<U>(w.model, 0xc4) == A(bits), "same-generation adoption is idempotent");
+    Require(C::AvoidSerialHighWater() == 120001, "native next-serial high water sampled");
+    Require(C::BeginStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "adopted stage has full capacity");
+    using NativeBit = bool (__thiscall*)(void*, void*);
+    using NativeClear = void (__thiscall*)(void*, void*);
+    auto available = reinterpret_cast<NativeBit>(Va(0x6795d0));
+    auto insert = reinterpret_cast<NativeBit>(Va(0x629180));
+    auto remove = reinterpret_cast<NativeClear>(Va(0x65ff20));
+    struct Boundary { U serial, offset, mask; };
+    const Boundary boundaries[] = {
+        {65567, 0x2000, 0x80000000}, {65568, 0x2004, 1}, {65569, 0x2004, 2},
+        {119999, 0x3a94, 0x80000000}, {120000, 0x3a98, 1}, {262175, 0x8000, 0x80000000}
+    };
+    std::array<B, 0x40> group{}; Put<U>(group.data(), 8, A(w.avoid)); Put<U>(group.data(), 0x28, 1);
+    for (const Boundary& b : boundaries) {
+        Put<U>(r, 0x2c, b.serial); Put<U>(bits, b.offset, 0); Put<U>(group.data(), 0x24, 0);
+        Require(CapacityWriteFits(A(group.data()), A(r)), "native writer guard admits supported full-serial allocation");
+        Require(available(w.avoid, r) && C::port::Available(A(w.avoid), A(r), C::kAvoidSerialCap),
+            "original and port admit clear boundary bit");
+        Require(insert(group.data(), r) && Get<U>(bits, b.offset) == b.mask, "original native BTS writes exact full-serial word");
+        Require(!available(w.avoid, r) && !C::port::Available(A(w.avoid), A(r), C::kAvoidSerialCap),
+            "original and port reject set boundary bit");
+        remove(group.data(), r);
+        Require(Get<U>(bits, b.offset) == 0 && available(w.avoid, r), "original native BTR clears exact full-serial word");
+        Require(C::IsEnlargedBitset(A(bits)), "native boundary writes preserve allocation identity");
+    }
+    Put<U>(r, 0x2c, C::kAvoidSerialCap);
+    Require(!CapacityWriteFits(A(group.data()), A(r)) && capacityFailureDetail == 0xca150003u,
+        "native writer guard fails before the first unsupported enlarged bitmap word");
+    CapacityRefusal(st, r, s, C::kAvoidSerialCap);
+    Require(!C::port::Available(A(w.avoid), A(r), C::kAvoidSerialCap), "port never reads first unsupported word");
+    Put<U>(r, 0x2c, 120000); C::Plan stale{}; stale.kind = C::KindPort;
+    void* movedStock = CapacityAllocate(C::kStockAvoidBitsetBytes);
+    std::memset(movedStock, 0, C::kStockAvoidBitsetBytes); BindCapacityBits(w, movedStock);
+    std::array<B, 16> movedGroup{}; Put<U>(movedGroup.data(), 8, A(w.avoid));
+    Require(!CapacityWriteFits(A(movedGroup.data()), A(r)) && capacityFailureDetail == 0xca150003u,
+        "native writer guard fails before high-serial write into moved stock allocation");
+    U originalCalls = capacityOriginalCalls;
+    Require(!C::Replay(st, stale, r, s, &CapacityOriginal, nullptr) &&
+        !C::Shadow(st, stale, 0, r, s, &CapacityOriginal, nullptr) && capacityOriginalCalls == originalCalls,
+        "stale enlarged plan cannot fall back through a moved stock bitmap");
+    BindCapacityBits(w, bits); CapacityRelease(movedStock, C::kStockAvoidBitsetBytes);
+    Put<U>(bits, 0x3a98, 1); Put<U>(bits, 68, 0x13579bdf);
+    C::ClearAvoidRegistry(); C::ResetAvoidCounters();
+    Require(!C::IsEnlargedBitset(A(bits)), "stopped generation registry not trusted");
+    Require(C::AdoptModelBitset(A(w.model)), "surviving enlarged allocation readopted after restart");
+    B* restarted = P(Get<U>(w.model, 0xc4));
+    Require(restarted != bits && Get<U>(restarted, 0x3a98) == 1 && Get<U>(restarted, 68) == 0x13579bdf &&
+        capacityFreeBytes == C::kAvoidAllocBytes, "restart preserves low and high bits and matches old enlarged free");
+    Put<U>(manager.data(), 0x1f0, 120777);
+    C::FreeBitset(restarted, C::kStockAvoidBitsetBytes); BindCapacityBits(w, nullptr);
+    U allocs, frees, refusals, activeBytes; C::SampleAvoidWords(allocs, frees, refusals, activeBytes);
+    Require(capacityFreeBytes == C::kAvoidAllocBytes && activeBytes == 0 && C::AvoidSerialHighWater() == 120777,
+        "final free records peak native serial and zero surviving bitmap bytes");
+    // Deterministically force the SAME address to become a stock-sized CURRENT heap allocation.
+    // In-place shrinking avoids relying on nondeterministic HeapAlloc reuse; its old registry entry
+    // and possible trailer remnants must not override the allocator's current live extent.
+    void* reused = C::AllocBitset(C::kStockAvoidBitsetBytes);
+    void* smaller = HeapReAlloc(GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, reused, C::kStockAvoidBitsetBytes);
+    Require(smaller == reused && HeapSize(GetProcessHeap(), 0, reused) < C::kAvoidAllocBytes,
+        "forced same-address stock allocation has authoritative stock extent");
+    Require(!C::IsEnlargedBitset(A(reused)), "stale registry address cannot enlarge a stock current allocation");
+    std::memset(reused, 0, C::kStockAvoidBitsetBytes); Put<U>(reused, 68, 0x2468ace0);
+    BindCapacityBits(w, reused);
+    Require(C::AdoptModelBitset(A(w.model)), "same-address stock replacement adopted as stock");
+    B* replacement = P(Get<U>(w.model, 0xc4));
+    Require(replacement != reused && Get<U>(replacement, 68) == 0x2468ace0 &&
+        capacityFreeBytes == C::kStockAvoidBitsetBytes, "stale address neither copies high tail nor selects enlarged free size");
+    for (U i = C::kStockAvoidBitsetBytes; i < C::kAvoidBitsetBytes; ++i)
+        Require(replacement[i] == 0, "same-address replacement zeroes new high tail");
+    Put<U>(manager.data(), 0x1f0, C::kAvoidSerialCap + 1);
+    Require(!C::AdoptModelBitset(A(w.model)) && Get<U>(w.model, 0xc4) == A(replacement),
+        "unsupported native next-serial high water refuses adoption without changing ownership");
+    Require(!C::BeginStage(st, w.model), "unsupported native high water refuses contact stage");
+    Put<U>(manager.data(), 0x1f0, 120777);
+    C::FreeBitset(replacement, C::kAvoidBitsetBytes); BindCapacityBits(w, nullptr);
+    C::SampleAvoidWords(allocs, frees, refusals, activeBytes);
+    Require(activeBytes == 0, "same-address replacement free leaves no stale registered allocation");
+    void* invalid = C::AllocBitset(C::kStockAvoidBitsetBytes); Put<U>(invalid, C::kAvoidBitsetBytes, 0);
+    Require(!C::IsEnlargedBitset(A(invalid)), "invalid trailer overrides registry membership");
+    C::FreeBitset(invalid, C::kAvoidBitsetBytes);
+    Require(capacityFreeBytes == C::kStockAvoidBitsetBytes, "invalid identity never trusts stale registry or patched passed size");
+    void* detached = C::AllocBitset(C::kStockAvoidBitsetBytes); C::ClearAvoidRegistry();
+    C::FreeBitset(detached, C::kStockAvoidBitsetBytes);
+    Require(capacityFreeBytes == C::kAvoidAllocBytes, "live allocation extent preserves matched free after registry clear");
+    // A stopped block can be destroyed through the actual original unsized free ABI.
+    void* stopped = C::AllocBitset(C::kStockAvoidBitsetBytes); C::ClearAvoidRegistry();
+    std::memcpy(At(0x126e016), nativeFree, sizeof(nativeFree)); Jump(0xff7ef0, Fn(&CapacityNativeRelease));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "flush restored original free");
+    using OriginalFree = void (__cdecl*)(void*, U);
+    reinterpret_cast<OriginalFree>(Va(0x126e016))(stopped, C::kStockAvoidBitsetBytes);
+    Jump(0x126e016, Fn(&CapacityRelease)); Jump(0xff7ef0, Fn(&Release));
+    capacityHeap = HeapCreate(0, 0, 0); Require(capacityHeap != nullptr, "owned fallback native heap");
+    void* fallbackStock = CapacityAllocate(C::kStockAvoidBitsetBytes);
+    std::memset(fallbackStock, 0, C::kStockAvoidBitsetBytes); Put<U>(fallbackStock, 68, 0x55aaff00);
+    BindCapacityBits(w, fallbackStock);
+    Require(C::AdoptModelBitset(A(w.model)), "actual HeapCreate fallback owner is adopted");
+    void* fallbackBits = P(Get<U>(w.model, 0xc4));
+    Require(CapacityHeapOf(fallbackBits) == capacityHeap && C::IsEnlargedBitset(A(fallbackBits)) &&
+        Get<U>(fallbackBits, 68) == 0x55aaff00, "extent validation resolves actual fallback heap before trailer");
+    C::FreeBitset(fallbackBits, C::kStockAvoidBitsetBytes); BindCapacityBits(w, nullptr);
+    Require(HeapDestroy(capacityHeap) != 0, "destroy empty owned fallback heap"); capacityHeap = nullptr;
+    C::SetAvoidCapacityFailure(nullptr);
+    C::ClearAvoidRegistry(); Put<U>(w.model, 0xb0, 0);
+    std::printf("avoidance capacity: native BTS/BTR/read boundaries 65567/65568/65569/119999/120000/262175; lifecycle checked\n");
+}
+
+static void HighTrackerIdentity(World& w) {
+    currentCase = "full-serial production contact replay";
+    Reset(w); InstallFp(); C::Start(delta, C::ModeWorkers);
+    C::Stage st; Require(C::BeginStage(st, w.model), "high-serial stage admitted");
+    alignas(4) B agents[2][kAgentBytes]{}, owner[kOwnerBytes]{};
+    uint16_t dirty[4]{}; B* tracker = owner + kTracker;
+    Put<U>(tracker, 0x2028, 4); Put<U>(tracker, 0x2030, A(dirty));
+    for (U i = 0; i < 2; ++i) {
+        B* a = agents[i];
+        Put<U>(a, 0, landTables[0]); Put<U>(a, 0x28, A(w.env));
+        Put<U>(a, 0x2c, i ? 65537u : 1u); Put<U>(a, 0x3c, 0xffffffffu);
+        Put<U>(a, 0x44, 1); Put<float>(a, 0x58, 1);
+        Put<U>(a, 0x1f0, 0x1000 + i * 0x40); Put<U>(a, 0x388, A(owner));
+    }
+    C::Plan plan; C::Predict(st, plan, agents[0], agents[1]);
+    Require(plan.kind == C::KindPort && plan.keyR == 1 && plan.keyS == 65537,
+        "production plan retains both full serials");
+    Require(!(plan.flags & C::FlagUsedAvail), "tracker fixture never falls back to native availability");
+    U manager[0x1f4 / 4]{}; manager[0x1f0 / 4] = 65538;
+    kntwr_query_identity::SetManager(manager);
+    const U fallbackBefore = capacityOriginalCalls;
+    for (U repeat = 0; repeat < 3; ++repeat) {
+        Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr), "high contact replay succeeds");
+        Require(Get<U>(tracker, 0x202c) == 2 && dirty[0] == 1 && dirty[1] == 1,
+            "distinct full identities both append native low-u16 clearing entries");
+    }
+    using Clear = void (__thiscall*)(void*);
+    reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
+    Require(Get<U>(tracker, 0x202c) == 0, "actual native clear drains the sidecar lifetime boundary");
+    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr) &&
+        Get<U>(tracker, 0x202c) == 2, "full identities both return after native reset");
+    reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
+    manager[0x1f0 / 4] = 65536;
+    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr) &&
+        Get<U>(tracker, 0x202c) == 1, "legacy mode still aliases low-u16 serials exactly");
+    Require(capacityOriginalCalls == fallbackBefore, "identity regression exercises owned replay, not callback echo");
+    C::EndStage(st, 0); kntwr_query_identity::SetManager(nullptr); kntwr_query_identity::Stop();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: native_contact_oracle <Napoleon.exe>\n"); return 2; }
     Map(argv[1]);
@@ -641,6 +910,8 @@ int main(int argc, char** argv) {
         ++worlds;
     }
     Build(world, 99); Refusals(world); DistanceEdge(world);
+    HighTrackerIdentity(world);
+    AvoidBitsetCapacity(world);
     currentCase = "coverage";
     std::printf("plans: port=%u diff=%u foreign=%u unsupported=%u fault=%u writeR=%u writeS=%u avoid=%u usedAvail=%u diffDistance=%u\n",
         totals[C::KindPort], totals[C::KindDiffTeam], totals[C::KindForeign], totals[C::KindUnsupported], totals[C::KindFault],

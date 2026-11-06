@@ -119,6 +119,7 @@ void PatchJump(U va, const void* target) {
 
 // ---- mapped image + production clones
 U g_bindings[KNTWR_BIND_COUNT];
+U g_queryManager, g_queryDepth;
 kntwr_clone_set g_clones;
 
 bool CheckCall(U site, U target) {
@@ -198,6 +199,8 @@ bool MapImage(const std::vector<uint8_t>& file, const std::vector<uint8_t>& tabl
     // Production clones from the pristine relocated image (all source-span hash pins), BEFORE any glue patch.
     for (U& b : g_bindings) b = NativeAddress(0x6dca08); // unreached bindings: valid image addresses, never executed here
     as::Bind(static_cast<U>(g_delta), g_bindings);
+    g_bindings[KNTWR_BIND_QUERY_MANAGER] = Addr(&g_queryManager);
+    g_bindings[KNTWR_BIND_QUERY_DEPTH] = Addr(&g_queryDepth);
     U detail = 0;
     const U rc = kntwr_build_clones(Addr(g_base), g_bindings, &g_clones, &detail);
     if (rc != 0) { std::fprintf(stderr, "kntwr_build_clones failed: error %u detail %#x\n", rc, detail); return false; }

@@ -199,6 +199,21 @@ void CheckSceneBudget() {
     const Aabb bounds{0,0,1023,1023};
     Check(WorkerSweep(*work,agent,Addr(agent),scratch,bounds,31),"worker sweeps all sparse cells and owner closure");
     Check(headers[0][3]==7 && headers[1][2]==1 && headers[2][2]==130,"low-u16 aliases dedup only grid and graph, never tree or walls");
+    U serialManager[0x1F4/4]{}; serialManager[0x1F0/4]=65538;
+    kntwr_query_identity::SetManager(serialManager);
+    for(U repeat=0;repeat<3;++repeat) {
+        memset(headers,0,sizeof(headers));
+        Check(WorkerSweep(*work,agent,Addr(agent),scratch,bounds,31),"full-width worker sweep uses production traversal");
+        Check(headers[0][3]==9 && headers[1][2]==2 && headers[2][2]==130,"high aliases preserve both owners and unchanged wall multiplicity");
+        const U* primary=reinterpret_cast<const U*>(headers[0][4]);
+        const U* capsule=reinterpret_cast<const U*>(headers[1][3]);
+        Check(primary[0]==owners[0].address() && primary[1]==owners[1].address() &&
+            primary[7]==owners[0].address() && primary[8]==owners[1].address(),"grid and graph retain native pointer order");
+        Check(capsule[0]==capsules[0].address() && capsule[1]==capsules[1].address(),"type-20 full serials retain both result pointers");
+        Check(HeapBytes(*work)==bytes,"high-serial sweeps cannot grow activation storage");
+        CheckClean(work->work);
+    }
+    kntwr_query_identity::SetManager(nullptr);
     owners[1].integer(0x2C,2); capsules[1].integer(0x34,8);
     memset(headers,0,sizeof(headers));
     Check(WorkerSweep(*work,agent,Addr(agent),scratch,bounds,31),"live ID aliases may split without a rebuild or growth");

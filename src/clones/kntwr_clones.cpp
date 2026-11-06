@@ -69,6 +69,7 @@
 extern "C" {
 #include "kntwr_clones.h"
 }
+#include "../core/kntwr_root_join.h"
 #include "kntwr_clone_specs.inc"
 
 enum kntwr_clone_error : uint32_t {
@@ -257,6 +258,39 @@ bool CopyGuarded(void* dst, const void* src, uint32_t n) {
         return false;
     }
 }
+// The root source body is immutable; only its six-byte native entry has two
+// supported forms. An installed entry is valid only with the exact safety join.
+uint32_t ValidateRootEntry(const ImageInfo& img, uint32_t* detail) {
+    *detail = KNTWR_ROOT_ENTRY_VA;
+    const uint32_t entryRva = KNTWR_ROOT_ENTRY_VA - kPreferredBase;
+    if (static_cast<uint64_t>(entryRva) + sizeof kntwr_root_original_entry > img.size_of_image)
+        return KNTWR_CLONE_ERR_SOURCE_RANGE;
+    uint8_t entry[sizeof kntwr_root_original_entry];
+    const uint32_t entryAddress = img.base + entryRva;
+    if (!Readable(entryAddress, sizeof entry) ||
+        !CopyGuarded(entry, reinterpret_cast<const void*>(static_cast<uintptr_t>(entryAddress)), sizeof entry))
+        return KNTWR_CLONE_ERR_SOURCE_UNREADABLE;
+    if (memcmp(entry, kntwr_root_original_entry, sizeof entry) == 0) {
+        *detail = 0;
+        return KNTWR_CLONE_OK;
+    }
+    if (memcmp(entry, kntwr_root_installed_entry, sizeof entry) != 0)
+        return KNTWR_CLONE_ERR_SOURCE_HASH;
+    *detail = KNTWR_ROOT_JOIN_VA;
+    const uint32_t joinRva = KNTWR_ROOT_JOIN_VA - kPreferredBase;
+    if (static_cast<uint64_t>(joinRva) + sizeof kntwr_root_join > img.size_of_image)
+        return KNTWR_CLONE_ERR_SOURCE_RANGE;
+    uint8_t join[sizeof kntwr_root_join];
+    const uint32_t joinAddress = img.base + joinRva;
+    if (!Readable(joinAddress, sizeof join) ||
+        !CopyGuarded(join, reinterpret_cast<const void*>(static_cast<uintptr_t>(joinAddress)), sizeof join))
+        return KNTWR_CLONE_ERR_SOURCE_UNREADABLE;
+    if (memcmp(join, kntwr_root_join, sizeof join) != 0)
+        return KNTWR_CLONE_ERR_SOURCE_HASH;
+    *detail = 0;
+    return KNTWR_CLONE_OK;
+}
+
 
 uint32_t ValidateSource(const ImageInfo& img, uint32_t index, uint32_t* detail) {
     const kntwr_source_spec& s = kntwr_sources[index];
@@ -485,6 +519,8 @@ uint32_t Build(uint32_t image_base, const uint32_t* bindings, void** region_out,
     e.bindings = bindings;
     uint32_t rc = ParseImage(&e.image, detail);
     if (rc != KNTWR_CLONE_OK) return rc;
+    rc = ValidateRootEntry(e.image, detail);
+    if (rc != KNTWR_CLONE_OK) return rc;
 
     for (uint32_t i = 0; i < kSourceCount; ++i) {
         rc = ValidateSource(e.image, i, detail);
@@ -564,6 +600,10 @@ uint32_t Build(uint32_t image_base, const uint32_t* bindings, void** region_out,
 }  // namespace
 
 extern "C" void kntwr_clones_grid_callback(uint32_t callback) { gridCallback = callback; }
+extern "C" const kntwr_exclusion_clone_site* kntwr_exclusion_clone_sites(uint32_t* count) {
+    *count = kntwr_exclusion_site_count;
+    return kntwr_exclusion_sites;
+}
 extern "C" const kntwr_grid_reader_spec* kntwr_grid_reader_specs(uint32_t* count) {
     *count = static_cast<uint32_t>(sizeof(kntwr_grid_readers) / sizeof(kntwr_grid_readers[0]));
     return kntwr_grid_readers;

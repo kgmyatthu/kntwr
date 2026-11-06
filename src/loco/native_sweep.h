@@ -9,6 +9,7 @@
  "other_owner_target0", "other_owner_target0_calls", "other_owner_target1", "other_owner_target1_calls"
 #ifdef __cplusplus
 #include <vector>
+#include "../collision/native_query_identity.h"
 namespace kntwr_sweep {
 using U = uint32_t;
 constexpr U WordCount = 32;
@@ -38,6 +39,8 @@ struct Work {
     U visited[3][2048] = {};
     std::vector<uint16_t> touched[3];
     U touchedCount[3] = {};
+    kntwr_query_identity::Visited fullVisited[3];
+    bool fullSerials = false;
     std::vector<U> queue;
     std::vector<U> hits, output[3];
     void Prepare(const Scene& scene, size_t ownerCapacity = 65536, size_t prefixCapacity = 0);
@@ -97,8 +100,8 @@ size_t HeapBytes(const WorkerScene&);
 size_t HeapBytes(const WorkerContext&);
 // Native chain occurrences (not interned records), owner closure, tree entries.
 void SampleCounts(const WorkerScene&, U counts[3]);
-// R0: grid low-u16 domain + un-deduped tree entries + graph low-u16 domain;
-// R1: capsule low-u16 domain; R2: un-deduped wall occurrences.
+// R0: grid serial domain + un-deduped tree entries + graph serial domain;
+// R1: capsule serial domain; R2: un-deduped wall occurrences.
 void CandidateCapacities(const Scene&, size_t ownerCapacity, size_t output[3]);
 // Owner-only: collect and verify all static words during activation.
 void VerifyOnBuild(const WorkerScene&, U group, U address, size_t bytes);

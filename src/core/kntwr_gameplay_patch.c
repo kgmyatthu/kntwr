@@ -1,5 +1,6 @@
 /* See kntwr_gameplay_patch.h.  Plain C (compiled into kntwr.exe and into the oracle). */
 #include "kntwr_gameplay_patch.h"
+#include "kntwr_root_join.h"
 #include "kntwr_gameplay_patch_data.inc"
 
 #include <stdarg.h>
@@ -98,7 +99,8 @@ typedef struct gp_blob {
  *  - heap serialization: RVAs 0xBF8895 (.text flags setter) and 0x1062CE8 (.data HeapAlloc flags);
  *  - Provider[2] initial heap size: RVA 0xBF809C changes push 100 MiB to push 1 MiB; maximum remains 0 (growable);
  *  - root lifetime: preferred 0x5A8A60 / RVA 0x1A8A60 jumps to unused .text raw padding at 0x13068FC / RVA 0xF068FC.
- *    The 6-byte entry and 82-byte padding span have no stock/patched HIGHLOW, blob-run or clone-source overlaps.
+ *    The entry overlaps the private root's joined-entry contract; its body starts at 0x5A8A66. The padding has no
+ *    stock/patched HIGHLOW, blob-run or clone-source overlaps.
  *    Both root callers (0x5BD6E7, 0x5A8E76) enter before any root cleanup. Constructor 0x593F4B initializes +0x282A0
  *    to zero before publication; only native begin 0x5F34FD sets it, and native join 0x5F9474 clears it after destroy.
  *    Thus pending!=0, NOT the mutable async option +0x2829C, is the ownership guard. Root2's synchronous path stays zero.
@@ -116,28 +118,12 @@ static const uint8_t gp_hs_stock_sha[32] = {
     0x44, 0x88, 0x0e, 0xc1, 0x77, 0x0f, 0x60, 0x01, 0x63, 0xa3, 0x36, 0xee, 0xc8, 0x3b, 0x43, 0x66,
     0x90, 0x14, 0x84, 0xc5, 0xcc, 0xee, 0xc8, 0x3d, 0xc3, 0x26, 0xe2, 0x93, 0x2f, 0x02, 0xa0, 0x54
 };
-static const uint8_t gp_root_join[] = {
-    /* 00: pushfd; pushad; mov ebp,esp; sub esp,0x210; and esp,-16; fxsave [esp]; cld */
-    0x9C, 0x60, 0x8B, 0xEC, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00, 0x83, 0xE4, 0xF0, 0x0F, 0xAE, 0x04, 0x24, 0xFC,
-    /* 12: mov ebx,ecx; mov eax,[ebx+0x282A0]; test eax,eax; jz restore */
-    0x8B, 0xD9, 0x8B, 0x83, 0xA0, 0x82, 0x02, 0x00, 0x85, 0xC0, 0x74, 0x21,
-    /* 1E: mov ecx,[eax-0x18]; mov edx,[ecx]; push 0; push eax; call [edx+4] */
-    0x8B, 0x48, 0xE8, 0x8B, 0x11, 0x6A, 0x00, 0x50, 0xFF, 0x52, 0x04,
-    /* 29: mov ecx,[ebx+0x282A0]; push ecx; call 0x12A7A1B */
-    0x8B, 0x8B, 0xA0, 0x82, 0x02, 0x00, 0x51, 0xE8, 0xEA, 0x10, 0xFA, 0xFF,
-    /* 35: mov dword [ebx+0x282A0],0 */
-    0xC7, 0x83, 0xA0, 0x82, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-    /* 3F restore: fxrstor [esp]; mov esp,ebp; popad; popfd */
-    0x0F, 0xAE, 0x0C, 0x24, 0x8B, 0xE5, 0x61, 0x9D,
-    /* 47: displaced original prologue; jmp 0x5A8A66 */
-    0x83, 0xEC, 0x38, 0x53, 0x8B, 0xD9, 0xE9, 0x18, 0x21, 0x2A, 0xFF
-};
-static const uint8_t gp_root_padding[sizeof gp_root_join] = {0};
+static const uint8_t gp_root_padding[sizeof kntwr_root_join] = {0};
 static const struct { uint64_t off; uint32_t len; const uint8_t *old_b, *new_b; } gp_hs_runs[GP_HS_RUNS] = {
-    { 0x1A7E60ull, 6u, (const uint8_t *)"\x83\xEC\x38\x53\x8B\xD9", (const uint8_t *)"\xE9\x97\xDE\xD5\x00\x90" },
+    { 0x1A7E60ull, sizeof kntwr_root_original_entry, kntwr_root_original_entry, kntwr_root_installed_entry },
     { 0xBF749Cull, 5u, (const uint8_t *)"\x68\x00\x00\x40\x06", (const uint8_t *)"\x68\x00\x00\x10\x00" },
     { 0xBF7C95ull, 3u, (const uint8_t *)"\x83\xF0\x01", (const uint8_t *)"\x31\xC0\x90" },
-    { 0xF05CFCull, sizeof gp_root_join, gp_root_padding, gp_root_join },
+    { 0xF05CFCull, sizeof kntwr_root_join, gp_root_padding, kntwr_root_join },
     { 0x1060EE8ull, 4u, (const uint8_t *)"\x01\x00\x00\x00", (const uint8_t *)"\x00\x00\x00\x00" }
 };
 

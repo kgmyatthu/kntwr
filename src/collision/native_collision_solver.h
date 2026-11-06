@@ -6,6 +6,13 @@
 namespace kntwr_loco { struct GridView; }
 namespace kntwr_contact { struct Plan; }
 namespace kntwr_collide {
+// Streamed queries exclude self and deduplicate logical neighbours; secondaries are
+// destinations only. This is an arithmetic ceiling, never a candidate allocation.
+// Larger theoretical worlds explicitly stop at the 32-bit count representation.
+constexpr uint32_t CandidateCountBound(uint32_t primary,uint32_t records) {
+    const uint64_t count=uint64_t(primary)*(records?records-1u:0u);
+    return count>UINT32_MAX?UINT32_MAX:static_cast<uint32_t>(count);
+}
 enum Word : uint32_t {
     Calls, SolverTicks, FallbackTicks, CapacityFallbacks, LayoutFallbacks,
     StickyFallbacks, Records, Cells, Pairs, Contacts, Callbacks,
@@ -27,19 +34,47 @@ enum NodeIssue : uint32_t {
     ChainType, ChainPrevious, ChainCell, ChainOwner, ChainPayload,
     ChainId, ChainArray, ChainCount
 };
+// Failure-boundary receipt in the existing Diagnostic* slots (no status ABI growth).
+// For reason >= StagePrewriteRefusal: Record=query/record (UINT32_MAX when absent),
+// Node=observed attempted count (UINT32_MAX with RefusalCountSaturated if larger),
+// Type=inclusive bound, Vtable=site detail (chunk, cell, neighbour, member or secondary
+// index; UINT32_MAX when absent), Owner=Phase,
+// Payload=RefusalFlag bits, Id=failure Word, Cell=SourceKind attempted,
+// ExpectedRecord=final attempt's NodeIssue.
+// Replaced on every attempt, including owned->audit and runtime grow/retry.
+enum CapacityIssue : uint32_t {
+    StagePrewriteRefusal=0x100,
+    CapacityNextSerial, CapacityRecordSerial, CapacityRecordMemberships,
+    CapacityContactPackets, CapacityQueryPairs, CapacityChunkPairs,
+    CapacityNativePairFold, CapacityGlobalPairFold, CapacityCellChainMemberships,
+    CapacityAuditMemberships, CapacityNativeQueryVisits, CapacityPrimaryRecords,
+    CapacityWorkRecords, CapacityWorkPrimary, CapacityWorkStorage, CapacityGridCells,
+    CapacityOwnedRecords, CapacityOwnedMemberships, CapacityOwnedCells,
+    CapacitySecondaryRecords, CapacityMergedRecords, CapacityTotalMemberships,
+    CapacityContactFold, CapacityContactLinks
+};
+enum RefusalFlag : uint32_t {
+    RefusalFullIdentity=1u, RefusalTerminal=2u, RefusalOwned=4u,
+    RefusalNativeRequested=8u, RefusalAuditRetried=16u,
+    RefusalGrowAttempted=32u, RefusalGrowthObserved=64u,
+    RefusalReactivated=128u, RefusalStageRetried=256u, RefusalRebuild=512u,
+    RefusalCountSaturated=1024u
+};
 struct Binding {
     uint32_t image_delta;
     void (__stdcall* dispatch)(uint32_t, uint32_t, uint32_t, void*);
     uint32_t pool;
     uint32_t workers;
     // Optional borrowed owned-grid publication reader (null = native chain audit path).
-    // Non-null requests owned mode: the stage consumes the returned CSR directly. A null
-    // view, or any identity/geometry mismatch against live state, runs the untouched
-    // original stage before the first game write; the grid is never rebuilt or audited here.
+    // Missing/stale publications refuse before game writes. The low-serial path retains
+    // guarded native behavior; high-serial worlds retry the full-identity native-chain audit.
     const kntwr_loco::GridView* (*read_grid)(void* manager);
     // kntwr_contact::Mode (0 off): ModeShadow plans every callback on the pool and compares it with
     // the original the owner still runs; ModeWorkers replays planned same-team effects on the owner.
     uint32_t contact_mode;
+    // Optional VirtualAlloc-compatible contact-arena allocator (MEM_RESERVE|MEM_COMMIT,
+    // PAGE_READWRITE). Owner-only; null uses VirtualAlloc. Released with VirtualFree.
+    void* (*allocate_contacts)(uint32_t bytes);
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -48,20 +83,46 @@ enum SourceWord : uint32_t {
     Source,
     NativeStages,   // completed solver stages built from the native-chain audit
     OwnedStages,    // completed solver stages that borrowed the owned CSR
-    OwnedRefusals,  // original-stage fallbacks while owned mode was requested
+    OwnedRefusals,  // missing/stale owned publications, including safe native-audit retries
     SourceWordCount
 };
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
-// Exact planned reservation after Start, without allocation; UINT32_MAX for invalid capacity.
+// Exact planned reservation (base + contact seed) after Start, without allocation;
+// UINT32_MAX for invalid storage capacity. pairs is a full-width arithmetic ceiling;
+// no candidate array is allocated. Contacts start at min(2*primary,pairs).
 uint32_t EstimateActivationBytes(const kntwr_workload::Capacity& capacity);
-// Owner-boundary allocation/prefault only. Capacity exhaustion later refuses the whole stage.
+// Owner-boundary allocation/prefault only. Independent primary/work and secondary ceilings
+// are 131072 each; merged record/hash/audit storage supports 262144, allocated from actual capacity.
+// Capacity exhaustion later refuses the whole stage before game writes.
 bool Activate(void* manager,const kntwr_workload::Capacity& capacity);
 uint32_t StorageBytes();
+// Owner-only, after a CapacityContactPackets prewrite refusal. contacts is the EXACT
+// accepted count in DiagnosticNode, bounded independently by the activation's
+// candidate ceiling, 30-bit packet-link domain and representable byte layout.
+// The estimate is zero if the existing rounded reservation fits the new layout,
+// otherwise the full replacement reservation (budget it while the old one is live).
+// Invalid/non-growing requests return UINT32_MAX.
+uint32_t EstimateContactGrowthBytes(uint32_t contacts);
+// Coherently re-carves existing slack or atomically replaces packets/outgoing/incoming/
+// optional plans without copying stale preparation data. Allocation failure retains
+// the old arena. Retry the untouched stage once.
+bool GrowContactStorage(void* manager,uint32_t contacts);
 // Called only after the routed tick/pool has drained. Retains counters.
 void Stop();
-// Executes the entire stage, including the untouched original on preflight refusal.
+// Retires optional owned publication/contact planning/pool use while keeping mandatory
+// high-serial native-audit storage alive. Owner-only; call before stopping LOCO/the pool.
+void RetireToOwnerAudit();
+// Executes the stage. UINT32_MAX is a terminal prewrite capacity/layout refusal, never a stock retry.
 uint32_t __fastcall Stage(void* manager);
+// Universal native-stage gate, including SOFT_ACTIVE and every original-stage fallback.
+// Low serial worlds preserve stageFn/queryFn semantics; oversized rebuilds use a bounded
+// worklist bitmap. With next shared serial >65536, native u16 query identities are unsafe:
+// a live activated solver runs full-width native-chain audit (pool or owner-only). Missing scratch,
+// unsupported high-identity topology, or serials outside the avoidance domain return UINT32_MAX.
+uint32_t GuardedStage(void* manager,uint32_t stageFn,uint32_t queryFn,uint32_t freeFn,
+    volatile uint32_t* guardCounter=nullptr);
+uint32_t RebuildGuards();
 void Sample(uint32_t words[WordCount]);
 void SampleSource(uint32_t words[SourceWordCount]);
 // Oracle seam, owner only, between stages: the most recent stage's contact plan rows

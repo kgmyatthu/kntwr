@@ -1,4 +1,5 @@
 #include "native_contact.h"
+#include "native_query_identity.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
@@ -18,9 +19,96 @@ volatile LONG words[WordCount];
 ULONGLONG portTicks, ownerTicks;
 LARGE_INTEGER frequency;
 U stageNumber;
+constexpr U kEnlargedSlots = 16;
+volatile LONG enlargedBlocks[kEnlargedSlots];
+volatile LONG avoidAllocs, avoidFrees, avoidSerialRefusals, avoidActiveBytes;
+volatile LONG avoidSerialHighWater;
+U avoidModel, avoidModelBits; // owner-only binding; cleared before hooks may be restored
+void (__cdecl* avoidCapacityFailure)(U);
+
+void RecordEnlargedBlock(U block) {
+    if (!block) return;
+    for (U i = 0; i < kEnlargedSlots; ++i)
+        if (static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0)) == block) return;
+    for (U i = 0; i < kEnlargedSlots; ++i)
+        if (_InterlockedCompareExchange(&enlargedBlocks[i], static_cast<LONG>(block), 0) == 0) return;
+    _InterlockedExchange(&enlargedBlocks[0], static_cast<LONG>(block));
+}
+bool ForgetEnlargedBlock(U block) {
+    if (!block) return false;
+    bool found = false;
+    for (U i = 0; i < kEnlargedSlots; ++i)
+        if (_InterlockedCompareExchange(&enlargedBlocks[i], 0, static_cast<LONG>(block)) == static_cast<LONG>(block)) found = true;
+    return found;
+}
 
 template<class T> __forceinline T L(U address, U offset) { return *reinterpret_cast<const volatile T*>(address + offset); }
 __forceinline U Va(U preferred) { return preferred + delta; }
+void ObserveAvoidSerials(U model) {
+    __try {
+        U manager = L<U>(model, 0xb0);
+        if (!manager) return;
+        U serial = L<U>(manager, 0x1f0);
+        LONG before = _InterlockedCompareExchange(&avoidSerialHighWater, 0, 0);
+        while (serial > static_cast<U>(before)) {
+            LONG observed = _InterlockedCompareExchange(&avoidSerialHighWater, static_cast<LONG>(serial), before);
+            if (observed == before) break;
+            before = observed;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void StampAvoidTrailer(void* p) {
+    U addr = static_cast<U>(reinterpret_cast<uintptr_t>(p));
+    volatile U* t = reinterpret_cast<volatile U*>(static_cast<B*>(p) + kAvoidBitsetBytes);
+    t[0] = kAvoidTrailerMagic;
+    t[1] = addr;
+    t[2] = kAvoidBitsetBytes;
+    t[3] = addr ^ kAvoidBitsetBytes ^ kAvoidTrailerXor;
+}
+void ScrubAvoidTrailer(U bits) {
+    if (!bits) return;
+    __try {
+        volatile U* t = reinterpret_cast<volatile U*>(bits + kAvoidBitsetBytes);
+        if (t[0] == kAvoidTrailerMagic && t[1] == bits && t[2] == kAvoidBitsetBytes &&
+            t[3] == (bits ^ kAvoidBitsetBytes ^ kAvoidTrailerXor)) {
+            t[0] = 0; t[1] = 0; t[2] = 0; t[3] = 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+bool HasValidAvoidTrailer(U bits) {
+    if (!bits) return false;
+    __try {
+        // Resolve the CURRENT native page owner, not the default process heap: FF8350 may
+        // fall back to HeapCreate. FF8950 returns {block,owner}; FF7FB0 frees owner+8.
+        U allocation[2] = {};
+        using ResolveOwner = void (__cdecl*)(U*, const void*);
+        reinterpret_cast<ResolveOwner>(Va(0xff8950))(allocation, reinterpret_cast<const void*>(bits));
+        U owner = allocation[1];
+        if (allocation[0] != bits || !owner || L<U>(owner, 0) != Va(0x13ede38) ||
+            L<U>(owner, 4) > 255) return false;
+        HANDLE heap = reinterpret_cast<HANDLE>(L<U>(owner, 8));
+        if (!heap) return false;
+        SIZE_T bytes = HeapSize(heap, 0, reinterpret_cast<const void*>(bits));
+        if (bytes == static_cast<SIZE_T>(-1) || bytes < kAvoidAllocBytes) return false;
+        const volatile U* t = reinterpret_cast<const volatile U*>(bits + kAvoidBitsetBytes);
+        return t[0] == kAvoidTrailerMagic && t[1] == bits && t[2] == kAvoidBitsetBytes &&
+               t[3] == (bits ^ kAvoidBitsetBytes ^ kAvoidTrailerXor);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void RefreshAvoidActiveBytes() {
+    U bytes = 0;
+    for (U i = 0; i < kEnlargedSlots; ++i) {
+        U block = static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0));
+        if (block && HasValidAvoidTrailer(block)) { bytes = kAvoidBitsetBytes; break; }
+    }
+    _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(bytes));
+}
+__declspec(noreturn) void FailAvoidCapacity(U detail) {
+    _InterlockedIncrement(&avoidSerialRefusals);
+    if (avoidCapacityFailure) avoidCapacityFailure(detail);
+    // A missing or returning handler is not permission to resume an unsafe native write.
+    __fastfail(7);
+}
 __forceinline float Add(float a, float b) { return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(a), _mm_set_ss(b))); }
 __forceinline float Sub(float a, float b) { return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(a), _mm_set_ss(b))); }
 __forceinline float Mul(float a, float b) { return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))); }
@@ -73,7 +161,20 @@ U StubResult(const Stage& st, U slot, U self, bool& supported) {
     supported = false;
     return 0;
 }
-U ManagerBit(U bits, U serial) { return (L<U>(bits, (serial >> 5) * 4) >> (serial & 31)) & 1; }
+U ManagerBit(U bits, U serial, U serialCap = kStockAvoidSerialCap) {
+    return serial < serialCap ? ((L<U>(bits, (serial >> 5) * 4) >> (serial & 31)) & 1) : 0;
+}
+bool ContactSerialsFit(const Stage& st, U r, U s) {
+    __try {
+        U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
+        U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
+        if (sr >= cap || ss >= cap) return false;
+        if (sr < kStockAvoidSerialCap && ss < kStockAvoidSerialCap) return true;
+        U bits = L<U>(st.avoid, 0x90);
+        return IsEnlargedBitset(bits) && L<U>(st.model, 0xc4) == bits &&
+            (!st.combat || L<U>(st.combat, 0x90) == bits);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 }
 
 namespace port {
@@ -193,9 +294,10 @@ U Classify(const Stage& st, U r, U s, bool& supported) {
     if (Greater(lead, L<float>(r, 0x144))) return 3;
     return Greater(lead, Mul(sv, st.lead)) ? 3 : 4;
 }
-bool Available(U manager, U a) {
+bool Available(U manager, U a, U serialCap) {
     if (L<B>(a, 0xec) != 1 || L<B>(a, 0xb4) != 0 || L<U>(a, 0x18) != 0) return false;
-    if (ManagerBit(L<U>(manager, 0x90), L<U>(a, 0x2c))) return false;
+    U serial = L<U>(a, 0x2c);
+    if (serial >= serialCap || ManagerBit(L<U>(manager, 0x90), serial, serialCap)) return false;
     U state = L<U>(a, 0x224);
     if (state == 5) return (L<B>(a, 0xef) | L<B>(a, 0xee)) != 1;
     if ((state >= 0xe && state <= 0x14) || state == 4) return false;
@@ -215,8 +317,8 @@ bool Overlap(const Stage& st, U r, U s) {
     float extent = Greater(0, dy) ? L<float>(r, 0x54) : L<float>(s, 0x54);
     return Greater(extent, AbsX87(dy));
 }
-bool Avoid(const Stage& st, U manager, U r, U s, bool& supported) {
-    if (!Available(manager, r) || !Available(manager, s)) return false;
+bool Avoid(const Stage& st, U manager, U r, U s, bool& supported, U serialCap) {
+    if (!Available(manager, r, serialCap) || !Available(manager, s, serialCap)) return false;
     if (L<U>(r, 0x1b8) == 0xd || L<U>(s, 0x1b8) == 0xd) return false;
     U group = L<U>(r, 0x178);
     if (group && group == L<U>(s, 0x178)) return false;
@@ -244,9 +346,12 @@ void PredictBody(const Stage& st, Plan& p, U r, U s) {
     if (L<U>(L<U>(s, 0), 0x44) != st.thunk44 || L<U>(L<U>(r, 0), 0x40) != st.callback40) {
         p.kind = KindForeign; return;
     }
+    U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
+    // Different-team native predicates read this same full-serial bitmap.
+    if (sr >= cap || ss >= cap) { p.kind = KindSerialOutOfBounds; return; }
     U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
     p.trackerR = tr ? tr + 0x74c : 0; p.trackerS = ts ? ts + 0x74c : 0;
-    p.keyR = L<uint16_t>(r, 0x2c); p.keyS = L<uint16_t>(s, 0x2c);
+    p.keyR = sr; p.keyS = ss;
     uint16_t flags = 0;
     if (L<U>(r, 0x1f0)) flags |= FlagRUnit;
     if (L<U>(s, 0x1f0)) flags |= FlagSUnit;
@@ -257,8 +362,8 @@ void PredictBody(const Stage& st, Plan& p, U r, U s) {
         p.flags = flags; p.kind = KindDiffTeam; return;
     }
     if (L<U>(L<U>(r, 0x28), 8) != st.model) { p.flags = flags; p.kind = KindUnsupported; return; }
-    if (ManagerBit(st.avoidBits, L<U>(r, 0x2c))) flags |= FlagBitR;
-    if (ManagerBit(st.avoidBits, L<U>(s, 0x2c))) flags |= FlagBitS;
+    if (ManagerBit(st.avoidBits, sr, cap)) flags |= FlagBitR;
+    if (ManagerBit(st.avoidBits, ss, cap)) flags |= FlagBitS;
     bool supported = true;
     bool bh = BlocksUnlessLinked(st, r, s), al = BlocksUnlessLinked(st, s, r);
     bool bl = true, avoid = false;
@@ -272,7 +377,7 @@ void PredictBody(const Stage& st, Plan& p, U r, U s) {
     }
     if (avoid) {
         flags |= FlagUsedAvail;
-        if (Avoid(st, st.avoid, r, s, supported)) {
+        if (Avoid(st, st.avoid, r, s, supported, cap)) {
             U fr = L<U>(r, 0x110), fs = L<U>(s, 0x110);
             bool writeS = false;
             if (!(fr & 1) && (fr & 0x800)) { flags |= FlagWriteR; bl = false; }
@@ -282,16 +387,18 @@ void PredictBody(const Stage& st, Plan& p, U r, U s) {
     }
     p.flags = flags; p.kind = supported ? KindPort : KindUnsupported;
 }
-// 0x52EDB0 tracker effect of the same-team arm: bit test/set by B's key, u16 append through the
-// original 0x56EE80 (owner only; it may allocate through the game allocator).
-bool Track(U tracker, uint16_t key) {
+// Native storage remains a low-u16 clear list, not a result/identity vector.
+// The same sidecar used by the original-entry clone makes the visited decision.
+bool Track(U tracker, U serial) {
+    const U key = static_cast<uint16_t>(serial);
     volatile U* word = reinterpret_cast<volatile U*>(tracker + 0x20 + (key >> 5) * 4);
     U bit = 1u << (key & 31);
-    if (*word & bit) return false;
+    if (kntwr_query_identity::FullSerials()) {
+        if (kntwr_query_seen(reinterpret_cast<const U*>(tracker + 0x20), serial, 1)) return false;
+    } else if (*word & bit) return false;
     *word = *word | bit;
     using Append = void (__thiscall*)(void*, const void*);
-    U value = key;
-    reinterpret_cast<Append>(Va(0x56ee80))(reinterpret_cast<void*>(tracker + 0x2024), &value);
+    reinterpret_cast<Append>(Va(0x56ee80))(reinterpret_cast<void*>(tracker + 0x2024), &key);
     return true;
 }
 void Mismatch(U index, U kind, U r, U s) {
@@ -307,14 +414,20 @@ void Mismatch(U index, U kind, U r, U s) {
 enum MismatchBit : U { MissWriteR = 1, MissWriteS = 2, MissAvoid = 4, MissTracker = 8, MissPair = 0x10 };
 // One 0x52EDB0 side as observed around the original callback.
 struct Side {
-    U tracker, a, b, word, before, count, pairs, unit, slot, slotCount; uint16_t key; B fiveEc; bool active;
+    U tracker, a, b, word, before, count, pairs, unit, slot, slotCount, key;
+    B fiveEc; bool active, seen;
 };
-void CaptureSide(Side& side, U tracker, U a, U b, uint16_t key) {
+void CaptureSide(Side& side, U tracker, U a, U b, U key) {
     side = {};
-    side.tracker = tracker; side.a = a; side.b = b; side.key = key; side.active = tracker != 0;
+    side.tracker = tracker; side.a = a; side.b = b;
+    side.key = kntwr_query_identity::FullSerials() ? key : static_cast<uint16_t>(key);
+    side.active = tracker != 0;
     if (!tracker) return;
-    side.word = tracker + 0x20 + (key >> 5) * 4;
+    side.word = tracker + 0x20 + ((key & 0xFFFFu) >> 5) * 4;
     side.before = L<U>(side.word, 0);
+    side.seen = kntwr_query_identity::FullSerials()
+        ? kntwr_query_seen(reinterpret_cast<const U*>(tracker + 0x20), key, 0) != 0
+        : (side.before & (1u << (key & 31))) != 0;
     side.count = L<U>(tracker, 0x2024 + 8);
     side.pairs = L<U>(tracker, 8);
     side.fiveEc = L<B>(a, 0x5ec);
@@ -325,6 +438,129 @@ void CaptureSide(Side& side, U tracker, U a, U b, uint16_t key) {
 }
 }
 
+void ConfigureAvoidHooks(U image_delta) { delta = image_delta; }
+void SetAvoidCapacityFailure(void (__cdecl* failure)(U)) { avoidCapacityFailure = failure; }
+void __cdecl CheckCreationSerial(U contextRef) {
+    U detail = 0xca150001u;
+    bool fits = false;
+    __try {
+        U env = L<U>(contextRef, 0), model = L<U>(env, 8), manager = L<U>(model, 0xb0);
+        if (manager) {
+            ObserveAvoidSerials(model);
+            fits = L<U>(manager, 0x1f0) < kAvoidSerialCap;
+            detail = 0xca150002u;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (!fits) FailAvoidCapacity(detail);
+}
+void __cdecl CheckAvoidWrite(U group, U agent) {
+    bool fits = false;
+    __try {
+        U manager = L<U>(group, 8), bits = L<U>(manager, 0x90), serial = L<U>(agent, 0x2c);
+        fits = bits && serial < kAvoidSerialCap &&
+            (serial < kStockAvoidSerialCap || IsEnlargedBitset(bits));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (!fits) FailAvoidCapacity(0xca150003u);
+}
+void ResetAvoidCounters() {
+    _InterlockedExchange(&avoidAllocs, 0);
+    _InterlockedExchange(&avoidFrees, 0);
+    _InterlockedExchange(&avoidSerialRefusals, 0);
+    _InterlockedExchange(&avoidSerialHighWater, 0);
+    RefreshAvoidActiveBytes();
+}
+void ClearAvoidRegistry() {
+    for (U i = 0; i < kEnlargedSlots; ++i) _InterlockedExchange(&enlargedBlocks[i], 0);
+    avoidModel = avoidModelBits = 0;
+}
+bool IsEnlargedBitset(U bits) {
+    if (!bits) return false;
+    for (U i = 0; i < kEnlargedSlots; ++i)
+        if (static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0)) == bits)
+            return HasValidAvoidTrailer(bits);
+    return false;
+}
+void* __cdecl AllocBitset(U) {
+    using AllocFn = void* (__cdecl*)(U);
+    void* p = reinterpret_cast<AllocFn>(Va(0x10d3140))(kAvoidAllocBytes);
+    if (p) {
+        memset(p, 0, kAvoidBitsetBytes);
+        StampAvoidTrailer(p);
+        RecordEnlargedBlock(static_cast<U>(reinterpret_cast<uintptr_t>(p)));
+        _InterlockedIncrement(&avoidAllocs);
+        _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(kAvoidBitsetBytes));
+    }
+    return p;
+}
+void __cdecl FreeBitset(void* block, U) {
+    U addr = static_cast<U>(reinterpret_cast<uintptr_t>(block));
+    if (addr && addr == avoidModelBits) {
+        // The model's bitmap is freed at 0x51F40E BEFORE G's destructor at 0x51F497.
+        ObserveAvoidSerials(avoidModel);
+        avoidModel = avoidModelBits = 0;
+    }
+    ForgetEnlargedBlock(addr);
+    bool validTrailer = HasValidAvoidTrailer(addr);
+    if (validTrailer) ScrubAvoidTrailer(addr);
+    // Neither a registry address nor the clone's passed size proves the current allocation.
+    U bytes = validTrailer ? kAvoidAllocBytes : kStockAvoidBitsetBytes;
+    using FreeFn = void (__cdecl*)(void*, U);
+    reinterpret_cast<FreeFn>(Va(0x126e016))(block, bytes);
+    if (block) _InterlockedIncrement(&avoidFrees);
+    RefreshAvoidActiveBytes();
+}
+bool AdoptModelBitset(U model) {
+    if (!model) return false;
+    __try {
+        ObserveAvoidSerials(model);
+        U manager = L<U>(model, 0xb0);
+        if (manager && L<U>(manager, 0x1f0) > kAvoidSerialCap) return false;
+        U c4 = L<U>(model, 0xc4);
+        if (!c4) return false;
+        U c8 = L<U>(model, 0xc8), cc = L<U>(model, 0xcc);
+        if (!cc || L<U>(cc, 0x90) != c4 || (c8 && L<U>(c8, 0x90) != c4)) return false;
+        if (IsEnlargedBitset(c4)) {
+            _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(kAvoidBitsetBytes));
+            if (_InterlockedCompareExchange(&avoidAllocs, 0, 0) == 0) _InterlockedIncrement(&avoidAllocs);
+            avoidModel = model; avoidModelBits = c4; ObserveAvoidSerials(model);
+            return true;
+        }
+        // A recycled address is never identity. A surviving valid trailer proves the previous
+        // allocation's size and preserves its high bits; otherwise only the stock prefix exists.
+        bool prevEnlarged = HasValidAvoidTrailer(c4);
+        using AllocFn = void* (__cdecl*)(U);
+        using FreeFn = void (__cdecl*)(void*, U);
+        void* fresh = reinterpret_cast<AllocFn>(Va(0x10d3140))(kAvoidAllocBytes);
+        if (!fresh) return false;
+        if (prevEnlarged) {
+            memcpy(fresh, reinterpret_cast<const void*>(static_cast<uintptr_t>(c4)), kAvoidBitsetBytes);
+            ScrubAvoidTrailer(c4);
+        } else {
+            memcpy(fresh, reinterpret_cast<const void*>(static_cast<uintptr_t>(c4)), kStockAvoidBitsetBytes);
+            memset(static_cast<B*>(fresh) + kStockAvoidBitsetBytes, 0, kAvoidBitsetBytes - kStockAvoidBitsetBytes);
+        }
+        StampAvoidTrailer(fresh);
+        U freshAddr = static_cast<U>(reinterpret_cast<uintptr_t>(fresh));
+        ForgetEnlargedBlock(c4);
+        RecordEnlargedBlock(freshAddr);
+        *reinterpret_cast<volatile U*>(model + 0xc4) = freshAddr;
+        *reinterpret_cast<volatile U*>(cc + 0x90) = freshAddr;
+        if (c8) *reinterpret_cast<volatile U*>(c8 + 0x90) = freshAddr;
+        reinterpret_cast<FreeFn>(Va(0x126e016))(reinterpret_cast<void*>(static_cast<uintptr_t>(c4)),
+                                                prevEnlarged ? kAvoidAllocBytes : kStockAvoidBitsetBytes);
+        _InterlockedIncrement(&avoidAllocs);
+        _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(kAvoidBitsetBytes));
+        avoidModel = model; avoidModelBits = freshAddr; ObserveAvoidSerials(model);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void SampleAvoidWords(U& allocs, U& frees, U& serialRefusals, U& activeBytes) {
+    allocs = static_cast<U>(_InterlockedCompareExchange(&avoidAllocs, 0, 0));
+    frees = static_cast<U>(_InterlockedCompareExchange(&avoidFrees, 0, 0));
+    serialRefusals = static_cast<U>(_InterlockedCompareExchange(&avoidSerialRefusals, 0, 0));
+    activeBytes = static_cast<U>(_InterlockedCompareExchange(&avoidActiveBytes, 0, 0));
+}
+U AvoidSerialHighWater() { return static_cast<U>(_InterlockedCompareExchange(&avoidSerialHighWater, 0, 0)); }
 void Start(U image_delta, U requested) {
     delta = image_delta; mode = requested;
     for (U i = 0; i < WordCount; ++i) words[i] = 0;
@@ -339,10 +575,16 @@ bool BeginStage(Stage& st, void* modelPointer) {
     memset(&st, 0, sizeof(st));
     st.delta = delta;
     st.model = static_cast<U>(reinterpret_cast<uintptr_t>(modelPointer));
+    ObserveAvoidSerials(st.model);
     __try {
+        U manager = L<U>(st.model, 0xb0);
+        if (manager && L<U>(manager, 0x1f0) > kAvoidSerialCap) return false;
         st.avoid = L<U>(st.model, 0xcc); st.combat = L<U>(st.model, 0xc8);
         if (!st.avoid) return false;
         st.avoidBits = L<U>(st.avoid, 0x90);
+        bool enlarged = IsEnlargedBitset(st.avoidBits);
+        st.avoidSerialCap = enlarged ? kAvoidSerialCap : kStockAvoidSerialCap;
+        _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(enlarged ? kAvoidBitsetBytes : (st.avoidBits ? kStockAvoidBitsetBytes : 0u)));
         U table = L<U>(st.avoid, 0);
         words[AvoidVtable] = static_cast<LONG>(table - delta);
         words[AvoidSlot14] = static_cast<LONG>(L<U>(table, 0x14) - delta);
@@ -386,13 +628,16 @@ void CountPlan(const Plan& p) {
     case KindDiffTeam: Bump(OwnerDiffTeam); break;
     case KindForeign: Bump(OwnerForeignClass); break;
     case KindUnsupported: Bump(OwnerUnsupported); break;
+    case KindSerialOutOfBounds: Bump(OwnerUnsupported); _InterlockedIncrement(&avoidSerialRefusals); break;
     default: Bump(OwnerFaults); break;
     }
 }
 void AddPlanTime(U wallUs, U threadUs) { Bump(PlanUs, wallUs); Bump(PlanThreadUs, threadUs); }
 
 bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Original original, void* context) {
+    if (p.kind == KindSerialOutOfBounds) return false;
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
+    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s)) return false;
     Side sides[2];
     B before13R = 0, before13S = 0;
     U avoidQueued = 0, combatQueued = 0;
@@ -431,7 +676,9 @@ bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Origina
             }
             if (!unit) continue;
             U bit = 1u << (side.key & 31);
-            if (!(simulated[k] & bit)) {
+            const bool priorSameKey = k == 1 && sides[0].active && sides[0].tracker == side.tracker &&
+                sides[0].key == side.key && appended[0];
+            if (!side.seen && !priorSameKey) {
                 simulated[k] |= bit; appended[k] = true; ++expectedCount[k];
                 Bump(PredictedTrackerAppends);
                 if (k == 0 && sides[1].active && sides[1].tracker == side.tracker) {
@@ -450,7 +697,7 @@ bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Origina
             if (appended[k]) {
                 U data = L<U>(side.tracker, 0x2024 + 0xc);
                 U position = (shared && k == 0 && appended[1]) ? finalCount - 2 : finalCount - 1;
-                if (L<uint16_t>(data, position * 2) != side.key) miss |= MissTracker;
+                if (L<uint16_t>(data, position * 2) != static_cast<uint16_t>(side.key)) miss |= MissTracker;
             }
             bool distance = (k == 0 ? (p.flags & FlagDistR) : (p.flags & FlagDistS)) != 0;
             bool pairEvent = diff && appended[k] && distance;
@@ -497,13 +744,17 @@ bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Origina
 }
 bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context) {
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
+    if (p.kind == KindSerialOutOfBounds) return false;
+    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s)) return false;
     if (p.kind != KindPort) { Bump(OwnerCallbacks); return original(context, sp, rp); }
-    // The avoidance predicate read the manager's per-serial bitset; any change since stage entry
-    // (for example by an earlier vt+0x14) makes the plan stale: execute the original instead.
+    // A stale plan may use the original only while its current bitmap supports both serials.
+    // Beyond the active contract, fail explicitly instead of letting native code write out of bounds.
     if (p.flags & FlagUsedAvail) {
-        U bits = L<U>(st.avoid, 0x90);
-        if (bits != st.avoidBits || ManagerBit(bits, L<U>(r, 0x2c)) != ((p.flags & FlagBitR) ? 1u : 0u) ||
-            ManagerBit(bits, L<U>(s, 0x2c)) != ((p.flags & FlagBitS) ? 1u : 0u)) {
+        U bits = L<U>(st.avoid, 0x90), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
+        U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
+        if (sr >= cap || ss >= cap) return false;
+        if (bits != st.avoidBits || ManagerBit(bits, sr, cap) != ((p.flags & FlagBitR) ? 1u : 0u) ||
+            ManagerBit(bits, ss, cap) != ((p.flags & FlagBitS) ? 1u : 0u)) {
             Bump(ReplayRevalidated); Bump(OwnerCallbacks);
             return original(context, sp, rp);
         }

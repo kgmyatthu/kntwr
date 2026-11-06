@@ -350,7 +350,9 @@ void SampleCatalogStorage(uint32_t words[CatalogStorageWordCount]);
 // Battle activation only, after Start and before Stage. Allocation/prefault/warmup
 // and participant preparation stay on the caller; only scene/catalog capture uses capture_at_tick.
 // Capacity fixes every activation-sized buffer: movement slots use capacity.primary (never records),
-// the owned grid uses records/cells/memberships. Nothing grows afterwards: a Stage whose worklist or a grid
+// the owned grid uses records/cells/memberships. Admission ceilings are distinct: primary/work <= 131072,
+// merged primary+secondary records <= 262144, cells <= 1048576, memberships <= 2097152;
+// primary must be nonzero and records must cover it. Nothing grows afterwards: a Stage whose worklist or a grid
 // capture whose registries/cells/memberships exceed the capacity refuses before any publication or game write.
 // A failed or mismatched activation leaves owned execution unavailable, never partially published.
 bool ActivateOwned(void* model, const kntwr_workload::Capacity& capacity);

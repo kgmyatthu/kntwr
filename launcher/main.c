@@ -3,16 +3,18 @@
  *
  * Flow: locate game directory (--game argument, else the saved configuration, else every Steam library, else -- interactively
  * only -- a folder picker) -> validate Napoleon.exe (PE32/i386 + SHA-256 pin, streamed, no heap
- * copy) -> validate the adjacent runtime DLL (PE32/i386 DLL, start/stop/state/profile/trace exports, file-mapped, no
- * heap copy) -> refuse if any Napoleon.exe is already running -> CreateProcessW the game -> wait for loader stability ->
- * verify the remote lifetime (image file identity, main module base) -> remote LoadLibraryW of the runtime DLL ->
- * verify the remote module against the local file -> remote kntwr_start(config) -> monitor kntwr_state until game exit,
- * Ctrl+C or --observe-seconds.  Activation is only reported when the in-process status says ACTIVE with every requested
+ * copy) -> validate the adjacent runtime DLL (PE32/i386 DLL, start/stop/state/profile/trace/variant_bootstrap exports, file-mapped, no
+ * heap copy) -> refuse if any Napoleon.exe is already running -> CreateProcessW the game. Large mode next loads and verifies
+ * the runtime through remote ntdll!LdrLoadDll and calls kntwr_variant_bootstrap before the initial thread resumes; other
+ * modes wait for loader stability and use remote LoadLibraryW. Both paths verify the remote lifetime (image file identity,
+ * main module base), verify the remote module against the local file, then call kntwr_start(config) and monitor kntwr_state
+ * until game exit, Ctrl+C or --observe-seconds.  Activation is only reported when the in-process status says ACTIVE with every requested
  * feature bit set. Game files are read-only; outputs are --receipt and its .profile.bin / .ticks.bin companions.
  *
  * Contract with kntwr_runtime.dll (include/kntwr_runtime.h):
  *   kntwr_start  (_kntwr_start@4)  WINAPI thread entry, param = pointer to kntwr_config in the game; returns 0 on success.
  *   kntwr_stop   (_kntwr_stop@4)   WINAPI thread entry; returns 0 on success.
+ *   kntwr_variant_bootstrap (_kntwr_variant_bootstrap@4) WINAPI thread entry, param = native image base; returns 0 on success.
  *   kntwr_state  (DATA export)    a kntwr_status object (128 bytes, sequence-locked); read with ReadProcessMemory.
  *   kntwr_trace  (DATA export)    966688-byte little-endian tick ring (ABI 8, 112 sites + raw gate QPC); live snapshots are observational.
  */
@@ -320,6 +322,7 @@ typedef struct Options {
     BOOL wounded;            /* --wounded[=PCT]: GAMEPLAY feature, shot deaths flip to the native wounded state with probability PCT% (KNTWR_WOUNDED in kntwr_config::gameplay_flags); implied by --features all unless --no-wounded */
     uint32_t wounded_pct;    /* PCT 1..100 (default KNTWR_WOUNDED_PCT_DEFAULT) */
     BOOL no_wounded;         /* --no-wounded: opt out of --wounded under --features all */
+    BOOL large_battle;       /* explicit pre-battle identity schema; never implied by --features all */
     BOOL no_cavalry_orbit;   /* --no-cavalry-orbit: opt out of cavalry_orbit (clears the default and the --features all implication) */
     BOOL gameplay_only;      /* --gameplay-only: replace the default feature set; no optimizations, all gameplay features (cavalry_orbit mask bit + implied --mounted-officer --drag-ladder --wounded); exclusive with --features */
     BOOL engage_census;      /* --engage-census: opt-in read-only AI engagement-depth diagnostic (KNTWR_ENGAGE_CENSUS); never implied by --features all */
@@ -390,7 +393,7 @@ static BOOL loco_shadow_effective(const Options *o)
 typedef struct DllInfo {
     uint32_t ts, size_of_image, checksum;
     uint32_t dir_rva, dir_size;
-    uint32_t start_rva, stop_rva, state_rva, profile_rva, trace_rva;
+    uint32_t start_rva, stop_rva, state_rva, profile_rva, trace_rva, variant_bootstrap_rva;
 } DllInfo;
 
 typedef struct TickTrace {
@@ -701,7 +704,7 @@ static const wchar_t *find_exports(rva_fn f, void *ctx, uint32_t dir_rva, uint32
     return found == n ? NULL : L"a required export is missing";
 }
 
-static const char *const k_export_names[5] = { "kntwr_start", "kntwr_stop", "kntwr_state", "kntwr_profile", "kntwr_trace" };
+static const char *const k_export_names[6] = { "kntwr_start", "kntwr_stop", "kntwr_state", "kntwr_profile", "kntwr_trace", "kntwr_variant_bootstrap" };
 
 typedef struct LocalCtx {
     const uint8_t *v;
@@ -745,7 +748,7 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     const wchar_t *why;
     const IMAGE_DATA_DIRECTORY *ed;
     LocalCtx x;
-    uint32_t rvas[5];
+    uint32_t rvas[6];
     const IMAGE_SECTION_HEADER *s;
     size_t sec_end;
 
@@ -760,12 +763,14 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     if (sec_end > n) return L"section table is out of range";
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return L"no export directory";
     ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    why = find_exports(local_rva, &x, ed->VirtualAddress, ed->Size, k_export_names, 5, rvas);
+    why = find_exports(local_rva, &x, ed->VirtualAddress, ed->Size, k_export_names, 6, rvas);
     if (why) return why;
     s = section_of(&x, rvas[0]);
     if (!s || !(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return L"kntwr_start is not in an executable section";
     s = section_of(&x, rvas[1]);
     if (!s || !(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return L"kntwr_stop is not in an executable section";
+    s = section_of(&x, rvas[5]);
+    if (!s || !(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return L"kntwr_variant_bootstrap is not in an executable section";
     s = section_of(&x, rvas[2]);
     if (!s || (s->Characteristics & IMAGE_SCN_MEM_EXECUTE) || !(s->Characteristics & IMAGE_SCN_MEM_READ))
         return L"kntwr_state is not in a readable data section";
@@ -801,6 +806,7 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     out->state_rva = rvas[2];
     out->profile_rva = rvas[3];
     out->trace_rva = rvas[4];
+    out->variant_bootstrap_rva = rvas[5];
     return NULL;
 }
 
@@ -1291,7 +1297,7 @@ static const wchar_t *verify_remote_runtime(Run *r, uint32_t base)
     const wchar_t *why;
     uint8_t *dir;
     BufCtx bc;
-    uint32_t rvas[5];
+    uint32_t rvas[6];
     why = read_remote_ident(r->proc, base, TRUE, &id);
     if (why) return why;
     if (id.ts != r->dll.ts || id.size_of_image != r->dll.size_of_image || id.checksum != r->dll.checksum)
@@ -1307,13 +1313,42 @@ static const wchar_t *verify_remote_runtime(Run *r, uint32_t base)
     bc.b = dir;
     bc.base_rva = id.dir_rva;
     bc.size = id.dir_size;
-    why = find_exports(buf_rva, &bc, id.dir_rva, id.dir_size, k_export_names, 5, rvas);
+    why = find_exports(buf_rva, &bc, id.dir_rva, id.dir_size, k_export_names, 6, rvas);
     HeapFree(GetProcessHeap(), 0, dir);
     if (why) return why;
     if (rvas[0] != r->dll.start_rva || rvas[1] != r->dll.stop_rva || rvas[2] != r->dll.state_rva ||
-        rvas[3] != r->dll.profile_rva || rvas[4] != r->dll.trace_rva)
+        rvas[3] != r->dll.profile_rva || rvas[4] != r->dll.trace_rva || rvas[5] != r->dll.variant_bootstrap_rva)
         return L"loaded module export RVAs differ from the validated DLL file";
     return NULL;
+}
+
+/* The returned module handle is not identity: match the loaded file and validated image before calling any export. */
+static BOOL accept_loaded_runtime(Run *r, uint32_t base, const wchar_t *loader)
+{
+    NameFind nf;
+    FileId mod_id, dll_id;
+    const wchar_t *why;
+    DWORD err = 0;
+    int rc;
+
+    nf.name = RUNTIME_DLL_NAME;
+    nf.base = nf.size = 0;
+    rc = module_walk(r->pid, name_cb, &nf, &err);
+    if (rc <= 0 || nf.base != base || !file_id_path(nf.path, &mod_id) || !file_id_handle(r->dll_file, &dll_id) ||
+        !same_id(&mod_id, &dll_id)) {
+        errsay(L"the module loaded by %ls (0x%08lX) is not the validated runtime DLL; the runtime was NOT started.\n",
+               loader, (unsigned long)base);
+        return FALSE;
+    }
+    why = verify_remote_runtime(r, base);
+    if (why) {
+        errsay(L"loaded runtime rejected: %ls. The runtime was NOT started.\n", why);
+        return FALSE;
+    }
+    r->dll_base = base;
+    r->state_addr = base + r->dll.state_rva;
+    say(L"Runtime loaded at 0x%08lX and verified against the local file.\n", (unsigned long)base);
+    return TRUE;
 }
 
 /* Locate kernel32!LoadLibraryW (possibly forwarded) in the game: containing local system module offset + matching remote module. */
@@ -3619,6 +3654,23 @@ static void print_loco(const Run *r)
             (double)w[23]/w[1]/1000.0, (double)w[23]/w[1]/12000.0);
 }
 
+static void print_capacity(const Run *r)
+{
+    static const char *const names[KNTWR_CAPACITY_WORDS] = { KNTWR_CAPACITY_LABELS };
+    const uint32_t *c = r->last.collision_words;
+    unsigned i;
+    if (!r->have_status) return;
+    say(L"  large_battle=%ls (immutable pre-battle schema; shared entity serials include secondary entities)\n", r->opt.large_battle ? L"ON" : L"OFF");
+    say(L"capacity guards: collision registry counts (not men or total gameplay entities); next serial = max assigned + 1\n  ");
+    for (i = 0; i < KNTWR_CAPACITY_WORDS; ++i) say(L"%hs=%lu ", names[i], (unsigned long)r->last.capacity_words[i]);
+    say(L"\n  identity_mode=%ls\n",
+        (r->last.capacity_words[KNTWR_CAP_GUARD_ACTIVE_BITS]&4u)
+            ? L"full-32-bit native-chain audit; complete collision workload; unsafe LOD thinning/native-query census bypassed (outer PROFILE timing retained)"
+            : L"legacy low-domain native query behavior");
+    say(L"\n  guarded_rebuilds=%lu avoid_allocs=%lu avoid_frees=%lu serial_refusals=%lu active_bitmap_bytes=%lu\n",
+        (unsigned long)c[27], (unsigned long)c[28], (unsigned long)c[29], (unsigned long)c[30], (unsigned long)c[31]);
+}
+
 static void print_collide(const Run *r)
 {
     const uint32_t *w = r->last.collide_words;
@@ -5159,6 +5211,24 @@ static void sb_loco(Sb *b, const Run *r)
     sb_fmt(b, "},\n");
 }
 
+static void sb_capacity(Sb *b, const Run *r)
+{
+    static const char *const names[KNTWR_CAPACITY_WORDS] = { KNTWR_CAPACITY_LABELS };
+    const uint32_t *c = r->last.collision_words;
+    unsigned i;
+    if (!r->have_status) { sb_fmt(b, "  \"capacity_guards\": null,\n"); return; }
+    sb_fmt(b, "  \"capacity_guards\": {\"count_domain\": \"collision registry records, not men or total gameplay entities\", "
+        "\"next_serial_domain\": \"max assigned creation serial + 1\", "
+        "\"guard_active_bits\": \"bit0 guarded manager stage, bit1 all five model lifecycle slots, bit2 full-32-bit native-chain audit (LOD thinning/native-query census bypassed; outer PROFILE retained), bit3 immutable large-battle schema\", "
+        "\"identity_mode\": \"%s\", \"words\": {",
+        (r->last.capacity_words[KNTWR_CAP_GUARD_ACTIVE_BITS]&4u) ? "full32_native_chain_audit" : "legacy_low_domain");
+    for (i = 0; i < KNTWR_CAPACITY_WORDS; ++i)
+        sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)r->last.capacity_words[i]);
+    sb_fmt(b, "}, \"guarded_rebuild_attempts\": %lu, \"avoid_allocations\": %lu, \"avoid_frees\": %lu, "
+        "\"serial_refusals\": %lu, \"active_bitmap_bytes\": %lu},\n",
+        (unsigned long)c[27], (unsigned long)c[28], (unsigned long)c[29], (unsigned long)c[30], (unsigned long)c[31]);
+}
+
 static void sb_collide(Sb *b, const Run *r)
 {
     unsigned i;
@@ -5179,10 +5249,14 @@ static void sb_collide(Sb *b, const Run *r)
            "pairs, contacts and callbacks exclude native query internals; inspect native_queries, not just "
            "solver_ticks, when judging solver usage or speedup; "
            "maxima, last exception and diagnostic fields are not totals or per-tick averages; "
-           "diagnostic fields retain the first offending node snapshot per activation; reason 0 means none; "
-           "record 131072 means no known context; cell 4294967295 means unmappable; "
-           "chain context is the first known record occupying the cell, not the foreign owner slot; "
-           "vtable is from the known current record, not an unchecked foreign owner; "
+           "diagnostics describe the latest attempt, reset before owned-to-audit and runtime stage retries; "
+           "reason 0 means none; reasons 1..14 are its first offending node snapshot: record is the query slot, "
+           "cell 4294967295 is unmappable, chain context is the first known record in the cell, "
+           "and vtable comes from that known record rather than an unchecked foreign owner; "
+           "reason >=256 is the final prewrite refusal (CapacityIssue; 256 is non-capacity): "
+           "record=query slot or 4294967295, node=observed attempted count, type=inclusive bound, "
+           "vtable=site detail index or 4294967295, owner=Phase, payload=RefusalFlag bits, "
+           "id=failure Word, cell=attempted SourceKind, expected_record=this attempt's first NodeIssue; "
            "solver takes priority over PROFILE census; ");
     sb_fmt(b, "private reduction starts from existing accumulators, outgoing-first then incoming packet-index order; "
            "deterministic, not bit-identical to native float order; rebuilt worklist is published before callbacks; "
@@ -5551,6 +5625,7 @@ static BOOL write_receipt(Run *r, int exit_code)
            r->opt.mounted_officer_widen ? "true" : "false");
     sb_fmt(&b, "  \"drag_ladder_requested\": %s,\n", r->opt.drag_ladder ? "true" : "false");
     sb_fmt(&b, "  \"wounded_requested\": %s,\n", r->opt.wounded ? "true" : "false");
+    sb_fmt(&b, "  \"large_battle_requested\": %s,\n", r->opt.large_battle ? "true" : "false");
     sb_fmt(&b, "  \"engage_census_requested\": %s,\n", r->opt.engage_census ? "true" : "false");
     sb_fmt(&b, "  \"va_floor_mib\": %lu,\n  \"va_hole_mib\": %lu,\n",
            (unsigned long)(r->opt.va_floor_mib ? r->opt.va_floor_mib : (KNTWR_MEMORY_MIN_AVAIL_VIRTUAL >> 20)),
@@ -5604,6 +5679,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_brain(&b, r);
     sb_brain_states(&b, r);
     sb_collision(&b, r);
+    sb_capacity(&b, r);
     sb_collide(&b, r);
     sb_collide_lod(&b, r);
     sb_loco(&b, r);
@@ -6238,6 +6314,7 @@ static int finish(Run *r, int code, const wchar_t *outcome)
     print_brain_sites(r);
     print_brain_states(r);
     print_collision(r);
+    print_capacity(r);
     print_collide(r);
     print_collide_lod(r);
     print_loco(r);
@@ -6353,6 +6430,201 @@ static const wchar_t *rc_text(int rc)
                            : L"CreateRemoteThread failed";
 }
 
+/* The initial thread has not run, so kernel32 and its LoadLibraryW cannot be assumed to exist.  Match the remote
+   ntdll image to this x86 launcher's system ntdll before transferring the local LdrLoadDll export offset. */
+static BOOL resolve_remote_ldrloaddll(Run *r, uint32_t *addr)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC p = ntdll ? GetProcAddress(ntdll, "LdrLoadDll") : NULL;
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS32 *nt;
+    uint64_t cursor = 0;
+    uint32_t off;
+
+    if (!p) { win_fail(L"early ntdll resolution: resolving local LdrLoadDll", GetLastError()); return FALSE; }
+    dos = (const IMAGE_DOS_HEADER *)ntdll;
+    nt = (const IMAGE_NT_HEADERS32 *)((const uint8_t *)ntdll + dos->e_lfanew);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        errsay(L"early ntdll resolution: the local system ntdll is not a valid x86 PE32 image.\n");
+        return FALSE;
+    }
+    off = (uint32_t)((uintptr_t)p - (uintptr_t)ntdll);
+    if (off >= nt->OptionalHeader.SizeOfImage) {
+        errsay(L"early ntdll resolution: local LdrLoadDll is outside the verified system image.\n");
+        return FALSE;
+    }
+
+    /* The loader list is unavailable before initial-thread startup. The kernel
+       image mappings already exist; inspect each allocation's header once. */
+    while (cursor <= UINT32_MAX) {
+        MEMORY_BASIC_INFORMATION region;
+        uint64_t next;
+        if (VirtualQueryEx(r->proc, (LPCVOID)(uintptr_t)cursor, &region, sizeof region) != sizeof region) {
+            DWORD error = GetLastError();
+            if (error == ERROR_INVALID_PARAMETER) break;
+            win_fail(L"early ntdll resolution: querying mapped images", error);
+            return FALSE;
+        }
+        next = (uint64_t)(uintptr_t)region.BaseAddress + region.RegionSize;
+        if (next <= cursor) {
+            errsay(L"early ntdll resolution: invalid mapped-region extent.\n");
+            return FALSE;
+        }
+        if (region.State == MEM_COMMIT && region.Type == MEM_IMAGE &&
+            region.BaseAddress == region.AllocationBase) {
+            const uint32_t base = (uint32_t)(uintptr_t)region.AllocationBase;
+            RemoteIdent id;
+            IMAGE_EXPORT_DIRECTORY exports;
+            char name[sizeof("ntdll.dll")];
+            if (!read_remote_ident(r->proc, base, TRUE, &id) &&
+                id.ts == nt->FileHeader.TimeDateStamp &&
+                id.size_of_image == nt->OptionalHeader.SizeOfImage &&
+                id.checksum == nt->OptionalHeader.CheckSum &&
+                (uint64_t)base + id.size_of_image <= UINT64_C(0x100000000) &&
+                id.dir_rva && id.dir_size >= sizeof exports &&
+                (uint64_t)id.dir_rva + sizeof exports <= id.size_of_image &&
+                remote_read(r->proc, base + id.dir_rva, &exports, sizeof exports) &&
+                (uint64_t)exports.Name + sizeof name <= id.size_of_image &&
+                remote_read(r->proc, base + exports.Name, name, sizeof name) &&
+                name[sizeof name - 1] == '\0' && _stricmp(name, "ntdll.dll") == 0) {
+                MEMORY_BASIC_INFORMATION code;
+                DWORD access;
+                const uint32_t target = base + off;
+                if (VirtualQueryEx(r->proc, (LPCVOID)(uintptr_t)target, &code, sizeof code) != sizeof code)
+                    return FALSE;
+                access = code.Protect & 0xffu;
+                if (code.State != MEM_COMMIT || code.AllocationBase != region.AllocationBase ||
+                    (code.Protect & PAGE_GUARD) ||
+                    (access != PAGE_EXECUTE && access != PAGE_EXECUTE_READ &&
+                     access != PAGE_EXECUTE_READWRITE && access != PAGE_EXECUTE_WRITECOPY)) {
+                    errsay(L"early ntdll resolution: verified LdrLoadDll target is not executable.\n");
+                    return FALSE;
+                }
+                *addr = target;
+                say(L"Verified pre-loader ntdll image at 0x%08lX; LdrLoadDll at 0x%08lX.\n",
+                    (unsigned long)base, (unsigned long)target);
+                return TRUE;
+            }
+        }
+        cursor = next;
+    }
+    errsay(L"early ntdll resolution: no mapped x86 ntdll matches the local system image identity.\n");
+    return FALSE;
+}
+
+typedef struct EarlyLoadBlock {
+    uint32_t ldr_load_dll;
+    uint16_t length, maximum_length;
+    uint32_t buffer;
+    uint32_t status;
+    uint32_t module;
+    wchar_t path[1];
+} EarlyLoadBlock;
+
+/* Load and verify the runtime, then install the immutable large-mode schema while the game's initial thread is suspended. */
+static BOOL early_variant_bootstrap(Run *r)
+{
+    /* x86 thread proc: preserve LdrLoadDll(NULL, NULL, &unicode_at_4, &module_at_16)'s NTSTATUS at offset 12,
+       then return the HMODULE or 0. */
+    static const uint8_t stub[] = {
+        0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08,       /* push ebp; mov ebp,esp; push ebx; mov ebx,[ebp+8] */
+        0x8D, 0x43, 0x10, 0x50, 0x8D, 0x43, 0x04, 0x50, /* push &module; push &unicode */
+        0x6A, 0x00, 0x6A, 0x00, 0xFF, 0x13,             /* push 0; push 0; call [ebx] */
+        0x89, 0x43, 0x0C,                               /* mov [ebx+12],eax (actual NTSTATUS) */
+        0x85, 0xC0, 0x78, 0x05, 0x8B, 0x43, 0x10,       /* test eax,eax; js fail; mov eax,[ebx+16] (NT_SUCCESS) */
+        0xEB, 0x02, 0x31, 0xC0,                         /* jmp done; fail: xor eax,eax */
+        0x5B, 0xC9, 0xC2, 0x04, 0x00                    /* done: pop ebx; leave; ret 4 */
+    };
+    uint32_t ldr = 0, mem = 0, ldr_status = 0, loaded = 0;
+    SIZE_T path_bytes, data_bytes, total, wrote = 0;
+    uint8_t *local;
+    EarlyLoadBlock *block;
+    DWORD code = 0, err = 0;
+    int rc;
+
+    if (!resolve_remote_ldrloaddll(r, &ldr)) return FALSE;
+    path_bytes = (wcslen(r->dll_path) + 1) * sizeof(wchar_t);
+    if (path_bytes > 65535u) { errsay(L"early remote stub: runtime DLL path is too long for UNICODE_STRING.\n"); return FALSE; }
+    data_bytes = offsetof(EarlyLoadBlock, path) + path_bytes;
+    total = data_bytes + sizeof stub;
+    mem = (uint32_t)(uintptr_t)VirtualAllocEx(r->proc, NULL, total, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) { win_fail(L"early remote stub: VirtualAllocEx", GetLastError()); return FALSE; }
+    local = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total);
+    if (!local) {
+        errsay(L"early remote stub: out of memory.\n");
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    block = (EarlyLoadBlock *)local;
+    block->ldr_load_dll = ldr;
+    block->length = (uint16_t)(path_bytes - sizeof(wchar_t));
+    block->maximum_length = (uint16_t)path_bytes;
+    block->buffer = mem + (uint32_t)offsetof(EarlyLoadBlock, path);
+    memcpy(block->path, r->dll_path, path_bytes);
+    memcpy(local + data_bytes, stub, sizeof stub);
+    if (!WriteProcessMemory(r->proc, (LPVOID)(uintptr_t)mem, local, total, &wrote) || wrote != total ||
+        !FlushInstructionCache(r->proc, (LPCVOID)(uintptr_t)(mem + data_bytes), sizeof stub)) {
+        win_fail(L"early remote stub: writing the LdrLoadDll call block", GetLastError());
+        HeapFree(GetProcessHeap(), 0, local);
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    HeapFree(GetProcessHeap(), 0, local);
+
+    say(L"Loading the runtime before the first game instruction through remote ntdll!LdrLoadDll ...\n");
+    rc = remote_call(r, mem + (uint32_t)data_bytes, mem, 60000, 0xFFFFu, &code, &err);
+    if (rc != RC_OK) {
+        if (rc == RC_CREATE) win_fail(L"CreateRemoteThread(early LdrLoadDll stub)", err);
+        else if (rc == RC_DIED) report_remote_death(r, L"early LdrLoadDll stub");
+        else errsay(L"early LdrLoadDll stub %ls.\n", rc_text(rc));
+        if (rc == RC_TIMEOUT) r->remote_leaked = TRUE;
+        else if (rc != RC_DIED) VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    if (!remote_read(r->proc, mem + (uint32_t)offsetof(EarlyLoadBlock, status), &ldr_status, sizeof ldr_status) ||
+        !remote_read(r->proc, mem + (uint32_t)offsetof(EarlyLoadBlock, module), &loaded, sizeof loaded)) {
+        errsay(L"early LdrLoadDll completed, but its NTSTATUS/HMODULE result block could not be read; the initial thread was not resumed.\n");
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    if ((LONG)ldr_status < 0 || loaded == 0) {
+        errsay(L"early LdrLoadDll failed for \"%ls\" (NTSTATUS 0x%08lX, HMODULE 0x%08lX); the initial thread was not resumed.\n",
+               r->dll_path, (unsigned long)ldr_status, (unsigned long)loaded);
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    if (code != loaded) {
+        errsay(L"early LdrLoadDll result mismatch (NTSTATUS 0x%08lX, HMODULE 0x%08lX, thread return 0x%08lX); the initial thread was not resumed.\n",
+               (unsigned long)ldr_status, (unsigned long)loaded, (unsigned long)code);
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    if (!accept_loaded_runtime(r, loaded, L"early LdrLoadDll")) {
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+
+    say(L"Installing the large-battle visual-variant schema before the initial thread resumes ...\n");
+    rc = remote_call(r, r->dll_base + r->dll.variant_bootstrap_rva, r->exe_base, 60000, 0xFFFF0000u, &code, &err);
+    if (rc != RC_OK) {
+        if (rc == RC_CREATE) win_fail(L"CreateRemoteThread(kntwr_variant_bootstrap)", err);
+        else if (rc == RC_DIED) report_remote_death(r, L"kntwr_variant_bootstrap");
+        else errsay(L"kntwr_variant_bootstrap %ls.\n", rc_text(rc));
+        if (rc == RC_TIMEOUT) r->remote_leaked = TRUE;
+        else if (rc != RC_DIED) VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    if (code != 0) {
+        errsay(L"kntwr_variant_bootstrap failed before the first game instruction (returned 0x%08lX).\n", (unsigned long)code);
+        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+        return FALSE;
+    }
+    VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+    say(L"Large-battle visual-variant schema installed before the first game instruction.\n");
+    return TRUE;
+}
+
 static int install_runtime(Run *r)
 {
     ReadyScan scan, last;
@@ -6367,7 +6639,6 @@ static int install_runtime(Run *r)
     uint8_t *local = NULL;
     const wchar_t *why;
     RemoteIdent id;
-    NameFind nf;
     FileId mod_id;
 
     memset(&last, 0, sizeof last);
@@ -6485,7 +6756,7 @@ static int install_runtime(Run *r)
             (unsigned long)mf.base, (unsigned long)r->mss32_rep.runs_applied, (unsigned long)r->mss32_rep.bytes_applied, fz_count);
     }
 
-    if (!resolve_remote_loadlibrary(r, &ll_addr)) return EXIT_INSTALL;
+    if (!r->dll_base && !resolve_remote_loadlibrary(r, &ll_addr)) return EXIT_INSTALL;
 
     /* One remote page-granular block: [0,sizeof kntwr_config) kntwr_config, [sizeof kntwr_config,...) runtime DLL path. */
     plen_bytes = (wcslen(r->dll_path) + 1) * sizeof(wchar_t);
@@ -6542,7 +6813,8 @@ static int install_runtime(Run *r)
                            (r->opt.brain_retarget_jitter ? KNTWR_AI_RETARGET_JITTER : 0u);
     r->cfg.ai_prepass_flags = r->opt.ai_prepass_flags;
     r->cfg.gameplay_flags = (r->opt.drag_ladder ? KNTWR_DRAG_LADDER : 0u) |
-                            (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u);
+                            (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u) |
+                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u);
     memcpy(local, &r->cfg, sizeof r->cfg);
     memcpy(local + sizeof r->cfg, r->dll_path, plen_bytes);
     {
@@ -6556,44 +6828,32 @@ static int install_runtime(Run *r)
     }
     HeapFree(GetProcessHeap(), 0, local);
 
-    say(L"Loading %ls into the game ...\n", r->dll_path);
-    rc = remote_call(r, ll_addr, mem + sizeof r->cfg, 60000, 0xFFFFu, &code, &err);
-    if (rc != RC_OK) {
-        if (rc == RC_CREATE) win_fail(L"CreateRemoteThread(LoadLibraryW)", err);
-        else if (rc == RC_DIED) report_remote_death(r, L"remote LoadLibraryW");
-        else errsay(L"remote LoadLibraryW %ls.\n", rc_text(rc));
-        if (rc == RC_TIMEOUT) r->remote_leaked = TRUE;
-        else if (rc != RC_DIED) VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
-        return EXIT_INSTALL;
+    if (!r->dll_base) {
+        say(L"Loading %ls into the game ...\n", r->dll_path);
+        rc = remote_call(r, ll_addr, mem + sizeof r->cfg, 60000, 0xFFFFu, &code, &err);
+        if (rc != RC_OK) {
+            if (rc == RC_CREATE) win_fail(L"CreateRemoteThread(LoadLibraryW)", err);
+            else if (rc == RC_DIED) report_remote_death(r, L"remote LoadLibraryW");
+            else errsay(L"remote LoadLibraryW %ls.\n", rc_text(rc));
+            if (rc == RC_TIMEOUT) r->remote_leaked = TRUE;
+            else if (rc != RC_DIED) VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+            return EXIT_INSTALL;
+        }
+        if (code == 0) {
+            note_game_exit(r);
+            errsay(L"LoadLibraryW returned NULL inside the game for \"%ls\" (missing dependency, wrong architecture or blocked "
+                   L"load). %ls\n", r->dll_path,
+                   r->game_exited ? L"The game process has since exited." : L"The game keeps running unmodified.");
+            VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+            return EXIT_INSTALL;
+        }
+        if (!accept_loaded_runtime(r, code, L"LoadLibraryW")) {
+            VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
+            return EXIT_INSTALL;
+        }
+    } else {
+        say(L"Reusing the runtime loaded and verified before the first game instruction at 0x%08lX.\n", (unsigned long)r->dll_base);
     }
-    if (code == 0) {
-        note_game_exit(r);
-        errsay(L"LoadLibraryW returned NULL inside the game for \"%ls\" (missing dependency, wrong architecture or blocked "
-               L"load). %ls\n", r->dll_path,
-               r->game_exited ? L"The game process has since exited." : L"The game keeps running unmodified.");
-        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
-        return EXIT_INSTALL;
-    }
-
-    /* The returned HMODULE must be exactly the module with our DLL's file identity, and must match the validated file. */
-    nf.name = RUNTIME_DLL_NAME;
-    nf.base = nf.size = 0;
-    rc = module_walk(r->pid, name_cb, &nf, &err);
-    if (rc <= 0 || nf.base != (uint32_t)code || !file_id_path(nf.path, &mod_id) || !file_id_handle(r->dll_file, &pid_id) ||
-        !same_id(&mod_id, &pid_id)) {
-        errsay(L"the module loaded by LoadLibraryW (0x%08lX) is not the validated runtime DLL; the runtime was NOT started.\n", (unsigned long)code);
-        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
-        return EXIT_INSTALL;
-    }
-    why = verify_remote_runtime(r, nf.base);
-    if (why) {
-        errsay(L"loaded runtime rejected: %ls. The runtime was NOT started.\n", why);
-        VirtualFreeEx(r->proc, (LPVOID)(uintptr_t)mem, 0, MEM_RELEASE);
-        return EXIT_INSTALL;
-    }
-    r->dll_base = nf.base;
-    r->state_addr = r->dll_base + r->dll.state_rva;
-    say(L"Runtime loaded at 0x%08lX and verified against the local file.\n", (unsigned long)r->dll_base);
 
     rc = remote_call(r, r->dll_base + r->dll.start_rva, mem, 30000, 0xFFFF0000u, &code, &err);
     if (rc != RC_OK) {
@@ -6620,7 +6880,9 @@ static int install_runtime(Run *r)
 
 /* Stop wait policy. A runtime tick in shadow modes can run for tens of seconds, and kntwr_stop only confirms
    KNTWR_STOPPED after the tick owner drains, slots are restored, and modules are stopped. The launcher therefore
-   waits at least kStopTimeoutMs and keeps waiting up to kStopProgressCapMs while the status still changes. */
+   waits at least kStopTimeoutMs and keeps waiting up to kStopProgressCapMs while the status still changes.
+   A successful large-battle Stop deliberately leaves the visual-variant representation installed until game
+   process exit; stop_confirmed covers the drained runtime, not restoration of that process-lifetime schema. */
 enum { kStopTimeoutMs = 15000, kStopProgressCapMs = 60000 };
 
 static BOOL request_stop(Run *r)
@@ -6748,28 +7010,14 @@ static BOOL close_observed_game(Run *r)
     return TRUE;
 }
 
-/* Unattended shutdown of our own game: the runtime must be confirmed STOPPED before WM_CLOSE, because the game's
-   WinMain teardown would otherwise destroy engine objects under a still-running tick. If the stop cannot be
-   confirmed, no WM_CLOSE is posted; only the launched process (retained handle) is terminated. */
-static BOOL stop_then_close_game(Run *r)
+/* A requested exit owns this launched process, not an arbitrary attached game.
+   Keep capacity/query/bitmap hooks and native TBB lifetime protection resident
+   while WM_CLOSE destroys the battle. Stopping first can restore unsafe native
+   routes in a still-live high-serial world. The process join below is the final
+   lifetime barrier; no remote stop/free is legal after the process has exited. */
+static BOOL close_guarded_game(Run *r)
 {
-    if (!r->stop_confirmed && r->proc && process_alive(r->proc)) {
-        request_stop(r);
-        r->stop_requested = TRUE;
-    }
-    if (r->stop_confirmed || !r->proc || !process_alive(r->proc)) return close_observed_game(r);
-    r->game_close_requested = TRUE;
-    errsay(L"runtime stop was not confirmed; NOT sending WM_CLOSE into a live runtime. Terminating only the launched game (pid %lu).\n",
-           (unsigned long)r->pid);
-    if (TerminateProcess(r->proc, ERROR_TIMEOUT)) r->game_terminated = TRUE;
-    else r->game_stop_error = GetLastError();
-    if (WaitForSingleObject(r->proc, 5000) == WAIT_OBJECT_0) {
-        r->game_exited = TRUE;
-        GetExitCodeProcess(r->proc, &r->game_exit);
-    } else if (!r->game_stop_error) {
-        r->game_stop_error = ERROR_TIMEOUT;
-    }
-    return FALSE;
+    return close_observed_game(r);
 }
 
 static int monitor(Run *r)
@@ -6835,7 +7083,7 @@ static int monitor(Run *r)
             if (!read_profile(r)) say(L"Final profile read unavailable; using the last complete periodic copy if retained.\n");
             profile_ok = write_profile(r);
             if (r->opt.exit_game_after_observe) {
-                if (!stop_then_close_game(r)) return EXIT_GAME_STOP_FAILED;
+                if (!close_guarded_game(r)) return EXIT_GAME_STOP_FAILED;
             } else {
                 note_game_exit(r);
                 if (r->game_exited)
@@ -6852,12 +7100,20 @@ static int monitor(Run *r)
             r->game_exited = TRUE;
             say(L"Game exited with code 0x%08lX.\n", (unsigned long)r->game_exit);
             if (r->have_status) { print_status(&r->last, r->opt.mask); print_crash(&r->last); if (r->opt.va_watch) print_va_watch(&r->last, TRUE); }
+            if (r->game_exit == KNTWR_CAPACITY_FATAL_EXCEPTION) {
+                if (!r->opt.large_battle)
+                    errsay(L"Capacity admission refused before an unsafe native write. Relaunch with --large-battle before creating/loading a battle; the shared entity serial includes secondary scenery, not just men. This is not an out-of-memory diagnosis.\n");
+                else
+                    errsay(L"Large-battle capacity guard refused an unsupported or unrecoverable state before unsafe native writes; inspect the last capacity counters and error detail. No stock fallback was attempted.\n");
+                if (r->have_status) print_capacity(r);
+            }
             if (r->game_exit != 0) say(L"  (non-zero exit: the runtime state above is the last snapshot taken before exit)\n");
             if (r->opt.mask & (KNTWR_PROFILE | KNTWR_GRID_CENSUS | KNTWR_AI_CENSUS))
                 say(L"Game exited before final capture; using the last periodic profile snapshot (normally <=1.2 s old).\n");
             if (r->active_generations)
                 say(L"Game exited before final tick capture; using the last complete periodic tick trace.\n");
             if (!write_profile(r)) return EXIT_RECEIPT;
+            if (r->game_exit == KNTWR_CAPACITY_FATAL_EXCEPTION) return EXIT_RUNTIME_FAILED;
             return r->ever_full ? EXIT_OK : EXIT_NOT_ACTIVE;
         }
         if (!read_status(r, &s, &why)) {
@@ -6891,7 +7147,7 @@ static int monitor(Run *r)
                     say(L"Runtime ACTIVE: every requested feature is active.\n");
                 } else {
                     if(s.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK])
-                        say(L"Runtime ACTIVE with VA-budget fallback: LOCO/COLLIDE use originals; budget_refusals=%lu; other features continue.\n",
+                        say(L"Runtime ACTIVE with VA-budget fallback: LOCO uses originals; collision retains guarded native audit; budget_refusals=%lu; other features continue.\n",
                             (unsigned long)s.memory_words[KNTWR_MEM_BUDGET_REFUSALS]);
                     else say(L"Runtime ACTIVE but PARTIAL: not every requested feature is active.\n");
                 }
@@ -6911,8 +7167,10 @@ static int monitor(Run *r)
         if (r->opt.va_watch && now_ms() - last_va >= 10000) { print_va_watch(&s, FALSE); last_va = now_ms(); }
         if (r->opt.engage_census && s.phase == KNTWR_ACTIVE && now_ms() - last_ec >= 10000) { print_engage_census_line(s.engage_census_words); last_ec = now_ms(); }
         if (s.phase == KNTWR_FAILED) {
-            errsay(L"runtime failure: error=0x%08lX detail=0x%08lX. Requesting stop so original code is restored.\n",
+            errsay(L"runtime failure: error=0x%08lX detail=0x%08lX. Requesting safe stop; live large-battle guards cannot be detached.\n",
                    (unsigned long)s.error, (unsigned long)s.error_detail);
+            if (s.error == KNTWR_ERROR_CAPACITY && !r->opt.large_battle)
+                errsay(L"Capacity safety refusal: shared entity creation serials include secondary entities, not just men. Relaunch with --large-battle before loading the battle; this is not an OOM diagnosis.\n");
             write_profile(r);
             request_stop(r);
             r->stop_requested = TRUE;
@@ -7135,9 +7393,23 @@ static BOOL launch_game(Run *r)
             return FALSE;
         }
         if (r->opt.no_gameplay_patch) {
+            if (r->opt.large_battle) {
+                r->proc = pi.hProcess;
+                r->pid = pi.dwProcessId;
+                r->exe_base = base;
+                r->cfg.main_thread_id = pi.dwThreadId;
+                if (!early_variant_bootstrap(r)) {
+                    launch_abort(&pi);
+                    r->proc = NULL;
+                    r->pid = 0;
+                    r->dll_base = r->state_addr = 0;
+                    return FALSE;
+                }
+            }
             if (ResumeThread(pi.hThread) == (DWORD)-1) {
                 win_fail(L"ResumeThread(Napoleon.exe)", GetLastError());
                 launch_abort(&pi);
+                if (r->opt.large_battle) { r->proc = NULL; r->pid = 0; r->dll_base = r->state_addr = 0; }
                 return FALSE;
             }
             r->exe_base = base;
@@ -7166,9 +7438,23 @@ static BOOL launch_game(Run *r)
                 launch_abort(&pi);
                 return FALSE;
             }
+            if (r->opt.large_battle) {
+                r->proc = pi.hProcess;
+                r->pid = pi.dwProcessId;
+                r->exe_base = base;
+                r->cfg.main_thread_id = pi.dwThreadId;
+                if (!early_variant_bootstrap(r)) {
+                    launch_abort(&pi);
+                    r->proc = NULL;
+                    r->pid = 0;
+                    r->dll_base = r->state_addr = 0;
+                    return FALSE;
+                }
+            }
             if (ResumeThread(pi.hThread) == (DWORD)-1) {
                 win_fail(L"ResumeThread(Napoleon.exe)", GetLastError());
                 launch_abort(&pi);
+                if (r->opt.large_battle) { r->proc = NULL; r->pid = 0; r->dll_base = r->state_addr = 0; }
                 return FALSE;
             }
             r->gp_applied = TRUE;
@@ -7293,6 +7579,11 @@ static void usage(void)
         L"  --no-arena-release    opt out of --arena-release under --features all\n"
         L"  --heap-optimize       opt-in HeapOptimizeResources at teardown and <640 MiB watermark (1 Hz GlobalMemoryStatusEx\n"
         L"                        sample even without --va-watch; arena_words, receipt arena). Default off.\n"
+        L"  --large-battle        explicit immutable pre-battle full-width entity identity schema; default OFF, NEVER implied by --features all.\n"
+        L"                        Select before loading a battle. All multiplayer peers must use the same mode; stock peers are incompatible.\n"
+        L"                        Normal mode safely refuses before shared entity serial 65536 (includes secondary entities, not just men).\n"
+        L"                        Large mode permits serials 0..262175; actual body/registry counts are separate. Hooks remain until world destruction.\n"
+        L"                        Excludes experimental --features formation and ballistics; use --features all for the supported stack.\n"
         L"  --gameplay-only       replace the default all,cavalry_orbit feature set: NO optimizations, every gameplay feature\n"
         L"                        (cavalry_orbit plus the implied --mounted-officer --drag-ladder --wounded at the default 33%).\n"
         L"                        The --no-* opt-outs and an explicit --wounded=PCT still apply; explicit positive switches and\n"
@@ -7685,6 +7976,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
             if (val && !parse_uint(val, 1, 100, &o->wounded_pct)) { errsay(L"--wounded=PCT must be 1..100 (percent of FACE-tagged shot deaths that go wounded).\n"); return -1; }
         }
         else if (!wcscmp(name, L"--no-wounded")) o->no_wounded = TRUE;
+        else if (!wcscmp(name, L"--large-battle")) o->large_battle = TRUE;
         else if (!wcscmp(name, L"--gameplay-only")) o->gameplay_only = TRUE;
         else if (!wcscmp(name, L"--army-storm-sample-ms")) {
             NEEDVAL();
@@ -7794,6 +8086,14 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
        cavalry orbit (plus explicit positive feature switches); the gameplay implications below treat it like the
        shipping set, so --no-mounted-officer/--no-drag-ladder/--no-wounded/--no-cavalry-orbit and an explicit
        --wounded[=PCT] keep working. Optimization implications stay keyed on the full shipping set and stay off. */
+    if (o->large_battle && (!o->activate || o->gameplay_only)) {
+        errsay(L"--large-battle requires native runtime activation and excludes --no-activate and --gameplay-only; those modes cannot install the pre-battle capacity schema.\n");
+        return -1;
+    }
+    if (o->large_battle && (o->mask & (KNTWR_FORMATION | KNTWR_BALLISTICS))) {
+        errsay(L"--large-battle excludes experimental formation and ballistics features: the ballistics cache requires unchanged native query entry pins. Remove those features (the supported --features all stack does not include them).\n");
+        return -1;
+    }
     if (o->gameplay_only) {
         if (features_given) {
             errsay(L"--gameplay-only replaces the feature set and excludes --features; list features explicitly instead.\n");
@@ -8280,7 +8580,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                            (r->opt.brain_retarget_jitter ? KNTWR_AI_RETARGET_JITTER : 0u);
     r->cfg.ai_prepass_flags = r->opt.ai_prepass_flags;
     r->cfg.gameplay_flags = (r->opt.drag_ladder ? KNTWR_DRAG_LADDER : 0u) |
-                            (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u);
+                            (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u) |
+                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u);
     say(L"Effective config: mask=0x%08lX workers=%lu loco_flags=0x%08lX collide_flags=0x%08lX va_watch_flags=0x%08lX\n",
         (unsigned long)r->cfg.enabled_mask, (unsigned long)r->cfg.workers, (unsigned long)r->cfg.loco_flags,
         (unsigned long)r->cfg.collide_flags, (unsigned long)r->cfg.va_watch_flags);
@@ -8365,10 +8666,10 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         return finish(r, code, code == EXIT_INTERRUPTED ? L"interrupted before install" : L"runtime installation failed");
     }
     code = monitor(r);
-    /* An unattended run (--exit-game-after-observe) must never leave its own game behind. The runtime is stopped
-       (confirmed) before WM_CLOSE; if that cannot be confirmed, only the launched process is terminated. */
+    /* Requested game exit keeps safety hooks resident through native world
+       destruction, then joins only the process launched by this invocation. */
     if (r->opt.exit_game_after_observe && code == EXIT_RUNTIME_FAILED && !r->game_exited && process_alive(r->proc))
-        if (!stop_then_close_game(r)) code = EXIT_GAME_STOP_FAILED;
+        if (!close_guarded_game(r)) code = EXIT_GAME_STOP_FAILED;
     switch (code) {
     case EXIT_OK: return finish(r, code, r->game_exited ? L"all requested features were active; game exited" : L"all requested features active");
     case EXIT_NOT_ACTIVE: return finish(r, code, L"runtime armed but requested features never all active");

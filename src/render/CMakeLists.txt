@@ -4,4 +4,5 @@ add_library(kntwr_render_batch OBJECT native_render_batch.asm)
 target_compile_options(kntwr_render_batch PRIVATE /Cp)
 kntwr_runtime_sources(
   kntwr_arena_release.cpp
+  native_variant_identity.cpp
 )

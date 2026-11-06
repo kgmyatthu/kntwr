@@ -59,6 +59,18 @@ static_assert(sizeof(void*) == 4, "owned x86 oracle");
 static_assert(kntwr_collide::WordCount == 61, "oracle samples the full 61-word diagnostic block");
 static_assert(kntwr_collide::UnsupportedCells == 43 && kntwr_collide::ShapedPairs == 44 &&
     kntwr_collide::AuditThreadUs == 60, "performance diagnostics append after the existing 44 words");
+static_assert(kntwr_collide::CandidateCountBound(0, 7) == 0 &&
+    kntwr_collide::CandidateCountBound(0xffffffffu, 0) == 0 &&
+    kntwr_collide::CandidateCountBound(0xffffffffu, 1) == 0,
+    "candidate count has no destinations for empty or singleton merged registries");
+static_assert(kntwr_collide::CandidateCountBound(3, 3) == 6 &&
+    kntwr_collide::CandidateCountBound(3, 7) == 18,
+    "secondary destinations contribute without becoming primary queries");
+static_assert(kntwr_collide::CandidateCountBound(65536, 65536) == 4294901760u &&
+    kntwr_collide::CandidateCountBound(65535, 65538) == 0xffffffffu &&
+    kntwr_collide::CandidateCountBound(65536, 65537) == 0xffffffffu &&
+    kntwr_collide::CandidateCountBound(0xffffffffu, 0xffffffffu) == 0xffffffffu,
+    "candidate count preserves representable totals and saturates only above the U32 domain");
 extern "C" {
 U __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 U __stdcall ntw_pool_shutdown(ntw_pool*);
@@ -196,6 +208,7 @@ struct Spec {
     bool invalidGrid = false;
     bool foreignNodes = false;
     U primaryCount = 0xffffffffu; // trailing records may be foreign grid producers
+    U nodeCapacity = 1024; // explicit one-cell dense fixtures need no full-grid node reserve
     U expectedNativeQueries = 0;
     U expectedSolverContacts = 0xffffffffu;
     U mutation = 0;
@@ -243,7 +256,8 @@ struct Fixture {
         Put(grid.data(), 8, U(5)); Put(grid.data(), 0x10, U(16));
         Put(grid.data(), 0x14, U(31)); Put(grid.data(), 0x24, 0.25f);
         Put(manager.data(), 0, A(root.data())); Put(manager.data(), 0x24c, U(registry.size()));
-        Put(manager.data(), 0x250, A(registry.data())); Put(manager.data(), 0x260, U(worklist.size()));
+        Put(manager.data(), 0x250, A(registry.data())); Put(manager.data(), 0x25c, U(registry.size()));
+        Put(manager.data(), 0x260, U(worklist.size()));
         Put(manager.data(), 0x264, A(worklist.data())); Put(manager.data(), 0x268, spec.rebuild);
         for (U i = 0; i < records.size(); ++i) {
             B* r = records[i].bytes; const Input& s = spec.input[i];
@@ -258,7 +272,7 @@ struct Fixture {
             // Nonzero incoming accumulators catch accidental replacement/clearing.
             Put(r, 0x70, 0.125f); Put(r, 0x74, -0.25f); Put(r, 0x78, 0.375f); Put(r, 0x7c, 0.5f);
             if (s.inserted) {
-                nodes[i].resize(cells.size()); // enough even for fully clamped coverage
+                nodes[i].resize(spec.nodeCapacity);
                 for (Node& node : nodes[i]) node = {spec.foreignNodes ? 16u : s.nodeType, i, A(r + 0x30), A(r), 0, 0, 0};
                 Put(r, 0xa8, A(nodes[i].data())); Put(r, 0xb0, U(nodes[i].size()));
             }
@@ -491,10 +505,7 @@ static void CheckLocalQueries(const Fixture& f, const Spec& spec, const U* befor
         Require(after[kntwr_collide::Callbacks] == before[kntwr_collide::Callbacks] + spec.expectedSolverContacts,
             "unaffected cluster retains owner solver callbacks");
     }
-    if (before[kntwr_collide::DiagnosticReason]) {
-        for (U i = kntwr_collide::DiagnosticReason; i <= kntwr_collide::DiagnosticExpectedRecord; ++i)
-            Require(after[i] == before[i], "first unsupported-node snapshot retained across stages");
-    } else {
+    {
         const bool external = f.registry.size() < f.records.size();
         const U owner = external ? U(f.registry.size()) : 0;
         const Node& node = f.nodes[owner][0];
@@ -924,6 +935,164 @@ static void LandPlanCases() {
         ++cases;
     }
 }
+// Real image-backed geometry and actual large registries/worklists, not a forged count
+// over a tiny vector. High-serial collision arithmetic uses the full-identity audit path.
+struct GuardRecord { B bytes[0xb4]{}; };
+static U forbiddenStageCalls;
+static U __fastcall ForbiddenStage(void*) { ++forbiddenStageCalls; return 0xfeed1234u; }
+static void GuardBoundaryCase(U count, bool highNeighbor, bool reuse, U secondaryCount = 0) {
+    currentCase = reuse ? "large guarded native reuse" : "large guarded native rebuild";
+    constexpr U canary = 0xa76b93d1u, high = 70000;
+    Spec spec = highNeighbor ? Two() : Spec{};
+    if (highNeighbor && secondaryCount) {
+        spec.input.push_back(spec.input[1]); spec.input.back().x+=0.125f;
+    }
+    if (!highNeighbor) {
+        spec.input.resize(1); spec.input[0].active = 0; spec.input[0].inserted = false;
+    }
+    spec.rebuild = reuse || highNeighbor ? 0 : 1;
+    spec.tick = highNeighbor ? 100 : 1; // modulo rebuild must be guarded too
+    Fixture f(spec);
+    std::vector<GuardRecord> inactive(count + secondaryCount);
+    std::vector<U> registryStorage(count + 2, canary), workStorage(count + 2, canary),
+        secondaryStorage(secondaryCount + 2, canary);
+    U* const registry = registryStorage.data() + 1;
+    U* const work = workStorage.data() + 1;
+    U* const secondary = secondaryStorage.data() + 1;
+    for (U i = 0; i < count; ++i) {
+        Put(inactive[i].bytes, 0x2c, i);
+        registry[i] = A(inactive[i].bytes);
+    }
+    for (U i = 0; i < secondaryCount; ++i) {
+        Put(inactive[count+i].bytes, 0x2c, count+i);
+        secondary[i] = A(inactive[count+i].bytes);
+    }
+    if (highNeighbor && secondaryCount) {
+        const U serial=count+secondaryCount-1;
+        secondary[secondaryCount-1]=A(f.records[2].bytes);
+        Put(f.records[2].bytes,0x2c,serial);
+        for (Node& node:f.nodes[2]) node.serial=serial;
+    }
+    if (highNeighbor) {
+        Require(high < count, "high neighbor is a real primary registry slot");
+        registry[0] = A(f.records[0].bytes); registry[high] = A(f.records[1].bytes);
+        Put(f.records[1].bytes, 0x2c, high);
+        for (Node& node : f.nodes[1]) node.serial = high;
+    }
+    if (reuse) for (U i = 0; i < count; ++i) work[i] = registry[count - 1 - i];
+    Put(f.manager.data(), 0x24c, count); Put(f.manager.data(), 0x250, A(registry));
+    Put(f.manager.data(), 0x25c, count); Put(f.manager.data(), 0x260, count);
+    Put(f.manager.data(), 0x264, A(work));
+    Put(f.manager.data(), 0x278, secondaryCount); Put(f.manager.data(), 0x27c, A(secondary));
+    Put(f.manager.data(), 0x1f0, count + secondaryCount);
+    Require(kntwr_collide::Start(Binding(0)) &&
+        kntwr_collide::Activate(f.manager.data(),kntwr_workload::Capacity{count,count+secondaryCount,1024,32,128}),
+        "owner-only high-identity safety arena activates without a pool");
+    forbiddenStageCalls = 0;
+    const U before = kntwr_collide::RebuildGuards();
+    volatile U observed = 0;
+    events = &f.calls; ResetFp();
+    const U result = kntwr_collide::GuardedStage(f.manager.data(), Fn(&ForbiddenStage),
+        A(At(0x81a790)), A(At(0xff7ef0)), &observed);
+    events = nullptr;
+    const U expectedGuards = reuse ? 0u : 1u;
+    Require(result != 0xffffffffu, "supported real registry completes");
+    Require(observed == expectedGuards && kntwr_collide::RebuildGuards() == before + expectedGuards,
+        "only unsafe rebuilds increment the observed guard counters");
+    Require(forbiddenStageCalls == 0, "high-serial worlds never execute the native u16 query stage");
+    Require(registryStorage.front() == canary && registryStorage.back() == canary &&
+        workStorage.front() == canary && workStorage.back() == canary &&
+        secondaryStorage.front() == canary && secondaryStorage.back() == canary,
+        "real primary/secondary registry and worklist canaries survive");
+    Require(Get<B>(f.manager.data(), 0x268) == 0, "completed stage retains native rebuild-flag semantics");
+    if (highNeighbor) {
+        Require(work[0] == registry[0] && work[1] == registry[high],
+            "real high primary neighbor enters BFS directly, not its truncated serial alias");
+        if (!secondaryCount) Require(f.calls.size() == 1 && f.calls[0].receiver == high && f.calls[0].argument == 0,
+            "real high-index neighbor contact executes exactly once");
+        else {
+            Require(f.calls.size()==3,"primary and high merged secondary each participate in all real contacts");
+            U secondaryContacts=0;
+            const U serial=count+secondaryCount-1;
+            for (const Event& e:f.calls) if (e.receiver==serial || e.argument==serial) ++secondaryContacts;
+            Require(secondaryContacts==2,"last merged slot beyond131072 is a real callback destination");
+        }
+        std::vector<B> seen(count);
+        for (U i = 0; i < count; ++i) {
+            U slot;
+            if (work[i] == registry[0]) slot = 0;
+            else if (work[i] == registry[high]) slot = high;
+            else {
+                const U offset = work[i] - A(inactive.data());
+                Require(work[i] >= A(inactive.data()) && offset % sizeof(GuardRecord) == 0 &&
+                    offset / sizeof(GuardRecord) < count, "rebuilt worklist contains only real registry records");
+                slot = offset / sizeof(GuardRecord);
+            }
+            Require(!seen[slot], "large rebuilt worklist is a complete nonduplicated permutation");
+            seen[slot] = 1;
+        }
+    } else for (U i = 0; i < count; ++i)
+        Require(work[i] == registry[reuse ? count - 1 - i : i],
+            "rebuild replaces stale worklist; reuse preserves its exact order");
+    kntwr_collide::Stop();
+    ++cases;
+}
+static void GuardedStageCases() {
+    for (B rebuild:{B(0),B(1)}) {
+        currentCase="low-serial guarded stage preserves real supplied native callbacks/order";
+        Spec spec=Two(); spec.rebuild=rebuild;
+        Fixture expected(spec),actual(spec);
+        Put(actual.manager.data(),0x1f0,U(2));
+        Execute(expected,true);
+        const U before=kntwr_collide::RebuildGuards();
+        volatile U observed=0;
+        events=&actual.calls; ResetFp();
+        kntwr_collide::GuardedStage(actual.manager.data(),A(At(0x57dc30)),
+            A(At(0x81a790)),A(At(0xff7ef0)),&observed);
+        events=nullptr;
+        Compare(expected,actual,spec,true);
+        Require(observed==0 && kntwr_collide::RebuildGuards()==before,
+            "low-serial reuse/rebuild forwards without artificial guard observations");
+        ++cases;
+    }
+    for (U count : {65567u, 65568u, 65569u}) GuardBoundaryCase(count, false, false);
+    GuardBoundaryCase(120000, true, false);
+    GuardBoundaryCase(120000, false, true);
+    GuardBoundaryCase(120000, true, false, 24000);
+    currentCase = "guarded rebuild explicit refusal before writes";
+    Spec spec; spec.input.resize(1); spec.input[0].active = 0; spec.input[0].inserted = false; spec.rebuild = 1;
+    Fixture f(spec);
+    U untouched = 0xc9a57863u;
+    Put(f.manager.data(), 0x250, A(&untouched)); Put(f.manager.data(), 0x264, A(&untouched));
+    forbiddenStageCalls = 0;
+    for (bool oversize : {true, false}) {
+        const U count = oversize ? 131073u : 65569u;
+        Put(f.manager.data(), 0x24c, count); Put(f.manager.data(), 0x260, count);
+        Put(f.manager.data(), 0x25c, oversize ? count : count - 1);
+        volatile U observed = 0;
+        Require(kntwr_collide::GuardedStage(f.manager.data(), Fn(&ForbiddenStage),
+            A(At(0x81a790)), A(At(0xff7ef0)), &observed) == 0xffffffffu,
+            "oversize or undersized real worklist capacity returns explicit failure");
+        Require(forbiddenStageCalls == 0 && untouched == 0xc9a57863u &&
+            Get<B>(f.manager.data(), 0x268) == 1 && observed == 1,
+            "refusal neither calls the stock stage nor queries/writes a partial rebuild");
+        U receipt[kntwr_collide::WordCount]{}; kntwr_collide::Sample(receipt);
+        Require(receipt[kntwr_collide::DiagnosticReason] == (oversize ?
+            kntwr_collide::CapacityPrimaryRecords : kntwr_collide::CapacityWorkStorage) &&
+            receipt[kntwr_collide::DiagnosticNode] == count &&
+            receipt[kntwr_collide::DiagnosticType] == (oversize ? 131072u : count-1),
+            "guarded rebuild receipt names the actual primary or work-storage bound");
+        Require(receipt[kntwr_collide::DiagnosticPayload] == (kntwr_collide::RefusalTerminal |
+            kntwr_collide::RefusalNativeRequested | kntwr_collide::RefusalRebuild) &&
+            receipt[kntwr_collide::DiagnosticId] == kntwr_collide::CapacityFallbacks &&
+            receipt[kntwr_collide::DiagnosticCell] == kntwr_collide::SourceNativeAudit &&
+            receipt[kntwr_collide::DiagnosticRecord] == 0xffffffffu &&
+            receipt[kntwr_collide::DiagnosticVtable] == 0xffffffffu &&
+            receipt[kntwr_collide::DiagnosticExpectedRecord] == 0,
+            "direct guarded refusal replaces the prior receipt and records terminal native rebuild flags");
+    }
+    ++cases;
+}
 static void FallbackCases(U workers) {
     Spec s = Two(); s.invalidGrid = true;
     Run("unsupported grid pre-write fallback", s, true);
@@ -931,7 +1100,7 @@ static void FallbackCases(U workers) {
     // Type16 uses the native payload alias but deliberately has no type8 callback.
     s = Two(); s.foreignNodes = true; s.expectedContacts = 0; s.expectedNativeQueries = 2;
     Run("foreign nodes use record-local original queries", s);
-    // Keep the binding/counters: later fixture activations must not overwrite its first diagnostic.
+    // Keep the binding/counters: each later stage must refresh its own node diagnostic.
     s = Spec{}; s.input.resize(4); s.reverseInsertion = true;
     for (U i = 0; i < s.input.size(); ++i) {
         s.input[i].x = 1.5f + float(i / 2) * 16.0f + float(i % 2) * 0.375f;
@@ -1002,6 +1171,17 @@ static void FallbackCases(U workers) {
     kntwr_collide::Sample(after);
     Require(after[kntwr_collide::FallbackTicks] == before[kntwr_collide::FallbackTicks] + 1, "capacity invokes original stage");
     Require(after[kntwr_collide::CapacityFallbacks] == before[kntwr_collide::CapacityFallbacks] + 1, "capacity reason recorded");
+    Require(after[kntwr_collide::DiagnosticReason] == kntwr_collide::CapacityPrimaryRecords &&
+        after[kntwr_collide::DiagnosticNode] == wb.size() &&
+        after[kntwr_collide::DiagnosticType] == oracleCapacity.primary,
+        "capacity receipt identifies the attempted primary count and inclusive arena bound");
+    Require(after[kntwr_collide::DiagnosticRecord] == 0xffffffffu &&
+        after[kntwr_collide::DiagnosticVtable] == 0xffffffffu &&
+        after[kntwr_collide::DiagnosticPayload] == 0 &&
+        after[kntwr_collide::DiagnosticId] == kntwr_collide::CapacityFallbacks &&
+        after[kntwr_collide::DiagnosticCell] == kntwr_collide::SourceNativeAudit &&
+        after[kntwr_collide::DiagnosticExpectedRecord] == 0,
+        "pre-gather native-audit receipt has no record, detail, node issue or optional retry flags");
     ++cases;
     kntwr_collide::Stop(); Require(kntwr_collide::Start(Binding(workers)), "restart after capacity refusal");
     s = Two(); s.expectedContacts = 1; Run("restart restores solver", s);
@@ -1124,6 +1304,339 @@ static void BuildView(const Fixture& f, U tick, OwnedView& v, bool dense = false
     g.grid = A(f.grid.data()); g.native_cells = A(f.cells.data()); g.cell_count = U(cellsTotal);
     g.row_shift = 5; g.origin = 16; g.maximum = 31; g.inverse_scale = 0.25f;
     g.cell_dense = v.cellDense.data(); g.node_type = v.nodeType.data();
+}
+static void FullIdentityCases() {
+    Spec spec; spec.input.resize(3); spec.rebuild=1;
+    for (U i=0;i<3;++i) {
+        spec.input[i].x=1.5f+0.2f*i; spec.input[i].z=2.0f; spec.input[i].radius=0.5f;
+    }
+    const kntwr_workload::Capacity capacity{3,3,1024,32,64};
+    Fixture reference(spec);
+    Put(reference.manager.data(),0x1f0,U(65538));
+    Require(kntwr_collide::Start(Binding(0)) &&
+        kntwr_collide::Activate(reference.manager.data(),capacity),"full-identity numeric reference activates");
+    events=&reference.calls; ResetFp();
+    Require(kntwr_collide::Stage(reference.manager.data())==0,"full-identity reference completes");
+    events=nullptr; kntwr_collide::Stop();
+    Require(reference.calls.size()==3,"reference contains all three real overlap contacts");
+    for (U mode=0;mode<5;++mode) {
+        currentCase="full serials1/65537 remain distinct across audit/owned/refused/retired views";
+        Fixture actual(spec);
+        Put(actual.records[2].bytes,0x2c,U(65537));
+        for (Node& node:actual.nodes[2]) node.serial=65537;
+        Put(actual.manager.data(),0x1f0,U(65538));
+        OwnedView view; BuildView(actual,spec.tick,view);
+        gView=mode==2?nullptr:&view.view;
+        // Publication tick is informational: site 5 consumes the preceding site-13 view.
+        // Stale identity must instead disagree with the actual live high-serial record.
+        if (mode==3) view.serial[2]=2;
+        auto binding=Binding(0);
+        if (mode) binding.read_grid=&ReadView;
+        Require(kntwr_collide::Start(binding) &&
+            kntwr_collide::Activate(actual.manager.data(),capacity),"actual high-serial storage activates");
+        const U bytes=kntwr_collide::StorageBytes();
+        if (mode==4) {
+            kntwr_collide::RetireToOwnerAudit();
+            Require(kntwr_collide::StorageBytes()==bytes,"optional retirement retains mandatory audit storage");
+        }
+        events=&actual.calls; ResetFp();
+        Require(kntwr_collide::Stage(actual.manager.data())==0,"high-serial real stage completes");
+        events=nullptr;
+        U words[kntwr_collide::WordCount]{},source[kntwr_collide::SourceWordCount]{};
+        kntwr_collide::Sample(words); kntwr_collide::SampleSource(source);
+        Require(words[kntwr_collide::SolverTicks]==1 && words[kntwr_collide::NativeQueries]==0 &&
+            words[kntwr_collide::FallbackTicks]==0,"high serials never pass through truncated native query");
+        Require(source[kntwr_collide::Source]==(mode==1?kntwr_collide::SourceOwned:kntwr_collide::SourceNativeAudit),
+            "missing/stale/retired owned input uses the real native-chain audit");
+        Require(source[kntwr_collide::OwnedRefusals]==((mode==2 || mode==3)?1u:0u),
+            "owned refusal telemetry distinguishes the successful audit fallback");
+        Require(words[kntwr_collide::DiagnosticReason] == 0,
+            "successful final audit attempt clears any refused owned attempt diagnostic");
+        Require(actual.calls.size()==reference.calls.size(),"both colliding low16 identities generate contacts");
+        for (U i=0;i<actual.calls.size();++i) {
+            const Event& a=actual.calls[i]; const Event& b=reference.calls[i];
+            Require((a.receiver==65537?2:a.receiver)==b.receiver &&
+                (a.argument==65537?2:a.argument)==b.argument &&
+                a.receiverState==b.receiverState && a.argumentState==b.argumentState &&
+                a.receiverDone==b.receiverDone && a.argumentDone==b.argumentDone,
+                "full serial identity preserves exact callback order/state without alias loss");
+        }
+        const auto referenceOrder=reference.Order();
+        for (U i=0;i<3;++i) {
+            Require(memcmp(actual.records[i].bytes+0x70,reference.records[i].bytes+0x70,0x1c)==0 &&
+                Get<B>(actual.records[i].bytes,0x40)==Get<B>(reference.records[i].bytes,0x40),
+                "high-serial arithmetic and processed bytes equal the identity-normalized reference");
+            Require(actual.worklist[i]==actual.registry[referenceOrder[i]],
+                "high-serial rebuild is a true primary-slot worklist, not truncated serial slots");
+        }
+        if (mode==3) {
+            U memberships=0;
+            for (const Record& record:actual.records) memberships+=Get<U>(record.bytes,0xac);
+            auto limited=capacity; limited.memberships=memberships-1;
+            Require(kntwr_collide::Activate(actual.manager.data(),limited),
+                "stale high-serial fixture reactivates with a one-short membership budget");
+            Require(kntwr_collide::Stage(actual.manager.data())==0xffffffffu,
+                "failed final high-serial audit attempt refuses without a stock retry");
+            kntwr_collide::Sample(words);
+            Require(words[kntwr_collide::DiagnosticReason]==kntwr_collide::CapacityTotalMemberships &&
+                words[kntwr_collide::DiagnosticNode]==memberships &&
+                words[kntwr_collide::DiagnosticType]==limited.memberships &&
+                words[kntwr_collide::DiagnosticRecord]==2 &&
+                words[kntwr_collide::DiagnosticVtable]==0xffffffffu,
+                "final audit membership receipt replaces the first owned-membership refusal");
+            Require(words[kntwr_collide::DiagnosticPayload]==(kntwr_collide::RefusalFullIdentity |
+                kntwr_collide::RefusalNativeRequested | kntwr_collide::RefusalAuditRetried) &&
+                words[kntwr_collide::DiagnosticId]==kntwr_collide::CapacityFallbacks &&
+                words[kntwr_collide::DiagnosticCell]==kntwr_collide::SourceNativeAudit &&
+                words[kntwr_collide::DiagnosticExpectedRecord]==0,
+                "final attempt retains audit retry flags but no owned flag or stale node issue");
+        }
+        kntwr_collide::Stop(); gView=nullptr; ++cases;
+    }
+    // Producer opcodes are exercised independently by the exclusion identity
+    // oracle. Here the real query consumer must distinguish that schema's NONE
+    // from an intentional exclusion of the first serial formerly used as NONE.
+    for (bool exclude65536:{false,true}) for (bool owned:{false,true}) {
+        currentCase="physical serial65536 contact distinguishes full NONE from real exclusion";
+        Fixture actual(spec);
+        Put(actual.records[2].bytes,0x2c,U(65536));
+        for (Node& node:actual.nodes[2]) node.serial=65536;
+        for (Record& record:actual.records) Put(record.bytes,0x3c,U(0xffffffffu));
+        Put(actual.records[0].bytes,0x3c,U(exclude65536?65536:0xffffffffu));
+        Put(actual.manager.data(),0x1f0,U(65537));
+        OwnedView view; BuildView(actual,spec.tick,view);
+        gView=&view.view;
+        auto binding=Binding(0);
+        if (owned) binding.read_grid=&ReadView;
+        Require(kntwr_collide::Start(binding) &&
+            kntwr_collide::Activate(actual.manager.data(),capacity),
+            "serial65536 exclusion consumer activates actual scene");
+        events=&actual.calls; ResetFp();
+        Require(kntwr_collide::Stage(actual.manager.data())==0,
+            "serial65536 exclusion consumer completes real contacts");
+        events=nullptr;
+        U pairs=0;
+        for (const Event& event:actual.calls) {
+            const U lo=(std::min)(event.receiver,event.argument);
+            const U hi=(std::max)(event.receiver,event.argument);
+            const U bit=lo==0 && hi==1?1u:lo==0 && hi==65536?2u:
+                lo==1 && hi==65536?4u:0u;
+            Require(bit && !(pairs&bit),"full exclusion consumer emits each actual pair once");
+            pairs|=bit;
+        }
+        Require(pairs==(exclude65536?5u:7u),
+            "NONE permits serial65536 contact; a real exclusion suppresses only its pair");
+        U words[kntwr_collide::WordCount]{};
+        kntwr_collide::Sample(words);
+        Require(words[kntwr_collide::NativeQueries]==0 && words[kntwr_collide::FallbackTicks]==0,
+            "physical exclusion result comes from full-ID consumer, never truncated query");
+        kntwr_collide::Stop(); gView=nullptr; ++cases;
+    }
+    currentCase="high-serial arena absence refuses before any native query or write";
+    Fixture unowned(spec); Put(unowned.manager.data(),0x1f0,U(65538));
+    const auto before=unowned.worklist;
+    Require(kntwr_collide::Start(Binding(0)),"empty high-serial binding starts");
+    forbiddenStageCalls=0;
+    Require(kntwr_collide::GuardedStage(unowned.manager.data(),Fn(&ForbiddenStage),
+        A(At(0x81a790)),A(At(0xff7ef0)))==0xffffffffu && forbiddenStageCalls==0 &&
+        unowned.worklist==before && Get<B>(unowned.manager.data(),0x268)==1,
+        "no-arena high-serial refusal is explicit and preserves the uncommitted worklist");
+    U refusal[kntwr_collide::WordCount]{}; kntwr_collide::Sample(refusal);
+    Require(refusal[kntwr_collide::DiagnosticReason]==kntwr_collide::StagePrewriteRefusal &&
+        refusal[kntwr_collide::DiagnosticNode]==0 && refusal[kntwr_collide::DiagnosticType]==0 &&
+        refusal[kntwr_collide::DiagnosticRecord]==0xffffffffu &&
+        refusal[kntwr_collide::DiagnosticVtable]==0xffffffffu &&
+        refusal[kntwr_collide::DiagnosticPayload]==(kntwr_collide::RefusalFullIdentity |
+            kntwr_collide::RefusalNativeRequested) &&
+        refusal[kntwr_collide::DiagnosticId]==kntwr_collide::ArenaFallbacks &&
+        refusal[kntwr_collide::DiagnosticCell]==kntwr_collide::SourceNativeAudit,
+        "no-arena refusal records full-identity native request without inventing a capacity reason");
+    kntwr_collide::Stop(); ++cases;
+}
+// Contact storage is seeded from the ACTIVATION primary bound. These real eight-record
+// clusters exceed that seed even when activation has no spare primary/record slots.
+static bool denyContactAllocation;
+static U contactAllocationCalls, contactAllocationRequest, initialContactBytes;
+static void* initialContactAllocation;
+static void* AllocateOracleContacts(U bytes) {
+    Require(GetCurrentThreadId() == ownerThread, "contact reservations execute on owner");
+    ++contactAllocationCalls; contactAllocationRequest = bytes;
+    if (initialContactAllocation) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(initialContactAllocation, &info, sizeof(info)) == sizeof(info) &&
+            info.State == MEM_COMMIT && info.RegionSize >= initialContactBytes,
+            "replacement reserves while the complete old contact arena is still live");
+    }
+    if (denyContactAllocation) return nullptr;
+    void* result = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!initialContactAllocation) { initialContactAllocation = result; initialContactBytes = bytes; }
+    return result;
+}
+static void DenseContactGrowthCases() {
+    const kntwr_workload::Capacity capacity{640,640,1024,2560,10240};
+    const U seed = 2 * capacity.primary, accepted = 80 * 28;
+    Spec spec; spec.primaryCount = capacity.primary; spec.input.resize(capacity.primary + 1);
+    spec.reverseInsertion = true; spec.expectedContacts = accepted;
+    for (U i = 0; i < capacity.primary; ++i) {
+        const U group = i / 8;
+        Input& in = spec.input[i];
+        in.x = -60.0f + float(group % 16) * 8.0f + float(i % 8) * 0.125f;
+        in.z = -56.0f + float(group / 16) * 8.0f; in.radius = 0.5f;
+        in.flags = 0x21; in.vx = i % 2 ? -1.0f : 2.0f; in.label = 1000 - i;
+        spec.order.push_back(capacity.primary - 1 - i);
+    }
+    // Not registered or inserted during the collision test; used only to probe the
+    // unchanged merged-record ceiling after the successful contact-only replacement.
+    spec.input.back().active = 0; spec.input.back().inserted = false;
+    Require(accepted > seed, "dense demand exceeds twice activation.primary, not just twice live count");
+    for (U workers : {0u, 1u, 3u, 8u})
+        for (U mode : {U(kntwr_contact::ModeOff), U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)})
+            for (B rebuild : {B(0), B(1)}) {
+                currentCase = "measured dense contacts refuse, retain, grow exactly and retry";
+                if (workers) StartPool(workers);
+                auto bind = Binding(workers); bind.contact_mode = mode;
+                bind.allocate_contacts = &AllocateOracleContacts;
+                denyContactAllocation = false; contactAllocationCalls = contactAllocationRequest = initialContactBytes = 0;
+                initialContactAllocation = nullptr;
+                Require(kntwr_collide::Start(bind), "dense growth binding starts");
+                spec.rebuild = rebuild;
+                Fixture expected(spec), actual(spec);
+                // Only the manager's NEXT serial selects full-identity refusal semantics.
+                // Physical record/node serials stay native-comparable indices.
+                Put(actual.manager.data(), 0x1f0, U(65538));
+                Require(kntwr_collide::Activate(actual.manager.data(), capacity), "exact live primary/record bounds activate");
+                const U bytes = kntwr_collide::StorageBytes();
+                Require(bytes == kntwr_collide::EstimateActivationBytes(capacity) &&
+                    contactAllocationCalls == 1 && initialContactAllocation && initialContactBytes,
+                    "initial seed uses the binding allocator and exact activation estimate");
+                Execute(expected, true);
+                Require(expected.calls.size() == accepted, "untouched native acceptance produces all 2240 dense contacts");
+                const auto managerBefore = actual.manager;
+                const auto workBefore = actual.worklist, registryBefore = actual.registry;
+                const auto recordsBefore = actual.records;
+                const auto cellsBefore = actual.cells;
+                const auto avoidBefore = actual.avoidBits;
+                auto untouched = [&]() {
+                    Require(actual.manager == managerBefore && actual.worklist == workBefore &&
+                        actual.registry == registryBefore && actual.cells == cellsBefore && actual.avoidBits == avoidBefore,
+                        "refusal/growth preserves complete manager, rebuild flag, worklist, grid and avoidance bits");
+                    Require(!std::memcmp(actual.records.data(), recordsBefore.data(), recordsBefore.size() * sizeof(Record)),
+                        "refusal/growth preserves every byte of every physical record");
+                    Require(actual.calls.empty(), "refusal/growth publishes no callbacks");
+                };
+                events = &actual.calls; ResetFp();
+                Require(kntwr_collide::Stage(actual.manager.data()) == 0xffffffffu,
+                    "full-identity contact overflow refuses instead of executing the stock stage");
+                events = nullptr;
+                untouched();
+                U words[kntwr_collide::WordCount]; kntwr_collide::Sample(words);
+                Require(words[kntwr_collide::DiagnosticReason] == kntwr_collide::CapacityContactPackets &&
+                    words[kntwr_collide::DiagnosticNode] == accepted && words[kntwr_collide::DiagnosticType] == seed &&
+                    words[kntwr_collide::DiagnosticRecord] == 0xffffffffu &&
+                    words[kntwr_collide::DiagnosticVtable] == 0xffffffffu,
+                    "count-only acceptance reports exact stage-global demand, not the first overflowing packet");
+                Require(words[kntwr_collide::CapacityFallbacks] == 1 && words[kntwr_collide::SolverTicks] == 0 &&
+                    words[kntwr_collide::Contacts] == 0 && words[kntwr_collide::Callbacks] == 0 &&
+                    words[kntwr_collide::NativeQueries] == 0 && words[kntwr_collide::Faults] == 0 &&
+                    words[kntwr_collide::OwnerContinuations] == 0,
+                    "count-only refusal precedes numeric Apply, native queries and owner continuation");
+                U rows = 0, predicted = 0;
+                const auto* oldPlans = kntwr_collide::ContactPlans(rows, predicted);
+                Require(rows == 0 && predicted == 0, "refused stage predicts and consumes no partial plans");
+                const U growthBytes = kntwr_collide::EstimateContactGrowthBytes(accepted);
+                Require(growthBytes != 0xffffffffu && growthBytes > initialContactBytes &&
+                    kntwr_collide::StorageBytes() == bytes && contactAllocationCalls == 1,
+                    "growth estimate is allocation-free and budgets the full replacement alongside the old arena");
+                Require(kntwr_collide::EstimateContactGrowthBytes(seed) == 0xffffffffu &&
+                    kntwr_collide::EstimateContactGrowthBytes(capacity.pairs + 1) == 0xffffffffu &&
+                    !kntwr_collide::GrowContactStorage(actual.manager.data(), capacity.pairs + 1) &&
+                    contactAllocationCalls == 1, "non-growth and over-pair-cap demand are invalid without allocation");
+                const std::vector<B> contactBefore(static_cast<B*>(initialContactAllocation),
+                    static_cast<B*>(initialContactAllocation) + initialContactBytes);
+                denyContactAllocation = true;
+                Require(!kntwr_collide::GrowContactStorage(actual.manager.data(), accepted) &&
+                    contactAllocationCalls == 2 && contactAllocationRequest == growthBytes,
+                    "replacement budget denial fails through the actual contact allocator");
+                Require(kntwr_collide::StorageBytes() == bytes &&
+                    !std::memcmp(initialContactAllocation, contactBefore.data(), initialContactBytes) &&
+                    kntwr_collide::ContactPlans(rows, predicted) == oldPlans && rows == 0 && predicted == 0,
+                    "allocation failure retains old reservation bytes and optional plan pointer atomically");
+                untouched();
+                denyContactAllocation = false;
+                Require(kntwr_collide::GrowContactStorage(actual.manager.data(), accepted) &&
+                    contactAllocationCalls == 3 && contactAllocationRequest == growthBytes,
+                    "owner grows all contact arrays to the exact measured accepted count");
+                Require(kntwr_collide::StorageBytes() == bytes - initialContactBytes + growthBytes &&
+                    kntwr_collide::EstimateContactGrowthBytes(accepted) == 0xffffffffu,
+                    "growth replaces only contact bytes and commits exactly the requested contact bound");
+                untouched();
+                events = &actual.calls; ResetFp();
+                Require(kntwr_collide::Stage(actual.manager.data()) == 0, "one retry completes the untouched dense stage");
+                events = nullptr;
+                Compare(expected, actual, spec, false);
+                kntwr_collide::Sample(words);
+                Require(words[kntwr_collide::Calls] == 2 && words[kntwr_collide::CapacityFallbacks] == 1 &&
+                    words[kntwr_collide::SolverTicks] == 1 && words[kntwr_collide::Contacts] == accepted &&
+                    words[kntwr_collide::Callbacks] == accepted && words[kntwr_collide::NativeQueries] == 0 &&
+                    words[kntwr_collide::Faults] == 0 && words[kntwr_collide::DiagnosticReason] == 0 &&
+                    contactAllocationCalls == 3,
+                    "single retry applies and calls every accepted contact once without further allocation");
+                Require(words[kntwr_collide::WorkerChunks] + words[kntwr_collide::InlineChunks] > 0 &&
+                    (workers || words[kntwr_collide::WorkerChunks] == 0),
+                    "owner and pool variants execute production chunks without assuming OS claim order");
+                const auto* plans = kntwr_collide::ContactPlans(rows, predicted);
+                if (mode) {
+                    Require(plans && rows == accepted && predicted == rows && rows > seed,
+                        "all grown plan rows, including the old-capacity tail, are initialized exactly once");
+                    U contact[kntwr_contact::WordCount]; kntwr_contact::Sample(contact);
+                    Require(contact[kntwr_contact::Stages] == 1 && contact[kntwr_contact::Contacts] == accepted &&
+                        contact[kntwr_contact::OwnerForeignClass] == accepted &&
+                        contact[mode == kntwr_contact::ModeShadow ? kntwr_contact::OwnerKindCallbacks :
+                            kntwr_contact::OwnerCallbacks] == accepted &&
+                        contact[kntwr_contact::Mismatches] == 0 && contact[kntwr_contact::IdentityRefusals] == 0,
+                        "every initialized grown foreign plan is consumed once through its recording callback");
+                    kntwr_contact::Stage stage; ResetFp();
+                    Require(kntwr_contact::BeginStage(stage, actual.model.data()), "dense serial plan reference admits");
+                    for (U n = 0; n < rows; ++n) {
+                        const Event& e = actual.calls[n];
+                        kntwr_contact::Plan p;
+                        kntwr_contact::Predict(stage, p, actual.records[e.argument].bytes, actual.records[e.receiver].bytes);
+                        Require(plans[n].kind == kntwr_contact::KindForeign &&
+                            !std::memcmp(&p, &plans[n], sizeof(p)),
+                            "each plan row in callback order equals its serial prediction, including beyond the old bound");
+                    }
+                } else Require(!plans && !rows && !predicted, "unbound contact mode reserves and consumes no plans");
+                // Contact-only growth must not silently widen either independent record limit.
+                const auto managerAfter = actual.manager;
+                const auto recordsAfter = actual.records;
+                const auto workAfter = actual.worklist;
+                auto unchangedBounds = [&](U reason) {
+                    events = &actual.calls; ResetFp();
+                    const size_t calls = actual.calls.size();
+                    const auto managerProbe = actual.manager;
+                    Require(kntwr_collide::Stage(actual.manager.data()) == 0xffffffffu,
+                        "contact growth leaves record overflow a terminal prewrite refusal");
+                    events = nullptr; kntwr_collide::Sample(words);
+                    Require(words[kntwr_collide::DiagnosticReason] == reason &&
+                        words[kntwr_collide::DiagnosticNode] == capacity.primary + 1 &&
+                        words[kntwr_collide::DiagnosticType] == capacity.primary &&
+                        actual.calls.size() == calls && actual.manager == managerProbe && actual.worklist == workAfter &&
+                        !std::memcmp(actual.records.data(), recordsAfter.data(), recordsAfter.size() * sizeof(Record)) &&
+                        kntwr_collide::StorageBytes() == bytes - initialContactBytes + growthBytes,
+                        "primary/merged record limits and all live outputs remain unchanged by contact growth");
+                };
+                Put(actual.manager.data(), 0x24c, capacity.primary + 1);
+                unchangedBounds(kntwr_collide::CapacityPrimaryRecords);
+                actual.manager = managerAfter;
+                U extra = A(actual.records.back().bytes);
+                Put(actual.manager.data(), 0x278, U(1)); Put(actual.manager.data(), 0x27c, A(&extra));
+                unchangedBounds(kntwr_collide::CapacityMergedRecords);
+                actual.manager = managerAfter;
+                kntwr_collide::Stop();
+                initialContactAllocation = nullptr;
+                if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after dense growth");
+                ++cases;
+            }
 }
 template<class T> static uint64_t Mix(uint64_t h, const std::vector<T>& v) {
     const B* p = reinterpret_cast<const B*>(v.data());
@@ -1524,7 +2037,7 @@ static void OwnedCases(U workers) {
     ++cases;
 }
 static void CapacityCases(U workers) {
-    currentCase = "activation storage is workload bounded and owned mode allocates no audit storage";
+    currentCase = "activation storage includes workload-bounded mandatory audit fallback";
     Spec pair = Two(); Fixture sizing(pair);
     const kntwr_workload::Capacity small{4,4,1024,64,12};
     auto owned = Binding(workers); owned.read_grid = &ReadView;
@@ -1532,32 +2045,45 @@ static void CapacityCases(U workers) {
     Require(kntwr_collide::StorageBytes() == 0, "Start reserves no workload address space");
     const U smallEstimate = kntwr_collide::EstimateActivationBytes(small);
     const kntwr_workload::Capacity replayCapacity{48128,74752,1048576,160256,3080192};
-    Require(kntwr_collide::EstimateActivationBytes(replayCapacity) <= 16 * 1024 * 1024,
-        "candidate-free replay-sized collision reservation stays below sixteen MiB");
+    const U replayEstimate = kntwr_collide::EstimateActivationBytes(replayCapacity);
+    Require(replayEstimate != 0xffffffffu, "replay-sized owned and fallback audit capacity is representable");
     auto invalid = small; invalid.records = 3;
     Require(kntwr_collide::EstimateActivationBytes(invalid) == 0xffffffffu, "invalid capacity estimate fails closed");
-    invalid = small; invalid.pairs = 0xffffffffu;
-    Require(kntwr_collide::EstimateActivationBytes(invalid) == 0xffffffffu, "overflowing capacity estimate fails closed");
+    auto saturated = small; saturated.pairs = 0xffffffffu;
+    Require(kntwr_collide::EstimateActivationBytes(saturated) == smallEstimate,
+        "saturated candidate count is valid and allocates only the unchanged contact seed");
     Require(kntwr_collide::StorageBytes() == 0, "estimates neither reserve nor retain workload storage");
     Require(kntwr_collide::Activate(sizing.manager.data(),small), "activate small owned workload");
     const U ownedBytes = kntwr_collide::StorageBytes();
     Require(ownedBytes == smallEstimate, "planned and actual owned reservation agree exactly");
-    Require(ownedBytes > 0 && ownedBytes <= 65536, "small owned workload uses one reservation granule");
+    Require(kntwr_collide::Activate(sizing.manager.data(),saturated),
+        "activate saturated candidate count without a giant candidate allocation");
+    Require(kntwr_collide::StorageBytes() == ownedBytes,
+        "saturated candidate count retains the same actual seed allocation");
+    for (U contacts : {0x3fffffffu,0x40000000u,0xffffffffu})
+        Require(kntwr_collide::EstimateContactGrowthBytes(contacts) == 0xffffffffu,
+            "full candidate domain does not admit unrepresentable packet bytes or overflowing contact links");
+    Require(kntwr_collide::StorageBytes() == ownedBytes,
+        "rejected enormous contact-growth estimates allocate no replacement arena");
     auto larger = small; larger.cells = 1048576;
     Require(kntwr_collide::Activate(sizing.manager.data(),larger), "activate wider borrowed grid");
-    Require(kntwr_collide::StorageBytes() == ownedBytes, "owned collision reserves no native cell audit tables");
+    Require(kntwr_collide::StorageBytes() > ownedBytes, "owned binding retains native cell audit tables for high-ID fallback");
     larger = small; larger.memberships += 65536;
     Require(kntwr_collide::Activate(sizing.manager.data(),larger), "activate larger cell-order geometry cache");
-    Require(kntwr_collide::StorageBytes() == ownedBytes + 12 * 65536,
-        "owned memberships allocate only xyz-radius SoA, not chains or radix entries");
+    Require(kntwr_collide::StorageBytes() > ownedBytes &&
+        kntwr_collide::StorageBytes() == kntwr_collide::EstimateActivationBytes(larger),
+        "owned memberships reserve both geometry and actual fallback topology");
     larger = small; larger.records += 65536;
-    Require(kntwr_collide::EstimateActivationBytes(larger) < 7 * 1024 * 1024,
-        "secondary slots do not duplicate borrowed geometry or primary query metadata");
+    Require(kntwr_collide::EstimateActivationBytes(larger) > ownedBytes,
+        "secondary-heavy capacity includes full-width identity audit storage");
     Require(kntwr_collide::Activate(sizing.manager.data(),larger), "activate secondary-heavy owned capacity");
     Require(kntwr_collide::StorageBytes() == kntwr_collide::EstimateActivationBytes(larger),
         "secondary-heavy estimate matches actual allocation");
-    const kntwr_workload::Capacity candidateBudget{4096,4096,1024,64,4096};
-    larger = candidateBudget; larger.pairs = 65536; // Same contact capacity: 4096 in both.
+    const kntwr_workload::Capacity candidateBudget{4096,4096,1024,64,8192};
+    larger = candidateBudget; larger.pairs = 65536; // Same contact seed: 8192 in both.
+    auto clippedSeed = candidateBudget; clippedSeed.pairs = 4096;
+    Require(kntwr_collide::EstimateActivationBytes(clippedSeed) < kntwr_collide::EstimateActivationBytes(candidateBudget),
+        "candidate-pair bound clips the initial contact seed below twice primary");
     Require(kntwr_collide::EstimateActivationBytes(larger) == kntwr_collide::EstimateActivationBytes(candidateBudget),
         "candidate capacity allocates no candidate array at all");
     const kntwr_workload::Capacity maximum{131072,131072,1048576,2097152,4194304};
@@ -1566,20 +2092,23 @@ static void CapacityCases(U workers) {
     auto otherLanes = owned; otherLanes.workers = workers == 8 ? 1 : 8;
     Require(kntwr_collide::Start(otherLanes) && kntwr_collide::Activate(sizing.manager.data(),small),
         "activate another owned lane count");
-    Require(kntwr_collide::StorageBytes() == ownedBytes, "owned canonical-cell dedup allocates no lane stamp tables");
+    Require(kntwr_collide::StorageBytes() >= ownedBytes, "more fallback audit lanes never shrink its reservation");
     Require(kntwr_collide::Start(Binding(workers)) && kntwr_collide::Activate(sizing.manager.data(),small),
         "activate native audit separately");
     const U auditBytes = kntwr_collide::StorageBytes();
-    Require(auditBytes > ownedBytes && auditBytes < 1024 * 1024, "native audit storage is explicit and workload bounded");
+    Require(auditBytes == ownedBytes &&
+        kntwr_collide::EstimateActivationBytes(replayCapacity) == replayEstimate,
+        "owned bindings retain the same real audit fallback allocation");
     larger = small; larger.cells = 1048576;
     Require(kntwr_collide::Activate(sizing.manager.data(),larger), "activate wide native audit");
-    Require(kntwr_collide::StorageBytes() > auditBytes, "only audit mode owns native cell address tables");
+    Require(kntwr_collide::StorageBytes() > auditBytes, "wide grids reserve real native audit address tables");
     kntwr_collide::Stop();
     Require(kntwr_collide::StorageBytes() == 0, "Stop releases actual reservation and accounting");
 
     for (bool borrowed : {false,true}) {
         auto bind = Binding(workers); if (borrowed) bind.read_grid = &ReadView;
-        auto run = [&](const char* name, Spec spec, kntwr_workload::Capacity cap, bool refuse, U* measuredPairs = nullptr) {
+        auto run = [&](const char* name, Spec spec, kntwr_workload::Capacity cap, bool refuse,
+            U* measuredPairs = nullptr, U reason = 0, U observed = 0, U bound = 0) {
             currentCase = name;
             Fixture ref(spec), own(spec);
             OwnedView view; if (borrowed) BuildView(own,spec.tick,view);
@@ -1601,6 +2130,19 @@ static void CapacityCases(U workers) {
             if (refuse) {
                 Require(words[kntwr_collide::CapacityFallbacks] == 1 && words[kntwr_collide::SolverTicks] == 0 &&
                     words[kntwr_collide::Callbacks] == 0, "capacity failure precedes all solver writes and callbacks");
+                Require(words[kntwr_collide::DiagnosticReason] > kntwr_collide::StagePrewriteRefusal &&
+                    words[kntwr_collide::DiagnosticNode] > words[kntwr_collide::DiagnosticType] &&
+                    words[kntwr_collide::DiagnosticId] == kntwr_collide::CapacityFallbacks,
+                    "capacity receipt names a real exhausted bound and its attempted count");
+                Require((words[kntwr_collide::DiagnosticPayload] & ~kntwr_collide::RefusalRebuild) ==
+                    (borrowed ? U(kntwr_collide::RefusalOwned) : 0u) &&
+                    words[kntwr_collide::DiagnosticCell] ==
+                        (borrowed ? kntwr_collide::SourceOwned : kntwr_collide::SourceNativeAudit),
+                    "capacity receipt distinguishes owned/audit without terminal or retry flags");
+                if (reason) Require(words[kntwr_collide::DiagnosticReason] == reason &&
+                    words[kntwr_collide::DiagnosticNode] == observed &&
+                    words[kntwr_collide::DiagnosticType] == bound,
+                    "focused capacity fixture records its exact reason, observed count and inclusive bound");
                 CompareExact(ref,own,"capacity refusal runs the complete original with bit-identical observations");
             } else {
                 Require(words[kntwr_collide::SolverTicks] == 1 && words[kntwr_collide::FallbackTicks] == 0,
@@ -1629,12 +2171,14 @@ static void CapacityCases(U workers) {
         }
         run("exact compact contact and candidate boundary",four,small,false);
         auto cap = small; cap.pairs = 11;
-        run("candidate capacity refuses before writes",four,cap,true);
+        run("candidate capacity refuses before writes",four,cap,true,nullptr,
+            kntwr_collide::CapacityChunkPairs,12,11);
         // Contact slots are 2x primary (independent of the pair bound): six mutually overlapping records yield 15 > 12.
         Spec five; five.input.resize(6); five.expectedContacts = 15;
         for (U i = 0; i < 6; ++i) { five.input[i].x = 2.0f + 0.05f * i; five.input[i].z = 2.0f; five.input[i].radius = 0.5f; }
         auto contactCap = small; contactCap.primary = contactCap.records = 6; contactCap.pairs = 64;
-        run("contact capacity plus one refuses before writes",five,contactCap,true);
+        run("contact capacity overflow measures every accepted pair before writes",five,contactCap,true,nullptr,
+            kntwr_collide::CapacityContactPackets,15,12);
         Spec rejected = four; rejected.expectedContacts = 0;
         for (Input& in : rejected.input) in.radius = 0.01f;
         run("rejected candidates consume no contact packets",rejected,small,false);
@@ -1680,12 +2224,16 @@ static void CapacityCases(U workers) {
             run("streaming mixed rebuild preserves rejected native raw IDs",mixed,mixedCapacity,false);
         }
         cap = small; cap.primary = 3;
-        run("primary capacity refuses before writes",four,cap,true);
+        run("primary capacity refuses before writes",four,cap,true,nullptr,
+            kntwr_collide::CapacityPrimaryRecords,4,3);
         cap = small; cap.cells = 1023;
-        run("addressable cell capacity refuses before writes",four,cap,true);
+        run("addressable cell capacity refuses before writes",four,cap,true,nullptr,
+            kntwr_collide::CapacityGridCells,1024,1023);
         cap = small; cap.memberships = 3;
-        run("membership capacity refuses before writes",four,cap,true);
-        run("secondary records do not fit primary-only record capacity",SecondaryWorld(),small,true);
+        run("membership capacity refuses before writes",four,cap,true,nullptr,
+            borrowed ? kntwr_collide::CapacityOwnedMemberships : kntwr_collide::CapacityTotalMemberships,4,3);
+        run("secondary records do not fit primary-only record capacity",SecondaryWorld(),small,true,nullptr,
+            borrowed ? kntwr_collide::CapacityOwnedRecords : kntwr_collide::CapacityMergedRecords,5,4);
         cap = small; cap.records = 5; cap.pairs = 32;
         run("secondary destination beyond primary metadata capacity remains supported",SecondaryWorld(),cap,false);
         // More than 64 records per participant: exercise every lane, not just pool creation.
@@ -1717,9 +2265,92 @@ static void CapacityCases(U workers) {
     kntwr_collide::Stop();
 }
 
+static void LargeCandidateCases(U workers) {
+    currentCase = "derived dense candidate count exceeds the old global pair ceiling";
+    constexpr U count = 2049, directedCandidates = 4196352;
+    const kntwr_workload::Capacity capacity{count,count,1024,count,
+        kntwr_collide::CandidateCountBound(count,count)};
+    Require(capacity.pairs == directedCandidates, "derived bound admits the real dense directed candidate total");
+    for (bool borrowed : {false,true}) for (B rebuild : {B(0),B(1)}) {
+        currentCase = borrowed ? "over-four-million borrowed chain-order candidates" :
+            "over-four-million native-audit candidates";
+        Spec spec; spec.input.resize(count); spec.nodeCapacity = 1;
+        spec.rebuild = rebuild; spec.reverseInsertion = true;
+        spec.expectedContacts = spec.expectedSolverContacts = 0;
+        for (U i = 0; i < count; ++i) {
+            // Nonzero sources remain query-eligible, but active != 1 destinations
+            // fail contact eligibility before any packet or callback is emitted.
+            spec.input[i].active = 2; spec.input[i].radius = 0.125f;
+            // Native insertion applies (coordinate +/- radius) * 0.25 + 16 - 0.5,
+            // then nearest-integer conversion: both endpoints round to cell 16.
+            spec.input[i].x = spec.input[i].z = 2.0f;
+            spec.order.push_back(count - 1 - i);
+        }
+        Fixture reference(spec), actual(spec);
+        for (const Fixture* f : {&reference,&actual}) {
+            const U head = f->nodes[0][0].head;
+            Require(head != 0, "dense fixture has an actual inserted cell");
+            for (U i = 0; i < count; ++i)
+                Require(Get<U>(f->records[i].bytes,0xac) == 1 && f->nodes[i][0].head == head,
+                    "every dense record has exactly one actual membership in the same cell");
+        }
+        // Keep the untouched native reference within its low-serial domain.
+        // The solver's high identity ceiling must not conceal a capacity refusal
+        // by taking the original truncated-identity stage instead.
+        Put(reference.manager.data(),0x1f0,count);
+        Put(actual.manager.data(),0x1f0,U(65538));
+        OwnedView view;
+        if (borrowed) BuildView(actual,spec.tick,view); // actual native chain order, not dense-slot CSR
+        gView = borrowed ? &view.view : nullptr;
+        auto binding = Binding(workers); if (borrowed) binding.read_grid = &ReadView;
+        Require(kntwr_collide::Start(binding), "dense candidate solver binds without workload storage");
+        Require(kntwr_collide::StorageBytes() == 0, "dense candidate binding has no hidden allocation");
+        const U estimate = kntwr_collide::EstimateActivationBytes(capacity);
+        auto seedCapacity = capacity; seedCapacity.pairs = 2 * count;
+        Require(estimate != 0xffffffffu &&
+            estimate == kntwr_collide::EstimateActivationBytes(seedCapacity),
+            "millions of candidates reserve no more bytes than the same accepted-contact seed");
+        Require(kntwr_collide::Activate(actual.manager.data(),capacity),
+            "dense candidate workload activates with its derived count bound");
+        const U bytes = kntwr_collide::StorageBytes();
+        Require(bytes == estimate, "dense candidate activation matches its bounded estimate");
+        const uint64_t viewHash = borrowed ? Hash(view) : 0;
+        Execute(reference,true); Execute(actual,false);
+        U words[kntwr_collide::WordCount]{}, source[kntwr_collide::SourceWordCount]{};
+        kntwr_collide::Sample(words); kntwr_collide::SampleSource(source);
+        Require(words[kntwr_collide::MaxPairs] == directedCandidates,
+            "real enumeration and global chunk fold retain all 4196352 directed candidates");
+        Require(words[kntwr_collide::SolverTicks] == 1 && words[kntwr_collide::FallbackTicks] == 0 &&
+            words[kntwr_collide::CapacityFallbacks] == 0 && words[kntwr_collide::Faults] == 0 &&
+            words[kntwr_collide::NativeQueries] == 0,
+            "over-four-million candidate stage completes through the solver without native fallback");
+        Require(words[kntwr_collide::Contacts] == 0 && words[kntwr_collide::Callbacks] == 0 &&
+            reference.calls.empty() && actual.calls.empty(),
+            "rejected dense candidates produce no accepted packets or callback events");
+        Require(source[kntwr_collide::Source] ==
+            (borrowed ? kntwr_collide::SourceOwned : kntwr_collide::SourceNativeAudit) &&
+            source[kntwr_collide::OwnedRefusals] == 0,
+            "dense candidate stage uses the requested audit or borrowed-chain source");
+        Require(kntwr_collide::StorageBytes() == bytes &&
+            kntwr_collide::EstimateActivationBytes(capacity) == estimate,
+            "candidate enumeration neither grows contact storage nor changes its estimate");
+        if (borrowed) Require(Hash(view) == viewHash, "dense borrowed chain-order view remains read-only");
+        CompareExact(reference,actual,"dense rejected-candidate state and worklist match the native image exactly");
+        gView = nullptr; kntwr_collide::Stop(); ++cases;
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
+    GuardedStageCases();
+    FullIdentityCases();
+    DenseContactGrowthCases();
+    for (U workers : {0u,3u}) {
+        if (workers) StartPool(workers);
+        LargeCandidateCases(workers);
+        if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "dense candidate worker pool drains");
+    }
     for (U workers : {1u, 3u}) {
         StartPool(workers); Require(kntwr_collide::Start(Binding(workers)), "production solver arena starts");
         TwoRecordCases(); MultiRecordCases();
@@ -1758,6 +2389,6 @@ int main(int argc, char** argv) {
         kntwr_collide::Stop(); Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after owned-grid cases");
     }
     Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
-    std::printf("collision solver: %u differential stages; %u checks; real worker pools 1/3 plus owned-grid pools 1/4/8\n", cases, checks);
+    std::printf("collision solver: %u differential stages; %u checks; real worker pools 1/3 plus owned-grid pools 1/4/8 and dense candidates 0/3\n", cases, checks);
     return 0;
 }

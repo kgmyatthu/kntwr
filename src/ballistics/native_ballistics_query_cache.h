@@ -1,19 +1,19 @@
 // Shared ABI of native_ballistics_query_cache.dll: in-process owner of the ballistic unit narrow-phase precomputation for the
 // pinned Napoleon.exe (SHA-256 13fcab62...cbad4, preferred base 0x400000).  The DLL contains no patching code.  Every call
 // site that reaches it is a PRIVATE CLONE of original code:
-//   * a clone of 0x6392C0..0x639BFC (the ORIGINAL grid query, code only, 2364 bytes) together with a private copy of its
-//     four entry computed-jump table 0x639BFC..0x639C0C.  Instruction 0x639661 (FF 24 85 disp32) references the PRIVATE table
-//     whose entries retarget 0x639668 / 0x639670 / 0x639670 / 0x639668 into the clone.
+//   * either the runtime emitter's identity-aware QUERY, whose non-fixup bytes are pinned from its actual Plan and
+//     whose operands use that same emitter metadata, or the standalone blob producer's source-layout QUERY with its
+//     original byte/operand pins. Both have private four-entry computed-jump tables and exact hook seams.
 //   * call 0x639581 (original 0x10EED80, cell gather)   -> nqc_gather_hook
 //   * call 0x639699 (original 0x809620, unit capsule)   -> nqc_unit_hook
 //   * the projectile clone of 0x53C060 replaces ONLY its call of 0x6392C0 with nqc_query_hook.
-// Nothing else of the query changes: cell enumeration, predicates, visited-bit writes, flag tests, hit positions, 0x5EF540
-// appends, RNG and effects stay the original instructions in the original order.  This module only precomputes the PURE
+// All other query operations retain the native order: cell enumeration, predicates, visited writes, flag tests,
+// hit positions, 0x5EF540 appends, RNG and effects. This module only precomputes the PURE
 // numeric result of 0x809620 for unit candidates (type 8 entries) on private snapshots (existing nbc ABI 3 + worker kit +
 // persistent dispatcher) and hands it back when the original asks for exactly that numeric result.
 //
 // Exports (link names undecorated for C use; the .cpp carries the /EXPORT pragmas for the decorated symbols):
-//   nqc_initialize(void* config)  __stdcall, 0 or an NQC_E_* error.  Reads exactly the sixteen config words below.
+//   nqc_initialize(void* config)  __stdcall, 0 or an NQC_E_* error. Reads exactly NQC_CONFIG_WORDS below.
 //   nqc_stop(void* unused)        __stdcall, 0 (stopped) or an NQC_E_* error.
 //   nqc_query_hook                __fastcall(ECX = grid, EDX ignored) + NINE stack dwords, `ret 0x24`:
 //                                 out, segment, stop, mask, alt, mode, visited, arg8, extra  (frame +8 .. +0x28 of 0x6392C0).
@@ -33,9 +33,9 @@
 
 #include <stdint.h>
 
-#define NQC_ABI 1u
-#define NQC_CONFIG_WORDS 16u
-#define NQC_CONFIG_BYTES 64u
+#define NQC_ABI 2u
+#define NQC_CONFIG_WORDS 18u
+#define NQC_CONFIG_BYTES 72u
 #define NQC_STATE_WORDS 16u
 #define NQC_STATE_BYTES 64u
 
@@ -43,7 +43,7 @@
 #define NQC_MAX_CAPACITY 0x10000u      // distinct unit candidates cached per query (unit ids are 16 bit)
 #define NQC_MAX_MIN_PARALLEL 0x40000000u
 
-// nqc_initialize(config): exactly sixteen u32 words (NQC_CONFIG_BYTES).
+// nqc_initialize(config): exactly eighteen u32 words (NQC_CONFIG_BYTES).
 struct nqc_config {
     uint32_t abi;          // NQC_ABI
     uint32_t size;         // NQC_CONFIG_BYTES
@@ -61,8 +61,10 @@ struct nqc_config {
     uint32_t kWall;
     uint32_t kUnitHit;
     uint32_t kUnitInside;
+    uint32_t queryManager; // emitted form: exact QUERY_MANAGER host pointer-slot binding; standalone stock form: zero
+    uint32_t querySeen;    // emitted form: exact QUERY_SEEN host wrapper binding; standalone stock form: zero
 };
-static_assert(sizeof(nqc_config) == NQC_CONFIG_BYTES, "nqc_config is sixteen u32 words");
+static_assert(sizeof(nqc_config) == NQC_CONFIG_BYTES, "nqc_config is eighteen u32 words");
 
 // Error codes: low byte = class, bits 8.. = detail.  Success is exactly 0.
 //   ARG     detail = 1 + index of the offending config word (0: config unreadable); 0xFF: restart with an imageDelta that differs
@@ -79,9 +81,10 @@ static_assert(sizeof(nqc_config) == NQC_CONFIG_BYTES, "nqc_config is sixteen u32
 //           5: workers out of range, 6: dispatch not executable).
 //   BUSY    stop: a query scope is active (entries are already disabled; call again later).
 //   PIN     GetModuleHandleExW(PIN) failed (detail = GetLastError()): the DLL could not be pinned.
-//   CLONE   the private clone is not the pinned query code (detail 1: unreadable/not executable, 2: bytes differ from the
-//           pinned hash, 3: an operand is not at its expected value, 4: jump-table entry/reference wrong, 5: gather seam not
-//           redirected to nqc_gather_hook, 6: unit seam not redirected to nqc_unit_hook).  Detail bits 8.. = hole index.
+//   CLONE   neither strict producer contract matches (detail 1: unreadable/not executable, 2: pinned bytes differ,
+//           3: relocated operand or identity binding wrong, 4: jump-table entry/reference wrong,
+//           5: gather seam not nqc_gather_hook, 6: unit seam not nqc_unit_hook).
+//           Detail bits 8.. = emitted operation index, or standalone stock operand-hole index.
 #define NQC_OK 0u
 #define NQC_E_ARG 1u
 #define NQC_E_STATE 2u

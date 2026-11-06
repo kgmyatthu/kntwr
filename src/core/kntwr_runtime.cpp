@@ -23,6 +23,8 @@
 #include "kntwr_guard.h"
 #include "kntwr_entry_patch.h"
 #include "native_workload.h"
+#include "collision/native_query_identity.h"
+#include "collision/native_exclusion_identity.h"
 #include "worker/native_worker_dispatch.h"
 #include "ballistics/native_ballistics_abi.h"
 #include "ballistics/native_ballistics_query_cache.h"
@@ -74,6 +76,7 @@
 #include "core/kntwr_alloc_census.h"
 #include "core/kntwr_topology.h"
 #include "render/kntwr_arena_release.h"
+#include "render/native_variant_identity.h"
 
 using U = uint32_t;
 using Init = U (__stdcall *)(void*);
@@ -86,6 +89,7 @@ __declspec(dllexport) volatile kntwr_status kntwr_state = {0, KNTWR_ABI, sizeof(
 __declspec(dllexport) kntwr_trace_ring kntwr_trace = {KNTWR_TRACE_ABI, sizeof(kntwr_trace_ring), KNTWR_TRACE_ENTRIES};
 U __stdcall kntwr_start(void*);
 U __stdcall kntwr_stop(void*);
+U __stdcall kntwr_variant_bootstrap(void* imageBase);
 U __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 U __stdcall ntw_pool_shutdown(ntw_pool*);
 U __stdcall ntw_pool_worker_start(void*);
@@ -104,7 +108,7 @@ constexpr U kActivationCaptureTimeoutMs = 60000;
 enum Error : U { BadConfig=1, BadImage=2, MissingExport=3, CloneError=4, ModuleError=5,
                  SlotConflict=6, SlotProtection=7, StopTimeout=8, PoolError=9, ThreadError=10,
                  StorageError=12, VisualSlotCount=13, AllocatorError=KNTWR_ERROR_ALLOCATOR,
-                 VirtualAddressBudget=KNTWR_ERROR_VA_BUDGET };
+                 VirtualAddressBudget=KNTWR_ERROR_VA_BUDGET, CapacityError=KNTWR_ERROR_CAPACITY };
 enum Life : LONG { Never, Running, Stopped, Failed };
 struct World { U root, model, army, path, projectiles, tick; };
 struct Module { Init init, stop; volatile U* state; U feature, busy; bool ready; };
@@ -120,12 +124,39 @@ kntwr_clone_set clones;
 U cloneBindings[KNTWR_BIND_COUNT]; // the exact table the primary clone set was built with (BRAIN2 Stage 2 rebuilds its worker family from it)
 World world;
 bool arenaKeepHooks; // set around the Deactivate() of a live-but-dormant world: kntwr_arena_release keeps its slots and frees nothing
+bool avoidKeepHooks; // a live unsafe count/identity domain refuses detach with its tick, audit arena and lifecycle hooks resident
 Module formation, query, path;
 volatile U* pathStorage;
 volatile U* formationDiag;
 constexpr U kBrainSlotCount = KNTWR_BRAIN_SLOTS;
 constexpr U kMaxSlots = 11 + kBrainSlotCount + kntwr_ai_census::kPinCount + kntwr_ai_async2::kPinCount + kntwr_prepass::kNodeThinkSlotCount + 2 + 2 + 2 + 1 + 1 + kntwr_alloc_census::kSlotCount; // batch64 + formation + task + planner walk + visual + brain vtables + ai census pins + ai_async2 pins + prepass node/presize slots + the PS observer slot, with margin + the spiral fallback/controller gates + the storm census R2/R1 route slots + the solver's second R1 slot + the --ai-record-test alternate delegate slot + alloc census provider slots
 Slot slots[kMaxSlots + 1]; // +1: the cavalry go-command slot (0x132BA04+0x118); AddSlot has no bounds check, so the table owns the spare entry
+Slot avoidSlots[5]; // model construction/destruction must stay guarded before the first active tick
+volatile LONG capacityEntryDepth;
+volatile LONG capacityQueryDepth; // entire native query, including external native callbacks
+// Only a normal return from the matching native outer destructor retires a
+// generation. Global disappearance and the earlier model bitmap free do not.
+enum WorldDestruction : LONG { WorldIntact, WorldDestroying, WorldDestroyed };
+volatile LONG worldDestruction;
+struct CapacityEntry {
+    U source, clone, span;
+    unsigned char stock[8], patch[8];
+    bool installed;
+    bool highOnly;
+};
+CapacityEntry capacityEntries[]={
+    {0x6392C0,KNTWR_CLONE_QUERY_ID,9,{0x55,0x8b,0xec,0x81,0xec,0x84,0x00,0x00},{},false,true},
+    {0x649560,KNTWR_CLONE_QUERY_649560,10,{0x83,0xec,0x08,0x57,0x8b,0xf9,0xf6,0x47},{},false,true},
+    {0x6F6620,KNTWR_CLONE_QUERY_6F6620,8,{0x83,0xec,0x48,0x53,0x56,0x57,0x8b,0xd9},{},false,true},
+    {0x7F1ED0,KNTWR_CLONE_QUERY_7F1ED0,8,{0xa1,0xb8,0x1b,0x84,0x01,0x83,0xec,0x10},{},false,true},
+    {0x801140,KNTWR_CLONE_QUERY_801140,11,{0x83,0xec,0x24,0x8b,0x44,0x24,0x28,0x8b},{},false,true},
+    {0x804690,KNTWR_CLONE_QUERY_804690,9,{0x64,0xa1,0x2c,0x00,0x00,0x00,0x83,0xec},{},false,true},
+    {0x81AE40,KNTWR_CLONE_QUERY_81AE40,8,{0x83,0xec,0x48,0x8b,0x44,0x24,0x4c,0x56},{},false,true},
+    {0x52EDB0,KNTWR_CLONE_QUERY_52EDB0,9,{0x51,0x56,0x57,0x8b,0x7c,0x24,0x14,0x8b},{},false,true},
+    {0x7EB610,KNTWR_CLONE_QUERY_CREATE_7EB610,9,{0x55,0x8b,0xec,0x8b,0x45,0x08,0x56,0x8b},{},false,false},
+    {0x629180,KNTWR_CLONE_QUERY_WRITE_629180,8,{0x56,0x8b,0xf1,0x57,0x80,0x7e,0x0c,0x00},{},false,false},
+    {0x65FF20,KNTWR_CLONE_QUERY_WRITE_65FF20,8,{0x56,0x57,0x8b,0x7c,0x24,0x0c,0x8b,0xf1},{},false,false}
+};
 U censusSlotFirst, censusSlotEnd; // [first,end) of the AI census pins inside slots[] for the current generation
 U allocCensusSlotFirst, allocCensusSlotEnd; // [first,end) of the alloc census provider slots inside slots[]
 U allocCensusRequestedMode; // 0 = off, 1 = --alloc-census, 2 = --alloc-fix (captured at kntwr_start before status reset)
@@ -133,6 +164,7 @@ static_assert(1+6+1+1+1+kBrainSlotCount+kntwr_ai_census::kPinCount+kntwr_ai_asyn
 __declspec(align(64)) ntw_pool pool;
 bool poolReady, poolOwned; // ownership also covers an init-unwind whose join needs retrying
 bool collideSampleReady; // current runtime start has initialized solver counters; stop retains final samples
+bool collideSafetyReady; // owned solver or lazy native-audit activation; retained across VA retirement
 bool locoSampleReady, locoRunning; // locoSampleReady: current runtime start has initialized loco counters (stop retains final samples); locoRunning: module Start succeeded and Stop is pending
 // Only the scene/catalog read is handed to the tick owner; large activation
 // allocations and participant prefaults continue on the monitor without a gate.
@@ -160,7 +192,7 @@ bal_job ballistic;
 bal_record* records;
 U pathHook, formHook, privateTick, privateManager;
 
-U Address(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
+U Address(const volatile void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 template<class T> U FnAddress(T p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 U V(U preferred) { return preferred + delta; }
 U Export(const char* name) { return FnAddress(GetProcAddress(selfModule, name)); }
@@ -185,6 +217,7 @@ bool Read(U address, void* out, size_t bytes) {
 }
 bool Word(U address, U& out) { return !(address & 3) && Read(address, &out, sizeof(out)); }
 U WordOrZero(U address) { U out=0; Word(address,out); return out; }
+bool LargeBattle() { return (config.gameplay_flags&KNTWR_LARGE_BATTLE)!=0; }
 void StateBegin() { _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&kntwr_state.sequence)); }
 void StateEnd() { _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&kntwr_state.sequence)); }
 void RecordError(U error, U detail) { if (!failure) { failure=error; failureDetail=detail; } }
@@ -352,6 +385,7 @@ bool MainImage(U base) {
 
 U probe;
 bool Probe(U code) { probe=code; return false; }
+constexpr U kManagerRouted = KNTWR_PROFILE | KNTWR_BRAIN2 | KNTWR_AI_ASYNC | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT;
 bool FindWorld(World& out, bool& asynchronous) {
     out={}; asynchronous=false;
     U engine=0, back=0;
@@ -360,7 +394,7 @@ bool FindWorld(World& out, bool& asynchronous) {
     if (!Word(out.root+8,out.model) || !out.model) return Probe(3);
     if (!Word(out.model,back) || back!=out.root) return Probe(4);
     if (!Word(out.model+0x58,out.tick)) return Probe(5);
-    if ((config.enabled_mask & (KNTWR_FORMATION|KNTWR_AI_ASYNC)) || NeedsActivationWorkload()) {
+    if ((config.enabled_mask & (KNTWR_FORMATION|kManagerRouted)) || NeedsActivationWorkload()) {
         // Workload-sized collision/LOD/owned-grid activation also binds this manager,
         // independently of whether formation, AI or LOCO is enabled.
         U armies=0;
@@ -431,7 +465,6 @@ unsigned char tickRoutePatch[8];
 constexpr U kRouted = kSimulation | KNTWR_PROFILE; // the clone route is also taken for profiling (sub-phase timing)
 // Features whose sites live behind the MANAGER clone route (FORMATION takes its own hook; PATH and BALLISTICS are
 // bound in the TICK clone). Every other routed feature must take the clone, or its site gates are never reached.
-constexpr U kManagerRouted = KNTWR_PROFILE | KNTWR_BRAIN2 | KNTWR_AI_ASYNC | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT;
 static_assert(kManagerRouted == (kRouted & ~(KNTWR_FORMATION | KNTWR_PATH | KNTWR_BALLISTICS)),
               "every routed feature except formation/path/ballistics takes the MANAGER clone");
 volatile U phaseUs[3];       // manager, ballistics, path: accumulated inside the current tick (single executor, depth <= 1)
@@ -688,6 +721,27 @@ bool Epoch(U feature);
 // Pair-level collision census requires explicit --collide-census plus the PROFILE tick epoch.
 // Accumulate raw QPC ticks before converting: per-contact durations are commonly below one microsecond.
 volatile U collisionWords[KNTWR_COLLISION_WORDS];
+volatile U capacityWords[KNTWR_CAPACITY_WORDS];
+U collisionAttemptFlags; // sole collision-stage owner; final failure receipt, not cumulative
+U collisionGrowthKinds; // one workload capture and one measured contact replacement per stage
+bool EnsureCollisionCapacity(void* manager);
+bool GrowCollisionCapacity(void* manager,bool contactsOnly=false);
+__declspec(noreturn) void FailCollisionCapacity(U detail);
+void SampleCapacity(U manager) {
+    const U values[4]={WordOrZero(manager+0x24C),WordOrZero(manager+0x278),
+        WordOrZero(manager+0x260),WordOrZero(manager+0x1F0)};
+    for(U i=0;i<4;++i) {
+        volatile LONG* high=reinterpret_cast<volatile LONG*>(&capacityWords[i]);
+        LONG old=Load(high);
+        while(static_cast<U>(old)<values[i]) {
+            const LONG prior=_InterlockedCompareExchange(high,static_cast<LONG>(values[i]),old);
+            if(prior==old) break;
+            old=prior;
+        }
+        if(i<3) capacityWords[KNTWR_CAP_PRIMARY_LAST+i]=values[i];
+        else capacityWords[KNTWR_CAP_NEXT_SERIAL_LAST]=values[i];
+    }
+}
 LONGLONG collisionQpc[6]; // stage, numeric region, callbacks, query, append, oriented-radius helper
 LARGE_INTEGER collisionNumericStart;
 bool collisionNumericActive;
@@ -757,10 +811,40 @@ COLLISION_FP_MARKER(CollisionNumericEndGate, CollisionNumericEnd)
 #undef COLLISION_FP_MARKER
 void CollideLodPrepare(void* manager);
 U __fastcall CollisionStageGate(void* manager) {
-    if (Epoch(KNTWR_COLLIDE) && !(static_cast<U>(Load(&budgetDisabledMask))&KNTWR_COLLIDE))
-        return kntwr_collide::Stage(manager);
+    collisionAttemptFlags=0;
+    collisionGrowthKinds=0;
+    SampleCapacity(Address(manager));
+    if(!EnsureCollisionCapacity(manager)) FailCollisionCapacity(memoryWords[KNTWR_MEM_ERROR]);
+    if (Epoch(KNTWR_COLLIDE) && !(static_cast<U>(Load(&budgetDisabledMask))&KNTWR_COLLIDE)) {
+        const U before=kntwr_collide::RebuildGuards();
+        U result=kntwr_collide::Stage(manager);
+        collisionWords[27]+=kntwr_collide::RebuildGuards()-before;
+        if(result==UINT32_MAX && GrowCollisionCapacity(manager)) {
+            collisionAttemptFlags|=kntwr_collide::RefusalStageRetried;
+            result=kntwr_collide::Stage(manager);
+        }
+        // A workload recapture may expose the first measurable contact demand.
+        // Only that distinct resource may grow on this second prewrite boundary.
+        if(result==UINT32_MAX && GrowCollisionCapacity(manager,true)) {
+            collisionAttemptFlags|=kntwr_collide::RefusalStageRetried;
+            result=kntwr_collide::Stage(manager);
+        }
+        if(result==UINT32_MAX) FailCollisionCapacity(0xCA120001u);
+        return result;
+    }
     if (Epoch(KNTWR_COLLIDE_LOD)) CollideLodPrepare(manager);
-    return reinterpret_cast<Manager>((Epoch(KNTWR_PROFILE) || Epoch(KNTWR_COLLIDE_LOD)) ? clones.entries[KNTWR_CLONE_SOFT_ACTIVE] : V(0x57dc30))(manager);
+    const U target=(Epoch(KNTWR_PROFILE) || Epoch(KNTWR_COLLIDE_LOD)) ? clones.entries[KNTWR_CLONE_SOFT_ACTIVE] : V(0x57dc30);
+    U result=kntwr_collide::GuardedStage(manager,target,V(0x81a790),V(0xff7ef0),&collisionWords[27]);
+    if(result==UINT32_MAX && GrowCollisionCapacity(manager)) {
+        collisionAttemptFlags|=kntwr_collide::RefusalStageRetried;
+        result=kntwr_collide::GuardedStage(manager,target,V(0x81a790),V(0xff7ef0),&collisionWords[27]);
+    }
+    if(result==UINT32_MAX && GrowCollisionCapacity(manager,true)) {
+        collisionAttemptFlags|=kntwr_collide::RefusalStageRetried;
+        result=kntwr_collide::GuardedStage(manager,target,V(0x81a790),V(0xff7ef0),&collisionWords[27]);
+    }
+    if(result==UINT32_MAX) FailCollisionCapacity(0xCA120002u);
+    return result;
 }
 // Timed site 13: the ACTIVE clone's call of the army movement loop 0x531AF0 (ECX = manager, plain ret; the result is unused by the caller).
 // Only the tick-owner thread inside a LOCO epoch enters the module; every other caller, tick or generation runs the original loop.
@@ -2740,6 +2824,190 @@ bool RemoveTickRoute() {
         Sleep(1);
     }
 }
+bool PeersOutsideCapacityEntries(const kntwr_entry_patch::FrozenThreads& peers) {
+    for(U p=0;p<peers.count;++p) {
+        CONTEXT context{}; context.ContextFlags=CONTEXT_CONTROL;
+        if(!GetThreadContext(peers.handles[p],&context)) return false;
+        for(const CapacityEntry& entry:capacityEntries) if(entry.installed) {
+            const U site=V(entry.source);
+            if(context.Eip>=site && context.Eip<site+entry.span) return false;
+        }
+    }
+    return true;
+}
+// These entries protect native callers as well as private-clone callers. The
+// low-domain clone paths preserve native behavior; no feature opt-out removes
+// full-identity deduplication or the pre-write capacity checks.
+// Restore all global entries as one frozen transaction. A query blocked in
+// native code is outside the clone EIP guard, but still owns its provider and
+// scratch. No entry, schema or provider can change until its whole call ends.
+bool TryRemoveCapacityEntries() {
+    constexpr U count=sizeof(capacityEntries)/sizeof(capacityEntries[0]);
+    LONG64 before[count]{},after[count]{};
+    DWORD protections[count]{};
+    bool writable[count]{};
+    bool any=false;
+    for(U i=0;i<count;++i) if(capacityEntries[i].installed) {
+        any=true;
+        memcpy(&before[i],capacityEntries[i].patch,8);
+        memcpy(&after[i],capacityEntries[i].stock,8);
+    }
+    if(!any) return true;
+    const kntwr_entry_patch::Guard guard(Address(clones.allocation),
+        Address(clones.allocation)+clones.allocation_bytes,&capacityQueryDepth);
+    kntwr_entry_patch::FrozenThreads peers;
+    if(!peers.Freeze(0,0,guard) || Load(&capacityEntryDepth)) return false;
+    if(!PeersOutsideCapacityEntries(peers)) return false;
+    bool ready=true;
+    for(U i=0;i<count && ready;++i) if(capacityEntries[i].installed) {
+        auto* site=reinterpret_cast<volatile LONG64*>(V(capacityEntries[i].source));
+        // Peers are frozen: validate RX text with a read, never a write-cycle
+        // CMPXCHG8B before VirtualProtect has made this page writable.
+        if(*site!=before[i]) { ready=false; break; }
+        writable[i]=VirtualProtect(const_cast<LONG64*>(site),8,PAGE_EXECUTE_READWRITE,&protections[i])!=FALSE;
+        if(!writable[i]) ready=false;
+    }
+    U changed=0;
+    if(ready) for(;changed<count;++changed) if(capacityEntries[changed].installed) {
+        auto* site=reinterpret_cast<volatile LONG64*>(V(capacityEntries[changed].source));
+        if(_InterlockedCompareExchange64(site,after[changed],before[changed])!=before[changed]) break;
+    }
+    const bool removed=ready && changed==count;
+    if(!removed) for(U i=changed;i;--i) if(capacityEntries[i-1].installed && writable[i-1]) {
+        auto* site=reinterpret_cast<volatile LONG64*>(V(capacityEntries[i-1].source));
+        _InterlockedCompareExchange64(site,before[i-1],after[i-1]);
+    }
+    for(U i=0;i<count;++i) if(writable[i]) {
+        void* site=reinterpret_cast<void*>(V(capacityEntries[i].source));
+        DWORD ignored;
+        VirtualProtect(site,8,protections[i],&ignored);
+        FlushInstructionCache(GetCurrentProcess(),site,8);
+    }
+    if(removed) for(U i=0;i<count;++i) capacityEntries[i].installed=false;
+    return removed;
+}
+bool SwapCapacityEntries(bool install) {
+    if(!install) {
+        const ULONGLONG deadline=GetTickCount64()+kStopTimeoutMs;
+        while(!TryRemoveCapacityEntries()) {
+            if(GetTickCount64()>=deadline) { RecordError(StopTimeout,0xCA170001u); return false; }
+            Sleep(1);
+        }
+        return true;
+    }
+    const U count=sizeof(capacityEntries)/sizeof(capacityEntries[0]);
+    const kntwr_entry_patch::Guard guard(Address(clones.allocation),
+        Address(clones.allocation)+clones.allocation_bytes,&capacityEntryDepth);
+    for(U n=0;n<count;++n) {
+        CapacityEntry& entry=capacityEntries[install ? n : count-1-n];
+        if(entry.highOnly && !LargeBattle()) continue; // normal mode preserves stock query cost/behavior
+        if(entry.installed==install) continue;
+        const U site=V(entry.source);
+        if(install) {
+            if(entry.source==0x7F1ED0) {
+                const U tlsIndex=V(0x1841BB8);
+                memcpy(entry.stock+1,&tlsIndex,4);
+            }
+            memcpy(entry.patch,entry.stock,8); entry.patch[0]=0xe9;
+            const U relative=clones.entries[entry.clone]-site-5;
+            memcpy(entry.patch+1,&relative,4);
+        }
+        const auto from=install ? entry.stock : entry.patch;
+        const auto to=install ? entry.patch : entry.stock;
+        const ULONGLONG deadline=GetTickCount64()+kStopTimeoutMs;
+        for(;;) {
+            unsigned char current[8];
+            if(!Read(site,current,8) || memcmp(current,from,8)) {
+                RecordError(SlotConflict,site); return false;
+            }
+            if(kntwr_entry_patch::Swap8(site,from,to,entry.span,guard,[&] { entry.installed=install; })) break;
+            if(GetTickCount64()>=deadline) { RecordError(StopTimeout,site); return false; }
+            Sleep(1);
+        }
+    }
+    return true;
+}
+void* __cdecl CapacityAllocate(U bytes) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    void* result=nullptr;
+    __try { result=kntwr_contact::AllocBitset(bytes); }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+    return result;
+}
+void __cdecl CapacityFree(void* block,U bytes) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    __try { kntwr_contact::FreeBitset(block,bytes); }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+}
+U CapacityDestroyWorld(void* receiver,void* edx,U flags,U rootOffset,U clone) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    const U root=WordOrZero(Address(receiver)+rootOffset);
+    const U model=WordOrZero(root+8), capturedGeneration=generation;
+    const bool matching=root && model && root==world.root && model==world.model &&
+        WordOrZero(model)==root;
+    const bool ownsTransition=matching &&
+        _InterlockedCompareExchange(&worldDestruction,WorldDestroying,WorldIntact)==WorldIntact;
+    U result=0;
+    __try {
+        using Destroy=U (__fastcall*)(void*,void*,U);
+        result=reinterpret_cast<Destroy>(clones.entries[clone])(receiver,edx,flags);
+        // The clone includes the existing native pending-TBB join, the model
+        // destructor (bitmap free BEFORE G destruction), and native sized frees.
+        // An exception leaves WorldDestroying resident, never a false completion.
+        if(ownsTransition && generation==capturedGeneration &&
+           world.root==root && world.model==model)
+            _InterlockedExchange(&worldDestruction,WorldDestroyed);
+    } __finally { _InterlockedDecrement(&capacityEntryDepth); }
+    return result;
+}
+U __fastcall CapacityDestroyOwner(void* receiver,void* edx,U flags) {
+    return CapacityDestroyWorld(receiver,edx,flags,0x14,KNTWR_CLONE_AVOID_5ACEC0);
+}
+U __fastcall CapacityDestroyContainer(void* receiver,void* edx,U flags) {
+    return CapacityDestroyWorld(receiver,edx,flags,0xC80E4,KNTWR_CLONE_AVOID_5ACE90);
+}
+U __cdecl CapacityQuerySeen(const U* bitmap,U serial,U mark) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    U result=0;
+    __try { result=kntwr_query_seen(bitmap,serial,mark); }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+    return result;
+}
+void __cdecl CapacityCreation(U context) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    __try { kntwr_contact::CheckCreationSerial(context); }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+}
+void __cdecl CapacityWrite(U group,U agent) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    __try { kntwr_contact::CheckAvoidWrite(group,agent); }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+}
+bool TryCapacityManager(U manager,LONG ownedHelpers,LONG ownedCalls) {
+    void* next=reinterpret_cast<void*>(manager);
+    if(InterlockedCompareExchangePointer(&kntwr_query_identity::manager,nullptr,nullptr)==next) return true;
+    const kntwr_entry_patch::Guard guard(Address(clones.allocation),
+        Address(clones.allocation)+clones.allocation_bytes,nullptr);
+    kntwr_entry_patch::FrozenThreads peers;
+    if(!peers.Freeze(0,0,guard) || Load(&capacityQueryDepth)!=ownedCalls ||
+       Load(&capacityEntryDepth)!=ownedHelpers || !PeersOutsideCapacityEntries(peers)) return false;
+    kntwr_query_identity::SetManager(next); // frozen zero readers, apart from this creating call
+    return true;
+}
+bool CapacityCallsQuiet() {
+    const kntwr_entry_patch::Guard guard(Address(clones.allocation),
+        Address(clones.allocation)+clones.allocation_bytes,&capacityQueryDepth);
+    kntwr_entry_patch::FrozenThreads peers;
+    return peers.Freeze(0,0,guard) && !Load(&capacityEntryDepth) && PeersOutsideCapacityEntries(peers);
+}
+void __cdecl CapacitySchema(U manager) {
+    _InterlockedIncrement(&capacityEntryDepth);
+    __try {
+        if(!TryCapacityManager(manager,1,1)) FailCollisionCapacity(0xCA170002u);
+        kntwr_exclusion_identity::CheckBeforeCreation(manager);
+    }
+    __finally { _InterlockedDecrement(&capacityEntryDepth); }
+}
 bool Epoch(U feature) { return static_cast<U>(Load(&tickOwner))==GetCurrentThreadId() && (epochMask & feature)!=0; }
 struct PhaseTimer {
     U index; LARGE_INTEGER begin;
@@ -2892,6 +3160,16 @@ bool BuildClones() {
     bindings[KNTWR_BIND_PP_RESERVE]=kntwr_prepass::PresizeReserveGateAddress();
     bindings[KNTWR_BIND_PP_EXIT]=kntwr_prepass::PresizeExitGateAddress();
     kntwr_loco::Bind(delta,bindings); // before kntwr_build_clones: the module owns its clone bindings
+    kntwr_contact::ConfigureAvoidHooks(delta);
+    kntwr_contact::SetAvoidCapacityFailure(&FailCollisionCapacity);
+    bindings[KNTWR_BIND_AVOID_ALLOC]=FnAddress(&CapacityAllocate);
+    bindings[KNTWR_BIND_AVOID_FREE]=FnAddress(&CapacityFree);
+    bindings[KNTWR_BIND_QUERY_MANAGER]=Address(&kntwr_query_identity::manager);
+    bindings[KNTWR_BIND_QUERY_DEPTH]=Address(&capacityQueryDepth);
+    bindings[KNTWR_BIND_QUERY_SEEN]=FnAddress(&CapacityQuerySeen);
+    bindings[KNTWR_BIND_QUERY_CREATION_GUARD]=FnAddress(&CapacityCreation);
+    bindings[KNTWR_BIND_QUERY_WRITE_GUARD]=FnAddress(&CapacityWrite);
+    bindings[KNTWR_BIND_QUERY_SCHEMA_GUARD]=FnAddress(&CapacitySchema);
     const U siteThunks[KNTWR_TIMED_SITES]={
         FnAddress(&SiteCall0), FnAddress(&SiteCall1), FnAddress(&SiteCall2), FnAddress(&SiteCall3),
         FnAddress(&SiteCall4), FnAddress(&SiteCall5), FnAddress(&SiteCall6), FnAddress(&SiteCall7),
@@ -2988,23 +3266,28 @@ bool NeedsActivationWorkload() {
 }
 // Every refusal leaves a reason in memoryWords[KNTWR_MEM_ERROR] (0xCA000000 | code), published as the StorageError detail.
 bool CaptureWorkloadImpl() {
-    constexpr U maxRecords=131072, maxCells=1048576, maxMemberships=2097152;
+    constexpr U maxPrimary=131072, maxSecondary=131072, maxWork=131072, maxCells=1048576, maxMemberships=2097152;
     const U manager=world.army;
     auto refuse=[](U code,U value){ memoryWords[KNTWR_MEM_ERROR]=0xCA000000u|(code<<16)|(value&0xFFFFu); return false; };
     if(!manager) return refuse(1,0);
-    const U primary=LodWord(manager,0x24C), secondary=LodWord(manager,0x278), work=LodWord(manager,0x260);
-    if(primary>maxRecords) return refuse(2,primary);
-    if(secondary>maxRecords-primary) return refuse(3,secondary);
-    if(work>maxRecords) return refuse(4,work);
+    const U primary=WordOrZero(manager+0x24C), secondary=WordOrZero(manager+0x278), work=WordOrZero(manager+0x260);
+    const U nextSerial=WordOrZero(manager+0x1F0);
+    SampleCapacity(manager);
+    if(nextSerial>262176) return refuse(11,nextSerial);
+    if(!LargeBattle() && nextSerial>65536) return refuse(13,nextSerial);
+    if(WordOrZero(world.model+0xC4) && !kntwr_contact::AdoptModelBitset(world.model)) return refuse(12,0);
+    if(primary>maxPrimary) return refuse(2,primary);
+    if(secondary>maxSecondary) return refuse(3,secondary);
+    if(work>maxWork) return refuse(4,work);
     const U primaryNeed=primary>work ? primary : work;
-    // Only allocation alignment headroom for records. Reinforcements beyond the
-    // admitted generation run natively rather than expanding VA during a tick.
+    // Alignment headroom is not a count-domain limit. Primary/work and scenery
+    // are admitted independently; every later refusal still uses GuardedStage.
     activationCapacity.primary=((primaryNeed ? primaryNeed : 1u)+255u)&~255u;
     const U recordsNeed=primary+secondary>primaryNeed ? primary+secondary : primaryNeed;
     activationCapacity.records=((recordsNeed ? recordsNeed : 1u)+255u)&~255u;
     activationCapacity.cells=1;
     ULONGLONG memberships=0;
-    const bool spatial=(config.enabled_mask&KNTWR_COLLIDE) ||
+    const bool spatial=nextSerial>65536 || (config.enabled_mask&KNTWR_COLLIDE) ||
         ((config.enabled_mask&KNTWR_LOCO) && (config.loco_flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)));
     if(spatial) {
         const U grid=LodWord(world.model,0xA4);
@@ -3028,10 +3311,10 @@ bool CaptureWorkloadImpl() {
             }
         }
     }
-    // cg-stagec2: 601701 candidates / 47877 primary records = 12.57 (open field). Dense borodino500 lines measure 1214308 / 56269
-    // = 21.6 per primary. Pairs only bound a counter (no buffer is sized from them), so give 64 per primary, up to the solver's
-    // 4194304 hard limit; a stage past it refuses natively before the first game write.
-    activationCapacity.pairs=static_cast<U>((std::min<ULONGLONG>)(4194304ull,64ull*activationCapacity.primary));
+    // Candidates are streamed, not stored: each primary query excludes itself and
+    // deduplicates at most records-1 logical destinations (including secondaries).
+    // Saturation is the explicit 32-bit count boundary, never an empirical density cap.
+    activationCapacity.pairs=kntwr_collide::CandidateCountBound(activationCapacity.primary,activationCapacity.records);
     memberships=(memberships+(memberships+3)/4+255u)&~ULONGLONG(255u);
     if(!memberships) memberships=256;
     if(memberships>maxMemberships) return refuse(10,static_cast<U>(memberships>>8));
@@ -3045,16 +3328,135 @@ void CaptureWorkload(void* context) {
     __except(EXCEPTION_EXECUTE_HANDLER) { memoryWords[KNTWR_MEM_ERROR]=GetExceptionCode(); ready=false; }
     --kntwr::probeDepth;
 }
+bool EnsureCollisionCapacity(void* manager) {
+    const U address=Address(manager), nextSerial=WordOrZero(address+0x1F0);
+    if(nextSerial<=65536) return true; // exact low-domain opt-out path: no arena or pool
+    if(!LargeBattle()) { memoryWords[KNTWR_MEM_ERROR]=0xCA150004u; return false; }
+    if(nextSerial>262176 || address!=world.army || !BoundModel(world.model)) {
+        memoryWords[KNTWR_MEM_ERROR]=0xCA110001u; return false;
+    }
+    if(collideSafetyReady) return true;
+    bool captured=false;
+    CaptureWorkload(&captured); // already on the sole tick owner, before any stage write
+    if(!captured) return false;
+    const kntwr_collide::Binding binding={delta,nullptr,0,0};
+    if(!kntwr_collide::Start(binding)) {
+        memoryWords[KNTWR_MEM_ERROR]=0xCA110002u; return false;
+    }
+    const U reservation=kntwr_collide::EstimateActivationBytes(activationCapacity);
+    if(reservation==UINT32_MAX || !VirtualBudget(reservation) ||
+       !kntwr_collide::Activate(manager,activationCapacity)) {
+        memoryWords[KNTWR_MEM_ERROR]=0xCA110002u; return false;
+    }
+    collideSampleReady=collideSafetyReady=true;
+    return true;
+}
+bool GrowCollisionCapacity(void* manager,bool contactsOnly) {
+    // Only prewrite refusals reach here. Each stage admits at most one fresh
+    // workload capture and one exact measured contact replacement, never a blind
+    // retry loop. A workload retry may be the first pass able to measure contacts.
+    collisionAttemptFlags|=kntwr_collide::RefusalGrowAttempted;
+    if(WordOrZero(Address(manager)+0x1F0)<=65536 || !collideSafetyReady) return false;
+    U receipt[kntwr_collide::WordCount]={};
+    kntwr_collide::Sample(receipt);
+    // Link-domain exhaustion cannot be repaired by storage/census growth; unlike a
+    // packet-arena refusal it is not an exact completed accepted-demand measurement.
+    if(receipt[kntwr_collide::DiagnosticReason]==kntwr_collide::CapacityContactLinks ||
+       (receipt[kntwr_collide::DiagnosticPayload]&kntwr_collide::RefusalCountSaturated)) return false;
+    if(receipt[kntwr_collide::DiagnosticReason]==kntwr_collide::CapacityContactPackets) {
+        if(collisionGrowthKinds&2u) return false;
+        collisionGrowthKinds|=2u;
+        const U contacts=receipt[kntwr_collide::DiagnosticNode];
+        const U reservation=kntwr_collide::EstimateContactGrowthBytes(contacts);
+        if(reservation==UINT32_MAX) return false;
+        collisionAttemptFlags|=kntwr_collide::RefusalGrowthObserved;
+        // Budget the WHOLE new contact arena: the old arena is kept until all
+        // replacement pointers can be published together after allocation succeeds.
+        if(!VirtualBudget(reservation) || !kntwr_collide::GrowContactStorage(manager,contacts)) {
+            memoryWords[KNTWR_MEM_ERROR]=0xCA110003u; return false;
+        }
+        collisionAttemptFlags|=kntwr_collide::RefusalReactivated;
+        return true;
+    }
+    if(contactsOnly || (collisionGrowthKinds&1u)) return false;
+    collisionGrowthKinds|=1u;
+    const kntwr_workload::Capacity previous=activationCapacity;
+    bool captured=false;
+    CaptureWorkload(&captured);
+    if(!captured) return false;
+    const bool grew=activationCapacity.primary>previous.primary || activationCapacity.records>previous.records ||
+        activationCapacity.cells>previous.cells || activationCapacity.memberships>previous.memberships;
+    if(!grew) { activationCapacity=previous; return false; }
+    collisionAttemptFlags|=kntwr_collide::RefusalGrowthObserved;
+    activationCapacity.primary=(std::max)(previous.primary,activationCapacity.primary);
+    activationCapacity.records=(std::max)(previous.records,activationCapacity.records);
+    activationCapacity.cells=(std::max)(previous.cells,activationCapacity.cells);
+    activationCapacity.memberships=(std::max)(previous.memberships,activationCapacity.memberships);
+    activationCapacity.pairs=kntwr_collide::CandidateCountBound(activationCapacity.primary,activationCapacity.records);
+    const U reservation=kntwr_collide::EstimateActivationBytes(activationCapacity);
+    if(reservation==UINT32_MAX || !VirtualBudget(reservation)) {
+        activationCapacity=previous; return false;
+    }
+    if(!kntwr_collide::Activate(manager,activationCapacity)) {
+        memoryWords[KNTWR_MEM_ERROR]=0xCA110003u; return false;
+    }
+    collisionAttemptFlags|=kntwr_collide::RefusalReactivated;
+    return true;
+}
+__declspec(noreturn) void FailCollisionCapacity(U detail) {
+    // NativeTickOriginal/privateTick have finally cleanup, but no recoverable
+    // abort-current-tick ABI. Returning would silently skip a stage and continue
+    // a partially executed tick. Only irrecoverable prewrite refusals reach here.
+    SampleCapacity(world.army);
+    RecordError(CapacityError,detail);
+    // The monitor's last tick predates this refusal. Sample the final solver attempt
+    // even when COLLIDE is off but the mandatory high-identity safety solver is live.
+    U collideWords[KNTWR_COLLIDE_WORDS]={};
+    U collideSourceWords[KNTWR_COLLIDE_SOURCE_WORDS]={};
+    if(collideSampleReady) {
+        kntwr_collide::Sample(collideWords);
+        kntwr_collide::SampleSource(collideSourceWords);
+        if((detail==0xCA120001u || detail==0xCA120002u) &&
+           collideWords[kntwr_collide::DiagnosticReason]>=kntwr_collide::StagePrewriteRefusal)
+            collideWords[kntwr_collide::DiagnosticPayload]|=collisionAttemptFlags;
+    }
+    StateBegin();
+    kntwr_state.error=CapacityError; kntwr_state.error_detail=detail; kntwr_state.phase=KNTWR_FAILED;
+    for(U i=0;i<KNTWR_CAPACITY_WORDS;++i) kntwr_state.capacity_words[i]=capacityWords[i];
+    for(U i=0;i<KNTWR_COLLISION_WORDS;++i) kntwr_state.collision_words[i]=collisionWords[i];
+    for(U i=0;i<KNTWR_COLLIDE_WORDS;++i) kntwr_state.collide_words[i]=collideWords[i];
+    for(U i=0;i<KNTWR_COLLIDE_SOURCE_WORDS;++i) kntwr_state.collide_source_words[i]=collideSourceWords[i];
+    StateEnd();
+    EXCEPTION_RECORD record={};
+    record.ExceptionCode=KNTWR_CAPACITY_FATAL_EXCEPTION;
+    record.ExceptionFlags=EXCEPTION_NONCONTINUABLE;
+    record.NumberParameters=5;
+    record.ExceptionInformation[0]=detail;
+    for(U i=0;i<4;++i) record.ExceptionInformation[i+1]=capacityWords[i];
+    RaiseFailFastException(&record,nullptr,0);
+    __assume(0);
+}
 bool PrepareActivationWorkload() {
     activationCapacity={};
     const U remaining=(config.enabled_mask&(KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD))&
         ~static_cast<U>(Load(&budgetDisabledMask));
-    if(!NeedsActivationWorkload() || !remaining) return true;
+    // Unrouted custom masks preserve their existing low-count behavior. They do not
+    // claim the high-domain manager route used by the standard native profile.
+    if(!(config.enabled_mask&kManagerRouted) || (config.enabled_mask&KNTWR_FORMATION)) {
+        if(WordOrZero(world.army+0x1F0)>65536 || WordOrZero(world.army+0x24C)>65568 ||
+           WordOrZero(world.army+0x260)>65568) {
+            RecordError(CapacityError,0xCA130001u); return false;
+        }
+        return true;
+    }
+    if(!NeedsActivationWorkload() && WordOrZero(world.army+0x1F0)<=65536 &&
+       !WordOrZero(world.model+0xC4)) return true;
     bool ready=false;
     if(!CaptureAtTick(&CaptureWorkload,&ready) || !ready) {
         if(WaitForSingleObject(stopEvent,0)!=WAIT_OBJECT_0) RecordError(StorageError,memoryWords[KNTWR_MEM_ERROR]);
         return false;
     }
+    if(!remaining && WordOrZero(world.army+0x1F0)<=65536) return true;
     memoryWords[KNTWR_MEM_PRIMARY_CAPACITY]=activationCapacity.primary;
     memoryWords[KNTWR_MEM_RECORD_CAPACITY]=activationCapacity.records;
     memoryWords[KNTWR_MEM_CELL_CAPACITY]=activationCapacity.cells;
@@ -3127,11 +3529,12 @@ void ProbationStop() {
 void RetireBudgetOwned() {
     const U stopped=static_cast<U>(Load(&budgetDisabledMask));
     if(!stopped || budgetRetired || Load(&tickOwner)) return;
-    // No prior epoch can still reference a module. A new tick may start while
-    // freeing, but both stage gates see the sticky latch and use only originals.
+    // Owned publication may retire, but the native-audit fallback remains the
+    // sole full-identity route after the VA latch. Its arena is not reclaimable
+    // until this world is destroyed or a low-domain detach has drained.
     memoryWords[KNTWR_MEM_RELEASED_LOCO_BYTES]=kntwr_loco::StorageBytes();
-    memoryWords[KNTWR_MEM_RELEASED_COLLIDE_BYTES]=kntwr_collide::StorageBytes();
-    if(stopped&KNTWR_COLLIDE) { kntwr_collide::Stop(); collideSampleReady=false; }
+    memoryWords[KNTWR_MEM_RELEASED_COLLIDE_BYTES]=0;
+    if(collideSafetyReady) kntwr_collide::RetireToOwnerAudit();
     if((stopped&KNTWR_LOCO) && locoRunning) {
         kntwr_loco::Stop(); locoRunning=false; locoSampleReady=false;
         ProbationStop(); // the native stage now relinks every tick: the detector has no owner window left
@@ -3205,6 +3608,7 @@ bool StartModules() {
         if(!kntwr_collide::Activate(reinterpret_cast<void*>(world.army),activationCapacity)) {
             RecordError(ModuleError,KNTWR_COLLIDE); return false;
         }
+        collideSafetyReady=true;
     }
     if (mask & KNTWR_LOCO) {
         kntwr_loco::Binding binding={};
@@ -3271,7 +3675,8 @@ bool StartModules() {
         ballistic.worker_entry=FnAddress(&bal_worker);
         nqc_config c={NQC_ABI,sizeof(c),delta,world.root,world.model,8192,32,FnAddress(&ntw_pool_dispatch),Address(&pool),
             clones.entries[KNTWR_CLONE_QUERY],V(0x10e8500),V(0x10e7030),V(0x10e83e0),V(0x5db450),
-            clones.entries[KNTWR_CLONE_UNIT_HIT],V(0x809c00)};
+            clones.entries[KNTWR_CLONE_UNIT_HIT],V(0x809c00),
+            Address(&kntwr_query_identity::manager),FnAddress(&CapacityQuerySeen)};
         if (!StartModule(query,&c)) return false;
     }
     return true;
@@ -3530,6 +3935,18 @@ void SampleCounters() {
     kntwr_state.ai_slice_words[AsThread]=aiThreadId;
     for (U i=0;i<KNTWR_BRAIN_WORDS;++i) kntwr_state.brain_words[i]=brainWords[i];
     for (U i=0;i<KNTWR_BRAIN_STATE_WORDS;++i) kntwr_state.brain_state_words[i]=brainStateWords[i];
+    kntwr_contact::SampleAvoidWords(const_cast<U&>(collisionWords[28]),const_cast<U&>(collisionWords[29]),
+        const_cast<U&>(collisionWords[30]),const_cast<U&>(collisionWords[31]));
+    if(world.army && BoundModel(world.model)) SampleCapacity(world.army);
+    bool allAvoid=true;
+    for(const Slot& slot:avoidSlots) allAvoid=allAvoid && slot.owned;
+    capacityWords[KNTWR_CAP_GUARD_ACTIVE_BITS]=
+        ((Load(&enabled) && Load(&tickRouteInstalled) && siteCallees[5]==FnAddress(&CollisionStageGate) &&
+          (config.enabled_mask&kManagerRouted) && !(config.enabled_mask&KNTWR_FORMATION)) ? 1u : 0u) |
+        (allAvoid ? 2u : 0u) |
+        ((world.army && WordOrZero(world.army+0x1F0)>65536) ? 4u : 0u) |
+        (LargeBattle() ? 8u : 0u);
+    for(U i=0;i<KNTWR_CAPACITY_WORDS;++i) kntwr_state.capacity_words[i]=capacityWords[i];
     for (U i=0;i<KNTWR_COLLISION_WORDS;++i) kntwr_state.collision_words[i]=collisionWords[i];
     // Keep the last completed owned-stage counters after emergency retirement.
     if(!budgetRetired) {
@@ -3683,6 +4100,7 @@ bool StopModules() {
     }
     SampleCounters();
     kntwr_collide::Stop(); // tick owner and every synchronous solver dispatch have drained; counters retained
+    collideSafetyReady=false;
     kntwr_army_unit::Stop(); // the tick owner has drained; counters are retained (sampled above)
     kntwr_army_storm::Stop();
     kntwr_form_residual::Stop();
@@ -3717,6 +4135,30 @@ bool StopModules() {
 }
 bool Ai2ReceiversValid() { return world.model && BoundModel(world.model); }
 bool Deactivate() {
+    // WM_CLOSE removes the engine global before native world teardown ends.
+    // Neither a missing global nor stale readable backpointers prove lifetime.
+    // A completed matching outer destructor is authoritative even when freed
+    // storage still contains its old identity; do not read that storage again.
+    const LONG destruction=Load(&worldDestruction);
+    const bool destroyed=destruction==WorldDestroyed;
+    const U savedProbe=probe;
+    World live={}; bool asynchronous=false;
+    const bool foundSame=!destroyed && FindWorld(live,asynchronous) && SameWorld(world,live);
+    const bool storedIdentity=!destroyed && world.model && world.army &&
+        WordOrZero(world.model)==world.root && WordOrZero(world.model+0xB0)==world.army;
+    const bool retainedModel=storedIdentity && (LargeBattle() ||
+        kntwr_contact::IsEnlargedBitset(WordOrZero(world.model+0xC4)));
+    const bool sameLive=!destroyed && (foundSame || retainedModel);
+    const U manager=foundSame ? live.army : world.army;
+    probe=savedProbe;
+    avoidKeepHooks=destruction==WorldDestroying ||
+        (!destroyed && world.root && LargeBattle()) ||
+        (sameLive && (WordOrZero(manager+0x24C)>65568 ||
+         WordOrZero(manager+0x260)>65568 || WordOrZero(manager+0x1F0)>65536));
+    if(avoidKeepHooks) {
+        RecordError(CapacityError,0xCA140001u);
+        return false; // keep tick routing, full-width arena/pool and all callbacks alive
+    }
     // KNTWR_AI_ASYNC2 first, while ticks are still routed: its tick-start join is the servicing path of a worker call
     // posted in the inter-tick window. Quiesce closes admission and drains (servicing or aborting on this thread when
     // no tick comes) before routing stops; otherwise the worker's borrowed frame would stay blocked forever.
@@ -3731,6 +4173,13 @@ bool Deactivate() {
         if ((slots[i-1].owned || slots[i-1].protectionDirty) && !SwapSlot(slots[i-1],false)) ok=false;
     if (!StopModules()) ok=false;
     kntwr_poly::Release(); // --ai-poly*: slots are restored and the AI worker drained; a thread somehow still inside keeps its buffer (Release never frees an in-flight evaluation)
+    // Keep the old generation identity/provider through the joined-world
+    // boundary until external native callbacks have returned as well.
+    const ULONGLONG queryDeadline=GetTickCount64()+kStopTimeoutMs;
+    while(ok && !CapacityCallsQuiet()) {
+        if(GetTickCount64()>=queryDeadline) { RecordError(StopTimeout,0xCA170001u); ok=false; break; }
+        Sleep(1);
+    }
     if (ok) {
         siteCallees[6]=V(0x585d10); // drained: no dispatcher remains bound outside an active generation
         siteCallees[5]=V(0x57dc30);
@@ -3742,12 +4191,24 @@ bool Deactivate() {
         _InterlockedExchange(&ai2Armed,0);
         collisionCensusEnabled=0;
         world={};
+        _InterlockedExchange(&worldDestruction,WorldIntact);
+        if(!sameLive) {
+            capacityWords[KNTWR_CAP_PRIMARY_LAST]=capacityWords[KNTWR_CAP_SECONDARY_LAST]=0;
+            capacityWords[KNTWR_CAP_WORK_LAST]=capacityWords[KNTWR_CAP_NEXT_SERIAL_LAST]=0;
+        }
         StateBegin(); kntwr_state.root=0; kntwr_state.model=0; kntwr_state.active_mask=0; StateEnd();
     }
     return ok;
 }
 bool Activate(const World& candidate) {
     world=candidate;
+    _InterlockedExchange(&worldDestruction,WorldIntact);
+    if(world.army && !kntwr_exclusion_identity::SetWorld(world.army)) {
+        RecordError(CapacityError,0xCA150004u); return false;
+    }
+    if(!TryCapacityManager(world.army,0,0)) {
+        RecordError(CapacityError,0xCA170002u); return false;
+    }
     // The planner site is timed through SiteCall34 either way; only its callee changes with the feature.
     aiPlannerClone=clones.entries[KNTWR_CLONE_PLANNER];
     siteCallees[kPlannerSite]=(config.enabled_mask&KNTWR_AI_ASYNC2) ? FnAddress(&Planner2Gate) :
@@ -3823,7 +4284,7 @@ bool Activate(const World& candidate) {
     siteCallees[101]=armyUnit ? FnAddress(&ArmyUnitGateMain) : armyStorm ? FnAddress(&StormUnitGateMain) : V(0x581f30);
     siteCallees[103]=armyUnit ? FnAddress(&ArmyUnitGateAlternate) : armyStorm ? FnAddress(&StormUnitGateAlternate) : V(0x581f30);
     CollideLodReset();
-    siteCallees[5]=(config.enabled_mask&(KNTWR_PROFILE|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD)) ? FnAddress(&CollisionStageGate) : V(0x57dc30);
+    siteCallees[5]=FnAddress(&CollisionStageGate); // capacity safety is not an optional feature
     collisionCensusEnabled=(config.collide_lod_m&KNTWR_COLLIDE_CENSUS) &&
         (config.enabled_mask&KNTWR_PROFILE) && !(config.enabled_mask&KNTWR_COLLIDE);
     siteCallees[106]=collisionCensusEnabled ? clones.entries[KNTWR_CLONE_COLLIDE_Q] : V(0x81a790);
@@ -3980,6 +4441,41 @@ void PublishWounded() { // monitor thread: counters of the --wounded state-commi
 DWORD WINAPI Monitor(void*) {
     if (!LoadEntries()) RecordError(MissingExport,0);
     if (!failure) BuildClones();
+    if(!failure) {
+        kntwr_exclusion_identity::SetFailure(&FailCollisionCapacity);
+        const U engine=WordOrZero(V(0x14a418c)), root=WordOrZero(engine+0xF8);
+        const U model=WordOrZero(root+8);
+        if(LargeBattle() && model && WordOrZero(model)==root) RecordError(CapacityError,0xCA150004u);
+        kntwr_variant_identity::SetFailure(&FailCollisionCapacity);
+        if(!failure && !kntwr_variant_identity::Install(imageBase,LargeBattle()))
+            RecordError(CapacityError,kntwr_variant_identity::LastError());
+        U count=0;
+        const kntwr_exclusion_clone_site* metadata=kntwr_exclusion_clone_sites(&count);
+        auto* sites=count && count<=UINT32_MAX/sizeof(kntwr_exclusion_identity::CloneSite)
+            ? static_cast<kntwr_exclusion_identity::CloneSite*>(HeapAlloc(GetProcessHeap(),0,count*sizeof(kntwr_exclusion_identity::CloneSite))) : nullptr;
+        if(!failure && (!metadata || !sites)) RecordError(StorageError,ERROR_NOT_ENOUGH_MEMORY);
+        for(U i=0;i<count && !failure;++i) {
+            const auto& row=metadata[i];
+            if(row.clone>=KNTWR_CLONE_COUNT || !clones.entries[row.clone] ||
+               row.offset>=clones.allocation_bytes) { RecordError(CapacityError,0xCA150004u); break; }
+            sites[i]={clones.entries[row.clone]+row.offset,row.source_va};
+        }
+        if(!failure && !kntwr_exclusion_identity::Install(imageBase,sites,count,LargeBattle()))
+            RecordError(CapacityError,kntwr_exclusion_identity::LastError());
+        if(sites) HeapFree(GetProcessHeap(),0,sites);
+    }
+    if(!failure) SwapCapacityEntries(true);
+    if(!failure) {
+        const U addresses[5]={0x1320E60,0x132E774,0x132E768,0x132B280,0x132E740};
+        const U originals[5]={0x5472C0,0x5B9140,0x5B9200,0x5ACEC0,0x5ACE90};
+        const U replacements[5]={clones.entries[KNTWR_CLONE_AVOID_5472C0],
+            clones.entries[KNTWR_CLONE_AVOID_5B9140],clones.entries[KNTWR_CLONE_AVOID_5B9200],
+            FnAddress(&CapacityDestroyOwner),FnAddress(&CapacityDestroyContainer)};
+        for(U i=0;i<5 && !failure;++i) {
+            avoidSlots[i]={V(addresses[i]),V(originals[i]),replacements[i],0,false,false};
+            SwapSlot(avoidSlots[i],true);
+        }
+    }
     if (!failure && (config.enabled_mask&KNTWR_AI_CENSUS)) kntwr_ai_census::SetController(clones.entries[KNTWR_CLONE_AI_CONTROLLER],0xBC);
     if (!failure && (config.va_watch_flags&KNTWR_MOUNTED_OFFICER)) {
         // --mounted-officer: the constructor clone is resident (BuildClones); redirect its single call now, before any battle loads.
@@ -4033,8 +4529,13 @@ DWORD WINAPI Monitor(void*) {
         const DWORD wake=WaitForMultipleObjects(2,wakeEvents,FALSE,config.poll_ms);
         if(wake==WAIT_OBJECT_0) break;
         if(wake!=WAIT_TIMEOUT && wake!=WAIT_OBJECT_0+1) { RecordError(ThreadError,GetLastError()); break; }
-        World candidate; bool asynchronous=false;
-        const bool found=FindWorld(candidate,asynchronous);
+        const LONG destruction=Load(&worldDestruction);
+        // Do not sample an identity while native destructors own it. Keep every
+        // hook/provider until their normal return AND all external callbacks.
+        if(Load(&enabled) && (destruction==WorldDestroying ||
+           (destruction==WorldDestroyed && !CapacityCallsQuiet()))) continue;
+        World candidate={}; bool asynchronous=false;
+        const bool found=destruction!=WorldDestroyed && FindWorld(candidate,asynchronous);
         StateBegin(); kntwr_state.probe=probe; StateEnd();
         VaWatchSample(); // no-op unless --va-watch; rate-limited to 1 Hz
         PublishMountedOfficer(); // the unit constructors run while loading: publish in every phase
@@ -4047,6 +4548,10 @@ DWORD WINAPI Monitor(void*) {
             // selects native scheduling, not world identity. No assumption
             // about a pending task's mode is needed for admission or teardown.
             if (!found || !SameWorld(world,candidate) || candidate.tick<previousTick) {
+                // Automatic loss is not an explicit detach request. A large
+                // world remains pending, not successful or failed, until its
+                // matching native destructor returns. Stop still refuses it.
+                if(LargeBattle() && destruction!=WorldDestroyed) continue;
                 arenaKeepHooks=found && SameWorld(world,candidate) && candidate.tick>=previousTick;
                 const bool clean=Deactivate();
                 arenaKeepHooks=false;
@@ -4084,6 +4589,31 @@ DWORD WINAPI Monitor(void*) {
         Phase(KNTWR_FAILED);
         _InterlockedExchange(&life,Failed);
         return 0;
+    }
+    if(!SwapCapacityEntries(false)) {
+        _InterlockedExchange(&quiesced,0);
+        Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
+    }
+    const bool retainLargeVariant=kntwr_variant_identity::LargeSchema();
+    if(!retainLargeVariant && !kntwr_variant_identity::Restore()) {
+        RecordError(CapacityError,kntwr_variant_identity::LastError());
+        _InterlockedExchange(&quiesced,0);
+        Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
+    }
+    if(!kntwr_exclusion_identity::Restore(true)) {
+        RecordError(CapacityError,kntwr_exclusion_identity::LastError());
+        _InterlockedExchange(&quiesced,0);
+        Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
+    }
+    for(U i=5;i;--i)
+        if((avoidSlots[i-1].owned || avoidSlots[i-1].protectionDirty) && !SwapSlot(avoidSlots[i-1],false)) clean=false;
+    if(clean) {
+        kntwr_contact::ClearAvoidRegistry(); // tick and native callbacks have drained
+        kntwr_contact::SetAvoidCapacityFailure(nullptr);
+        kntwr_query_identity::SetCapacityFailure(nullptr);
+        kntwr_query_identity::Stop();
+        kntwr_exclusion_identity::SetFailure(nullptr);
+        if(!retainLargeVariant) kntwr_variant_identity::SetFailure(nullptr);
     }
     if (!AiShutdown()) clean=false;
     if (clean && (config.enabled_mask&KNTWR_BRAIN2)) Brain2Release(); // dispatch drained; no owner occurrence can still use its context
@@ -4128,6 +4658,11 @@ DWORD WINAPI Monitor(void*) {
 }
 }
 
+static bool PinLargeRuntime() {
+    HMODULE pinned=nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                              reinterpret_cast<LPCWSTR>(&PinLargeRuntime),&pinned) && pinned==selfModule;
+}
 static U StartImpl(void* raw) {
     kntwr_config next;
     if (!Read(Address(raw),&next,sizeof(next)) || next.abi!=KNTWR_ABI || next.size!=sizeof(next) ||
@@ -4207,6 +4742,10 @@ static U StartImpl(void* raw) {
                                 ((next.ai_ctrl_flags&KNTWR_AI_CTRL_CENSUS) && (next.ai_ctrl_flags&(KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY))) ||
                                 ((next.ai_ctrl_flags&KNTWR_AI_CTRL_VERIFY) && !(next.ai_ctrl_flags&(KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY))))) ||
         (next.gameplay_flags&~KNTWR_GAMEPLAY_FLAGS_VALID) || // --drag-ladder / --wounded: stand alone (no manager route needed: their seams are installed at monitor start)
+        // Large-mode native query entry detours precede module admission. The
+        // opt-in ballistics cache requires unchanged native query source pins.
+        ((next.gameplay_flags&KNTWR_LARGE_BATTLE) &&
+            (!(next.enabled_mask&kManagerRouted) || (next.enabled_mask&(KNTWR_FORMATION|KNTWR_BALLISTICS)))) ||
         // --wounded[=PCT]: the percent bits carry 1..100 and exist exactly when the flag does.
         (((next.gameplay_flags&KNTWR_WOUNDED)!=0) != ((next.gameplay_flags&KNTWR_WOUNDED_PCT_MASK)!=0)) ||
         ((next.gameplay_flags&KNTWR_WOUNDED_PCT_MASK)>>KNTWR_WOUNDED_PCT_SHIFT > 100u) ||
@@ -4263,8 +4802,7 @@ static U StartImpl(void* raw) {
     }
     failure=failureDetail=0;
     if (!MainImage(next.image_base)) { _InterlockedExchange(&life,before); return BadImage; }
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&StartImpl),&selfModule)) {
+    if ((next.gameplay_flags&KNTWR_LARGE_BATTLE) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
     }
     config=next;
@@ -4306,6 +4844,18 @@ static U StartImpl(void* raw) {
     locoSampleReady=false; // retained loco words belong to the previous start until the next activation
     Brain2Reset(); kntwr_army_unit::Reset(); kntwr_army_storm::Reset(); kntwr_form_residual::Reset(); kntwr_army_solver::Reset();
     CollideLodReset();
+    avoidKeepHooks=false; collideSafetyReady=false;
+    memset(const_cast<U*>(capacityWords),0,sizeof(capacityWords));
+    capacityWords[KNTWR_CAP_GUARD_ACTIVE_BITS]=LargeBattle() ? 8u : 0u;
+    memset(const_cast<U*>(collisionWords),0,sizeof(collisionWords));
+    memset(avoidSlots,0,sizeof(avoidSlots));
+    _InterlockedExchange(&capacityEntryDepth,0);
+    _InterlockedExchange(&capacityQueryDepth,0); // only a fresh, previously quiesced Start reaches here
+    kntwr_contact::ConfigureAvoidHooks(delta);
+    kntwr_contact::SetAvoidCapacityFailure(&FailCollisionCapacity);
+    kntwr_query_identity::SetCapacityFailure(&FailCollisionCapacity);
+    kntwr_contact::ClearAvoidRegistry();
+    kntwr_contact::ResetAvoidCounters();
     memset(const_cast<U*>(visualWords),0,sizeof(visualWords));
     memset(allocatorWords,0,sizeof(allocatorWords));
     _InterlockedExchange(&visualFaulted,0);
@@ -4324,6 +4874,8 @@ static U StartImpl(void* raw) {
     kntwr_state.phase=KNTWR_VERIFYING;
     for (U i=0;i<32;++i) kntwr_state.visual_words[i]=0;
     for (U i=0;i<KNTWR_ALLOCATOR_WORDS;++i) kntwr_state.allocator_words[i]=0;
+    for(U i=0;i<KNTWR_COLLISION_WORDS;++i) kntwr_state.collision_words[i]=0;
+    for(U i=0;i<KNTWR_CAPACITY_WORDS;++i) kntwr_state.capacity_words[i]=capacityWords[i];
     for (U i=0;i<KNTWR_COLLIDE_WORDS;++i) kntwr_state.collide_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_SOURCE_WORDS;++i) kntwr_state.collide_source_words[i]=0;
     for (U i=0;i<KNTWR_VA_WATCH_WORDS;++i) kntwr_state.va_watch_words[i]=0;
@@ -4493,6 +5045,18 @@ extern "C" U __stdcall kntwr_ai_async2_private_entry(U clone) {
     if (!family || !(Load(&enabled)&KNTWR_AI_ASYNC2) || !Ai2WalkRouted(GetCurrentThreadId())) return 0;
     Ai2EnsureScratch();
     return clones.entries[clone];
+}
+extern "C" U __stdcall kntwr_variant_bootstrap(void* imageBase) {
+    AcquireSRWLockExclusive(&apiLock);
+    __try {
+        if (!imageBase) return 0xCA160003u;
+        if (!PinLargeRuntime()) return 0xCA160008u;
+        kntwr_variant_identity::SetFailure(FailCollisionCapacity);
+        if (!kntwr_variant_identity::Install(static_cast<U>(reinterpret_cast<uintptr_t>(imageBase)),true))
+            return kntwr_variant_identity::LastError() ? kntwr_variant_identity::LastError() : 0xCA160003u;
+        return 0;
+    }
+    __finally { ReleaseSRWLockExclusive(&apiLock); }
 }
 extern "C" U __stdcall kntwr_start(void* raw) {
     AcquireSRWLockExclusive(&apiLock);

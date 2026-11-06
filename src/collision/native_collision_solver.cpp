@@ -4,6 +4,7 @@
 #include <intrin.h>
 #include <xmmintrin.h>
 #include <algorithm>
+#include <stddef.h>
 #include <string.h>
 #include "loco/native_owned_grid.h"
 #include "native_contact.h"
@@ -17,9 +18,10 @@ constexpr U kChunks=32;
 // Minimum contacts per plan chunk (~10 us of Predict) so per-chunk dispatch cost stays small.
 constexpr U kPlanGrain=128;
 constexpr U kPacketFlagMask=3u,kNoPacket=0x3fffffffu;
-// Contact capacity is max(primary<=131072,ceil(pairs<=4194304 /16)), capped by pairs.
-// Every valid index fits below the 30-bit link sentinel; low two bits remain native flags.
-static_assert(131072u<kNoPacket && (4194304u+15)/16<kNoPacket,"contact link sentinel must be unreachable");
+// Accepted contacts have a measured, owner-grown arena. Candidate counts allocate
+// nothing; actual packet indices must fit below the separate 30-bit link sentinel.
+// At most kChunks increments can race its first refusal, all still positive LONGs.
+static_assert(kNoPacket+kChunks<0x7fffffffu,"contact count must not wrap a signed LONG");
 U kRecords,kPrimary,kCells,kMembers,kPairs,kHash,kContacts,kLanes,kHistogram;
 struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes,histogram; };
 struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
@@ -40,11 +42,11 @@ struct Arena {
     U *first,*span,*nativeRecord,*memberFirst;
     U *accepted,*acceptedFirst,*incomingFirst,*incomingCount,*incomingCursor,*shaped,*labels;
     float *sum70,*sum74,*sum78,*sum7c;
-    // Shared cell-order geometry; owned mode never allocates the native-audit topology below.
+    // Shared cell-order geometry; native audit remains available after owned-view retirement/refusal.
     float *cellX,*cellZ,*cellRadius;
     Packet* packets;
     U *outgoing,*incoming,*stamps,*epochs;
-    // Native-chain audit only: null in owned mode.
+    // Native-chain audit storage is activation-sized even when owned mode is bound.
     U *counts,*starts,*cellDense,*csr,*cellTeam,*cellFlags;
     U *badCell,*firstRecord,*occupied,*badList;
     U occupiedCount;
@@ -58,16 +60,17 @@ struct Arena {
 };
 Binding binding;
 Arena storage;
-B* allocation;
-U storageBytes;
+B *allocation,*contactAllocation;
+U storageBytes,contactBytes;
+bool contactPlansReserved;
 void* activationManager;
-template<class T> void Reserve(T*& field,U count,B* base,size_t& bytes) {
-    bytes=(bytes+alignof(T)-1)&~(alignof(T)-1);
-    field=base?reinterpret_cast<T*>(base+bytes):nullptr;
-    bytes+=static_cast<size_t>(count)*sizeof(T);
+template<class T> void Reserve(T*& field,U count,B* base,ULONGLONG& bytes) {
+    bytes=(bytes+alignof(T)-1)&~ULONGLONG(alignof(T)-1);
+    field=base?reinterpret_cast<T*>(base+static_cast<size_t>(bytes)):nullptr;
+    bytes+=static_cast<ULONGLONG>(count)*sizeof(T);
 }
-size_t Layout(Arena& a,B* base,const Limits& limits) {
-    size_t bytes=0;
+ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
+    ULONGLONG bytes=0;
 #define BUFFER(field,count) Reserve(a.field,count,base,bytes)
 #define RECORD(field) BUFFER(field,limits.records)
     RECORD(rec); BUFFER(pointerHash,limits.hash); BUFFER(order,limits.primary);
@@ -77,14 +80,10 @@ size_t Layout(Arena& a,B* base,const Limits& limits) {
     RECORD(mass); RECORD(inverse);
     BUFFER(first,limits.primary); BUFFER(span,limits.primary); BUFFER(accepted,limits.primary);
     BUFFER(acceptedFirst,limits.primary); BUFFER(shaped,limits.primary);
-    BUFFER(nativeRecord,binding.read_grid?limits.primary:limits.records);
+    BUFFER(nativeRecord,limits.records);
     RECORD(incomingFirst); RECORD(incomingCount); RECORD(incomingCursor); RECORD(labels);
     RECORD(sum70); RECORD(sum74); RECORD(sum78); RECORD(sum7c);
     BUFFER(cellX,limits.members); BUFFER(cellZ,limits.members); BUFFER(cellRadius,limits.members);
-    BUFFER(packets,limits.contacts);
-    BUFFER(outgoing,limits.contacts); BUFFER(incoming,limits.contacts);
-    if (binding.contact_mode) BUFFER(plans,limits.contacts);
-    if (!binding.read_grid) {
         RECORD(memberFirst);
         RECORD(auditX); RECORD(auditY); RECORD(auditZ); RECORD(auditExtent); RECORD(auditRadius);
         RECORD(auditLeft); RECORD(auditRight); RECORD(auditTop); RECORD(auditBottom);
@@ -98,32 +97,49 @@ size_t Layout(Arena& a,B* base,const Limits& limits) {
         BUFFER(badCell,limits.cells); BUFFER(occupied,limits.cells); BUFFER(badList,limits.cells);
         BUFFER(entries,limits.members); BUFFER(histogram,limits.histogram);
         BUFFER(scratch,0x2014/4); BUFFER(ids,65536);
-    }
 #undef RECORD
 #undef BUFFER
     return bytes;
 }
+ULONGLONG ContactLayout(Arena& a,B* base,U contacts,bool plans) {
+    ULONGLONG bytes=0;
+    Reserve(a.packets,contacts,base,bytes);
+    Reserve(a.outgoing,contacts,base,bytes);
+    Reserve(a.incoming,contacts,base,bytes);
+    Reserve(a.plans,plans?contacts:0,base,bytes);
+    if (!plans) a.plans=nullptr;
+    return bytes;
+}
+U RoundedReservation(ULONGLONG bytes) {
+    // Check the full layout before any x86 pointer offset is formed or VA is reserved.
+    if (bytes>0xffffffffu-65535u) return 0xffffffffu;
+    return static_cast<U>((bytes+65535)&~ULONGLONG(65535));
+}
+U ContactReservationBytes(U contacts,bool plans) {
+    Arena descriptor{};
+    return RoundedReservation(ContactLayout(descriptor,nullptr,contacts,plans));
+}
+void* AllocateContacts(U bytes) {
+    return binding.allocate_contacts?binding.allocate_contacts(bytes):
+        VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+}
 bool CapacityLimits(const kntwr_workload::Capacity& capacity,Limits& limits) {
-    if (capacity.primary>131072 || capacity.records<capacity.primary || capacity.records>131072 ||
+    if (capacity.primary>131072 || capacity.records<capacity.primary || capacity.records>262144 ||
         !capacity.cells || capacity.cells>1048576 ||
-        capacity.memberships>2097152 || capacity.pairs>4194304) return false;
+        capacity.memberships>2097152) return false;
     limits.primary=capacity.primary; limits.records=capacity.records; limits.cells=capacity.cells;
     limits.members=capacity.memberships; limits.pairs=capacity.pairs;
     limits.lanes=(std::min)(kChunks-1,binding.workers)+1;
     limits.hash=1; while (limits.hash<2*limits.records) limits.hash<<=1;
-    // Pairs are a pure counter bound (no buffer is sized from them). Contacts are the buffered resource:
-    // measured peak accepted contacts are 0.18 (open field, 48k primary) to 0.70 (dense borodino500, 56k primary) per primary,
-    // so twice the primary slots cover the dense line with headroom. Dense worlds beyond this still refuse before the first game write.
-    limits.contacts=2*limits.primary;
+    // Modest activation seed only. A complete read-only overflow traversal measures
+    // accepted demand before an owner-boundary replacement, never a fixed multiplier cap.
+    limits.contacts=(std::min)(2*limits.primary,limits.pairs);
     limits.histogram=(((std::min)(limits.cells,limits.members)+15)&~15u)*limits.lanes;
     return true;
 }
 U ReservationBytes(const Limits& limits) {
     Arena descriptor{};
-    size_t bytes=Layout(descriptor,nullptr,limits);
-    // Bounds above keep layout arithmetic representable on x86; round the actual VA reservation.
-    if (bytes>0xffffffffu-65535u) return 0xffffffffu;
-    return static_cast<U>((bytes+65535)&~size_t(65535));
+    return RoundedReservation(Layout(descriptor,nullptr,limits));
 }
 // The contact cursor is the one Job word every chunk increments concurrently. Both sides are padded by a
 // cache line's worth of bytes: a 4-byte aligned word shares its 64-byte line with at most 60 bytes on either
@@ -148,7 +164,7 @@ struct Job {
     U acceptedTotal,planChunks,chunkPlanned[kChunks];
     ULONGLONG chunkBusy[kChunks];
     unsigned short cw, headingBias;
-    bool rebuild,owned;
+    bool rebuild,owned,fullIdentity,forceNative;
     B* manager;
     // Borrowed owned-grid publication; null on the native-chain-audit path.
     const kntwr_loco::GridView* view;
@@ -157,7 +173,10 @@ struct Job {
     U* work;
     U* nativeCells;
     float scale, bump, one, weightR, weightS, crossover, farScale;
-    volatile LONG failure;
+    volatile LONG failure,terminal;
+    // Only the thread winning failure's existing CAS writes this bounded receipt.
+    ULONGLONG refusalObserved;
+    U refusalReason,refusalBound,refusalRecord,refusalDetail;
 };
 Arena* arena;
 // The descriptor is fixed small state; all pointed-to storage belongs to one activation.
@@ -207,6 +226,33 @@ U Slot(B* rec) {
     return kRecords;
 }
 void Fail(Job& j,U reason) { _InterlockedCompareExchange(&j.failure,static_cast<LONG>(reason),0); }
+void RefuseCapacity(Job& j,U reason,ULONGLONG observed,U bound,U record=0xffffffffu,U detail=0xffffffffu) {
+    if (_InterlockedCompareExchange(&j.failure,CapacityFallbacks,0)) return;
+    j.refusalReason=reason; j.refusalObserved=observed; j.refusalBound=bound;
+    j.refusalRecord=record; j.refusalDetail=detail;
+}
+void ResetDiagnostic() {
+    diagnosticClaim=0;
+    for (U i=DiagnosticReason;i<=DiagnosticExpectedRecord;++i) words[i]=0;
+}
+void PublishRefusal(const Job& j,bool auditRetried) {
+    const U nodeIssue=words[DiagnosticReason];
+    words[DiagnosticReason]=0;
+    words[DiagnosticRecord]=j.refusalReason?j.refusalRecord:0xffffffffu;
+    words[DiagnosticNode]=static_cast<U>((std::min)(j.refusalObserved,ULONGLONG(0xffffffffu)));
+    words[DiagnosticType]=j.refusalBound;
+    words[DiagnosticVtable]=j.refusalReason?j.refusalDetail:0xffffffffu;
+    words[DiagnosticOwner]=j.phase;
+    words[DiagnosticPayload]=(j.fullIdentity?RefusalFullIdentity:0u) |
+        (j.terminal?RefusalTerminal:0u) | (j.owned?RefusalOwned:0u) |
+        (j.forceNative?RefusalNativeRequested:0u) | (auditRetried?RefusalAuditRetried:0u) |
+        (j.rebuild?RefusalRebuild:0u) | (j.refusalObserved>0xffffffffu?RefusalCountSaturated:0u);
+    words[DiagnosticId]=static_cast<U>(j.failure);
+    words[DiagnosticCell]=j.owned?SourceOwned:SourceNativeAudit;
+    words[DiagnosticExpectedRecord]=nodeIssue;
+    // Dispatch has drained: no worker can still be filling this attempt's receipt.
+    words[DiagnosticReason]=j.refusalReason?j.refusalReason:StagePrewriteRefusal;
+}
 int Fault(Job& j,U code) {
     _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&words[Faults]));
     _InterlockedExchange(reinterpret_cast<volatile LONG*>(&words[LastException]),static_cast<LONG>(code));
@@ -243,7 +289,7 @@ void Diagnose(U reason,U record,B* node,U cell) {
     words[DiagnosticId]=node?At<U>(node,4):0;
     words[DiagnosticCell]=cell;
     words[DiagnosticExpectedRecord]=Address(r);
-    // Publish the first complete diagnostic; later ticks retain it until activation reset.
+    // Publish the first complete node diagnostic of this attempt.
     _InterlockedExchange(reinterpret_cast<volatile LONG*>(&words[DiagnosticReason]),static_cast<LONG>(reason));
 }
 U NodeCell(Job& j,B* node) {
@@ -270,6 +316,10 @@ void Gather(Job& j,U i) {
     if (j.owned && j.view->record[i]!=Address(r)) { Diagnose(OwnOwner,i,nullptr,0xffffffffu); Fail(j,LayoutFallbacks); return; }
     if (!r) { a.active[i]=0; return; }
     a.serial[i]=At<U>(r,0x2c); a.exclusion[i]=At<U>(r,0x3c);
+    if (a.serial[i]>=kntwr_contact::kAvoidSerialCap) {
+        _InterlockedExchange(&j.terminal,1);
+        RefuseCapacity(j,CapacityRecordSerial,a.serial[i],kntwr_contact::kAvoidSerialCap-1,i); return;
+    }
     a.flags[i]=At<U>(r,0x38); a.active[i]=At<B>(r,0x30);
     a.done[i]=At<B>(r,0x40);
     a.labels[i]=At<U>(r,0x88); a.labelDirty[i]=0;
@@ -285,7 +335,7 @@ void Gather(Job& j,U i) {
     float x=At<float>(r,0x48), y=At<float>(r,0x4c), z=At<float>(r,0x50);
     float extent=At<float>(r,0x54), baseRadius=At<float>(r,0x58);
     a.mass[i]=At<float>(r,0x68); a.inverse[i]=At<float>(r,0x6c);
-    if (count>kMembers) { Fail(j,CapacityFallbacks); return; }
+    if (count>kMembers) { RefuseCapacity(j,CapacityRecordMemberships,count,kMembers,i); return; }
     if (j.owned && j.view->node_type[i]!=8) { Diagnose(OwnType,i,nullptr,0xffffffffu); Fail(j,LayoutFallbacks); return; }
     // Published position/height/extent/radius are identity of the CSR geometry: any bitwise change is stale.
     if (j.owned) {
@@ -383,7 +433,15 @@ __forceinline U MakePacket(Job& j,U i,U s,U cell,U querySerial) {
             !Greater(threshold,distance)) return 0xffffffffu;
     }
     U index=static_cast<U>(_InterlockedIncrement(&j.contactCount.value))-1;
-    if (index>=kContacts) { Fail(j,CapacityFallbacks); return 0xffffffffu; }
+    if (index>=kNoPacket) {
+        _InterlockedExchange(&j.terminal,1);
+        RefuseCapacity(j,CapacityContactLinks,static_cast<ULONGLONG>(index)+1,kNoPacket,i,s);
+        return 0xffffffffu;
+    }
+    // Finish acceptance counting on overflow, but never touch a packet beyond the
+    // admitted arena. The owner reports the exact demand after the dispatch barrier
+    // and candidate-bound fold; no incoming/reduction/Apply phase can run on this pass.
+    if (index>=kContacts) return 0xffffffffu;
     Packet& p=a.packets[index]; p.other=s;
     float weight=Mul(r.inverse(),n.mass());
     if (n.fixed()==1) weight=j.one;
@@ -410,15 +468,17 @@ bool Enqueue(Job& j,U id,U& queued) {
 // Pair accounting is never a shared atomic: the owner's running total (serial native-record counts, then the
 // per-chunk totals folded after the PacketPhase barrier) and each chunk's private tally are plain words with a
 // single writer. `total` never exceeds kPairs on entry, so the subtraction cannot wrap; exactly kPairs is accepted.
-bool AccountCandidates(Job& j,U& total,U count) {
-    if (count>kPairs-total) { Fail(j,CapacityFallbacks); return false; }
+bool AccountCandidates(Job& j,U& total,U count,U reason,U record,U detail) {
+    if (count>kPairs-total) {
+        RefuseCapacity(j,reason,static_cast<ULONGLONG>(total)+count,kPairs,record,detail); return false;
+    }
     total+=count;
     return true;
 }
 // The rebuild instantiation runs on the owner, before ranks exist; the packet instantiation
 // streams each query once in parallel. Compile-time selection adds no per-pair indirect call.
 // `tally`: rebuild = BFS queue length; packet = candidate total of the calling chunk only (its sole writer),
-// bounded by kPairs so the owner's later fold over at most kChunks totals cannot wrap.
+// bounded by kPairs; every owner addition is checked before it can wrap.
 template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally) {
     Arena& a=*arena;
     if (!Rebuild) a.first[i]=kNoPacket;
@@ -458,9 +518,9 @@ template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally) {
                 if (stamps[s]==epoch) continue;
                 stamps[s]=epoch;
             }
-            if (++count>kPairs) { Fail(j,CapacityFallbacks); return false; }
+            if (++count>kPairs) { RefuseCapacity(j,CapacityQueryPairs,count,kPairs,i,chunk); return false; }
             if (Rebuild) {
-                if (!Enqueue(j,a.serial[s]&0xffff,tally)) return false;
+                if (!Enqueue(j,j.fullIdentity?s:(a.serial[s]&0xffff),tally)) return false;
             } else {
                 // Count even ineligible/rejected candidates, but never allocate storage for them.
                 if (a.rank[i]==0xffffffffu || a.done[s] || a.rank[s]<a.rank[i]) continue;
@@ -475,7 +535,7 @@ template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally) {
         }
     }
     a.span[i]=count;
-    return Rebuild || AccountCandidates(j,tally,count);
+    return Rebuild || AccountCandidates(j,tally,count,CapacityChunkPairs,i,chunk);
 }
 void Reduce(Job& j,U i) {
     Arena& a=*arena;
@@ -621,7 +681,8 @@ void __fastcall Chunk(void* context,U chunk) {
 void Dispatch(Job& j,U phase) {
     j.phase=phase;
     U chunks=phase==HistogramPhase?j.sortChunks:phase==ContactPlanPhase?j.planChunks:j.chunks;
-    binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
+    if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
+    else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
     for (U n=0;n<chunks;++n) j.workerCpu+=j.chunkCpu[n];
 }
 bool SortEntries(Job& j,U count,U keys) {
@@ -651,7 +712,7 @@ void AuditCell(Job& j,U cell) {
     U found=0,record=dense?a.firstRecord[dense-1]-1:kRecords;
     B* previous=nullptr;
     for (B* node=reinterpret_cast<B*>(j.nativeCells[cell]);node;node=At<B*>(node,20)) {
-        if (++found>kMembers) { Fail(j,CapacityFallbacks); return; }
+        if (++found>kMembers) { RefuseCapacity(j,CapacityCellChainMemberships,found,kMembers,record,cell); return; }
         U reason=0,slot=kRecords;
         if (At<U>(node,0)!=8) reason=ChainType;
         else if (At<B*>(node,16)!=previous) reason=ChainPrevious;
@@ -676,7 +737,8 @@ void AuditCell(Job& j,U cell) {
         previous=node;
     }
     LONG visits=_InterlockedExchangeAdd(&j.auditVisits,static_cast<LONG>(found));
-    if (static_cast<U>(visits)>kMembers-found) Fail(j,CapacityFallbacks);
+    if (static_cast<U>(visits)>kMembers-found)
+        RefuseCapacity(j,CapacityAuditMemberships,static_cast<U>(visits)+found,kMembers,record,cell);
     if (found!=expected) {
         Diagnose(ChainCount,record,reinterpret_cast<B*>(j.nativeCells[cell]),cell); MarkCell(j,cell);
     }
@@ -684,6 +746,8 @@ void AuditCell(Job& j,U cell) {
 }
 // Read-only original first-seen ID enumeration for native records on rebuild ticks.
 // Native arithmetic/callbacks still execute only at their owner-ordered query position.
+// Visits include repeated neighbours in different cells; bound them by the audited
+// membership census/storage, not the deduplicated logical candidate ceiling.
 bool NativeNeighbors(Job& j,U i,U* queued) {
     Arena& a=*arena; B* r=a.rec[i]; a.span[i]=0;
     if (!j.rebuild || !r || !a.active[i] || !(a.flags[i]&3)) return true;
@@ -692,7 +756,7 @@ bool NativeNeighbors(Job& j,U i,U* queued) {
     for (U n=0;n<nodes;++n) {
         B* current=base+n*0x1c;
         for (B* node=*At<B**>(current,24);node;node=At<B*>(node,20)) {
-            if (++visits>kPairs) { Fail(j,CapacityFallbacks); return false; }
+            if (++visits>kMembers) { RefuseCapacity(j,CapacityNativeQueryVisits,visits,kMembers,i,n); return false; }
             if (node==current) continue;
             U id=At<U>(node,4)&0xffff,mask=1u<<(id&31);
             if (a.scratch[id>>5]&mask) continue;
@@ -752,15 +816,22 @@ bool ValidView(const Job& j,void* manager,B* model,B* grid) {
 }
 bool Prepare(Job& j,void* manager) {
     j.manager=static_cast<B*>(manager);
-    // Owned mode is decided by the binding, never by view availability: a missing publication
-    // refuses to the untouched original stage and is never audited or rebuilt here.
-    if (binding.read_grid) {
+    // High-serial publication refusal can safely retry the preallocated native-chain audit.
+    // Low-serial worlds retain the original publication/fallback behavior.
+    if (binding.read_grid && !j.forceNative) {
         j.view=binding.read_grid(manager);
         if (!j.view) { Fail(j,LayoutFallbacks); return false; }
         j.owned=true;
     }
     j.count=j.primaryCount=At<U>(manager,0x24c); j.workCount=At<U>(manager,0x260);
-    if (j.count>kPrimary || j.workCount>kPrimary) { Fail(j,CapacityFallbacks); return false; }
+    if (j.count>kPrimary || j.workCount>kPrimary || j.workCount>j.primaryCount ||
+        At<U>(manager,0x25c)<j.workCount) {
+        if (j.count>kPrimary) RefuseCapacity(j,CapacityPrimaryRecords,j.count,kPrimary);
+        else if (j.workCount>kPrimary) RefuseCapacity(j,CapacityWorkRecords,j.workCount,kPrimary);
+        else if (j.workCount>j.primaryCount) RefuseCapacity(j,CapacityWorkPrimary,j.workCount,j.primaryCount);
+        else RefuseCapacity(j,CapacityWorkStorage,j.workCount,At<U>(manager,0x25c));
+        return false;
+    }
     j.work=At<U*>(manager,0x264);
     B* root=At<B*>(manager,0), *model=At<B*>(root,8), *grid=At<B*>(model,0xa4);
     j.rebuild=At<B>(manager,0x268)==1 || At<U>(model,0x58)%100==0;
@@ -769,15 +840,24 @@ bool Prepare(Job& j,void* manager) {
     ULONGLONG cells=(static_cast<ULONGLONG>(j.maximum)<<j.shift)+j.maximum+1;
     j.cells=static_cast<U>(cells); j.nativeCells=At<U*>(grid,0); j.scale=At<float>(grid,0x24);
     if (j.owned && !ValidView(j,manager,model,grid)) { Fail(j,LayoutFallbacks); return false; }
-    if (cells>kCells) { Fail(j,CapacityFallbacks); return false; }
+    if (cells>kCells) { RefuseCapacity(j,CapacityGridCells,j.cells,kCells); return false; }
     if (j.owned && (j.view->count>kRecords || j.view->memberships>kMembers || j.view->cells>kCells)) {
-        Fail(j,CapacityFallbacks); return false;
+        if (j.view->count>kRecords) RefuseCapacity(j,CapacityOwnedRecords,j.view->count,kRecords);
+        else if (j.view->memberships>kMembers) RefuseCapacity(j,CapacityOwnedMemberships,j.view->memberships,kMembers);
+        else RefuseCapacity(j,CapacityOwnedCells,j.view->cells,kCells);
+        return false;
     }
     if (j.owned) {
         arena->x=j.view->x; arena->y=j.view->y; arena->z=j.view->z;
         arena->extent=j.view->extent; arena->radius=j.view->radius;
         arena->left=j.view->left; arena->right=j.view->right;
         arena->top=j.view->top; arena->bottom=j.view->bottom;
+    }
+    else {
+        arena->x=arena->auditX; arena->y=arena->auditY; arena->z=arena->auditZ;
+        arena->extent=arena->auditExtent; arena->radius=arena->auditRadius;
+        arena->left=arena->auditLeft; arena->right=arena->auditRight;
+        arena->top=arena->auditTop; arena->bottom=arena->auditBottom;
     }
     j.bump=*reinterpret_cast<float*>(V(0x1318038)); j.one=*reinterpret_cast<float*>(V(0x1318048));
     j.weightR=*reinterpret_cast<float*>(V(0x1325cb8)); j.weightS=*reinterpret_cast<float*>(V(0x1325d1c));
@@ -799,14 +879,14 @@ bool Prepare(Job& j,void* manager) {
     // 483D40 wrapper as primary+240: count/data are wrapper+0C/+10 => +278/+27C.
     // These records are destinations, not additional queries or primary BFS ID entries.
     U secondaryCount=At<U>(manager,0x278);
-    if (secondaryCount>kRecords) { Fail(j,CapacityFallbacks); return false; }
+    if (secondaryCount>131072) { RefuseCapacity(j,CapacitySecondaryRecords,secondaryCount,131072); return false; }
     B** secondary=At<B**>(manager,0x27c);
     for (U n=0;n<secondaryCount;++n) {
         B* r=secondary[n]; if (!r) continue;
         U h=(Address(r)>>4)*2654435761u & (kHash-1);
         while (arena->pointerHash[h] && arena->rec[arena->pointerHash[h]-1]!=r) h=(h+1)&(kHash-1);
         if (arena->pointerHash[h]) continue;
-        if (j.count==kRecords) { Fail(j,CapacityFallbacks); return false; }
+        if (j.count==kRecords) { RefuseCapacity(j,CapacityMergedRecords,j.count+1,kRecords,0xffffffffu,n); return false; }
         arena->rec[j.count]=r; arena->pointerHash[h]=++j.count;
     }
     // Unique-secondary append must reproduce the publication's slot count and order.
@@ -831,7 +911,7 @@ bool Prepare(Job& j,void* manager) {
         if (!j.owned) arena->memberFirst[i]=members;
         U count=j.owned?(arena->rec[i]?j.view->inserted[i]:0):
             (arena->right[i]-arena->left[i]+1)*(arena->bottom[i]-arena->top[i]+1);
-        if (count>kMembers-members) { Fail(j,CapacityFallbacks); return false; }
+        if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
         members+=count;
     }
     if (j.owned) {
@@ -861,6 +941,13 @@ bool Prepare(Job& j,void* manager) {
         End(j,start,BinUs,BinThreadUs); if (j.failure) return false;
     }
     if (!j.owned) { Dispatch(j,NativeClassifyPhase); if (j.failure) return false; }
+    if (j.fullIdentity) {
+        // A record-local stock query still deduplicates truncated serials. Unsupported
+        // topology must refuse before numeric commit, never leak into NativeQuery.
+        for (U i=0;i<j.primaryCount;++i) if (arena->nativeRecord[i]) {
+            j.terminal=1; Fail(j,LayoutFallbacks); return false;
+        }
+    }
     start=Begin(j); bool valid=BuildOrder(j); End(j,start,RebuildUs,RebuildThreadUs);
     if (!valid) { Fail(j,LayoutFallbacks); return false; }
     memset(arena->seen,0,((kRecords+31)/32)*sizeof(U));
@@ -877,11 +964,16 @@ bool Prepare(Job& j,void* manager) {
     // participate in the same fixed stage capacity. BFS already enumerated ranked queries.
     for (U i=0;i<j.primaryCount;++i) if (arena->nativeRecord[i]) {
         if (j.rebuild && arena->rank[i]==0xffffffffu && !NativeNeighbors(j,i,nullptr)) return false;
-        if (!AccountCandidates(j,j.totalPairs,arena->span[i])) return false;
+        if (!AccountCandidates(j,j.totalPairs,arena->span[i],CapacityNativePairFold,i,0xffffffffu)) return false;
     }
     start=Begin(j); Dispatch(j,PacketPhase); End(j,start,PairsUs,PairsThreadUs); if (j.failure) return false;
     // Fold the single-writer chunk totals before the dispatch-snapshot check and before any game write.
-    for (U n=0;n<j.chunks;++n) if (!AccountCandidates(j,j.totalPairs,j.chunkPairs[n])) return false;
+    for (U n=0;n<j.chunks;++n)
+        if (!AccountCandidates(j,j.totalPairs,j.chunkPairs[n],CapacityGlobalPairFold,0xffffffffu,n)) return false;
+    U measuredContacts=static_cast<U>(j.contactCount.value);
+    if (measuredContacts>kContacts) {
+        RefuseCapacity(j,CapacityContactPackets,measuredContacts,kContacts); return false;
+    }
     // This runtime word is not a SOURCE pin. Refuse a changed dispatch snapshot before any writes.
     if (*reinterpret_cast<volatile uint16_t*>(V(0x150fbc4))!=j.headingBias) { Fail(j,LayoutFallbacks); return false; }
     start=Begin(j);
@@ -889,7 +981,9 @@ bool Prepare(Job& j,void* manager) {
     for (U i=0;i<j.primaryCount;++i) {
         arena->acceptedFirst[i]=contacts;
         words[ShapedPairs]+=arena->shaped[i];
-        if (arena->accepted[i]>kContacts-contacts) { Fail(j,CapacityFallbacks); return false; }
+        if (arena->accepted[i]>kContacts-contacts) {
+            RefuseCapacity(j,CapacityContactFold,contacts+arena->accepted[i],kContacts,i); return false;
+        }
         contacts+=arena->accepted[i];
     }
     j.acceptedTotal=contacts;
@@ -1065,21 +1159,116 @@ void Apply(Job& j) {
     // After numeric commit, native-query fallback for a solver suffix would apply impulses twice.
     // Finish its precomputed owner work instead; sticky ORIGINAL-stage fallback begins next tick.
 }
+constexpr U kStockStageBits=0x10020, kGuardRecords=131072;
+volatile LONG rebuildGuards;
+struct NativeQueryContext {
+    U bits[0x2004/4],reserved,capacity,count;
+    uint16_t* ids;
+};
+static_assert(offsetof(NativeQueryContext,capacity)==0x2008 &&
+    offsetof(NativeQueryContext,ids)==0x2010,"native collision query context ABI");
+U GuardedRebuild(void* manager,U queryFn,U freeFn) {
+    B* m=static_cast<B*>(manager);
+    U primary=At<U>(m,0x24c),workCount=At<U>(m,0x260);
+    B** registry=At<B**>(m,0x250); B** work=At<B**>(m,0x264);
+    ResetDiagnostic();
+    // Rebuild may enqueue every primary, even when workCount is smaller. Refuse before
+    // the first native write if its real vector cannot hold that permutation.
+    if (primary>kGuardRecords || workCount>primary || At<U>(m,0x25c)<primary ||
+        !registry || !work || !queryFn || !freeFn) {
+        Job refused={}; refused.forceNative=true; refused.rebuild=true; refused.terminal=1;
+        if (primary>kGuardRecords) RefuseCapacity(refused,CapacityPrimaryRecords,primary,kGuardRecords);
+        else if (workCount>primary) RefuseCapacity(refused,CapacityWorkPrimary,workCount,primary);
+        else if (At<U>(m,0x25c)<primary) RefuseCapacity(refused,CapacityWorkStorage,primary,At<U>(m,0x25c));
+        else Fail(refused,LayoutFallbacks);
+        PublishRefusal(refused,false);
+        return 0xffffffffu;
+    }
+    for (U i=0;i<primary;++i)
+        if (!registry[i] || At<U>(registry[i],0x2c)>=kntwr_contact::kAvoidSerialCap) {
+            Job refused={}; refused.forceNative=true; refused.rebuild=true; refused.terminal=1;
+            if (registry[i])
+                RefuseCapacity(refused,CapacityRecordSerial,At<U>(registry[i],0x2c),kntwr_contact::kAvoidSerialCap-1,i);
+            else Fail(refused,LayoutFallbacks);
+            PublishRefusal(refused,false);
+            return 0xffffffffu;
+        }
+    U seen[kGuardRecords/32]={};
+    NativeQueryContext query={};
+    using QueryFn=void (__thiscall*)(void*,NativeQueryContext*);
+    using FreeFn=void (__cdecl*)(void*);
+    U seed=0,queued=0,next=0;
+    At<B>(m,0x268)=0;
+    while (seed<workCount) {
+        B* record;
+        if (queued>next) record=work[next++];
+        else {
+            U bit=1u<<(seed&31);
+            if (seen[seed>>5]&bit) { ++seed; continue; }
+            seen[seed>>5]|=bit; ++queued;
+            record=work[next++]=registry[seed++];
+        }
+        reinterpret_cast<QueryFn>(queryFn)(record,&query);
+        for (U n=0;n<query.count;++n) {
+            // Deliberately retain the native ABI's u16 SERIAL -> primary-slot alias.
+            // Full-width seed safety is not a full-ID neighbor/query correctness claim.
+            U id=query.ids[n],bit=1u<<(id&31);
+            if (id<primary && !(seen[id>>5]&bit)) {
+                seen[id>>5]|=bit; work[queued++]=registry[id];
+            }
+            query.bits[id>>5]&=~bit;
+        }
+        query.count=0;
+    }
+    if (query.ids) reinterpret_cast<FreeFn>(freeFn)(query.ids);
+    return 0;
+}
 U Original(void* manager) {
+    return GuardedStage(manager,V(0x57dc30),V(0x81a790),V(0xff7ef0));
+}
+U StageImpl(void* manager,bool nativeOnly);
+} // namespace
+U GuardedStage(void* manager,U stageFn,U queryFn,U freeFn,volatile U* guardCounter) {
+    B* m=static_cast<B*>(manager);
+    // +1F0 is the next shared creation serial, not the number of live primaries.
+    // The avoidance allocation has an explicit serial domain; never retry stock outside it.
+    if (At<U>(m,0x1f0)>kntwr_contact::kAvoidSerialCap) {
+        Job refused={}; refused.fullIdentity=true; refused.forceNative=true; refused.terminal=1;
+        ResetDiagnostic();
+        RefuseCapacity(refused,CapacityNextSerial,At<U>(m,0x1f0),kntwr_contact::kAvoidSerialCap);
+        PublishRefusal(refused,false);
+        return 0xffffffffu;
+    }
+    B* root=At<B*>(m,0),*model=At<B*>(root,8);
+    bool rebuild=At<B>(m,0x268)==1 || At<U>(model,0x58)%100==0;
+    if (At<U>(m,0x1f0)>65536) {
+        if (rebuild) {
+            _InterlockedIncrement(&rebuildGuards);
+            if (guardCounter) _InterlockedIncrement(reinterpret_cast<volatile LONG*>(guardCounter));
+        }
+        return StageImpl(manager,true);
+    }
+    if (rebuild && (std::max)(At<U>(m,0x24c),At<U>(m,0x260))>kStockStageBits) {
+        _InterlockedIncrement(&rebuildGuards);
+        if (guardCounter) _InterlockedIncrement(reinterpret_cast<volatile LONG*>(guardCounter));
+        return GuardedRebuild(manager,queryFn,freeFn);
+    }
     using StageFn=U (__thiscall*)(void*);
-    return reinterpret_cast<StageFn>(V(0x57dc30))(manager);
+    return reinterpret_cast<StageFn>(stageFn)(manager);
 }
-}
+U RebuildGuards() { return static_cast<U>(rebuildGuards); }
 bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
-    faulted=false; diagnosticClaim=0;
+    faulted=false; diagnosticClaim=0; rebuildGuards=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
     QueryPerformanceFrequency(&frequency);
     return true;
 }
 U EstimateActivationBytes(const kntwr_workload::Capacity& capacity) {
     Limits limits;
-    return CapacityLimits(capacity,limits)?ReservationBytes(limits):0xffffffffu;
+    if (!CapacityLimits(capacity,limits)) return 0xffffffffu;
+    U base=ReservationBytes(limits),contacts=ContactReservationBytes(limits.contacts,binding.contact_mode!=0);
+    return RoundedReservation(static_cast<ULONGLONG>(base)+contacts);
 }
 bool Activate(void* manager,const kntwr_workload::Capacity& capacity) {
     Stop();
@@ -1092,16 +1281,60 @@ bool Activate(void* manager,const kntwr_workload::Capacity& capacity) {
     kHash=limits.hash; kContacts=limits.contacts; kHistogram=limits.histogram;
     allocation=static_cast<B*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
     if (!allocation) return false;
-    memset(allocation,0,bytes); // Activation-only prefault, no lazy tick-time growth.
+    memset(allocation,0,bytes);
     Layout(storage,allocation,limits);
-    storageBytes=bytes; arena=&storage; activationManager=manager;
+    contactPlansReserved=binding.contact_mode!=0;
+    contactBytes=ContactReservationBytes(limits.contacts,contactPlansReserved);
+    if (contactBytes) {
+        contactAllocation=static_cast<B*>(AllocateContacts(contactBytes));
+        if (!contactAllocation) { Stop(); return false; }
+        memset(contactAllocation,0,contactBytes);
+    }
+    ContactLayout(storage,contactAllocation,limits.contacts,contactPlansReserved);
+    storageBytes=bytes+contactBytes; arena=&storage; activationManager=manager;
     return true;
 }
 U StorageBytes() { return storageBytes; }
+U EstimateContactGrowthBytes(U contacts) {
+    if (!arena || contacts<=kContacts || contacts>kPairs || contacts>kNoPacket) return 0xffffffffu;
+    U bytes=ContactReservationBytes(contacts,contactPlansReserved);
+    if (bytes==0xffffffffu) return 0xffffffffu;
+    if (static_cast<ULONGLONG>(storageBytes)-contactBytes+bytes>0xffffffffu) return 0xffffffffu;
+    return bytes<=contactBytes?0:bytes;
+}
+bool GrowContactStorage(void* manager,U contacts) {
+    if (manager!=activationManager) return false;
+    U bytes=EstimateContactGrowthBytes(contacts);
+    if (bytes==0xffffffffu) return false;
+    B* replacement=contactAllocation;
+    if (bytes) {
+        replacement=static_cast<B*>(AllocateContacts(bytes));
+        if (!replacement) return false;
+        memset(replacement,0,bytes);
+    } else bytes=contactBytes; // Re-carve existing allocation-granularity slack.
+    Arena next{};
+    ContactLayout(next,replacement,contacts,contactPlansReserved);
+    // Dispatch has drained and no game writes have begun. Publish all four arrays
+    // together only after reservation/prefault succeeds; no stale packets need copying.
+    B* previous=contactAllocation;
+    arena->packets=next.packets; arena->outgoing=next.outgoing;
+    arena->incoming=next.incoming; arena->plans=next.plans;
+    contactAllocation=replacement; kContacts=contacts;
+    storageBytes=storageBytes-contactBytes+bytes; contactBytes=bytes;
+    if (previous && previous!=replacement) VirtualFree(previous,0,MEM_RELEASE);
+    return true;
+}
 void Stop() {
     if (allocation) VirtualFree(allocation,0,MEM_RELEASE);
-    allocation=nullptr; arena=nullptr; activationManager=nullptr; storageBytes=0;
+    if (contactAllocation) VirtualFree(contactAllocation,0,MEM_RELEASE);
+    allocation=contactAllocation=nullptr; arena=nullptr; activationManager=nullptr;
+    storageBytes=contactBytes=0; contactPlansReserved=false;
     storage=Arena{};
+}
+void RetireToOwnerAudit() {
+    binding.read_grid=nullptr; binding.contact_mode=0;
+    binding.workers=0; binding.dispatch=nullptr; binding.pool=0;
+    planRows=planPredicted=0;
 }
 void Sample(U out[WordCount]) { memcpy(out,words,sizeof(words)); }
 void SampleSource(U out[SourceWordCount]) { memcpy(out,sourceWords,sizeof(sourceWords)); }
@@ -1109,14 +1342,29 @@ const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;
     return arena?arena->plans:nullptr;
 }
-U __fastcall Stage(void* manager) {
+namespace {
+U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
-    planRows=planPredicted=0;
-    if (!arena) job.failure=ArenaFallbacks;
+    planRows=planPredicted=0; ResetDiagnostic(); bool auditRetried=false;
+    job.fullIdentity=At<U>(manager,0x1f0)>65536; job.forceNative=nativeOnly;
+    if (At<U>(manager,0x1f0)>kntwr_contact::kAvoidSerialCap) {
+        job.terminal=1;
+        RefuseCapacity(job,CapacityNextSerial,At<U>(manager,0x1f0),kntwr_contact::kAvoidSerialCap);
+    } else if (!arena) job.failure=ArenaFallbacks;
     else if (manager!=activationManager) job.failure=LayoutFallbacks;
     else if (faulted) job.failure=StickyFallbacks;
-    else if (!binding.dispatch || !binding.workers) job.failure=PoolFallbacks;
+    else if ((binding.workers && !binding.dispatch) ||
+        (!job.fullIdentity && (!binding.dispatch || !binding.workers))) job.failure=PoolFallbacks;
     else {
+        __try { if (!Prepare(job,manager) && !job.failure) Fail(job,LayoutFallbacks); }
+        __except(Fault(job,GetExceptionCode())) {}
+    }
+    if (job.failure && job.fullIdentity && !job.terminal && !nativeOnly && binding.read_grid &&
+        job.refusalReason!=CapacityContactPackets && arena && manager==activationManager &&
+        !faulted && (!binding.workers || binding.dispatch)) {
+        ++sourceWords[OwnedRefusals];
+        job=Job{}; job.fullIdentity=true; job.forceNative=true;
+        ResetDiagnostic(); auditRetried=true;
         __try { if (!Prepare(job,manager) && !job.failure) Fail(job,LayoutFallbacks); }
         __except(Fault(job,GetExceptionCode())) {}
     }
@@ -1127,7 +1375,8 @@ U __fastcall Stage(void* manager) {
         // Owned mode requested: every original-stage fallback (missing/stale view included) is a refusal.
         if (binding.read_grid) ++sourceWords[OwnedRefusals];
         sourceWords[Source]=SourceNone;
-        result=Original(manager);
+        PublishRefusal(job,auditRetried);
+        result=(job.terminal || job.fullIdentity)?0xffffffffu:Original(manager);
     } else {
         Timing apply=Begin(job); Apply(job); End(job,apply,ApplyUs,ApplyThreadUs);
         ++words[SolverTicks]; words[Cells]+=job.owned?job.view->cells:arena->occupiedCount;
@@ -1139,5 +1388,7 @@ U __fastcall Stage(void* manager) {
     U elapsed=Micros(start); words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
     return result;
 }
+} // namespace
+U __fastcall Stage(void* manager) { return StageImpl(manager,false); }
 }
 #pragma float_control(pop)

@@ -160,6 +160,25 @@ static void Cases() {
  }
  { Fixture f; f.Owner(0); f.Position(4,0,0); f.Adj(0,2,1,0); Put<Point>(f.edges[0][3],0xC,Get<Point>(f.edges[0][2],0xC)); Compare(f,"degenerate edge"); }
 }
+static void HighIdentityOracle() {
+ current="full-serial two-hop environment traversal";
+ U manager[0x1F4/4]{}; manager[0x1F0/4]=131074;
+ kntwr_query_identity::SetManager(manager);
+ Fixture f; f.Owner(0); f.Position(7,0,0); f.Adj(0,2,1,0); f.Adj(1,2,2,0);
+ Put<U>(f.owners[0],0x2C,1); Put<U>(f.owners[1],0x2C,65537); Put<U>(f.owners[2],0x2C,131073);
+ const size_t bytes=work.fullVisited.HeapBytes();
+ for(U repeat=0;repeat<3;++repeat) {
+  e::AgentView a; e::Scene s;
+  e::Capture(reinterpret_cast<e::Agent*>(f.agent),reinterpret_cast<e::Scratch*>(f.scratch),a,s);
+  e::Result result; ResetFp(); e::Run(a,s,work,result);
+  Equal(A(f.owners[2]),a.owner,"distinct high-serial neighbors remain reachable in FIFO order");
+  Equal(0,work.count,"full-serial FIFO drained");
+  Require(work.fullVisited.HeapBytes()==bytes && work.fifo.capacity()==3 && work.touched.capacity()==3,
+      "full-serial traversal cannot grow activation storage");
+ }
+ kntwr_query_identity::SetManager(nullptr);
+ kntwr_query_identity::Stop();
+}
 static void TerrainOracle() {
  current="bilinear sampler bits"; Fixture f;
  for(U i=0;i<32;++i) f.cells[i]=static_cast<float>(static_cast<int>(i)*17-200)/31.0f;
@@ -196,7 +215,7 @@ int main(int argc,char** argv) {
  Require(argc==2,"usage: native_env_oracle Napoleon.exe"); Map(argv[1]); e::Start({delta,1,true,true});
  current="exact activation scratch after a larger scene";
  work.Prepare(65537);
- Equal(65536,static_cast<U>(work.fifo.capacity()),"FIFO bounded by native low-u16 domain");
+ Equal(65537,static_cast<U>(work.fifo.capacity()),"FIFO retains the complete owner domain");
  Equal(65536,static_cast<U>(work.touched.capacity()),"touched list bounded by native low-u16 domain");
  work.Prepare(3);
  Equal(3,static_cast<U>(work.fifo.capacity()),"new activation releases prior large FIFO capacity");
@@ -204,6 +223,7 @@ int main(int argc,char** argv) {
  for(rounding=0;rounding<4;++rounding) { Cases(); TerrainOracle(); }
  Equal(3,static_cast<U>(work.fifo.capacity()),"all native differential cases use exact owner-domain FIFO without growth");
  Equal(3,static_cast<U>(work.touched.capacity()),"low-u16 aliases and two-hop traversal use exact touched capacity");
+ HighIdentityOracle();
  rounding=0; ShadowOracle(); TargetOracle(); ResetFp(); VirtualFree(image,0,MEM_RELEASE);
  std::printf("environment mapped-original oracle: %u cases, %u checks; transition trace uses synthetic recording vtables, no gameplay/RNG equivalence claim\n",cases,checks); return 0;
 }

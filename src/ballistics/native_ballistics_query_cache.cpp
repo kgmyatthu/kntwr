@@ -35,6 +35,8 @@
 #include "native_ballistics_collision.h"
 #include "native_ballistics_query_cache.h"
 #include "native_worker_dispatch.h"
+#include "../clones/kntwr_clones.h"
+#include "../clones/kntwr_clone_specs.inc"
 
 static_assert(sizeof(void*) == 4, "x86 build required");
 
@@ -631,9 +633,10 @@ namespace {
 
 constexpr uint32_t kTableTargets[4] = {0x639668u, 0x639670u, 0x639670u, 0x639668u};
 
-// Class codes of a failing check (detail bits 0..3 for the clone, bits 4..7 for the image): 2 bytes differ, 3 operand wrong,
-// 4 jump table, 5 gather seam, 6 unit seam.  Returns 0 or class | hole << 8.
-uint32_t CheckBuf(const NqcPinRegion& r, const uint8_t* buf, uint32_t live, uint32_t delta, bool clone, uint32_t* tableAddr) {
+// The standalone blob producer preserves source layout; the runtime emitter
+// inserts identity gates. These are two strict producer contracts, not a
+// permissive old-layout fallback. Original-image pins stay unchanged.
+uint32_t CheckBuf(const NqcPinRegion& r, const uint8_t* buf, uint32_t live, uint32_t delta, bool stockClone = false) {
     uint64_t h = 0xCBF29CE484222325ULL;
     uint32_t pos = 0;
     for (uint32_t i = 0; i < r.count; ++i) {
@@ -655,12 +658,30 @@ uint32_t CheckBuf(const NqcPinRegion& r, const uint8_t* buf, uint32_t live, uint
         case kHoleAbs:
             break;
         case kHoleTable:
-            if (clone) { *tableAddr = v; continue; }
+            if (stockClone) {
+                uint32_t entries[4];
+                if (!ReadBytes(v, entries, sizeof entries)) return 4 | hole;
+                for (uint32_t j = 0; j < 4; ++j)
+                    if (entries[j] != live + kTableTargets[j] - NQC_VA_QUERY) return 4 | hole;
+                continue;
+            }
+            break;
+        case kHoleGather:
+            got = live + hl.off + 4 + v;
+            if (stockClone) {
+                want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_gather_hook));
+                cls = 5;
+            }
+            break;
+        case kHoleUnit:
+            got = live + hl.off + 4 + v;
+            if (stockClone) {
+                want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_unit_hook));
+                cls = 6;
+            }
             break;
         default:
             got = live + hl.off + 4 + v;   // rel32 target
-            if (clone && hl.kind == kHoleGather) { want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_gather_hook)); cls = 5; }
-            if (clone && hl.kind == kHoleUnit) { want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_unit_hook)); cls = 6; }
             break;
         }
         if (got != want) return cls | hole;
@@ -674,7 +695,7 @@ uint32_t CheckImage(uint32_t delta) {
         const NqcPinRegion& r = kPinRegions[i];
         if (r.size > sizeof buf) return 0x1u | (0u << 4);
         if (!ReadBytes(r.va + delta, buf, r.size)) return (i + 1u) | (1u << 4);
-        const uint32_t d = CheckBuf(r, buf, r.va + delta, delta, false, nullptr);
+        const uint32_t d = CheckBuf(r, buf, r.va + delta, delta);
         if (d) return (i + 1u) | ((d & 0xFu) << 4) | (d & ~0xFFu);
     }
     uint32_t table[4];
@@ -684,18 +705,117 @@ uint32_t CheckImage(uint32_t delta) {
     return 0;
 }
 
-uint32_t CheckClone(uint32_t clone, uint32_t delta) {
-    const NqcPinRegion& r = kPinRegions[0];
-    uint8_t buf[0x940];
-    if (!ExecOk(clone) || !ExecOk(clone + r.size - 1) || !ReadBytes(clone, buf, r.size)) return 1;
-    uint32_t table = 0;
-    const uint32_t d = CheckBuf(r, buf, clone, delta, true, &table);
-    if (d) return d;
-    uint32_t entries[4];
-    if (!table || !ReadBytes(table, entries, sizeof entries)) return 4;
-    for (uint32_t i = 0; i < 4; ++i)
-        if (entries[i] != clone + (kTableTargets[i] - NQC_VA_QUERY)) return 4;
+// QUERY's identity insertions and outlined gates are owned by the emitter.
+// Its generated Plan pin omits explicit fixups, checked individually below.
+// Copied PE relocation operands remain in that pin in preferred-base form.
+uint32_t CheckEmittedClone(const nqc_config& config) {
+    const uint32_t clone = config.queryClone, delta = config.imageDelta;
+    const kntwr_clone_spec& spec = kntwr_specs[KNTWR_CLONE_QUERY];
+    if (!clone || clone > UINT32_MAX - spec.size || !ExecOk(clone) || !ExecOk(clone + spec.size - 1)) return 1;
+    uint32_t manager;
+    if (!ReadBytes(config.queryManager, &manager, sizeof manager) || !ExecOk(config.querySeen)) return 3;
+    uint32_t table = 0, gatherCount = 0, unitCount = 0;
+    __try {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(clone));
+        uint64_t hash = 0xCBF29CE484222325ULL;
+        uint32_t pos = 0;
+        while (pos < spec.size) {
+            uint32_t next = spec.size, after = spec.size;
+            bool copiedRelocation = false;
+            for (uint32_t i = 0; i < spec.operation_count; ++i) {
+                const kntwr_clone_op& op = spec.operations[i];
+                if (op.kind != KNTWR_ABSOLUTE && op.kind != KNTWR_RELATIVE) continue;
+                if (op.destination < pos || op.destination >= next) continue;
+                next = op.destination;
+                after = next + op.size;
+            }
+            // COPY already contains loader-relocated absolute operands. Unlike
+            // retargeted operands they have no explicit emitter fixup; normalise
+            // their full dword into preferred-base form before hashing it.
+            for (uint32_t i = 0; i < spec.operation_count; ++i) {
+                const kntwr_clone_op& op = spec.operations[i];
+                if (op.kind != KNTWR_COPY) continue;
+                const kntwr_source_spec& source = kntwr_sources[op.source];
+                for (uint32_t j = 0; j < source.relocation_count; ++j) {
+                    const uint32_t r = source.relocations[j];
+                    if (r < op.offset || r + 4 > op.offset + op.size) continue;
+                    const uint32_t field = op.destination + r - op.offset;
+                    if (field < pos || field >= next) continue; // explicit fixup wins an equal field
+                    next = field;
+                    after = field + 4;
+                    copiedRelocation = true;
+                }
+            }
+            hash = Fnv(bytes + pos, next - pos, hash);
+            if (copiedRelocation) {
+                uint32_t preferred;
+                memcpy(&preferred, bytes + next, sizeof preferred);
+                preferred -= delta;
+                hash = Fnv(reinterpret_cast<const uint8_t*>(&preferred), sizeof preferred, hash);
+            }
+            pos = after;
+        }
+        if (hash != kntwr_query_pin) return 2;
+        for (uint32_t i = 0; i < spec.operation_count; ++i) {
+            const kntwr_clone_op& op = spec.operations[i];
+            if (op.kind != KNTWR_ABSOLUTE && op.kind != KNTWR_RELATIVE) continue;
+            if (op.size != 4) return 3;
+            uint32_t got;
+            memcpy(&got, bytes + op.destination, 4);
+            if (op.kind == KNTWR_RELATIVE) got += clone + op.destination + 4;
+            uint32_t want = 0, error = 3;
+            if (op.source == KNTWR_TARGET_IMAGE) want = op.offset + op.addend + delta;
+            else if (op.source == KNTWR_TARGET_CLONE) {
+                if (op.offset == KNTWR_CLONE_QUERY) want = clone + op.addend;
+                else if (op.offset == KNTWR_CLONE_QUERY_TABLE && op.addend == 0) {
+                    if (!got || (table && table != got)) return 4;
+                    table = got;
+                    continue;
+                } else return 3;
+            } else if (op.source == KNTWR_TARGET_BINDING && op.addend == 0) {
+                if (op.offset == KNTWR_BIND_QUERY_GATHER) {
+                    if (op.kind != KNTWR_RELATIVE || op.destination != kntwr_query_gather_field) return 5;
+                    want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_gather_hook));
+                    error = 5; ++gatherCount;
+                } else if (op.offset == KNTWR_BIND_QUERY_UNIT) {
+                    if (op.kind != KNTWR_RELATIVE || op.destination != kntwr_query_unit_field) return 6;
+                    want = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&nqc_unit_hook));
+                    error = 6; ++unitCount;
+                } else if (op.offset == KNTWR_BIND_QUERY_MANAGER) {
+                    want = config.queryManager;
+                } else if (op.offset == KNTWR_BIND_QUERY_SEEN) {
+                    want = config.querySeen;
+                } else return 3;
+            } else return 3;
+            if (got != want) return error | (i << 8);
+        }
+        if (gatherCount != 1) return 5;
+        if (unitCount != 1) return 6;
+        const kntwr_clone_spec& tableSpec = kntwr_specs[KNTWR_CLONE_QUERY_TABLE];
+        if (!table) return 4;
+        for (uint32_t i = 0; i < tableSpec.operation_count; ++i) {
+            const kntwr_clone_op& op = tableSpec.operations[i];
+            if (op.kind == KNTWR_COPY) continue;
+            uint32_t entry;
+            if (op.kind != KNTWR_ABSOLUTE || op.size != 4 || op.source != KNTWR_TARGET_CLONE ||
+                op.offset != KNTWR_CLONE_QUERY || !ReadBytes(table + op.destination, &entry, sizeof entry) ||
+                entry != clone + op.addend) return 4;
+        }
+    } __except (Decline(GetExceptionCode())) {
+        return 1;
+    }
     return 0;
+}
+
+uint32_t CheckClone(const nqc_config& config) {
+    uint8_t stock[0x93C];
+    // Hash selection cannot admit a malformed clone: CheckBuf also validates
+    // every operand, both hook seams and the entire private computed-jump table.
+    if (ExecOk(config.queryClone) && ReadBytes(config.queryClone, stock, sizeof stock)) {
+        const uint32_t d = CheckBuf(kPinRegions[0], stock, config.queryClone, config.imageDelta, true);
+        if (d != 2) return !d && (config.queryManager || config.querySeen) ? 3 : d;
+    }
+    return CheckEmittedClone(config);
 }
 
 uint32_t CheckKernel(uint32_t index, uint32_t addr) {
@@ -733,7 +853,7 @@ extern "C" uint32_t __stdcall nqc_initialize(void* config) {
     else if (c.capacity == 0 || c.capacity > NQC_MAX_CAPACITY) bad = 6;
     else if (c.minParallel == 0 || c.minParallel > NQC_MAX_MIN_PARALLEL) bad = 7;
     else {
-        for (uint32_t i = 7; i < NQC_CONFIG_WORDS; ++i)
+        for (uint32_t i = 7; i < NQC_CONFIG_WORDS - 2; ++i)
             if (!w[i]) { bad = i + 1; break; }
     }
     if (bad) return Err(NQC_E_ARG, bad);
@@ -756,7 +876,7 @@ extern "C" uint32_t __stdcall nqc_initialize(void* config) {
     if (d) { Xchg(&g_life, from); return Err(NQC_E_POOL, d); }
     d = CheckImage(c.imageDelta);
     if (d) { Xchg(&g_life, from); return Err(NQC_E_IMAGE, d); }
-    d = CheckClone(c.queryClone, c.imageDelta);
+    d = CheckClone(c);
     if (d) { Xchg(&g_life, from); return Err(NQC_E_CLONE, d); }
     const uint32_t* kern = &c.kPlane;
     for (uint32_t i = 0; i < 6; ++i) {

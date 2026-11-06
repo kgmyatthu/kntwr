@@ -879,7 +879,7 @@ def append_table(image, sources, plan, cfg):
 # ============================================================================================ verification
 
 class Materializer:
-    """Applies a plan exactly like the runtime emitter, for arbitrary bases (self-check only)."""
+    """Applies a plan exactly like the runtime emitter, for self-checks and canonical admission pins."""
 
     def __init__(self, image, sources_by_index, plans, delta, clone_bases, binding_values):
         self.image, self.sources, self.plans = image, sources_by_index, plans
@@ -1006,6 +1006,50 @@ def plan_literal(name, pieces):
     plan.tails = [('body', 0, pieces)]
     plan.fixups.sort(key=lambda f: f[1])
     return plan
+
+
+def root_join_pieces(image, header_path):
+    """Consume the production overlay's authoritative byte/relocation contract."""
+    path = Path(header_path).parent.parent / 'core' / 'kntwr_root_join.h'
+    text = re.sub(r'/\*.*?\*/', '', path.read_text(encoding='utf-8'), flags=re.S)
+
+    def constant(name):
+        match = re.search(r'#define\s+KNTWR_ROOT_' + name + r'\s+(0x[0-9A-Fa-f]+)u\b', text)
+        if not match:
+            fail(f'{path}: missing root constant {name}')
+        return int(match.group(1), 16)
+
+    def byte_array(name):
+        match = re.search(r'\bkntwr_root_' + name + r'\[\]\s*=\s*\{([^}]*)\}', text)
+        if not match:
+            fail(f'{path}: missing root bytes {name}')
+        return bytes(int(value, 16) for value in re.findall(r'0x([0-9A-Fa-f]{2})\b', match.group(1)))
+
+    entry, body, join, destroy = (constant(n) for n in ('ENTRY_VA', 'BODY_VA', 'JOIN_VA', 'DESTROY_VA'))
+    call_field, tail_field = (constant(n) for n in ('JOIN_CALL_FIELD', 'JOIN_TAIL_FIELD'))
+    original, installed, code = (byte_array(n) for n in ('original_entry', 'installed_entry', 'join'))
+    if ((entry, body, join, destroy, call_field, tail_field, constant('JOIN_PROLOGUE_OFFSET')) !=
+            (0x5A8A60, 0x5A8A66, 0x13068FC, 0x12A7A1B, 0x31, 0x4E, 0x47) or
+            len(code) != 82 or original != bytes.fromhex('83ec38538bd9') or
+            installed != b'\xe9' + u32(join - entry - 5) + b'\x90' or
+            code[0x47:0x4D] != original):
+        fail('AVOID root: shared entry/join layout differs from the pinned contract')
+    # Each relocation must be the entire rel32 field of precisely the native
+    # destroy call / final resume jump, not an inferred byte offset.
+    decoded = list(ENGINE.disasm(code, join))
+    if sum(ins.size for ins in decoded) != len(code):
+        fail('AVOID root: shared join does not decode to 82 bytes')
+    for field, mnemonic, target in ((call_field, 'call', destroy), (tail_field, 'jmp', body)):
+        hits = [ins for ins in decoded if ins.address + ins.imm_offset == join + field and ins.imm_size == 4]
+        if (len(hits) != 1 or hits[0].mnemonic != mnemonic or hits[0].address + hits[0].size != join + field + 4 or
+                branch_target(hits[0]) != target):
+            fail(f'AVOID root: shared join rel32 field {field:#x} no longer reaches {target:#x}')
+    if image.read(entry, len(original)) != original or image.span_relocs(entry, len(original)):
+        fail('AVOID root: pinned historical entry bytes/relocations changed')
+    if image.span_relocs(join, len(code)):
+        fail('AVOID root: safety join padding contains a HIGHLOW relocation')
+    return [code[:call_field], Fix('rel', Img(destroy)), code[call_field + 4:tail_field],
+            Fix('rel', Clone('AVOID_5A8A60_BODY'))]
 
 
 # ============================================================================================ pinned configuration
@@ -1752,12 +1796,36 @@ SOURCES = [
     ('CMD_581CA0', 0x581CA0, 0x581CC8, 'private'),
     ('CMD_4F84C0', 0x4F84C0, 0x4F84D5, 'private'),
     ('CMD_5736B0', 0x5736B0, 0x573744, 'private'),
+    # Avoidance bitset enlargement (model+0xC4, stock 0x2004 -> 0x8004 bytes): model ctor 0x506C00, model dtor 0x51F150 and vtable chains.
+    ('AVOID_506C00', 0x506C00, 0x5079B1, 'private'),
+    ('AVOID_51F150', 0x51F150, 0x51F6BF, 'private'),
+    ('AVOID_593BD0', 0x593BD0, 0x595BC0, 'private'),
+    ('AVOID_5472C0', 0x5472C0, 0x54733D, 'private'),
+    ('AVOID_5B9140', 0x5B9140, 0x5B91F5, 'private'),
+    ('AVOID_5B9200', 0x5B9200, 0x5B9317, 'private'),
+    ('AVOID_5A8A60_BODY', 0x5A8A66, 0x5A8D97, 'private'),
+    ('AVOID_5A8E60', 0x5A8E60, 0x5A8EAE, 'private'),
+    ('AVOID_5ACE90', 0x5ACE90, 0x5ACEB3, 'private'),
+    ('AVOID_5BD6E0', 0x5BD6E0, 0x5BD6FC, 'private'),
+    ('AVOID_5ACEC0', 0x5ACEC0, 0x5ACF03, 'private'),
+    ('QUERY_649560', 0x649560, 0x64970E, 'private'),
+    ('QUERY_6F6620', 0x6F6620, 0x6F6BB4, 'private'),
+    ('QUERY_7F1ED0', 0x7F1ED0, 0x7F218B, 'private'),
+    ('QUERY_801140', 0x801140, 0x801C92, 'private'),
+    ('QUERY_804690', 0x804690, 0x804AB0, 'private'),
+    ('QUERY_81AE40', 0x81AE40, 0x81B6DB, 'private'),
+    ('QUERY_52EDB0', 0x52EDB0, 0x52EF6E, 'private'),
+    ('QUERY_CREATE_7EB610', 0x7EB610, 0x7EB95B, 'private'),
+    ('QUERY_WRITE_629180', 0x629180, 0x6291D9, 'private'),
+    ('QUERY_WRITE_65FF20', 0x65FF20, 0x65FF57, 'private'),
 ]
 
 # Allowed unrelocated image-looking operand fields, pinned by source, field VA and value.
 HIDDEN_ABS_OK = {
     # mov dword ptr [esp+40h],01010100h: packed byte flags, not an image pointer.
     'BRAIN_W_REFERENCE': {0x675B06: 0x01010100},
+    # mov dword ptr [esi+A0h],01000001h: record byte flags (including A3), not a pointer.
+    'QUERY_CREATE_7EB610': {0x7EB7DF: 0x01000001},
 }
 HIDDEN_ABS_OK['SOLVER_18F1200'] = {0x18F1292: 0x00F25DB4, 0x18F129A: 0x00F25D48}   # [edx+disp]: image-base-relative offsets (edx = PIC base from 18F0200), not pointers
 HIDDEN_ABS_OK['SOLVER_51A9A0'] = {0x51AAB2: 0x01000000}   # mov dword ptr [esp+5Ah],01000000h: packed byte flags written into a stack struct (unrelocated), not a pointer
@@ -2375,6 +2443,7 @@ def clone_configs():
              expect_rets={0x6F6526: b'\xc3', 0x6F65AA: b'\xc3'}),
         dict(clone='QUERY', source='QUERY', indirect_ok={QUERY_TABLE_JMP}, abs_retarget=query_abs_retarget, abs_expected=1,
              calls={0x10EED80: (Bind('QUERY_GATHER'), 1, [0x639581]), 0x809620: (Bind('QUERY_UNIT'), 1, [0x639699])},
+             **query_identity_splices('QUERY', 'QUERY'),
              expect_rets={0x639AA6: RET(0x24)}),
         dict(clone='QUERY_WRAPPER', source='QUERY_WRAPPER', calls={0x6392C0: (Bind('QUERY'), 1, [0x53C0E3])},
              expect_rets={0x53C174: RET(0x18)}),
@@ -2447,6 +2516,8 @@ def clone_configs():
         *solver_configs(),
         *form_update_configs(),
         *cmd_split_configs(),
+        *avoid_configs(),
+        *query_identity_configs(),
     ]
 # External call targets that stay original (RELATIVE IMAGE fixups); each clone must match exactly.
 EXPECT_CALLS = {
@@ -2876,6 +2947,123 @@ def solver_extra_checks(image, plans, header_path):
         fail(f'SOLVER_18F0A00: return-address offset of 18F0A96 is {offset!r}, header KNTWR_SOLVER_ASSIGN_RET_OFFSET '
              f'{declared.group(1) if declared else None}')
 
+
+AVOID_PINS = {
+    0x507485: '6804200000' 'e8b1bcbc00' '83c404' '8984248c000000' '85c0' '7419' '6804200000' '6a00' '50' 'e876bed900',
+    0x5074C1: '8986c4000000',
+    0x51F403: '6804200000' 'ffb7c4000000' 'e803ecd400' '8bb7c0000000' '83c408',
+    0x594AFA: 'e80121f7ff',
+    0x5A8C63: 'e8e864f7ff',
+}
+
+
+def avoid_configs():
+    return [
+        dict(clone='AVOID_506C00', source='AVOID_506C00',
+             site_calls={0x50748A: Bind('AVOID_ALLOC')},
+             run_rewrites={0x50749D: (bytes.fromhex('68042000006a00'), [bytes.fromhex('68048000006a00')])},
+             indirect_calls={0x50783A}, expect_rets={0x5079AE: RET(0x14)}),
+        dict(clone='AVOID_51F150', source='AVOID_51F150',
+             site_calls={0x51F40E: Bind('AVOID_FREE')},
+             run_rewrites={0x51F403: (bytes.fromhex('6804200000ffb7c4000000'), [bytes.fromhex('6804800000ffb7c4000000')])},
+             indirect_calls={0x51F3C5, 0x51F3D5, 0x51F3E5, 0x51F67D}, expect_rets={}),
+        dict(clone='AVOID_593BD0', source='AVOID_593BD0',
+             calls={0x506C00: (Clone('AVOID_506C00'), 1, [0x594AFA])},
+             indirect_calls={0x593c21, 0x593f78, 0x593fa0, 0x593fb2, 0x593fd7, 0x593fee, 0x594005, 0x594085, 0x5940a6, 0x5940bd,
+                             0x5940d4, 0x594154, 0x594160, 0x594175, 0x594188, 0x59419e, 0x5943c5, 0x5943de, 0x5943f6, 0x5944eb,
+                             0x594502, 0x594519, 0x594599, 0x5945a9, 0x5945b6, 0x5945d2, 0x5945ff, 0x594616, 0x59462d, 0x5946ad,
+                             0x594710, 0x59471d, 0x59472f, 0x59475c, 0x594773, 0x59478a, 0x59480a, 0x594888, 0x594895, 0x5948a7,
+                             0x5948d4, 0x5948eb, 0x594902, 0x594982, 0x5949b9, 0x5949c6, 0x5949d8, 0x594a05, 0x594a1c, 0x594a33,
+                             0x594ab3, 0x594b30, 0x594b41, 0x594b4e, 0x594b60, 0x594b8d, 0x594ba4, 0x594bbb, 0x594c3b, 0x594c51,
+                             0x594c5e, 0x594c70, 0x594ce4, 0x594cfb, 0x594d12, 0x594d92, 0x594da8, 0x594db5, 0x594dc7, 0x594e85,
+                             0x594f07, 0x594f1e, 0x594f35, 0x594fa6, 0x594fb6, 0x594fc3, 0x594fd9, 0x595006, 0x59501d, 0x595034,
+                             0x5950b4, 0x5950c4, 0x5950d1, 0x5950e7, 0x59518e, 0x5951a5, 0x5951bc, 0x59523c, 0x5952b1, 0x5952c8,
+                             0x5952df, 0x59535f, 0x5955c9, 0x5955e0, 0x5955f7, 0x595677, 0x595687, 0x595694, 0x5956aa, 0x5956bb,
+                             0x595779, 0x5957db, 0x5957f2, 0x595809, 0x595889, 0x595899, 0x5958a6, 0x5958bc, 0x595958, 0x59596f,
+                             0x595986, 0x595a06, 0x595a16, 0x595a23, 0x595a39, 0x595a66, 0x595a7d, 0x595a94, 0x595b14, 0x595b1c,
+                             0x595b29, 0x595b3f},
+             expect_rets={0x595BBD: RET(0x24)}),
+        dict(clone='AVOID_5472C0', source='AVOID_5472C0',
+             calls={0x593BD0: (Clone('AVOID_593BD0'), 1, [0x547310])},
+             indirect_calls=set(), expect_rets={}),
+        dict(clone='AVOID_5B9140', source='AVOID_5B9140',
+             calls={0x593BD0: (Clone('AVOID_593BD0'), 1, [0x5b91c7])},
+             indirect_calls=set(), expect_rets={0x5b91f4: b'\xc3'}),
+        dict(clone='AVOID_5B9200', source='AVOID_5B9200',
+             calls={0x593BD0: (Clone('AVOID_593BD0'), 1, [0x5b92d3])},
+             indirect_calls=set(), expect_rets={0x5b930c: b'\xc3', 0x5b9316: b'\xc3'}),
+        dict(clone='AVOID_5A8A60_BODY', source='AVOID_5A8A60_BODY',
+             calls={0x51F150: (Clone('AVOID_51F150'), 1, [0x5A8C63])},
+             indirect_calls={0x5a8aab, 0x5a8b12, 0x5a8b65, 0x5a8b8c, 0x5a8bb9, 0x5a8bc5, 0x5a8bd2, 0x5a8bdc, 0x5a8bed, 0x5a8bfd,
+                             0x5a8c0d, 0x5a8c4c, 0x5a8cbf, 0x5a8ccf, 0x5a8ce3, 0x5a8d12, 0x5a8d22, 0x5a8d2e, 0x5a8d38},
+             expect_rets={}),
+        dict(clone='AVOID_5A8E60', source='AVOID_5A8E60',
+             calls={0x5A8A60: (Clone('AVOID_5A8A60'), 1, [0x5A8E76])},
+             indirect_calls=set(), expect_rets={}),
+        dict(clone='AVOID_5ACE90', source='AVOID_5ACE90',
+             calls={0x5A8E60: (Clone('AVOID_5A8E60'), 1, [0x5ACE93])},
+             indirect_calls=set(), expect_rets={0x5aceb0: RET(4)}),
+        dict(clone='AVOID_5BD6E0', source='AVOID_5BD6E0',
+             calls={0x5A8A60: (Clone('AVOID_5A8A60'), 1, [0x5BD6E7])},
+             indirect_calls=set(), expect_rets={0x5bd6fb: b'\xc3'}),
+        dict(clone='AVOID_5ACEC0', source='AVOID_5ACEC0',
+             calls={0x5BD6E0: (Clone('AVOID_5BD6E0'), 1, [0x5ACECC])},
+             indirect_calls={0x5aceda}, expect_rets={0x5acf00: RET(4)}),
+    ]
+
+
+AVOID_EXPECT_CALLS = {
+    'AVOID_506C00': {0x459E30, 0x4C3920, 0x4F0800, 0x4F0930, 0x4F5500, 0x4F55F0, 0x506700, 0x515340, 0x515CA0, 0x5414C0,
+                     0x549F70, 0x5519B0, 0x58F3B0, 0x595FF0, 0x5A3A80, 0x5A7AE0, 0x61A9C0, 0x61C760, 0x61E430, 0x61E720,
+                     0x61F090, 0x620AD0, 0x688340, 0x6886E0, 0x68E2D0, 0x691300, 0x6918C0, 0x691B40, 0x694CD0, 0x7E1420,
+                     0x7E1540, 0x7E33F0, 0x7E6920, 0x7EF810, 0x801F10, 0x817D20, 0xDB78F0, 0xDB7A90, 0x10A40E0, 0x10D2790,
+                     0x10D3140, 0x12A3320},
+    'AVOID_51F150': {0x444B60, 0x4C5290, 0x5008A0, 0x51F000, 0x520110, 0x527E70, 0x528F30, 0x55C8B0, 0x5A8DB0, 0x5AA350,
+                     0x623C20, 0x69AC20, 0x69B780, 0x69B950, 0x69BA20, 0x7EC760, 0x7ECB00, 0x855B90, 0xFF7E40, 0xFF7EF0,
+                     0xFF7FA0, 0x10A1D00, 0x10A1DB0, 0x10D3180, 0x126E016, 0x127E304, 0x127E3C2},
+    'AVOID_593BD0': {0x444B60, 0x453DB0, 0x45AE00, 0x483DE0, 0x4C5290, 0x4F0430, 0x4F05A0, 0x4F0750, 0x4F0800, 0x4F0910,
+                     0x4F0930, 0x4F0EA0, 0x4F1200, 0x505390, 0x510F10, 0x527E70, 0x5345A0, 0x53FF80, 0x545C20, 0x569710,
+                     0x56CBD0, 0x57D060, 0x587CC0, 0x590020, 0x592990, 0x5929B0, 0x595BC0, 0x595D00, 0x596160, 0x596350,
+                     0x596AA0, 0x5AFA30, 0x5B6670, 0x5D7090, 0x5F7000, 0x611A50, 0x61AC40, 0x64C5F0, 0x66BB40, 0x66BBA0,
+                     0x6AB800, 0x6F0690, 0x7952C0, 0x858770, 0xDA6230, 0xDAC510, 0xDAC990, 0xDACB80, 0xDACDC0, 0xDACE30,
+                     0xDAD030, 0xDAE3A0, 0xDAE500, 0xDB8C00, 0xDF2E40, 0xEAAF20, 0xEB06A0, 0x10586B0, 0x10A40E0, 0x10D3140,
+                     0x10DAB60, 0x10F4670, 0x127E304, 0x127E3C2},
+    'AVOID_5472C0': {0x10D3140, 0x10DAB60, 0x10F4670},
+    'AVOID_5B9140': {0x507A80, 0x51F6C0, 0x522F80, 0x595C70, 0x5A8DA0, 0x5B8FF0, 0x10D3140, 0x10DAB60, 0x10F4670},
+    'AVOID_5B9200': {0x4F0800, 0x4F0930, 0x507A80, 0x51F6C0, 0x522F80, 0x596240, 0xDA5910, 0x10D3140, 0x10DAB60, 0x10F4670},
+    'AVOID_5A8A60_BODY': {0x45A100, 0x4F0660, 0x4F0750, 0x4F0930, 0x56CCB0, 0x56CCD0, 0x5A8DA0, 0x5A8FA0, 0x5AA600, 0x5B85F0,
+                     0x5F5F70, 0xDA6F30, 0xE94DC0, 0xFF7EF0, 0x10D30F0, 0x126E016},
+    'AVOID_5A8E60': {0x51F6C0, 0x126E016},
+    'AVOID_5ACE90': {0x126E016},
+    'AVOID_5BD6E0': {0x126E016},
+    'AVOID_5ACEC0': {0x4F0930, 0x126E016},
+}
+AVOID_EXPECT_CENSUS = {
+    'AVOID_506C00': (860, 39, 182, 0),
+    'AVOID_51F150': (430, 18, 66, 1),
+    'AVOID_593BD0': (1937, 79, 154, 0),
+    'AVOID_5472C0': (38, 0, 4, 2),
+    'AVOID_5B9140': (57, 0, 9, 0),
+    'AVOID_5B9200': (94, 1, 12, 0),
+    'AVOID_5A8A60': (0, 0, 0, 0),  # authored shared join; no copied source instructions
+    'AVOID_5A8A60_BODY': (249, 3, 23, 1),
+    'AVOID_5A8E60': (26, 1, 3, 1),
+    'AVOID_5ACE90': (12, 0, 1, 0),
+    'AVOID_5BD6E0': (11, 0, 1, 0),
+    'AVOID_5ACEC0': (22, 2, 2, 0),
+}
+EXPECT_CALLS.update(AVOID_EXPECT_CALLS)
+EXPECT_CENSUS.update(AVOID_EXPECT_CENSUS)
+EXPECT_JUMPS['AVOID_51F150'] = {0x51EAC0}
+EXPECT_JUMPS['AVOID_5472C0'] = {0x5B8FF0}
+EXPECT_JUMPS['AVOID_5A8A60_BODY'] = {0x49DC60}
+EXPECT_JUMPS['AVOID_5A8E60'] = {0xDA6D60}
+
+def avoid_extra_checks(image):
+    for va, want in AVOID_PINS.items():
+        got = image.read(va, len(want) // 2)
+        if got != bytes.fromhex(want):
+            fail(f'AVOID: pinned bytes at {va:#x} changed: {got.hex()} != {want}')
 
 # ============================================================================================ generation
 
@@ -3370,6 +3558,192 @@ def brain_w_plan(image, registry, name, header_clones, header_bindings):
     plan.notes.append('BRAIN2 v2: exact owner-serial forwarding; unknown destinations counted separately')
     return plan
 
+# Full-serial identity changes only the native visited test. Native bit setting,
+# u16 dirty-list append, geometry, filters, pointer results and clear stay copied.
+# The outlined gates preserve GPRs, x87/SSE state and the original EFLAGS in the
+# low domain; high-domain test gates replace only the flags consumed by JNE.
+QUERY_VISITS = {
+    'QUERY': [
+        (0x639625, b'\x8b\x46\x04', b'\x8b\x55\xc4', 1, True),
+        (0x63978F, b'\x8b\x46\x04', b'\x8b\x55\xc0', 1, True),
+        (0x639915, b'\x8b\x46\x04', b'\x8b\x55\xbc', 1, True)],
+    'QUERY_649560': [(0x6495FA, b'\x8b\x46\x04', 0x14DCC60, 1, True)],
+    'QUERY_6F6620': [(0x6F6829, b'\x8b\x47\x04', 0x15095C8, 1, True)],
+    'QUERY_7F1ED0': [
+        (0x7F1FBD, b'\x8b\x43\x2c', 0x15ABB30, 1, True),
+        (0x7F206C, b'\x8b\x47\x2c', 0x15ABB30, 0, True)],
+    'QUERY_801140': [
+        (0x801358, b'\x8b\x44\x24\x50\x8b\x40\x2c', 0x15A3920, 1, True),
+        (0x80149C, b'\x8b\x44\x24\x50\x8b\x40\x34', 0x15A5938, 1, True),
+        (0x8018D9, b'\x8b\x40\x2c', 0x15A7968, 1, False),
+        (0x801982, b'\x8b\x45\x2c', 0x15A7968, 0, True),
+        (0x801A19, b'\x8b\x40\x2c', 0x15A7968, 1, False)],
+    'QUERY_804690': [
+        (0x80470F, b'\x8b\x45\x2c', 0x15A9998, 1, True),
+        (0x804898, b'\x8b\x07\x8b\x40\x2c', 0x15A9998, 1, True)],
+    'QUERY_81AE40': [
+        (0x81B074, b'\x8b\x40\x2c', 0x15A18F0, 1, False),
+        (0x81B157, b'\x8b\x06\x8b\x40\x2c', 0x15A18F0, 1, True)],
+    'QUERY_52EDB0': [(0x52EDE6, b'\x8b\x47\x2c', b'\x8d\x56\x20', 1, True)],
+}
+
+# Global native entries can return to clone code from arbitrary native geometry
+# or callbacks. Their complete invocation, not just the visited helper, is live.
+QUERY_RET_EXITS = {
+    'QUERY_ID': {0x639AA6: RET(0x24)},
+    'QUERY_649560': {0x6496D5: RET(8)}, 'QUERY_6F6620': {},
+    'QUERY_7F1ED0': {0x7F2114: b'\xc3'}, 'QUERY_801140': {0x801B81: RET(12)},
+    'QUERY_804690': {},
+    'QUERY_81AE40': {site: RET(4) for site in (0x81AF98, 0x81B477, 0x81B63C, 0x81B658)},
+    'QUERY_52EDB0': {0x52EECD: RET(8), 0x52EF6B: RET(8)},
+    'QUERY_CREATE_7EB610': {0x7EB945: RET(28), 0x7EB958: RET(28)},
+    'QUERY_WRITE_629180': {0x6291CF: RET(4), 0x6291D6: RET(4)},
+    'QUERY_WRITE_65FF20': {0x65FF54: RET(4)},
+}
+QUERY_TAIL_EXITS = {
+    'QUERY_6F6620': {0x6F6B79: 0x542AA0},
+    'QUERY_804690': {0x804A3F: 0x542AA0},
+}
+
+
+def query_depth_change(enter):
+    # Balanced stack, unchanged GPRs/flags, no helper or floating-point work.
+    return [b'\x9c\xf0\xff' + (b'\x05' if enter else b'\x0d'),
+            Fix('abs', Bind('QUERY_DEPTH')), b'\x9d']
+
+
+def query_lifetime_checks(plan):
+    if plan.name not in QUERY_RET_EXITS:
+        return
+    tails = {}
+    for ins, _destination, _size in plan.instructions:
+        if not ins.group(capstone.CS_GRP_JUMP):
+            continue
+        if not ins.operands or ins.operands[0].type != x86.X86_OP_IMM:
+            # The only indirect jump is the pinned local selector dispatch.
+            if plan.name != 'QUERY_ID' or ins.address != QUERY_TABLE_JMP:
+                fail(f'{plan.name}: untracked indirect lifetime exit at {ins.address:#x}')
+            continue
+        target = branch_target(ins)
+        if not plan.source['va'] <= target < plan.source['end']:
+            if ins.mnemonic != 'jmp':
+                fail(f'{plan.name}: untracked conditional lifetime exit at {ins.address:#x}')
+            tails[ins.address] = target
+    if tails != QUERY_TAIL_EXITS.get(plan.name, {}):
+        fail(f'{plan.name}: normal tail exits {tails} differ from pinned lifetime exits')
+    if set(plan.rets) != set(QUERY_RET_EXITS[plan.name]):
+        fail(f'{plan.name}: normal return exits differ from pinned lifetime exits')
+
+
+def query_visit_gate(serial, bitmap, mark, test_flags):
+    load_bank = [b'\xba', Fix('abs', Img(bitmap))] if isinstance(bitmap, int) else [bitmap]
+    full = [serial, *load_bank,
+            b'\x8b\xdc\x81\xec\x20\x02\x00\x00\x83\xe4\xf0\x0f\xae\x04\x24',
+            b'\x6a' + bytes([mark]) + b'\x50\x52\xe8', Fix('rel', Bind('QUERY_SEEN')),
+            b'\x83\xc4\x0c']
+    if test_flags:
+        full += [b'\x85\xc0\x9c\x58\x89\x43\x20']
+    full += [b'\x0f\xae\x0c\x24\x8b\xe3']
+    compare = b'\x81\xb9\xf0\x01\x00\x00\x00\x00\x01\x00\x0f\x86' + u32(pieces_length(full))
+    return [b'\x9c\x60\x8b\x0d', Fix('abs', Bind('QUERY_MANAGER')),
+            b'\x85\xc9\x0f\x84' + u32(len(compare) + pieces_length(full)), compare,
+            *full, b'\x61\x9d\xc3']
+
+
+def query_identity_splices(clone, source):
+    start, end = next((a, b) for n, a, b, _ in SOURCES if n == source)
+    sites = QUERY_VISITS[source]
+    inserts, tail = {}, []
+    if clone in QUERY_RET_EXITS:
+        inserts[start] = query_depth_change(True)
+        for site in set(QUERY_RET_EXITS[clone]) | set(QUERY_TAIL_EXITS.get(clone, {})):
+            inserts[site] = query_depth_change(False)
+    patches = {}
+    if source == 'QUERY_81AE40':
+        # The identity gates exceed this pinned JE's rel8 reach; preserve ZF and its source target.
+        inserts[0x81B406] = [b'\x0f\x84', Fix('rel', SrcRef(0x81B485))]
+        patches[0x81B406] = (b'\x74\x7d', b'\x90\x90')
+    cursor = end - start + 5 * len(sites) + sum(pieces_length(p) for p in inserts.values())
+    for site, serial, bitmap, mark, flags in sites:
+        gate = query_visit_gate(serial, bitmap, mark, flags)
+        inserts[site] = [b'\xe8', Fix('rel', Clone(clone, cursor))]
+        tail.append((f'identity_{site:X}', gate))
+        cursor += pieces_length(gate)
+    return dict(inserts=inserts, tail=tail, insn_patches=patches)
+
+
+def query_guard_gate(binding, load, push, argc):
+    return [b'\x9c\x60', load,
+            b'\x8b\xdc\x81\xec\x20\x02\x00\x00\x83\xe4\xf0\x0f\xae\x04\x24',
+            push, b'\xe8', Fix('rel', Bind(binding)), b'\x83\xc4' + bytes([argc * 4]),
+            b'\x0f\xae\x0c\x24\x8b\xe3\x61\x9d\xc3']
+
+
+def query_identity_configs():
+    configs = [
+        dict(clone='QUERY_ID', source='QUERY', indirect_ok={QUERY_TABLE_JMP},
+             abs_retarget=lambda value, site: Clone('QUERY_ID_TABLE') if value == TABLE_VA else None,
+             abs_expected=1,
+             expect_rets=QUERY_RET_EXITS['QUERY_ID'], **query_identity_splices('QUERY_ID', 'QUERY')),
+    ]
+    indirect = {
+        'QUERY_649560': {0x649696},
+        'QUERY_6F6620': {0x6F6858, 0x6F68DA, 0x6F68E5, 0x6F6B1E, 0x6F6B2D},
+        'QUERY_7F1ED0': {0x7F2017},
+        'QUERY_801140': {0x801727, 0x801A52, 0x801A8D},
+        'QUERY_804690': set(),
+        'QUERY_81AE40': {0x81AF15, 0x81AFA3, 0x81B426, 0x81B5A8, 0x81B5F3, 0x81B5FC, 0x81B634, 0x81B650},
+        'QUERY_52EDB0': set(),
+    }
+    for name in indirect:
+        configs.append(dict(clone=name, source=name, indirect_calls=indirect[name],
+                            expect_rets=QUERY_RET_EXITS[name], **query_identity_splices(name, name)))
+    create = 'QUERY_CREATE_7EB610'
+    capacity = query_guard_gate('QUERY_CREATION_GUARD', b'\x8b\x44\x24\x2c', b'\x50', 1)
+    schema = query_guard_gate('QUERY_SCHEMA_GUARD', b'\x8b\xc2', b'\x50', 1)
+    inserts = {site: query_depth_change(False) for site in QUERY_RET_EXITS[create]}
+    offset = 0x7EB95B - 0x7EB610 + 10 + pieces_length(query_depth_change(True)) * (1 + len(inserts))
+    inserts[0x7EB610] = [*query_depth_change(True), b'\xe8', Fix('rel', Clone(create, offset))]
+    inserts[0x7EB673] = [b'\xe8', Fix('rel', Clone(create, offset + pieces_length(capacity)))]
+    configs.append(dict(clone=create, source=create, inserts=inserts,
+        tail=[('capacity', capacity), ('schema', schema)],
+        expect_rets=QUERY_RET_EXITS[create], indirect_calls=set()))
+    for name, start, end in [
+            ('QUERY_WRITE_629180', 0x629180, 0x6291D9),
+            ('QUERY_WRITE_65FF20', 0x65FF20, 0x65FF57)]:
+        guard = query_guard_gate('QUERY_WRITE_GUARD', b'\x8b\x44\x24\x2c\x8b\x54\x24\x18', b'\x50\x52', 2)
+        inserts = {site: query_depth_change(False) for site in QUERY_RET_EXITS[name]}
+        offset = end - start + 5 + pieces_length(query_depth_change(True)) * (1 + len(inserts))
+        inserts[start] = [*query_depth_change(True), b'\xe8', Fix('rel', Clone(name, offset))]
+        configs.append(dict(clone=name, source=name, inserts=inserts,
+                            tail=[('capacity', guard)], expect_rets=QUERY_RET_EXITS[name], indirect_calls=set()))
+    return configs
+
+
+QUERY_ID_EXPECT_CALLS = {
+    'QUERY_ID': EXPECT_CALLS['QUERY'] | {0x10EED80, 0x809620},
+    'QUERY_649560': {0x542AA0, 0x56EE80, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_6F6620': {0x56EE80, 0x6F3C90, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_7F1ED0': {0x542AA0, 0x559E20, 0x56EE80, 0x6B7F50, 0x7EE9F0, 0x812030, 0x10D0900, 0x10EC150, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_801140': {0x444B40, 0x542AA0, 0x56EE80, 0x6B7F50, 0x6DC9A0, 0x809110, 0x812030, 0xFF7EF0, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_804690': {0x444B40, 0x56EE80, 0x6B7F50, 0x812030, 0xFF7EF0, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_81AE40': {0x542AA0, 0x56EE80, 0x59B8D0, 0x61A760, 0x64C5F0, 0x679C50, 0x6B7F50, 0x812030, 0x10D0900, 0x10E73F0, 0x10F9A80, 0x126DEF6, 0x126DF40, 0x126E299},
+    'QUERY_52EDB0': {0x445A50, 0x56EE80, 0xFF7EF0},
+    'QUERY_CREATE_7EB610': {0x483D40}, 'QUERY_WRITE_629180': {0x6795D0}, 'QUERY_WRITE_65FF20': {0x63CE20},
+}
+EXPECT_CALLS.update(QUERY_ID_EXPECT_CALLS)
+EXPECT_CENSUS.update({
+    'QUERY_ID': (EXPECT_CENSUS['QUERY'][0], EXPECT_CENSUS['QUERY'][1], 36, 0),
+    'QUERY_ID_TABLE': EXPECT_CENSUS['QUERY_TABLE'],
+    'QUERY_649560': (122, 10, 5, 0), 'QUERY_6F6620': (369, 12, 5, 1),
+    'QUERY_7F1ED0': (188, 47, 15, 0), 'QUERY_801140': (788, 79, 42, 0),
+    'QUERY_804690': (309, 44, 17, 1), 'QUERY_81AE40': (570, 64, 25, 0),
+    'QUERY_52EDB0': (135, 1, 4, 0), 'QUERY_CREATE_7EB610': (151, 34, 2, 0),
+    'QUERY_WRITE_629180': (35, 0, 1, 0), 'QUERY_WRITE_65FF20': (20, 0, 1, 0),
+})
+EXPECT_JUMPS.update({'QUERY_6F6620': {0x542AA0}, 'QUERY_804690': {0x542AA0}})
+
+
 def build_all(image, header_path):
     header_bindings, header_clones = parse_header(header_path)
     registry = SourceRegistry(image)
@@ -3389,15 +3763,21 @@ def build_all(image, header_path):
     for name in header_clones:
         if name == 'BAL_STEP':
             plans[name] = plan_literal(name, BAL_STEP_PIECES)
-        elif name == 'QUERY_TABLE':
-            plans[name] = plan_table(image, registry, QUERY_TABLE_CFG, registry.by_name['QUERY'])
+        elif name == 'AVOID_5A8A60':
+            plans[name] = plan_literal(name, root_join_pieces(image, header_path))
+        elif name in ('QUERY_TABLE', 'QUERY_ID_TABLE'):
+            table_cfg = dict(QUERY_TABLE_CFG, clone=name, target_clone='QUERY_ID' if name == 'QUERY_ID_TABLE' else 'QUERY')
+            plans[name] = plan_table(image, registry, table_cfg, registry.by_name['QUERY'])
         elif name in BRAIN_W_SOURCES:
             plans[name] = brain_w_plan(image, registry, name, header_clones, header_bindings)
         elif name in configs:
             plans[name] = plan_clone(image, registry, configs[name], header_clones, header_bindings)
         else:
             fail(f'header clone {name} has no pinned construction')
-    extra = set(configs) | set(BRAIN_W_SOURCES) | {'BAL_STEP', 'QUERY_TABLE'}
+    for table_name, code_name in [('QUERY_TABLE', 'QUERY'), ('QUERY_ID_TABLE', 'QUERY_ID')]:
+        table, code = plans[table_name], plans[code_name]
+        table.fixups = [('abs', 4 * k, Clone(code_name, code.mapping[entry])) for k, entry in enumerate(table.entries)]
+    extra = set(configs) | set(BRAIN_W_SOURCES) | {'BAL_STEP', 'AVOID_5A8A60', 'QUERY_TABLE', 'QUERY_ID_TABLE'}
     if extra - set(header_clones):
         fail(f'generator clones not in the header: {sorted(extra - set(header_clones))}')
     query_extra_checks(image, plans['QUERY'])
@@ -3405,6 +3785,7 @@ def build_all(image, header_path):
     loco_extra_checks(image, plans, header_path)
     node_projection_extra_checks(image, plans, header_clones, header_path)
     solver_extra_checks(image, plans, header_path)
+    avoid_extra_checks(image)
     cmd_split_extra_checks(image, plans)
     manager = plans['MANAGER']
     by_addr = {i.address: i for i, _, _ in manager.instructions}
@@ -3490,6 +3871,8 @@ def build_all(image, header_path):
     if mapped is None or mapped != 0x6F5936 - 0x6F54E0 or mapped != 0x456 or not tail or int(tail.group(1), 16) != mapped:
         fail(f'BAL_ITEM: original 0x6F5936 maps to {mapped!r}, header KNTWR_BAL_ITEM_TAIL_OFFSET '
              f'{tail.group(1) if tail else None}; both must be 0x456')
+    for plan in plans.values():
+        query_lifetime_checks(plan)
     for name, expected in EXPECT_CENSUS.items():
         plan = plans[name]
         got = (len(plan.instructions), len(plan.source['relocs']) if plan.source else 0,
@@ -3520,13 +3903,14 @@ def build_all(image, header_path):
                 if lo <= target < hi and not (plan.name.startswith('BRAIN_S0') and target in S0_ORIGINAL_OK) and \
                         not (plan.name.startswith('BRAIN_U') and target in U_ORIGINAL_OK) and \
                         not (plan.name.startswith('PS_') and target in PS_ORIGINAL_OK) and \
-                        not (plan.name == 'SOLVER_584E10' and target == 0x81C080):
+                        not (plan.name == 'SOLVER_584E10' and target == 0x81C080) and \
+                        not (plan.name == 'QUERY_ID' and target == 0x809620 and plan.external_calls.get(target) == 1):
                     fail(f'{plan.name}: untouched call/jump to {target:#x} inside cloned original {owner}')
         if plan.source is not None and plan.source['code']:
             for r in image.span_relocs(plan.source['va'], plan.source['size']):
                 value = struct.unpack_from('<I', image.read(r, 4))[0]
                 if any(lo <= value < hi for lo, hi, owner in clone_spans) and plan.name != 'QUERY_TABLE':
-                    if not (plan.name == 'QUERY' and value == TABLE_VA):
+                    if not (plan.name in ('QUERY', 'QUERY_ID') and value == TABLE_VA):
                         fail(f'{plan.name}: absolute reference {value:#x} at {r:#x} points into cloned original code')
     return registry, plans, header_bindings, header_clones
 
@@ -3548,7 +3932,8 @@ def self_check(image, registry, plans, header_bindings, header_clones):
             if hasattr(plan, 'entries'):
                 for k, entry in enumerate(plan.entries):
                     got = struct.unpack_from('<I', built[name], 4 * k)[0]
-                    want = bases['QUERY'] + entry - registry.by_name['QUERY']['va']
+                    code_name = 'QUERY_ID' if name == 'QUERY_ID_TABLE' else 'QUERY'
+                    want = bases[code_name] + plans[code_name].mapping[entry]
                     if got != want:
                         fail(f'{name}: table entry {k} = {got:#x}, expected {want:#x}')
             tables = getattr(plan, 'forward_tables', None)
@@ -3726,6 +4111,8 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
     w('   Requires kntwr_clones.h (and <stdint.h>) to be included first.')
     w('   Contains source metadata and our own authored literals only; no original executable bytes. */')
     w('')
+    w('#include "../core/kntwr_root_join.h"')
+    w('')
     for s in registry.items:
         w(f'#define KNTWR_SRC_{s["name"]} {s["index"]}u')
     w('')
@@ -3758,6 +4145,9 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
         plan = plans[name]
         lit_names = []
         for k, (dest, data) in enumerate(plan.literals):
+            if name == 'AVOID_5A8A60':
+                lit_names.append('kntwr_root_join')
+                continue  # never duplicate the production ownership algorithm
             w(f'static const uint8_t kntwr_literal_{name}_{k}[] = {{')
             w(c_hex_bytes(data))
             w('};')
@@ -3781,6 +4171,52 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
     for name in header_clones:
         w(f'    {{ 0x{plans[name].size:X}u, kntwr_ops_{name}, (uint32_t)(sizeof(kntwr_ops_{name}) / sizeof(kntwr_ops_{name}[0])) }}, /* KNTWR_CLONE_{name} */')
     w('};')
+    # Admission of a materialised QUERY must not depend on source-layout offsets
+    # or mutable live image bytes. Pin the actual Plan with every explicit fixup
+    # omitted, and publish the two mapped source-call operands from that Plan.
+    query = plans['QUERY']
+    bases = {name: 0 for name in header_clones}
+    bindings = {name: 0 for name in header_bindings}
+    materialised = Materializer(image, registry.items, plans, 0, bases, bindings).build(query)
+    fields = sorted(field for _, field, _ in query.fixups)
+    pinned, pos = bytearray(), 0
+    for field in fields:
+        if field < pos or field + 4 > query.size:
+            fail('QUERY: overlapping or out-of-range admission fixups')
+        pinned.extend(materialised[pos:field])
+        pos = field + 4
+    pinned.extend(materialised[pos:])
+    w('/* QUERY admission pin excludes exactly the four bytes of each explicit fixup. */')
+    w(f'static const uint64_t kntwr_query_pin = 0x{fnv1a64(pinned):016X}ull;')
+    for source_site, binding in ((0x639581, 'QUERY_GATHER'), (0x639699, 'QUERY_UNIT')):
+        field = query.mapping[source_site] + 1
+        matching = [(kind, target.kind, target.ident, target.addend)
+                    for kind, at, target in query.fixups if at == field]
+        if matching != [('rel', 'BINDING', binding, 0)] or materialised[field - 1] != 0xE8:
+            fail(f'QUERY: source call {source_site:#x} no longer maps to exactly one {binding} call')
+        w(f'static const uint32_t kntwr_{binding.lower()}_field = 0x{field:X}u;')
+    # Only copied source instructions are schema patch sites, never rewritten
+    # instructions/literals. The transition owner pins each instruction payload.
+    schema_sites = {
+        0x66CE08: 7, 0x7EB6B1: 7, 0x672AFF: 5, 0x672DDB: 5, 0x673971: 5,
+        0x61C704: 10, 0x660A17: 10, 0x67A4F9: 5, 0x660871: 5, 0x6237D4: 5,
+    }
+    rows = []
+    for name in header_clones:
+        plan = plans[name]
+        if not plan.source or not plan.source['code']:
+            continue
+        for site, size in sorted(schema_sites.items()):
+            relative = site - plan.source['va']
+            for destination, offset, length in plan.copies:
+                if offset <= relative and relative + size <= offset + length:
+                    rows.append((name, destination + relative - offset, site))
+                    break
+    w('static const kntwr_exclusion_clone_site kntwr_exclusion_sites[] = {')
+    for name, offset, site in rows:
+        w(f'    {{ KNTWR_CLONE_{name}, 0x{offset:X}u, 0x{site:X}u }},')
+    w('};')
+    w(f'static const uint32_t kntwr_exclusion_site_count = {len(rows)}u;')
     if grid is None:
         grid = grid_metadata(plans, header_clones, HERE.parent.parent / 'analysis' / 'native-grid-reader-census.json')
     w(emit_grid_metadata(grid))

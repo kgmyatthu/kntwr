@@ -87,6 +87,11 @@ float UnsignedFloat(U value) {
  return _mm_cvtss_f32(_mm_cvtpd_ps(_mm_add_sd(n,_mm_set_sd(value>>31 ? 4294967296.0 : 0.0))));
 }
 void Enqueue(WorkerScratch& s,U owner) {
+ if(kntwr_query_identity::FullSerials()) {
+  if(!s.fullVisited.Mark(Load<U>(owner,0x2C),true)) return;
+  if(s.count==s.fifo.size()) RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr);
+  s.fifo[s.count++]=owner; return;
+ }
  const uint16_t id=Load<uint16_t>(owner,0x2C); const U mask=1u<<(id&31);
  if(s.visited[id>>5]&mask) return;
  if(s.count==s.fifo.size() || s.touched_count==s.touched.size())
@@ -94,12 +99,13 @@ void Enqueue(WorkerScratch& s,U owner) {
  s.visited[id>>5]|=mask; s.touched[s.touched_count++]=id; s.fifo[s.count++]=owner;
 }
 }
-void WorkerScratch::Clear() { for(U i=0;i<touched_count;++i) visited[touched[i]>>5]=0; count=read=touched_count=0; }
+void WorkerScratch::Clear() { fullVisited.Clear(); for(U i=0;i<touched_count;++i) visited[touched[i]>>5]=0; count=read=touched_count=0; }
 void WorkerScratch::Prepare(size_t ownerCapacity) {
  Clear();
- ownerCapacity=(std::min)(ownerCapacity,size_t(65536));
  // Fresh exact storage sheds previous-generation peaks as well as prefaulting.
- std::vector<U>(ownerCapacity).swap(fifo); std::vector<uint16_t>(ownerCapacity).swap(touched);
+ std::vector<U>(ownerCapacity).swap(fifo);
+ std::vector<uint16_t>((std::min)(ownerCapacity,size_t(65536))).swap(touched);
+ fullVisited.Prepare(ownerCapacity);
  std::memset(visited,0,sizeof(visited));
 }
 float SampleTerrain(U terrain,float x,float z,bool secondary) {
@@ -327,7 +333,7 @@ bool PrepareWorker(WorkerContext& c,const kntwr_sweep::WorkerScene& s) {
  c.scene=&s; c.build=s.build; return true;
 }
 size_t HeapBytes(const WorkerContext& c) {
- return c.scratch.fifo.capacity()*sizeof(U)+c.scratch.touched.capacity()*sizeof(uint16_t);
+ return c.scratch.fifo.capacity()*sizeof(U)+c.scratch.touched.capacity()*sizeof(uint16_t)+c.scratch.fullVisited.HeapBytes();
 }
 bool WorkerEnv(WorkerContext& c,void* agent,U identity,void* scratch,Result& out) {
  kntwr_sweep::FpState saved{}; bool ok=false;
@@ -389,7 +395,7 @@ bool Start(const Binding& b) {
  // The optional live shadow has no frozen graph bound; owned workers do and
  // never allocate this legacy maximum-sized scratch.
  if(b.shadow) {
-  try { scratch.Prepare(65536); }
+  try { scratch.Prepare(262176); }
   catch(const std::bad_alloc&) { binding={}; return false; }
  }
  if(b.enabled) { words[Version]=1; words[Enabled]=1; words[Generation]=b.generation; }

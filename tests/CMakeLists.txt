@@ -142,7 +142,7 @@ kntwr_note_registered(kntwr_module_audit_formation_runtime)
 
 # Product DLL contract: the ABI exports and every module export the runtime must keep resolvable.
 if(TARGET kntwr_runtime)
-  set(_runtime_exports kntwr_start kntwr_stop kntwr_state
+  set(_runtime_exports kntwr_start kntwr_stop kntwr_state kntwr_variant_bootstrap
       nfr_initialize nfr_stop nfr_manager_hook nfr_assign_hook nfr_state
       nqc_initialize nqc_stop nqc_query_hook nqc_gather_hook nqc_unit_hook nqc_state
       npr_initialize npr_stop npr_scheduler_hook npr_prepass npr_end npr_solve npr_state npr_storage_bytes)
@@ -250,6 +250,7 @@ kntwr_harness(native_animation_render_batch_oracle STD 20 FP precise
   OBJECTS kntwr_animation_pose kntwr_animation_render_batch kntwr_worker_dispatch)
 kntwr_harness(native_ballistics_runtime_integration STD 20 FP strict
   SOURCES native_ballistics_runtime_integration.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   OBJECTS kntwr_ballistics_query_cache kntwr_ballistics_collision kntwr_worker_dispatch kntwr_ballistics_helpers
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/ballistics" "${KNTWR_SRC}/worker" LIBS bcrypt)
 kntwr_harness(native_walk_memo_oracle STD 20 FP strict
@@ -336,11 +337,26 @@ kntwr_harness(native_terrain_merge_guard_oracle STD 20 FP strict
 kntwr_harness(native_collision_solver_oracle STD 20 FP strict
   SOURCES native_collision_solver_oracle.cpp "${KNTWR_SRC}/collision/native_collision_solver.cpp"
           "${KNTWR_SRC}/collision/native_contact.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   OBJECTS kntwr_worker_dispatch
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/collision" "${KNTWR_SRC}/worker" LIBS bcrypt)
 kntwr_harness(native_contact_oracle STD 20 FP strict
   SOURCES native_contact_oracle.cpp "${KNTWR_SRC}/collision/native_contact.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/collision" LIBS bcrypt)
+kntwr_harness(native_query_identity_oracle STD 20 FP strict
+  SOURCES native_query_identity_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_exclusion_identity_oracle STD 20 FP strict
+  SOURCES native_exclusion_identity_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
+          "${KNTWR_SRC}/collision/native_exclusion_identity.cpp"
+          "${KNTWR_SRC}/collision/native_contact.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_variant_identity_oracle STD 20 FP strict
+  SOURCES native_variant_identity_oracle.cpp "${KNTWR_SRC}/render/native_variant_identity.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_brain2_oracle STD 20 FP strict
   SOURCES native_brain2_oracle.cpp "${KNTWR_SRC}/brain2/native_brain2.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
           "${KNTWR_SRC}/brain2/native_node.cpp" "${KNTWR_SRC}/brain2/native_node_projection.cpp" "${KNTWR_SRC}/brain2/native_fire.cpp"
@@ -440,15 +456,19 @@ kntwr_harness(native_loco_oracle STD 20 FP strict
   SOURCES native_loco_oracle.cpp "${KNTWR_SRC}/loco/native_loco.cpp" "${KNTWR_SRC}/loco/native_move_delta.cpp" "${KNTWR_SRC}/loco/native_relink.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
           "${KNTWR_SRC}/loco/native_sweep.cpp" "${KNTWR_SRC}/loco/native_resolve.cpp" "${KNTWR_SRC}/loco/native_env.cpp"
           "${KNTWR_SRC}/collision/native_collision_solver.cpp" "${KNTWR_SRC}/collision/native_contact.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco" DEFINES KNTWR_LOCO_ORACLE=1 LIBS bcrypt)
 kntwr_harness(native_sweep_oracle STD 20 FP strict
   SOURCES native_sweep_oracle.cpp "${KNTWR_SRC}/loco/native_sweep.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco")
 kntwr_harness(native_resolve_oracle STD 20 FP strict
   SOURCES native_resolve_oracle.cpp "${KNTWR_SRC}/loco/native_resolve.cpp" "${KNTWR_SRC}/loco/native_sweep.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco" LIBS bcrypt)
 kntwr_harness(native_env_oracle STD 20 FP strict
   SOURCES native_env_oracle.cpp "${KNTWR_SRC}/loco/native_env.cpp" "${KNTWR_SRC}/loco/native_sweep.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco" LIBS bcrypt)
 add_test(NAME kntwr_sweep_oracle COMMAND native_sweep_oracle)
 set_tests_properties(kntwr_sweep_oracle PROPERTIES LABELS "synthetic;shadow" TIMEOUT 60)
@@ -461,7 +481,7 @@ endif()
 # In-memory gameplay patch: the applier (src/core/kntwr_gameplay_patch.c, also linked into kntwr.exe) against the loader-equivalent
 # patched image. Needs the STOCK game file (KNTWR_STOCK_IMAGE) next to the generated patched image.
 kntwr_harness(native_gameplay_patch_oracle STD 20 FP strict
-  SOURCES native_gameplay_patch_oracle.cpp "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+  SOURCES native_gameplay_patch_oracle.cpp "${KNTWR_GAMEPLAY_PATCH_SOURCE}" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 
 # The chain oracle maps stock and applies the production overlay itself; no historical patched image is required.
@@ -481,6 +501,17 @@ elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
 else()
   kntwr_note_skipped(kntwr_army_solver_chain "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
   kntwr_note_skipped(kntwr_army_solver_chain_stock_cache "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+endif()
+
+# Visual identity exercises native stock functions and installs its production hooks directly.
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
+  file(TO_NATIVE_PATH "${KNTWR_STOCK_IMAGE}" _variant_stock_arg)
+  add_test(NAME kntwr_variant_identity_oracle
+    COMMAND native_variant_identity_oracle "${_variant_stock_arg}")
+  set_tests_properties(kntwr_variant_identity_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_variant_identity_oracle)
+else()
+  kntwr_note_skipped(kntwr_variant_identity_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
 endif()
 
 if(KNTWR_HAVE_IMAGE)
@@ -647,8 +678,16 @@ if(KNTWR_HAVE_IMAGE)
     set_tests_properties(kntwr_runtime_lifecycle PROPERTIES LABELS "image" TIMEOUT 120)
     kntwr_note_registered(kntwr_runtime_lifecycle)
   endif()
+  add_test(NAME kntwr_exclusion_identity_oracle
+    COMMAND native_exclusion_identity_oracle "${KNTWR_IMAGE_ARG}")
+  set_tests_properties(kntwr_exclusion_identity_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_exclusion_identity_oracle)
   if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
     file(TO_NATIVE_PATH "${KNTWR_STOCK_IMAGE}" _stock_arg)
+    add_test(NAME kntwr_query_identity_oracle
+      COMMAND native_query_identity_oracle "${KNTWR_IMAGE_ARG}" "${_stock_arg}")
+    set_tests_properties(kntwr_query_identity_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+    kntwr_note_registered(kntwr_query_identity_oracle)
     get_filename_component(_stock_dir "${KNTWR_STOCK_IMAGE}" DIRECTORY)
     set(_gp_args --patched "${KNTWR_IMAGE_ARG}" --stock "${_stock_arg}")
     kntwr_asset(_mss_patched mss32_patched.dll)
@@ -664,6 +703,7 @@ if(KNTWR_HAVE_IMAGE)
     kntwr_note_registered(kntwr_gameplay_patch)
   else()
     kntwr_note_skipped(kntwr_gameplay_patch "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+    kntwr_note_skipped(kntwr_query_identity_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
   endif()
 else()
   foreach(_t ballistics_query_cache ballistics_runtime_integration formation_slot formation_batch formation_runtime
@@ -671,6 +711,8 @@ else()
              formation_layout path_workspace path_runtime animation_pose animation_render_batch walk_memo ai_ctrl_geometry ai_ctrl_oracle planner_prepass planner_search record_test collision_solver contact_oracle brain2_oracle brain_workers_oracle node_oracle fire_oracle loco_oracle resolve_oracle)
     kntwr_note_skipped(kntwr_${_t} "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endforeach()
+  kntwr_note_skipped(kntwr_query_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  kntwr_note_skipped(kntwr_exclusion_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   if(TARGET native_runtime_lifecycle)
     kntwr_note_skipped(kntwr_runtime_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endif()

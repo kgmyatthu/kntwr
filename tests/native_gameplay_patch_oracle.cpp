@@ -16,7 +16,7 @@
 // heap-serialization site, and a recorded creation-time reservation that does not match the live layout (wrong base, wrong
 // size, foreign range): the reservation is never released unless it matches exactly. The failure-reporting boundary
 // (phase 0 vs mutated) is proven with exact assertions. An isolated oracle child also executes the root safety stub and
-// displaced prologue against modeled native scheduler/destroy/cleanup seams; no game entry point or game teardown runs.
+// production-emitted private destructor caller against native scheduler/destroy/cleanup seams; no game teardown runs.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -32,6 +32,7 @@
 #include "native_image_relocation.h"
 #include "kntwr_runtime.h"
 #include "core/kntwr_gameplay_patch.h"
+#include "clones/kntwr_clones.h"
 #pragma comment(lib, "bcrypt.lib")
 
 using Bytes = std::vector<uint8_t>;
@@ -945,16 +946,17 @@ struct RootFixture {
     RootTask task = {};
     HANDLE release = nullptr, completed = nullptr, waiting = nullptr;
     volatile LONG errors = 0, modelAlive = 1, workerSawDead = 0;
-    volatile LONG clock = 0, workerOrder = 0, waitOrder = 0, taskOrder = 0, cleanupOrder = 0;
-    volatile LONG waits = 0, destroys = 0, continuations = 0;
+    volatile LONG clock = 0, workerOrder = 0, waitOrder = 0, taskOrder = 0, cleanupOrder = 0, freeOrder = 0;
+    volatile LONG waits = 0, destroys = 0, continuations = 0, frees = 0;
     uint32_t pendingAtCleanup = 0;
 };
 static RootFixture* gRootFixture;
 static void* gRootThis;
 static void* gRootEntry;
+static bool gRootThroughCaller;
 static uint32_t gRootCallStack, gRootReturnStack, gRootSavedEbx;
-static RootRegisters gRootRegisters;
-__declspec(align(16)) static uint8_t gRootFxOriginal[512], gRootFxBefore[512], gRootFxAfter[512];
+static RootRegisters gRootRegisters, gRootReturnRegisters;
+__declspec(align(16)) static uint8_t gRootFxOriginal[512], gRootFxBefore[512], gRootFxAfter[512], gRootFxReturned[512];
 __declspec(align(16)) static const uint32_t kRootXmm[4] = {0x12345678, 0x9ABCDEF0, 0x13579BDF, 0x2468ACE0};
 static const uint16_t kRootCw = 0x027F;
 static const uint32_t kRootMxcsr = 0x5F80, kRootClobberMxcsr = 0x1F80;
@@ -1010,6 +1012,22 @@ static void RootCleanup() {
     RootModel(f) = 0;
     InterlockedExchange(&f.modelAlive, 0);
 }
+// The real private 5BD6E0 caller invokes this sized-free boundary only after its root destructor returns.
+static void __cdecl RootFree(void* root, uint32_t bytes) {
+    RootFixture& f = *gRootFixture;
+    if (root != f.root.data() || bytes != 0x282A8 || f.modelAlive != 0 ||
+        RootModel(f) != 0 || RootPending(f) != 0 || f.cleanupOrder == 0 ||
+        (f.waits != 0 && (f.destroys != 1 || f.taskOrder >= f.cleanupOrder)))
+        InterlockedOr(&f.errors, 32);
+    InterlockedIncrement(&f.frees);
+    f.freeOrder = InterlockedIncrement(&f.clock);
+}
+static void RootUnexpectedNativeBody() {
+    Require(false, "private joined entry must resume its private body, never live root cleanup");
+}
+static void RootUnexpectedBinding() {
+    Require(false, "root lifetime path must not invoke unrelated clone bindings");
+}
 __declspec(naked) static void RootContinuation() {
     __asm {
         pushfd
@@ -1062,6 +1080,16 @@ __declspec(naked) static void RootInvoke() {
         mov gRootCallStack, esp
         call gRootEntry
         mov gRootReturnStack, esp
+        pushfd
+        pushad
+        mov esi, esp
+        lea edi, gRootReturnRegisters
+        mov ecx, 9
+        cld
+        rep movsd
+        fxsave gRootFxReturned
+        popad
+        popfd
         cld
         fxrstor gRootFxOriginal
         pop edi
@@ -1085,11 +1113,14 @@ static DWORD WINAPI RootDestruction(void*) { RootInvoke(); return 0; }
 static void RequireRootState() {
     const RootRegisters& r = gRootRegisters;
     Require(r.eax == 0x12345678 && r.ecx == reinterpret_cast<uint32_t>(gRootThis) && r.edx == 0x23456789 &&
-            r.ebx == r.ecx && r.ebp == 0x456789AB && r.esi == 0x56789ABC && r.edi == 0x6789ABCD,
-            "root join preserves all caller registers before the original prologue");
-    Require(gRootSavedEbx == 0x3456789A && r.esp == gRootCallStack - 68 && gRootReturnStack == gRootCallStack,
-            "original prologue saves EBX, allocates 0x38 bytes and returns with the caller stack unchanged");
-    const uint32_t left = gRootCallStack - 4, result = left - 0x38;
+            r.ebx == r.ecx && r.ebp == 0x456789AB &&
+            r.esi == (gRootThroughCaller ? r.ecx : 0x56789ABC) && r.edi == 0x6789ABCD,
+            "root join preserves caller registers before the original prologue (including the real caller's ESI)");
+    const uint32_t callerFrame = gRootThroughCaller ? 8u : 0u;
+    Require(gRootSavedEbx == 0x3456789A && r.esp == gRootCallStack - callerFrame - 68 &&
+            gRootReturnStack == gRootCallStack,
+            "original prologue and real private caller return with the caller stack unchanged");
+    const uint32_t left = gRootCallStack - callerFrame - 4, result = left - 0x38;
     uint32_t parity = result & 0xFF;
     parity ^= parity >> 4; parity ^= parity >> 2; parity ^= parity >> 1;
     const uint32_t flags = 0x600 | (left < 0x38 ? 1 : 0) | ((parity & 1) ? 0 : 4) |
@@ -1098,6 +1129,12 @@ static void RequireRootState() {
     Require((r.flags & 0xED5) == flags, "caller flags survive the join, then change exactly as original SUB ESP,0x38");
     Require(std::memcmp(gRootFxBefore, gRootFxAfter, 288) == 0,
             "scheduler clobbers cannot escape: x87 stack/environment, MXCSR and all eight XMM registers restored");
+    const RootRegisters& returned = gRootReturnRegisters;
+    Require(returned.ebx == 0x3456789A && returned.ebp == 0x456789AB &&
+            returned.esi == 0x56789ABC && returned.edi == 0x6789ABCD,
+            "destructor caller preserves the native nonvolatile register ABI through sized free");
+    Require(std::memcmp(gRootFxBefore, gRootFxReturned, 288) == 0,
+            "x87, MXCSR and all XMM registers remain intact through the destructor caller return");
 }
 static void RootWriteJump(const kntwr_gp_memory& mem, uint32_t from, const void* to) {
     uint8_t jmp[5] = {0xE9};
@@ -1105,7 +1142,7 @@ static void RootWriteJump(const kntwr_gp_memory& mem, uint32_t from, const void*
     std::memcpy(jmp + 1, &delta, 4);
     Require(mem.write(mem.ctx, from, jmp, sizeof jmp) == 0, "install isolated native ABI seam");
 }
-static void RunRootScenario(bool oldEntry, bool async, bool pending) {
+static void RunRootScenario(bool oldEntry, bool async, bool pending, bool throughCaller = false) {
     RootFixture f;
     f.waitVtable[1] = reinterpret_cast<void*>(&RootWait);
     f.task.scheduler = &f.scheduler;
@@ -1115,6 +1152,7 @@ static void RunRootScenario(bool oldEntry, bool async, bool pending) {
     RootModel(f) = reinterpret_cast<uint32_t>(&f.modelAlive);
     gRootFixture = &f;
     gRootThis = f.root.data();
+    gRootThroughCaller = throughCaller;
     std::memset(gRootFxBefore, 0, sizeof gRootFxBefore);
     std::memset(gRootFxAfter, 0, sizeof gRootFxAfter);
     const bool workerActive = pending;
@@ -1163,9 +1201,89 @@ static void RunRootScenario(bool oldEntry, bool async, bool pending) {
         Require(f.waits == 0 && f.destroys == 0 && RootPending(f) == 0,
                 "synchronous/no-parent paths do not touch a task");
     }
+    if (throughCaller)
+        Require(f.frees == f.continuations && f.cleanupOrder < f.freeOrder,
+                "actual private destructor caller frees the root only after joined model cleanup");
     CloseHandle(destruction);
     if (worker) { CloseHandle(worker); CloseHandle(f.release); CloseHandle(f.completed); CloseHandle(f.waiting); }
     gRootFixture = nullptr;
+}
+
+static void RequireRootCloneRejection(const Mapping& m, const kntwr_gp_memory& mem,
+                                     const uint32_t* bindings, Bytes& before,
+                                     uint32_t rva, uint32_t expectedDetail) {
+    const uint32_t base = reinterpret_cast<uint32_t>(m.base);
+    const uint8_t saved = before[rva], damaged = saved ^ 1u;
+    Require(mem.write(mem.ctx, base + rva, &damaged, 1) == 0, "damage one private fixture source byte");
+    before[rva] = damaged;
+    kntwr_clone_set rejected = {};
+    uint32_t detail = 0;
+    const uint32_t rc = kntwr_build_clones(base, bindings, &rejected, &detail);
+    RequireF(rc == 9 && (!expectedDetail || detail == expectedDetail),
+             "strict root source pin refuses rva %#x (rc=%u detail=%#x)", rva, rc, detail);
+    Require(rejected.allocation == nullptr && rejected.allocation_bytes == 0,
+            "failed root pin publishes no private arena");
+    for (uint32_t entry : rejected.entries)
+        Require(entry == 0, "failed root pin publishes no executable entry");
+    Require(std::memcmp(m.base, before.data(), before.size()) == 0,
+            "root pin rejection leaves the entire mapped game unchanged");
+    Require(mem.write(mem.ctx, base + rva, &saved, 1) == 0, "restore private fixture source byte");
+    before[rva] = saved;
+}
+
+static void RunPrivateRootLifetime(const Case& c, uint32_t base, bool productionOverlay, bool negatives) {
+    Mapping m;
+    Require(productionOverlay ? MapStock(c.stock, c.sp, c.pp, base, &m)
+                              : MapStock(c.patched, c.pp, c.pp, base, &m),
+            "map read-only source image for actual private avoidance destructor");
+    kntwr_gp_pm pm; kntwr_gp_memory mem = SelfMemory(&pm);
+    if (productionOverlay) {
+        kntwr_gp_report report;
+        Require(kntwr_gp_apply(&mem, base, c.sp.base, c.blob, c.blobSize, &report) == 0,
+                "apply real production overlay before private root source validation");
+        RequireHsOverlayLive(m.base, "private clone source image");
+    } else {
+        Require(std::memcmp(m.base + 0x1A8A60, kRootOriginal, sizeof kRootOriginal) == 0,
+                "historical image supplies the original unmodified root entry");
+    }
+    uint32_t bindings[KNTWR_BIND_COUNT];
+    for (uint32_t& binding : bindings) binding = reinterpret_cast<uint32_t>(&RootUnexpectedBinding);
+    Bytes before(m.base, m.base + c.pp.soi);
+    if (negatives) {
+        // Every entry byte is significant, including the installed detour displacement and its sixth-byte NOP.
+        for (uint32_t i = 0; i < sizeof kRootOriginal; ++i)
+            RequireRootCloneRejection(m, mem, bindings, before, 0x1A8A60 + i, 0x5A8A60);
+        if (productionOverlay)
+            // Validate the entire installed join, including scheduler dispatch, task::destroy, FP restore and resume.
+            for (uint32_t i = 0; i < sizeof kRootJoin; ++i)
+                RequireRootCloneRejection(m, mem, bindings, before, 0xF068FC + i, 0x13068FC);
+        RequireRootCloneRejection(m, mem, bindings, before, 0x1A8A66, 0);
+        RequireRootCloneRejection(m, mem, bindings, before, 0x1A8D96, 0);
+    }
+    kntwr_clone_set clones = {};
+    uint32_t detail = 0;
+    const uint32_t rc = kntwr_build_clones(base, bindings, &clones, &detail);
+    RequireF(rc == 0, "%s actual private root emitter succeeds (rc=%u detail=%#x)",
+             productionOverlay ? "production-overlay" : "historical", rc, detail);
+    Require(std::memcmp(m.base, before.data(), before.size()) == 0,
+            "successful private root emission never mutates the game image");
+    Require(clones.entries[KNTWR_CLONE_AVOID_5BD6E0] && clones.entries[KNTWR_CLONE_AVOID_5A8A60] &&
+            clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY],
+            "actual destructor caller, joined root entry and pinned private body are emitted");
+    // Install seams only AFTER the production cloner has validated every source and emitted its real caller/entry.
+    // No call edge, join instruction or generated offset is replaced. The private body's cleanup boundary is the
+    // same controlled continuation used by the native fixture; the live body is a failing sentinel, not a fallback.
+    RootWriteJump(mem, clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY], reinterpret_cast<void*>(&RootContinuation));
+    RootWriteJump(mem, base + 0x1A8A66, reinterpret_cast<void*>(&RootUnexpectedNativeBody));
+    RootWriteJump(mem, base + 0xEA7A1B, reinterpret_cast<void*>(&RootDestroy));
+    RootWriteJump(mem, base + 0xE6E016, reinterpret_cast<void*>(&RootFree));
+    gRootEntry = reinterpret_cast<void*>(clones.entries[KNTWR_CLONE_AVOID_5BD6E0]);
+    RunRootScenario(false, true, true, true);
+    RunRootScenario(false, true, false, true);
+    RunRootScenario(false, false, false, true);
+    RunRootScenario(false, false, true, true);
+    Require(VirtualFree(clones.allocation, 0, MEM_RELEASE) != 0, "release unpublished private fixture clones after joins");
+    Unmap(&m);
 }
 static void RunRootLifetime(const Case& c) {
     unsigned used = 0;
@@ -1187,6 +1305,8 @@ static void RunRootLifetime(const Case& c) {
         RunRootScenario(false, false, false);
         RunRootScenario(false, false, true);
         Unmap(&m);
+        RunPrivateRootLifetime(c, base, false, used == 0);
+        RunPrivateRootLifetime(c, base, true, used == 0);
         if (++used == 2) break;
     }
     Require(used == 2, "real PIC root stub behavior exercised at two relocated bases");

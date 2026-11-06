@@ -24,6 +24,35 @@ worker threads. Nothing on disk is modified: your game files stay stock.
 
 Run `KNTWR.exe --console` to see launcher output in a console window.
 
+## Large battles (experimental)
+
+Large-battle capacity is a separate opt-in; it is not implied by `--features all`, and the default feature set is unchanged.
+The observed checkpoint used this feature configuration:
+
+```powershell
+KNTWR.exe --large-battle --features all --workers 8 --no-focus --va-watch
+```
+
+The stock executable requirement and SHA-256 launch check above still apply. The large-battle gameplay overlay and runtime
+hooks are applied **in memory only**; `Napoleon.exe` and the other game files on disk remain stock. `--large-battle`
+rejects combinations with the unsupported experimental FORMATION and BALLISTICS features. Collision remains enabled and
+the battle workload is not reduced.
+
+### Observed 120,000-man checkpoint
+
+On 2026-11-06, candidate 11 launched the stock Steam game and ran a 120-unit fixture containing 120,000 serialized men
+for 60.204996 seconds. Simulation ticks advanced from 12 to 374 (362 ticks). The census recorded 129,682 distinct valid
+primary registry records and 129,682 distinct valid work registry records, with no invalid records or duplicates; it
+excluded 16,528 secondary records. These registry-record counts are not a gameplay-entity headcount. An owned, normal
+`WM_CLOSE` exited both the game (PID 41404) and launcher (PID 24192) with code 0. Final-frame inspection showed formed
+units, cavalry, firing, and both sides on the minimap.
+
+This is one checkpoint, not certification: the final image does not establish continuous visual correctness, and tick
+advancement does not establish long-duration stability, multiplayer/determinism safety, or performance. This is not a
+release-distribution update. The final local native regression gate passed all 70 tests. Capacity remains bounded: merged-ID storage has 262,144 slots
+(131,072 primary), and the known serial-allocation ceiling is 262,176, with 262,175 the last valid serial; secondary and
+lifetime-created IDs count toward that ceiling. This is not an unlimited-army claim.
+
 ## Verify a download
 
 Each release contains `KNTWR-X.Y.Z-windows-x86.zip` and `SHA256SUMS.txt` (lowercase hex, two spaces, filename).
