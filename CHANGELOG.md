@@ -5,6 +5,37 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 
 ## [Unreleased]
 
+- P1 storage ownership: explicit `--arena` reserves 136 MiB early and places
+  load-only soldier-family records in a 16-byte-aligned bump arena, committing
+  1 MiB at a time without changing native layouts. Default remains off, including
+  `--features all`. `--arena-shift=N` requires `--arena`, accepts 0..4095, and
+  offsets the first placement by N*64 bytes for placement-invariance probes.
+  The native SYSTEM constructor store (0x593DBC) opens the single-threaded load
+  window; the first tick closes it. Provider allocation/free slots are shared
+  with the existing allocator census, arena frees are counted no-ops, and normal
+  SYSTEM teardown releases the reservation, including pre-activation load aborts.
+  Exhaustion, commit failure, off-owner load requests and out-of-window family
+  sizes stay on the native heap with counted refusals. Receipt `record_arena`
+  includes installed mode and shift, `arena_reserved`, `arena_committed`,
+  `arena_placed_count`, `arena_refused_count`, `arena_foreign_free_count`,
+  `births_after_load` and `deaths_observed`. Births count family-sized candidates;
+  deaths remain explicitly unsupported/zero because no existing capture keeps
+  the death flip across ticks. Live-world detach is refused to keep provider
+  ownership safe. The reservation is only released when every placed object has
+  reached the arena free no-op; a same-sized non-agent object outliving SYSTEM
+  keeps the reservation and provider hooks (receipt `retained_live_objects`,
+  mode bits 1..15) and fails the stop cleanly instead of risking a use-after-free.
+  Adds an image-independent allocation/lifetime oracle.
+
+- P2 storage-ownership qualification: a non-shipping `KNTWR_QUALIFICATION`
+  PAGE_GUARD/VEH census records fault EIP, byte/record offset, thread, phase and
+  read/write counts in a preallocated table, aggregates CSV only at report time,
+  and restores protections on phase exit or the final budgeted trap. Adds an
+  image-independent Win32 mechanics test for exact EIPs, offsets, classification,
+  page/phase selection and budget restoration. Other page touchers must be
+  quiescent; same-instruction operands are not decoded, so this is not by itself
+  a concurrent or complete per-field closure certificate. Disabled builds are
+  inert stubs; launcher/runtime wiring is separate.
 
 - Battle instrumentation wave (measurement-only, zero behavior change): four-row pool-phase probe
   (`kntwr_battle::g_pool_phase_probe`: Gather/Collision/Brain/Movement envelope counts, chunk counts,

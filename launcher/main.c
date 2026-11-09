@@ -319,6 +319,9 @@ typedef struct Options {
     BOOL alloc_census;       /* --alloc-census: process-heap allocation callsite census (va_watch_flags KNTWR_ALLOC_CENSUS) */
     BOOL alloc_fix;          /* --alloc-fix: live pathfinder subnode reclamation (va_watch_flags KNTWR_ALLOC_FIX; mode=2 alone, mode=3 with --alloc-census) */
     BOOL no_alloc_fix;       /* --no-alloc-fix: opt out of --alloc-fix under --features all */
+    BOOL record_arena;       /* --arena: load-only layout-preserving record ownership, default off */
+    BOOL arena_shift_set;
+    uint32_t arena_shift;   /* --arena-shift=N: first allocation offset N*64, 0..4095 */
     BOOL arena_release;      /* --arena-release: release pose/scene arena blocks at battle teardown + high-water trim (KNTWR_ARENA_RELEASE) */
     BOOL no_arena_release;   /* --no-arena-release: opt out of --arena-release under --features all */
     BOOL heap_optimize;      /* --heap-optimize: process-heap / provider HeapOptimizeResources (KNTWR_HEAP_OPTIMIZE) */
@@ -4909,6 +4912,19 @@ static void sb_alloc_census(Sb *b, const Run *r)
     for (i = 0; i < KNTWR_ALLOC_CENSUS_WORDS; ++i) sb_fmt(b, "%s%lu", i ? "," : "", (unsigned long)w[i]);
     sb_fmt(b, "]},\n");
 }
+static void sb_record_arena(Sb *b, const Run *r)
+{
+    static const char *labels[KNTWR_RECORD_ARENA_WORDS] = { KNTWR_RECORD_ARENA_LABELS };
+    const uint32_t *w = r->last.alloc_census_words + KNTWR_RECORD_ARENA_WORD_BASE;
+    const uint32_t mode = r->last.alloc_census_words[KNTWR_RECORD_ARENA_MODE_WORD];
+    unsigned i;
+    if (!r->have_status || !r->opt.record_arena) { sb_fmt(b, "  \"record_arena\": null,\n"); return; }
+    sb_fmt(b, "  \"record_arena\": {\"armed\": %s, \"shift\": %lu, \"mode\": %lu, \"retained_live_objects\": %lu, \"deaths_observed_supported\": false, \"words\": {",
+           (mode & 1u) ? "true" : "false", (unsigned long)(mode >> 16), (unsigned long)mode, (unsigned long)((mode >> 1) & 0x7FFFu));
+    for (i = 0; i < KNTWR_RECORD_ARENA_WORDS; ++i)
+        sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", labels[i], (unsigned long)w[i]);
+    sb_fmt(b, "}},\n");
+}
 static void sb_arena(Sb *b, const Run *r)
 {
     const uint32_t *w = r->last.arena_words;
@@ -5937,6 +5953,8 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_fmt(&b, "  \"army_solver_workers\": %s,\n", r->opt.army_solver_workers ? "true" : "false");
     sb_fmt(&b, "  \"alloc_census_requested\": %s,\n", r->opt.alloc_census ? "true" : "false");
     sb_fmt(&b, "  \"alloc_fix_requested\": %s,\n", r->opt.alloc_fix ? "true" : "false");
+    sb_fmt(&b, "  \"record_arena_requested\": %s,\n  \"record_arena_shift_requested\": %lu,\n",
+           r->opt.record_arena ? "true" : "false", (unsigned long)r->opt.arena_shift);
     sb_fmt(&b, "  \"arena_release_requested\": %s,\n", r->opt.arena_release ? "true" : "false");
     sb_fmt(&b, "  \"heap_optimize_requested\": %s,\n", r->opt.heap_optimize ? "true" : "false");
     sb_fmt(&b, "  \"mounted_officer_requested\": %s,\n  \"mounted_officer_widen_requested\": %s,\n", r->opt.mounted_officer ? "true" : "false",
@@ -6009,6 +6027,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_army_residual(&b, r);
     sb_army_solver(&b, r);
     sb_alloc_census(&b, r);
+    sb_record_arena(&b, r);
     sb_arena(&b, r);
     sb_overlay(&b, r);
     sb_mounted_officer(&b, r);
@@ -7139,7 +7158,9 @@ static int install_runtime(Run *r)
                               (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
-                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u);
+                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
+                              (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
+                              (r->opt.arena_shift << KNTWR_RECORD_ARENA_SHIFT);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
                              (r->opt.arena_release ? KNTWR_ARENA_RELEASE : 0u) | (r->opt.heap_optimize ? KNTWR_HEAP_OPTIMIZE : 0u) |
@@ -7930,6 +7951,8 @@ static void usage(void)
         L"  --alloc-fix           live pathfinder +0x17C waypoint subnode leak reclamation (mode=2 zero-VA alone, mode=3 with --alloc-census;\n"
         L"                        alloc_census_words, receipt alloc_census; implied by --features all unless --no-alloc-fix)\n"
         L"  --no-alloc-fix        opt out of --alloc-fix under --features all\n"
+        L"  --arena              opt-in 136 MiB load-only soldier-family arena; native layouts, 16-byte alignment, 1 MiB demand commits.\n"
+        L"  --arena-shift=N      placement-invariance probe: offset first record N*64 bytes, N 0..4095; requires --arena.\n"
         L"  --arena-release       release pose/scene 1 MB arena blocks at battle teardown and trim 600-frame high-water tails\n"
         L"                        (arena_words, receipt arena; implied by --features all unless --no-arena-release)\n"
         L"  --no-arena-release    opt out of --arena-release under --features all\n"
@@ -8361,6 +8384,12 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--alloc-census")) o->alloc_census = TRUE;
         else if (!wcscmp(name, L"--alloc-fix")) o->alloc_fix = TRUE;
         else if (!wcscmp(name, L"--no-alloc-fix")) o->no_alloc_fix = TRUE;
+        else if (!wcscmp(name, L"--arena")) o->record_arena = TRUE;
+        else if (!wcscmp(name, L"--arena-shift")) {
+            NEEDVAL();
+            if (!parse_uint(val, 0, 4095, &o->arena_shift)) { errsay(L"--arena-shift=N must be 0..4095.\n"); return -1; }
+            o->arena_shift_set = TRUE;
+        }
         else if (!wcscmp(name, L"--arena-release")) o->arena_release = TRUE;
         else if (!wcscmp(name, L"--no-arena-release")) o->no_arena_release = TRUE;
         else if (!wcscmp(name, L"--heap-optimize")) o->heap_optimize = TRUE;
@@ -8771,6 +8800,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--army-parallel requires --battle-dod; it is never implied by --features all.\n");
         return -1;
     }
+    if (o->arena_shift_set && !o->record_arena) {
+        errsay(L"--arena-shift requires --arena.\n");
+        return -1;
+    }
     if ((o->army_solver_memo || o->army_solver_shadow || o->army_solver_workers) &&
         !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT))) {
         errsay(L"--army-solver-memo/--army-solver-shadow/--army-solver-workers need the manager-routed tick: add profile, ai, brain2, collide, collide_lod or loco (e.g. --features ai,profile).\n");
@@ -9032,7 +9065,9 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
-                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u);
+                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
+                              (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
+                              (r->opt.arena_shift << KNTWR_RECORD_ARENA_SHIFT);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
                              (r->opt.arena_release ? KNTWR_ARENA_RELEASE : 0u) | (r->opt.heap_optimize ? KNTWR_HEAP_OPTIMIZE : 0u) |

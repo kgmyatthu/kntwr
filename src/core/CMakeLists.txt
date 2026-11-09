@@ -2,6 +2,7 @@
 kntwr_runtime_sources(
   kntwr_runtime.cpp
   kntwr_alloc_census.cpp
+  kntwr_record_arena.cpp
   kntwr_deferred_join.cpp
   kntwr_tick_spin.cpp
 )

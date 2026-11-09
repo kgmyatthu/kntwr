@@ -1,3 +1,4 @@
+#include "core/kntwr_record_arena.h"
 // In-process owner of source-checked native optimization hooks.
 // Only the monitor publishes/restores slots and changes module lifetimes. The
 // tick gate owns the complete private tick; stop waits for it before teardown.
@@ -154,6 +155,7 @@ constexpr U kBrainSlotCount = KNTWR_BRAIN_SLOTS;
 constexpr U kMaxSlots = 12 + kBrainSlotCount + kntwr_ai_census::kPinCount + kntwr_ai_async2::kPinCount + kntwr_prepass::kNodeThinkSlotCount + 2 + 2 + 2 + 1 + 1 + kntwr_alloc_census::kSlotCount; // batch64 + snapshot execute + formation + task + planner walk + visual + brain vtables + ai census pins + ai_async2 pins + prepass node/presize slots + the PS observer slot, with margin + the spiral fallback/controller gates + the storm census R2/R1 route slots + the solver's second R1 slot + the --ai-record-test alternate delegate slot + alloc census provider slots
 Slot slots[kMaxSlots + 1]; // +1: the cavalry go-command slot (0x132BA04+0x118); AddSlot has no bounds check, so the table owns the spare entry
 Slot avoidSlots[5]; // model construction/destruction must stay guarded before the first active tick
+Slot recordArenaSlots[2]; // same provider seam, resident from pre-load through native teardown
 volatile LONG capacityEntryDepth;
 volatile LONG capacityQueryDepth; // entire native query, including external native callbacks
 // Only a normal return from the matching native outer destructor retires a
@@ -2731,6 +2733,7 @@ bool ActivationBoundary(void* model) {
     return captured;
 }
 U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
+    if (kntwr_record_arena::Armed) kntwr_record_arena::EndLoad();
     const LONG depth=_InterlockedIncrement(&gateDepth);
     U mask=static_cast<U>(Load(&enabled));
     if (!(mask&kRouted)) {
@@ -2987,7 +2990,7 @@ bool CloseTickAdmission() {
     }
 }
 bool InstallTickRoute() {
-    if (!(config.enabled_mask&kRouted)) return true;
+    if (!(config.enabled_mask&kRouted) && !(config.scheduling_flags&KNTWR_RECORD_ARENA)) return true;
     if (Load(&tickRouteInstalled)) return true;
     U begin=0,end=0;
     const U site=V(kNativeTickEntry);
@@ -3233,6 +3236,7 @@ void InvokeSystemDestruction(void* system,void*,kntwr_arena_release::SystemDestr
         if(!body) body=reinterpret_cast<kntwr_arena_release::SystemDestroyCall>(
             static_cast<uintptr_t>(kntwr_arena_release::OriginalSystemBodyCallAddress()));
         CallSystemDestructionBody(cpu,body); // one native body/prologue; no task/join duplication
+        kntwr_record_arena::EndSystem(root);
         if(ownsTransition && generation==capturedGeneration && world.root==root && world.model==model)
             _InterlockedExchange(&worldDestruction,WorldDestroyed);
         if(incarnation) kntwr_native_view::EndSystem(root,incarnation);
@@ -4338,7 +4342,7 @@ bool BuildSlots() {
             if (pins[i].vtable) AddSlot(pins[i].vtable+4*pins[i].slot,pins[i].original,kntwr_ai_async2::Gate(i));
     }
     allocCensusSlotFirst=allocCensusSlotEnd=slotCount;
-    if ((config.va_watch_flags & (KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) &&
+    if (!(config.scheduling_flags&KNTWR_RECORD_ARENA) && (config.va_watch_flags & (KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) &&
         ((allocCensusRequestedMode ? allocCensusRequestedMode : kntwr_alloc_census::kModeCensus) & kntwr_alloc_census::kModeCensus)) {
         AddSlot(kntwr_alloc_census::kProviderAllocSlot,kntwr_alloc_census::kProviderAllocOriginal,kntwr_alloc_census::AllocGateAddress());
         AddSlot(kntwr_alloc_census::kProviderFreeSlot,kntwr_alloc_census::kProviderFreeOriginal,kntwr_alloc_census::FreeGateAddress());
@@ -4620,6 +4624,8 @@ void SampleCounters() {
     if (config.loco_flags&KNTWR_LOCO_GRID_PROBATION) kntwr_grid_probation::Snapshot(const_cast<U*>(kntwr_state.grid_probation_words));
     if (config.enabled_mask&KNTWR_AI_CENSUS) kntwr_ai_census::Snapshot(kntwr_state.ai_census_words,CensusSlotsOwned());
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) kntwr_alloc_census::Snapshot(kntwr_state.alloc_census_words,AllocCensusSlotsOwned(),false);
+    kntwr_record_arena::Snapshot(kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_WORD_BASE,
+        kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_MODE_WORD);
     StateEnd();
     RetireBudgetOwned();
 }
@@ -4690,7 +4696,11 @@ bool StopModules() {
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
         kntwr_alloc_census::ReclaimTick(world.model);
         kntwr_alloc_census::Stop();
-        StateBegin(); kntwr_alloc_census::Snapshot(kntwr_state.alloc_census_words,0,true); StateEnd();
+        StateBegin();
+        kntwr_alloc_census::Snapshot(kntwr_state.alloc_census_words,0,true);
+        kntwr_record_arena::Snapshot(kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_WORD_BASE,
+            kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_MODE_WORD);
+        StateEnd();
     }
     if (locoRunning) { kntwr_loco::Stop(); locoRunning=false; } // the single participant is the drained tick owner; final counters stay sampled
     if (probationRunning) { // pages restored and handler removed: publish the final detector totals
@@ -4794,7 +4804,8 @@ bool Deactivate(bool terminal=false) {
         if(dod) BattleCleanupFatal();
         return false;
     }
-    if (!dod && !RemoveTickRoute()) return false;
+    if (!dod && kntwr_record_arena::Armed && !terminal && !CloseTickAdmission()) return false;
+    if (!dod && (terminal || !kntwr_record_arena::Armed) && !RemoveTickRoute()) return false;
     for (U i=slotCount;i;--i)
         if ((slots[i-1].owned || slots[i-1].protectionDirty) && !SwapSlot(slots[i-1],false)) {
             if(dod) BattleCleanupFatal();
@@ -4834,12 +4845,19 @@ bool Deactivate(bool terminal=false) {
         }
         StateBegin(); kntwr_state.root=0; kntwr_state.model=0; kntwr_state.active_mask=0; StateEnd();
     }
+    if (!dod && kntwr_record_arena::Armed && !terminal) _InterlockedExchange(&tickAdmissionClosed,0);
     if(dod && !terminal) {
         // All owned dependencies are gone. A refused final physical unpatch can
         // retain only this resident native-forward bridge, never the owned mode.
-        _InterlockedExchange(&tickRouteNativeOnly,1);
-        if(!RemoveTickRoute()) ok=false;
-        else _InterlockedExchange(&tickAdmissionClosed,0);
+        if (kntwr_record_arena::Armed) {
+            // Keep the pre-load lifecycle close edge for the next battle.
+            _InterlockedExchange(&tickRouteNativeOnly,0);
+            _InterlockedExchange(&tickAdmissionClosed,0);
+        } else {
+            _InterlockedExchange(&tickRouteNativeOnly,1);
+            if(!RemoveTickRoute()) ok=false;
+            else _InterlockedExchange(&tickAdmissionClosed,0);
+        }
     }
     return ok;
 }
@@ -5002,6 +5020,8 @@ bool Activate(const World& candidate) {
         const U mode=allocCensusRequestedMode ? allocCensusRequestedMode : kntwr_alloc_census::kModeCensus;
         kntwr_alloc_census::Snapshot(kntwr_state.alloc_census_words,(mode&kntwr_alloc_census::kModeCensus) ? kntwr_alloc_census::kSlotCount : 0u,true);
     }
+    kntwr_record_arena::Snapshot(kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_WORD_BASE,
+        kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_MODE_WORD);
     for (U i=0;i<KNTWR_ARENA_WORDS;++i) kntwr_state.arena_words[i]=0;
     for (U i=0;i<KNTWR_OVERLAY_WORDS;++i) kntwr_state.overlay_words[i]=0;
     // Publish all LOCO row metadata with activation, not a later poll.
@@ -5233,13 +5253,25 @@ void PublishBrainHot() {
     StateBegin(); kntwr_brain_hot::Snapshot(kntwr_state.brain_hot_words); StateEnd();
 }
 DWORD WINAPI Monitor(void*) {
+    if (!kntwr_record_arena::Configure((config.scheduling_flags&KNTWR_RECORD_ARENA)!=0,
+            (config.scheduling_flags&KNTWR_RECORD_ARENA_SHIFT_MASK)>>KNTWR_RECORD_ARENA_SHIFT))
+        RecordError(StorageError,KNTWR_RECORD_ARENA);
     if (!LoadEntries()) RecordError(MissingExport,0);
     if (!failure) BuildClones();
+    if (!failure && kntwr_record_arena::Armed) {
+        recordArenaSlots[0]={V(kntwr_alloc_census::kProviderAllocSlot),V(kntwr_alloc_census::kProviderAllocOriginal),
+            kntwr_alloc_census::AllocGateAddress(),0,false,false};
+        recordArenaSlots[1]={V(kntwr_alloc_census::kProviderFreeSlot),V(kntwr_alloc_census::kProviderFreeOriginal),
+            kntwr_alloc_census::FreeGateAddress(),0,false,false};
+        for (auto& slot:recordArenaSlots) if (!failure) SwapSlot(slot,true);
+        if (!failure && !InstallTickRoute()) RecordError(SlotConflict,kNativeTickEntry);
+    }
     // Keep source hashing pristine, then observe original/copied construction,
     // every SYSTEM destruction path and healthy native owner callbacks.
     if(!failure && !kntwr_arena_release::StartObservers(imageBase,&NativeViewFailure,
             &OriginalSystemDestruction,BattleDod()))
         RecordError(SlotConflict,0x549199u);
+    if (!failure && kntwr_record_arena::Armed) kntwr_record_arena::Installed();
     if (!failure && (config.brain_flags&KNTWR_BRAIN_HOT_MASK)) {
         if (!kntwr_brain_hot::Bind(imageBase,config.brain_flags&KNTWR_BRAIN_HOT_MASK)) RecordError(SlotConflict,imageBase);
         else {
@@ -5358,6 +5390,10 @@ DWORD WINAPI Monitor(void*) {
         PublishWounded();
         PublishDeferredJoin();
         PublishTickSpin();
+        StateBegin();
+        kntwr_record_arena::Snapshot(kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_WORD_BASE,
+            kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_MODE_WORD);
+        StateEnd();
         PublishPoolCensus();
         PublishSnapshotWorkers();
         if (Load(&enabled)) {
@@ -5400,6 +5436,10 @@ DWORD WINAPI Monitor(void*) {
         }
         SampleCounters();
     }
+    // A failed activation cannot detach the provider under live owned records.
+    // The pinned host waits for the already-observed normal SYSTEM destructor.
+    kntwr_record_arena::EndLoad();
+    while (kntwr_record_arena::HasLiveSystem()) Sleep(1);
     bool clean=true;
     if (config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST) {
         // Restore before detaching; process-lifetime pin keeps parked shim return addresses safe.
@@ -5503,6 +5543,19 @@ DWORD WINAPI Monitor(void*) {
         if(terminalDod) BattleCleanupFatal();
         clean=false;
     }
+    if (kntwr_record_arena::HasLiveObjects()) {
+        // Arena objects outlived SYSTEM teardown: their frees still need the provider seam.
+        RecordError(StorageError,KNTWR_RECORD_ARENA); clean=false;
+    } else {
+        for (U i=2;i;--i)
+            if ((recordArenaSlots[i-1].owned || recordArenaSlots[i-1].protectionDirty) &&
+                !SwapSlot(recordArenaSlots[i-1],false)) clean=false;
+        if (clean && !kntwr_record_arena::Shutdown()) clean=false;
+    }
+    StateBegin();
+    kntwr_record_arena::Snapshot(kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_WORD_BASE,
+        kntwr_state.alloc_census_words+KNTWR_RECORD_ARENA_MODE_WORD);
+    StateEnd();
     if(terminalDod) {
         if(!clean) BattleCleanupFatal();
         SampleMemoryStorage();
@@ -5609,6 +5662,7 @@ static U StartImpl(void* raw) {
         (next.gameplay_flags&~KNTWR_GAMEPLAY_FLAGS_VALID) || // --drag-ladder / --wounded: stand alone (no manager route needed: their seams are installed at monitor start)
         (next.army_solver_flags&~KNTWR_ARMY_SOLVER_FLAGS_VALID) ||
         (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
+        ((next.scheduling_flags&KNTWR_RECORD_ARENA_SHIFT_MASK) && !(next.scheduling_flags&KNTWR_RECORD_ARENA)) ||
         ((next.scheduling_flags&KNTWR_BATTLE_DOD) &&
             (!(next.enabled_mask&kManagerRouted) || (next.enabled_mask&KNTWR_FORMATION) || !next.main_thread_id)) ||
         ((next.scheduling_flags&KNTWR_ARMY_PARALLEL) && !(next.scheduling_flags&KNTWR_BATTLE_DOD)) ||
@@ -5676,7 +5730,7 @@ static U StartImpl(void* raw) {
     StateBegin(); PublishMemory(); StateEnd(); // no retained proof can leak into a new/failed session
     failure=failureDetail=0;
     if (!MainImage(next.image_base)) { _InterlockedExchange(&life,before); return BadImage; }
-    if (((next.gameplay_flags&KNTWR_LARGE_BATTLE) || (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD)) ||
+    if (((next.gameplay_flags&KNTWR_LARGE_BATTLE) || (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD|KNTWR_RECORD_ARENA)) ||
          (next.brain_flags&KNTWR_BRAIN_HOT_MASK)) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
     }
@@ -5876,6 +5930,7 @@ static U StartImpl(void* raw) {
 static U StopImpl() {
     const LONG current=Load(&life);
     if (current==Never) return 0;
+    if (kntwr_record_arena::HasLiveSystem()) return StorageError;
     if (current==Running && (!stopEvent || !SetEvent(stopEvent))) return ThreadError;
     if (monitorThread && WaitForSingleObject(monitorThread,kStopTimeoutMs+1000)!=WAIT_OBJECT_0) return StopTimeout;
     return Load(&quiesced) ? 0 : (failure ? failure : ThreadError);

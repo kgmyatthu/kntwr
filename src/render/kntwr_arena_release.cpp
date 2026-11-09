@@ -10,6 +10,7 @@
 #include "render/kntwr_arena_release.h"
 #include "core/kntwr_entry_patch.h"
 #include "core/kntwr_root_join.h"
+#include "core/kntwr_record_arena.h"
 
 namespace kntwr_arena_release {
 namespace {
@@ -104,8 +105,10 @@ struct BirthHook {
 };
 // View birth stores, common SYSTEM destructor, and bounded scalar-factory probe.
 BirthHook g_birth[4] = {};
+volatile LONG g_tracking_records;
 
 void __cdecl ObserveEmpty(U system) {
+    if (kntwr_record_arena::Armed) kntwr_record_arena::BeginLoad(system);
     if(!_InterlockedCompareExchange(&g_tracking_views,0,0)) {
         *reinterpret_cast<volatile U*>(static_cast<uintptr_t>(system+0x28200u))=0;
         return;
@@ -145,6 +148,8 @@ __declspec(naked) void EmptySystemCall() {
     __asm {
         pushfd
         cmp dword ptr [g_tracking_views],0
+        jne observed
+        cmp dword ptr [g_tracking_records],0
         jne observed
         mov dword ptr [ebp+28200h],0
         popfd
@@ -819,12 +824,16 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
         return g_base==image_base && g_system_original_callback==original_system &&
             (_InterlockedCompareExchange(&g_tracking_views,0,0)!=0)==observe_views;
     if(!original_system) return false;
+    g_tracking_records=kntwr_record_arena::Armed ? 1 : 0;
     g_base=image_base; g_delta=image_base-kPreferredBase;
     g_system_original_callback=original_system;
     if(observe_views && !kntwr_native_view::Start(on_failure)) return false;
     const unsigned char empty[10]={0xC7,0x85,0x00,0x82,0x02,0x00,0x00,0x00,0x00,0x00};
     const unsigned char display[8]={0x89,0x88,0x00,0x82,0x02,0x00,0x8B,0xCB};
     for(auto& hook:g_birth) hook={};
+    if(kntwr_record_arena::Armed) {
+        g_birth[0].address=V(0x593DBCu);g_birth[0].span=10;
+    }
     if(observe_views) {
         g_birth[0].address=V(0x593DBCu);g_birth[0].span=10;
         g_birth[1].address=V(0x549199u);g_birth[1].span=8;
@@ -1055,6 +1064,7 @@ bool HooksInstalled() {
 }
 
 void Stop(StopMode mode) {
+    if (mode == StopMode::Release) kntwr_record_arena::ReleaseDestroyed();
     _InterlockedExchange(&g_active, 0);
     if (!g_flags) return; // the independent session observer still owns its slot
     if (mode == StopMode::KeepHooks) return;

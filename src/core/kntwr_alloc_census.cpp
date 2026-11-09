@@ -1,3 +1,4 @@
+#include "core/kntwr_record_arena.h"
 // Process-heap allocation callsite census (--alloc-census) and leak fix (--alloc-fix).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -401,6 +402,16 @@ __forceinline bool IsProcessHeapProvider(const void* self) {
 }
 
 AllocResult* __fastcall AllocGate(void* self, void* edx, AllocResult* out, U size) {
+    if (kntwr_record_arena::Armed && out && IsProcessHeapProvider(self)) {
+        const uintptr_t placed = kntwr_record_arena::Allocate(size);
+        if (placed) {
+            out->ptr = static_cast<U>(placed);
+            out->owner = static_cast<U>(reinterpret_cast<uintptr_t>(self));
+            // FF7F20 still calls FF7D50(ptr, owner): the existing page-owner map
+            // consequently routes native FF7EF0 frees back through this seam.
+            return out;
+        }
+    }
     if (!Load(&g_enabled)) {
         return g_originalAlloc(self, edx, out, size);
     }
@@ -426,6 +437,10 @@ AllocResult* __fastcall AllocGate(void* self, void* edx, AllocResult* out, U siz
 }
 
 U __fastcall FreeGate(void* self, void* edx, U ptr) {
+    if (kntwr_record_arena::Armed && kntwr_record_arena::Owns(ptr)) {
+        kntwr_record_arena::ObserveOwnedFree();
+        return 1u;
+    }
     if (!Load(&g_enabled)) {
         return g_originalFree(self, edx, ptr);
     }

@@ -53,7 +53,10 @@ extern "C" {
 #define KNTWR_SNAPSHOT_WORKERS 0x4u /* scheduling_flags bit (launcher --snapshot-workers): experimental chunked ntw_pool execution of the 0x78BE50 render snapshot task; explicit opt-in, never implied by --features all */
 #define KNTWR_BATTLE_DOD 0x8u /* scheduling_flags: --battle-dod, default-off shared battle architecture. Simulation-divergent: every peer must match build/settings. Never implied by --features all; no post-activation stock fallback. */
 #define KNTWR_ARMY_PARALLEL 0x10u /* scheduling_flags: --army-parallel, explicit opt-in Stage B frozen-stage army compute/ordinal commit; requires --battle-dod, never implied by --features all. */
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL)
+#define KNTWR_RECORD_ARENA 0x20u /* scheduling_flags: --arena, layout-preserving load-only soldier-family ownership; explicit opt-in, never implied by --features all. */
+#define KNTWR_RECORD_ARENA_SHIFT 16u
+#define KNTWR_RECORD_ARENA_SHIFT_MASK 0x0FFF0000u /* --arena-shift=N, N*64 bytes, N 0..4095; requires --arena. */
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_RECORD_ARENA_SHIFT_MASK)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit (launcher --army-solver-memo): bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id; exclusive with KNTWR_ARMY_SOLVER_SHADOW; compatible with KNTWR_ARMY_STORM_CENSUS. */
 #define KNTWR_ARMY_SOLVER_SHADOW 0x20u /* kntwr_config::va_watch_flags bit (launcher --army-solver-shadow): same chain, but the NATIVE 0x502770 stays authoritative; the kernel re-solves a pre-call copy and the result (entries bytes, EAX) is compared and counted; native/kernel inclusive times are recorded per solve. Same requirements as KNTWR_ARMY_SOLVER_MEMO; exclusive with it. */
@@ -519,11 +522,15 @@ enum kntwr_memory_word {
 #define KNTWR_ALLOC_CENSUS_ROW_WORDS 8u
 #define KNTWR_ALLOC_CENSUS_MODE 2u /* header word 2: 0 = off, 1 = --alloc-census, 2 = --alloc-fix, 3 = --alloc-fix + --alloc-census */
 #define KNTWR_ALLOC_CENSUS_OMITTED_THREADS 24u /* header word 24: thread entries omitted when 512-slot TEB table is full */
+#define KNTWR_RECORD_ARENA_WORD_BASE 25u /* seven counters in the allocation-census header's previously reserved words */
+#define KNTWR_RECORD_ARENA_WORDS 7u
+#define KNTWR_RECORD_ARENA_MODE_WORD (KNTWR_ALLOC_CENSUS_WORDS - 1u) /* last row's reserved word: installed bit0, shift N in bits16..27; retained at stop */
+#define KNTWR_RECORD_ARENA_LABELS "arena_reserved", "arena_committed", "arena_placed_count", "arena_refused_count", "arena_foreign_free_count", "births_after_load", "deaths_observed"
 #define KNTWR_ALLOC_CENSUS_LABELS \
     "version", "enabled", "mode", "ptr_capacity", "ptr_used", "callsite_capacity", "callsite_used", "overflow_count", \
     "hook_faults", "live_bytes", "live_count", "baseline_bytes", "drift_bytes", "peak_live_bytes", "total_allocs", "total_frees", \
     "untracked_frees", "reentrant_skips", "samples", "fix_freed_blocks", "fix_freed_bytes", "fix_active_sites", "storage_bytes", "slots_owned", \
-    "omitted_threads", "r25", "r26", "r27", "r28", "r29", "r30", "r31"
+    "omitted_threads", KNTWR_RECORD_ARENA_LABELS
 #define KNTWR_ARENA_WORDS 32u /* arena_words (src/render/kntwr_arena_release.*): lever 4 + lever 7 counters */
 #define KNTWR_ARENA_LABELS \
     "flags_active", "frames_observed", "posed_men_last", "posed_men_peak", "worklist_men_last", "scene_blocks_cur", "scene_blocks_used", "scene_blocks_peak", \
@@ -1749,7 +1756,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,battle_words) + KNTWR_BATTLE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
-              KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_SCHEDULING_FLAGS_VALID == 0x1Fu &&
+              KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF003Fu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
               KNTWR_DEFER_WORDS == 16u && KNTWR_DEFERRED_TICK_JOIN == 0x8u &&

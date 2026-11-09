@@ -39,6 +39,7 @@
 using U = uint32_t;
 using B = unsigned char;
 namespace C = kntwr_contact;
+static C::U g_replayNativeCallbacks = 0;
 static_assert(sizeof(void*) == 4, "owned x86 oracle");
 static_assert(C::WordCount == 48 && C::OwnerKindCallbacks == 47 && C::IdentityRefusals == 42 &&
     C::AvoidVtable == 34 && C::CombatVtable == 36, "status words follow KNTWR_COLLIDE_CONTACT_WORD_LABELS");
@@ -541,7 +542,7 @@ static void RunPlanned(World& w, U mode, RunResult& out, std::vector<C::Plan>* k
     for (U i = 0; i < plans.size(); ++i) {
         B *r = w.contacts[i][0], *s = w.contacts[i][1];
         bool ok = mode == C::ModeShadow ? C::Shadow(st, plans[i], i, r, s, &OriginalCallback, nullptr)
-                                        : C::Replay(st, plans[i], r, s, &OriginalCallback, nullptr);
+                                        : C::Replay(st, plans[i], r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks);
         Require(ok, "planned contact completes");
     }
     if (mode == C::ModeWorkers && !mutate) replayTicks += Ticks() - start;
@@ -786,7 +787,7 @@ static void CapacityRefusal(C::Stage& st, B* r, B* s, U serial) {
     C::Plan plan; C::Predict(st, plan, r, s); C::CountPlan(plan);
     Require(plan.kind == C::KindSerialOutOfBounds, "full-serial capacity violation classified");
     U before = capacityOriginalCalls;
-    Require(!C::Replay(st, plan, r, s, &CapacityOriginal, nullptr), "capacity violation refuses owner replay");
+    Require(!C::Replay(st, plan, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks), "capacity violation refuses owner replay");
     Require(!C::Shadow(st, plan, 0, r, s, &CapacityOriginal, nullptr), "capacity violation refuses original shadow");
     Require(capacityOriginalCalls == before, "capacity violation never invokes unsafe native fallback");
 }
@@ -890,7 +891,7 @@ static void AvoidBitsetCapacity(World& w) {
     Require(!CapacityWriteFits(A(movedGroup.data()), A(r)) && capacityFailureDetail == 0xca150003u,
         "native writer guard fails before high-serial write into moved stock allocation");
     U originalCalls = capacityOriginalCalls;
-    Require(!C::Replay(st, stale, r, s, &CapacityOriginal, nullptr) &&
+    Require(!C::Replay(st, stale, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
         !C::Shadow(st, stale, 0, r, s, &CapacityOriginal, nullptr) && capacityOriginalCalls == originalCalls,
         "stale enlarged plan cannot fall back through a moved stock bitmap");
     BindCapacityBits(w, bits); CapacityRelease(movedStock, C::kStockAvoidBitsetBytes);
@@ -981,18 +982,18 @@ static void HighTrackerIdentity(World& w) {
     kntwr_query_identity::SetManager(manager);
     const U fallbackBefore = capacityOriginalCalls;
     for (U repeat = 0; repeat < 3; ++repeat) {
-        Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr), "high contact replay succeeds");
+        Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks), "high contact replay succeeds");
         Require(Get<U>(tracker, 0x202c) == 2 && dirty[0] == 1 && dirty[1] == 1,
             "distinct full identities both append native low-u16 clearing entries");
     }
     using Clear = void (__thiscall*)(void*);
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     Require(Get<U>(tracker, 0x202c) == 0, "actual native clear drains the sidecar lifetime boundary");
-    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr) &&
+    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
         Get<U>(tracker, 0x202c) == 2, "full identities both return after native reset");
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     manager[0x1f0 / 4] = 65536;
-    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr) &&
+    Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
         Get<U>(tracker, 0x202c) == 1, "legacy mode still aliases low-u16 serials exactly");
     Require(capacityOriginalCalls == fallbackBefore, "identity regression exercises owned replay, not callback echo");
     C::EndStage(st, 0); kntwr_query_identity::SetManager(nullptr); kntwr_query_identity::Stop();
@@ -1030,7 +1031,7 @@ static void OwnedEffects(World& w, const C::Stage& st, bool write, bool avoid) {
     Require(words[C::Mismatches] == 0, "mapped contact effects agree, not only helper headings");
     const U before = Get<U>(w.avoid, 0x14);
     Put<B>(r, 0x13c, 0); Put<B>(s, 0x13c, 0);
-    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr), "owned shaped plan replays");
+    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks), "owned shaped plan replays");
     Require(Get<B>(r, 0x13c) == (write ? 1 : 0) && Get<B>(s, 0x13c) == 0,
         "replay publishes the shaped blocking bytes");
     Require(Get<U>(w.avoid, 0x14) == before + (avoid ? 1u : 0u),
@@ -1052,7 +1053,7 @@ static void OwnedOrderedEffects(World& w, const C::Stage& st, const C::Plan& pla
     float distance = 0;
     if (avoid) distance = Get<float>(P(Get<U>(P(Get<U>(manager, 0x18)), before * 4)), 8);
     Put<B>(r, 0x13c, 0); Put<B>(s, 0x13c, 0); Put<U>(manager, 0x14, before);
-    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr), "owned continuation completes");
+    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks), "owned continuation completes");
     Require(Get<B>(r, 0x13c) == wr && Get<B>(s, 0x13c) == ws &&
         Get<U>(manager, 0x14) == before + (avoid ? 1u : 0u), "owned continuation preserves real mapped contact effects");
     if (avoid) {
@@ -1079,7 +1080,7 @@ static void OwnedContinuations(World& w) {
     Put<U>(w.model, 0xcc, 0);
     Require(!C::BeginOwnedStage(st, w.model), "owned stage refuses missing manager before any contact work");
     plan = {}; plan.kind = C::KindUnsupported;
-    Require(!C::Replay(st, plan, r, s, &OriginalCallback, nullptr) &&
+    Require(!C::Replay(st, plan, r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks) &&
         Get<U>(w.avoid, 0x14) == admittedCount && !Get<B>(r, 0x13c) && !Get<B>(s, 0x13c),
         "refused stage cannot dispatch the old body or partially publish contact effects");
     Put<U>(w.model, 0xcc, A(w.avoid));

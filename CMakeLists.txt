@@ -116,6 +116,7 @@ add_subdirectory(src/brain2)
 add_subdirectory(src/army)
 add_subdirectory(src/collision)
 add_subdirectory(src/loco)
+add_subdirectory(src/qualification)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Linker export sets.  Undecorated public names for the decorated MSVC x86 symbols (the same maps the analysis scripts
@@ -223,6 +224,7 @@ if(KNTWR_BUILD_RUNTIME)
     render/native_variant_identity.cpp
     render/native_view_lifetime.cpp
     render/native_snapshot_workers.cpp
+    core/kntwr_record_arena.cpp
     ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp ai/kntwr_engage_census.cpp
     animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_formation_census.cpp formation/kntwr_drag_ladder_hook.cpp)
   get_property(_kntwr_registered GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)
@@ -254,7 +256,8 @@ if(KNTWR_BUILD_RUNTIME)
   target_link_libraries(kntwr_runtime PRIVATE
     kntwr_worker_dispatch kntwr_ballistics_helpers kntwr_ballistics_collision kntwr_ballistics_query_cache
     kntwr_formation_slot kntwr_formation_layout kntwr_formation_batch kntwr_formation_runtime
-    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch)
+    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch
+    kntwr_veh_census)
   # Offline profiler needs private runtime functions and lines, not just exports.
   # Keep optimized Release code; retain its matching full PDB beside the DLL.
   get_target_property(_kntwr_runtime_objects kntwr_runtime LINK_LIBRARIES)

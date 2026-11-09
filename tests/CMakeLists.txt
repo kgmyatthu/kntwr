@@ -903,6 +903,14 @@ if(TARGET kntwr)
 else()
   kntwr_note_skipped(kntwr_launcher_version "KNTWR_BUILD_RUNTIME is OFF")
 endif()
+kntwr_harness(native_record_arena STD 20 FP strict
+  SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/native_record_arena.cpp"
+          "${KNTWR_SRC}/core/kntwr_record_arena.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
+add_test(NAME kntwr_record_arena COMMAND native_record_arena)
+set_tests_properties(kntwr_record_arena PROPERTIES LABELS "native;unit" TIMEOUT 300)
+kntwr_note_registered(kntwr_record_arena)
+
 
 get_property(_reg GLOBAL PROPERTY KNTWR_TESTS_REGISTERED)
 get_property(_skip GLOBAL PROPERTY KNTWR_TESTS_SKIPPED)
@@ -912,3 +920,15 @@ if(_skip)
   list(JOIN _skip "; " _skip_text)
   message(STATUS "kntwr tests NOT registered (missing input): ${_skip_text}")
 endif()
+
+# Qualification-only mechanics, no game image/assets and no live game process.
+# Compile the enabled implementation directly; the product target remains stubbed
+# unless the root explicitly selects KNTWR_QUALIFICATION.
+kntwr_harness(native_veh_census STD 17 FP none
+  SOURCES "${KNTWR_SRC}/qualification/veh_census_test.cpp"
+          "${KNTWR_SRC}/qualification/kntwr_veh_census.cpp"
+  INCLUDES "${KNTWR_SRC}/qualification"
+  DEFINES KNTWR_QUALIFICATION=1)
+add_test(NAME kntwr_veh_census COMMAND native_veh_census)
+set_tests_properties(kntwr_veh_census PROPERTIES LABELS "native;qualification" TIMEOUT 120)
+kntwr_note_registered(kntwr_veh_census)
