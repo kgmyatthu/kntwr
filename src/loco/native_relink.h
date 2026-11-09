@@ -100,6 +100,8 @@ struct RelinkPlan {
 void RelinkPlanBatch(const MoveLog& log, uint32_t tasks, RelinkPlan& plan);
 
 struct RelinkDispatcher { void (__stdcall* dispatch)(uint32_t pool, uint32_t body, uint32_t chunks, void* context); uint32_t pool, workers; };
+// Called once during locomotion setup, before any relink dispatch is exposed.
+void RegisterRelinkPoolBody();
 struct RelinkApplyStats {
     uint32_t dispatches, partitions;   // pool dispatches; non-empty windows run
     uint32_t cpuUs;                    // summed per-task wall time

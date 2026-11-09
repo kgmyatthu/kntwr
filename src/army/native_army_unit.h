@@ -61,7 +61,7 @@
 
 // B0 qualification (analysis/native-army-stage-b-plan.md section 7), same --army-unit-shadow activation, own row
 // kntwr_status::army_b0_words (KNTWR_ARMY_B0_WORDS). The Stage A row's spare words (188..191 and the eight reserved
-// detail counters) are far too few for 160 words, so they keep their meaning and stay zero. Still observation only: no
+// detail counters) are far too few for the B0 row, so they keep their meaning and stay zero. Still observation only: no
 // native write; every read VirtualQuery-proven and SEH-bracketed.
 //  * unit occurrence: the runtime runs the generator-pinned ARMY_UNIT clone of 0x581F30 (identical instructions; only
 //    its call 58202E of the unit FSM update 582530 is bound to Fsm below), so the occurrence cost is still its native
@@ -85,10 +85,48 @@
 //    F+18 * (1 + queued 1323B64 commands + dirty F+2790) (55F260 draws at most once per visited member per invocation).
 //  * own state (plan 6, first order): bytes of U (E38, allocation 531320), each listed formation (infantry 0x2794 =
 //    highest 580A30-closure field F+2791 rounded; other classes Stage A's 0x6F0) and the attached list data, copied
-//    once per occurrence into module storage and timed. Member objects (F+18 counts) are reported, not copied.
+//    once per occurrence into module storage and timed. Member objects are sampled separately below, not copied.
 //  * refusal: one mutually exclusive bucket per occurrence, in order unreadable, alloc_list (Stage A), FSM transition,
 //    recorder not replayable (tail appended or unknown while unqualified), other refused (Stage A notification/
 //    planner/return-dependent, dirty formation, unknown FSM table/state), completable.
+//  * v2 censuses (words 160..171; 0..159 unchanged):
+//    160 model_5c_occurrences_with_delta, 161 model_5c_total_delta, 162 model_5c_max_delta_per_occurrence:
+//      unsigned post-minus-pre model+5C; delta>0 approximates reaching construction branch 621220, NOT a branch
+//      trace (counter reset/other writers and complete wraparound are not distinguishable by endpoints).
+//    163 members_sampled, 164 members_changed, 165 occurrences_with_member_writes: first 4 + last 2 distinct
+//      indices of the pre-call U+2CC/U+2D0 member-pointer list, at most 6 objects per occurrence; list count capped
+//      at 1<<20. Each sampled infantry/rider allocation is 0x660 bytes (51C059 new(660), constructor 61CB90).
+//    166 foreign_cells_sampled, 167 foreign_cells_changed, 168 occurrences_with_foreign_writes: pre-call candidate
+//      lists (upper bound, aggregation predicates NOT applied), excluding self, deduplicated per (unit,list kind).
+//      At most 1024 entries/list and 22528 cells/occurrence: aggregation 4 = U+D9E byte, U+C00 pointer,
+//      [[[U+C00]+8]+B0]+2704 byte, U+C2C; neighbour 18 = U+ADC, F+670, U+B0/B4/B8, U+C0 transform pointer,
+//      transform+80/84/88 and +9C..BC (12 dwords). Null optional formation/transform backing is not sampled.
+//      These are the 4/18 pinned cells, not CopyCells' larger union (which also includes F+644..664 and F pose).
+//    169 model_5c_unreadable_occurrences, 170 member_census_unreadable, 171 foreign_census_unreadable:
+//      failed counter pairs, member/list reads, and foreign cell/list/graph reads respectively; failures do NOT
+//      enter sampled/changed denominators. Oversize lists and graph faults count one failed observation.
+//    Hashes: 32-bit FNV-1a, seed 2166136261, bytewise xor then multiply 16777619 modulo 2^32; members hash all
+//      0x660 bytes, foreign cells hash their 1/4 bytes. Hash inequality detects endpoint writes; collisions and
+//      writes restored before return remain invisible. Compare the SAME pre-captured addresses after the call,
+//      with fresh VirtualQuery proofs; every native load is SEH/probeDepth guarded. No native stores, no worker
+//      dispatch. All census work/storage is behind the existing shadow activation and Unit early-return gate.
+//  * queue-class combinations (172..183): six first-come (mask, saturating count32)
+//    dword pairs, cumulative since Reset. Mask bit r refers to queue-class row qc[r]
+//    (75+3*r), NOT a fixed class VA. Mask 0 is an empty queue; ~0 is incomplete
+//    (unreadable/truncated census or class-row overflow). Zero count means unused.
+//    Each pre-call occurrence contributes once; later distinct masks are omitted
+//    when all six slots are occupied. No eviction and no duration-weighting.
+//    SnapshotB0 publishes these owner-only counters with the other B0 words;
+//    all updates remain behind the existing --army-unit-shadow Unit gate.
+//  * parallel reason-9 diagnostics (184..191), independent of --army-unit-shadow:
+//    leading source-site preferred VA, leading slot preferred VA (or 0), leading target preferred VA (or 0),
+//    leading tuple count, histogram-overflow event count, last 54C717 slot preferred VA (or 0),
+//    last 54C717 target preferred VA (or 0), leading branch ID (0 empty, 1 NavWord, 2 IndirectWord,
+//    3 RecorderKind, 4 TargetMissing, 5 EntryMissing). The owner histogram keys (branch, site, slot, target),
+//    keeps 64 first-come tuples without eviction, saturates counts, and keeps the first entry on ties.
+//    Each untracked event after capacity increments overflow; tracked tuples still count and the last
+//    54C717 pair still updates. Empty diagnostics are eight zeros. Reset preserves this separate cache;
+//    parallel Start/Publish explicitly publishes zeros to clear it. Words 156..159 remain reserved zero.
 #define KNTWR_ARMY_B0_LABELS "b0_version", "b0_occurrences", "fsm_calls", "fsm_occurrences", "fsm_multi", \
  "fsm_transitions", "fsm_steps", "fsm_unreadable", "fsm_foreign_table", "fsm_us", "fsm_transition_us", "fsm_step_us", \
  "closed_step_mask", "b0_observer_us", "fsm_outside_unit", "fsm_not_reached_us", \
@@ -119,7 +157,15 @@
  "completable_step_unclosed", "completable_step_unclosed_us", "completable_no_step", "completable_no_step_us", \
  "other_stage_a", "other_stage_a_us", "other_dirty", "other_dirty_us", "other_fsm_unknown", "other_fsm_unknown_us", \
  "transition_occurrences", "transition_occurrences_us", "b0_reserved156", "b0_reserved157", "b0_reserved158", \
- "b0_reserved159"
+ "b0_reserved159", \
+ "model_5c_occurrences_with_delta", "model_5c_total_delta", "model_5c_max_delta_per_occurrence", \
+ "members_sampled", "members_changed", "occurrences_with_member_writes", \
+ "foreign_cells_sampled", "foreign_cells_changed", "occurrences_with_foreign_writes", \
+ "model_5c_unreadable_occurrences", "member_census_unreadable", "foreign_census_unreadable", \
+ "qcombo0_mask", "qcombo0_count", "qcombo1_mask", "qcombo1_count", "qcombo2_mask", "qcombo2_count", \
+ "qcombo3_mask", "qcombo3_count", "qcombo4_mask", "qcombo4_count", "qcombo5_mask", "qcombo5_count", \
+ "parallel_unknown_site", "parallel_unknown_slot", "parallel_unknown_target", "parallel_unknown_count", \
+ "parallel_unknown_overflow", "parallel_54c717_slot", "parallel_54c717_target", "parallel_unknown_branch"
 #ifdef __cplusplus
 namespace kntwr_region { struct Table; }
 namespace kntwr_army_unit {
@@ -187,12 +233,14 @@ U RngSteps(U from, U to, U bound);
 U Classify(const Probe& pre, const Probe& post, U plannerDelta, U rngSteps, U& detail);
 
 // ---- B0 qualification row (see the B0 comment above the labels).
-constexpr U kB0Version = 1;
+constexpr U kB0Version = 2;
 constexpr U kFsmStates = 7, kFsmStride = 5;              // A, B, C, D, E, sentinel, other
 enum FsmState : U { SA, SB, SC, SD, SE, SSentinel, SOther };
 constexpr U kClosedStepMask = 1u << SSentinel;           // closed step bodies: sentinel 131D38C+8 = 44A780 (ret 4) only
 constexpr U kSecondaryStates = 6, kQueueClasses = 6, kQueueStride = 3, kQueueRows = 8, kQueueSample = 32;
+constexpr U kQueueCombinations = 6, kQueueCombinationStride = 2;
 constexpr U kInfantryFormationBytes = 0x2794, kOtherFormationBytes = 0x6F0, kUnitObjectBytes = 0xE38;
+constexpr U kMemberObjectBytes = 0x660, kMemberSample = 6;
 enum Refusal : U { RefUnreadable, RefAlloc, RefTransition, RefRecorder, RefOther, RefCompletable, kRefusals };
 enum AllocSplitKind : U { AllocGrowth, AllocReserve, AllocListChange, AllocPredicateOnly, kAllocSplits };
 enum OtherKind : U { OtherStageA, OtherDirty, OtherFsmUnknown, kOtherKinds };
@@ -223,17 +271,29 @@ enum B0Word : U {
     TransitionOccurrences = OtherRows + 2 * kOtherKinds, // 154: (count, us) of occurrences with any FSM transition,
     TransitionOccurrencesUs,                             //      regardless of the refusal order
     B0Reserved156,
-    B0WordCount = 160
+    Model5cOccurrencesWithDelta = 160, Model5cTotalDelta, Model5cMaxDeltaPerOccurrence,
+    MembersSampled, MembersChanged, OccurrencesWithMemberWrites,
+    ForeignCellsSampled, ForeignCellsChanged, OccurrencesWithForeignWrites,
+    Model5cUnreadableOccurrences, MemberCensusUnreadable, ForeignCensusUnreadable,
+    QueueCombinationRows, // 172: six (row-bit mask, saturating occurrence count) pairs
+    B0Reserved184 = QueueCombinationRows + kQueueCombinations * kQueueCombinationStride,
+    B0WordCount = 192
 };
 static_assert(FormationInfantry == 51 && SecondaryStateCounts == 67 && QueueClassRows == 75 && AllocRows == 93 &&
               RecorderStages == 101 && RecorderTailUs == 120 && RngMemberBoundSum == 121 && OwnKbSum == 125 &&
-              RefusalRows == 132 && CompletableStepUnclosed == 144 && OtherRows == 148 && TransitionOccurrences == 154,
+              RefusalRows == 132 && CompletableStepUnclosed == 144 && OtherRows == 148 && TransitionOccurrences == 154 &&
+              B0Reserved156 == 156 && Model5cOccurrencesWithDelta == 160 && MembersSampled == 163 &&
+              ForeignCellsSampled == 166 && Model5cUnreadableOccurrences == 169 && QueueCombinationRows == 172 &&
+              B0Reserved184 == 184 &&
+              B0WordCount == 192,
               "army B0 status row geometry (KNTWR_ARMY_B0_WORDS)");
 constexpr U kB0Words = B0WordCount;
 
 // Tick owner, inside a Unit occurrence: wraps ARMY_UNIT's 582530 call (ECX = S = U+D68); runs the native once.
 U Fsm(void* fsm, Native native);
 void SnapshotB0(U* words /*[kB0Words]*/);
+// Tick owner only; copies eight words, retaining no pointer. Snapshot overlays only 184..191.
+void PublishParallelRefusals(const U* words /*[8]*/);
 
 // Pure B0 surface (oracle).
 U FsmStateIndex(U preferredState);       // FsmState of a preferred-base state object VA
@@ -254,5 +314,9 @@ struct B0Probe {
 bool ReadB0Probe(U unit, U delta, kntwr_region::Table& table, U& queries, B0Probe& out);
 U Refuse(bool observed, U reasons, bool transition, bool recorderRefused, bool otherRefused);
 U AllocSplit(U detail, bool growth, bool reserved);
+
+// Joined owner capture used by the battle preparation tables, not an observer cache.
+U BattleFormation(U unit) noexcept;
+U BattleFormationCommand(U formation) noexcept;
 } // namespace kntwr_army_unit
 #endif

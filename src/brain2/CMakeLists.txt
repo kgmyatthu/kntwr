@@ -2,6 +2,10 @@
 kntwr_runtime_sources(
   native_action_node.cpp
   native_brain2.cpp
+  native_brain_hot.cpp
+  native_brain_hot_dispatch.cpp
+  native_brain_hot_helpers.cpp
+  native_brain_hot_step.cpp
   native_brain_locality.cpp
   native_brain_s0.cpp
   native_brain_workers.cpp

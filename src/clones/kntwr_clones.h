@@ -198,6 +198,13 @@ enum kntwr_binding {
     KNTWR_BIND_QUERY_MANAGER, KNTWR_BIND_QUERY_SEEN,
     KNTWR_BIND_QUERY_CREATION_GUARD, KNTWR_BIND_QUERY_WRITE_GUARD, KNTWR_BIND_QUERY_SCHEMA_GUARD,
     KNTWR_BIND_QUERY_DEPTH,
+    /* Native private 593BD0 store adapter: EBP=system, no stack arguments;
+       preserves registers, flags and FP; performs [system+0x28200]=0 once. */
+    KNTWR_BIND_VIEW_SYSTEM_EMPTY,
+    /* Normal thiscall entry after the private root's existing pending-task join.
+       ECX=system, no arguments; host retires native views, invokes one private
+       body with the original six-byte prologue, and ends that incarnation. */
+    KNTWR_BIND_VIEW_SYSTEM_DESTROY,
     KNTWR_BIND_COUNT
 };
 enum kntwr_clone_id {
@@ -469,6 +476,25 @@ uint32_t kntwr_build_loco_participant(uint32_t wrap, uint32_t move, uint32_t cla
    *out. Never touches image text or the primary arena; the caller releases out->allocation after its last dispatch. */
 uint32_t kntwr_build_brain_worker_family(const kntwr_clone_set* primary, uint32_t image_base,
     const uint32_t bindings[KNTWR_BIND_COUNT], kntwr_clone_set* out);
+/* W9 worker instruction graph. Source bytes are copied only after normalized
+   hash validation. Registers use x86 encoding (EAX=0..EDI=7; 8 means absent).
+   Memory operands retain native pointer identity; the private engine translates
+   each effective address before the original arithmetic instruction executes. */
+enum kntwr_army_instruction_kind {
+    KNTWR_ARMY_PLAIN, KNTWR_ARMY_MEMORY, KNTWR_ARMY_CALL,
+    KNTWR_ARMY_JUMP, KNTWR_ARMY_CONDITIONAL, KNTWR_ARMY_RETURN,
+    KNTWR_ARMY_WARM, KNTWR_ARMY_REFUSE, KNTWR_ARMY_STRING
+};
+typedef struct kntwr_army_instruction {
+    uint32_t va, size;
+    uint64_t hash;
+    uint32_t relocations, kind, target, fallthrough;
+    uint32_t base, index, scale, displacement, memory_bytes, write;
+    uint32_t temporary, modrm, address_end, condition, reason;
+} kntwr_army_instruction;
+typedef struct kntwr_army_table_word { uint32_t address, value; } kntwr_army_table_word;
+const kntwr_army_instruction* kntwr_army_private_specs(uint32_t* count);
+const kntwr_army_table_word* kntwr_army_private_tables(uint32_t* count);
 #ifdef __cplusplus
 }
 #endif

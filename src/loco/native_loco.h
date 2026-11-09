@@ -145,6 +145,8 @@
 
 #ifdef __cplusplus
 #include "native_owned_grid.h"
+namespace kntwr_sweep { struct WorkerScene; }
+namespace kntwr_resolve { struct WorkerCatalog; }
 namespace kntwr_loco {
 enum Word : uint32_t {
     Version, Calls, Entities, Admitted, Rejected,
@@ -318,6 +320,9 @@ struct Binding {
     // Shadow: the worker result is computed, the owner still runs the wrapper natively and compares (loco_cw_words).
     bool use_cw_shadow;
     bool use_cw_workers;
+    // Compact battle deployment borrows Scene/Catalog/grid, never legacy movement slots,
+    // receiver snapshots, private mover clones or owned participants.
+    bool use_battle_dod;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -359,11 +364,53 @@ bool ActivateOwned(void* model, const kntwr_workload::Capacity& capacity);
 // Bytes owned by this module: movement slots/states/worklist, participant structs+clones+contexts,
 // scene/catalog, owned grid block, legacy worker arena. Cached; O(1); zero when stopped.
 uint32_t StorageBytes();
+// Actual retained speculation only (slots, receiver clones/contexts and legacy arena).
+// Shared Scene/Catalog/grid are deliberately excluded.
+uint64_t LegacySpeculationBytes();
 // Planned activation allocation for `capacity`, valid after Start and before ActivateOwned (no allocation, same
 // layout arithmetic as ActivateOwned): page-rounded grid block + slots/states/worklist + one context struct per
 // participant that has none yet. Scene/catalog/vector capacities (known only after capture) are NOT included;
 // they are visible in StorageBytes() afterwards. UINT32_MAX = not started, incoherent capacity, or overflow.
 uint32_t EstimateActivationBytes(const kntwr_workload::Capacity& capacity);
+// Selected-mode preadmission inside the protected source capture, before ActivateOwned.
+// No allocation, native callbacks or retained geometry cache. Requires immutable
+// model topology, as PrepareScene does; access faults, malformed chains/cycles,
+// unsupported census bounds, incoherent capacity and arithmetic overflow fail
+// closed and zero the result. Does not change the legacy estimator above.
+struct BattleActivationEstimate {
+    uint64_t virtualAllocationBytes = 0; // remaining page-rounded grid/relink VirtualAlloc blocks
+    uint64_t allocatorCapacityBytes = 0; // conservative PEAK allocator-request payload, NOT heap VA
+    uint64_t allocatorAllocationCount = 0; // upper bound on simultaneously live allocator requests
+};
+struct BattleActivationWorkspace {
+    uint64_t capsuleReferences = 0;
+    uint64_t bytes = 0;
+};
+// TEMP live-admission provenance; reason is the existing ModuleError detail.
+// actual/detail are reason-specific failure operands, never byte-count outputs.
+struct BattleActivationFailure { uint32_t reason = 0, actual = 0, detail = 0; };
+static_assert(sizeof(BattleActivationFailure)==12,"TEMP admission failure is three existing-status operands");
+// Includes shared Scene/Catalog, build maps/sets/hash buckets/check tapes and
+// old+new vector backing during growth/compaction, plus containing service contexts
+// and every sweep/resolve/environment scratch vector for `participants` service
+// contexts (one for the selected adapter's owner-only Ports, NOT pool threads).
+// BattleStorage's single arena and already-created adapter/pool objects are separate.
+// Audited release x86 MSVC STL 143 and 145/202604 growth/layout is bounded
+// explicitly and checked at compile time. Other STL/debug ABIs refuse. CRT metadata, fragmentation
+// and segment reservation are NOT deducible from payload: this is a conservative
+// capacity admission charge, never a byte-exact CRT VA reservation prediction.
+// Two bounded source passes: Plan counts raw capsule roots without polygon
+// walks; Estimate collects into caller memory, sorts/uniques roots and counts
+// the canonical native-node union. No heap allocation or native writes.
+// Scratch is writable, 4-byte aligned and at least workspace.bytes; zero allows null.
+// Its written prefix is restored to zero on success AND refusal; unused tail
+// bytes are unchanged. The 98912-byte stack census keeps its 65536-byte margin,
+// owners8192/depth128, grid1048576 and individual chain/cycle2097152 guards.
+bool PlanBattleActivation(void* model, const kntwr_workload::Capacity& capacity,
+    uint32_t participants, BattleActivationWorkspace& workspace, BattleActivationFailure& failure);
+bool EstimateBattleActivation(void* model, const kntwr_workload::Capacity& capacity,
+    uint32_t participants, const BattleActivationWorkspace& workspace, void* scratch,
+    uint64_t scratchBytes, BattleActivationEstimate& estimate, BattleActivationFailure& failure);
 // Movement slot size (all primary-capacity slots are this wide): 448 bytes + 1 state byte + 4 worklist bytes.
 // The slot stores only the proven live-in guard footprint and the proven write footprint of the mover closure.
 constexpr uint32_t kOwnedSlotBytes = 448;
@@ -371,6 +418,13 @@ constexpr uint32_t kOwnedSlotBytes = 448;
 bool CaptureGrid(void* manager);
 const GridView* ReadGrid();
 const GridView* ReadGridForCollision(void* manager);
+// Fresh registry/serial capture using existing scratch storage; invalidates ReadGrid.
+// Clears out on entry and leaves it empty on refusal or fault. Requires ActivateOwned.
+bool CaptureRegistry(void* manager, RegistryView& out);
+// Shared geometry authority for the compact battle deployment. Null until activation succeeds.
+// Native addresses inside these adapter catalogs are never entity identity or canonical order.
+const kntwr_sweep::WorkerScene* ReadBattleScene();
+const kntwr_resolve::WorkerCatalog* ReadBattleCatalog();
 // No counters or mutation; evaluates the actual occurrence, not a cached cohort.
 uint32_t Classify(void* entity);
 // Executes precisely one wrapper/integrator, without selector latch/staging work.

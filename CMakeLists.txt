@@ -101,6 +101,7 @@ function(kntwr_runtime_sources)
 endfunction()
 
 add_subdirectory(src/worker)
+add_subdirectory(src/battle)
 add_subdirectory(src/ballistics)
 add_subdirectory(src/formation)
 add_subdirectory(src/path)
@@ -122,6 +123,7 @@ add_subdirectory(src/loco)
 # ---------------------------------------------------------------------------------------------------------------------
 set(KNTWR_EXPORTS_DISPATCH
   /EXPORT:ntw_pool_dispatch=_ntw_pool_dispatch@16
+  /EXPORT:ntw_pool_try_dispatch=_ntw_pool_try_dispatch@16
   /EXPORT:ntw_pool_init=_ntw_pool_init@8
   /EXPORT:ntw_pool_shutdown=_ntw_pool_shutdown@4
   /EXPORT:ntw_pool_worker_start=_ntw_pool_worker_start@4
@@ -196,15 +198,22 @@ if(KNTWR_BUILD_RUNTIME)
   # (COMDATs are placed in input order), so it is pinned here instead of following the per-domain registration order.
   # Every source registered by a domain must appear exactly once.
   set(KNTWR_RUNTIME_LINK_ORDER
-    core/kntwr_runtime.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
+    core/kntwr_runtime.cpp core/kntwr_deferred_join.cpp core/kntwr_tick_spin.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
     ai/kntwr_ai_deferred.cpp ai/kntwr_walk_memo.cpp
+    battle/native_battle.cpp battle/native_battle_state.cpp battle/native_battle_identity.cpp
+    battle/native_battle_units.cpp battle/native_battle_brain.cpp battle/native_battle_intent.cpp
+    battle/native_battle_spatial.cpp battle/native_battle_collision.cpp battle/native_battle_movement.cpp
+    battle/native_battle_roles.cpp battle/native_battle_adapter.cpp battle/native_battle_schedule.cpp
+    battle/native_battle_storage.cpp battle/native_battle_presentation.cpp battle/native_battle_formation.cpp
     collision/native_collision_solver.cpp collision/native_contact.cpp
     collision/native_query_identity.cpp collision/native_exclusion_identity.cpp brain2/native_brain2.cpp loco/native_loco.cpp
     loco/native_move_delta.cpp loco/native_relink.cpp loco/native_grid_probation.cpp
     brain2/native_node.cpp brain2/native_node_projection.cpp brain2/native_fire.cpp brain2/native_finalizer.cpp
+    brain2/native_brain_hot.cpp brain2/native_brain_hot_dispatch.cpp brain2/native_brain_hot_step.cpp brain2/native_brain_hot_helpers.cpp
     brain2/native_move_node.cpp brain2/native_brain_workers.cpp brain2/native_unit_brain.cpp
     brain2/native_idle_node.cpp brain2/native_action_node.cpp army/native_army_unit.cpp army/native_army_storm.cpp
-    army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp
+    army/native_army_private.cpp army/native_army_parallel.cpp
+    army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp army/native_army_solver_workers.cpp
     formation/native_formation_solver.cpp
     brain2/native_brain_s0.cpp brain2/native_brain_locality.cpp brain2/native_unit_posture_engage.cpp
     ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp ai/kntwr_planner_prepass.cpp
@@ -212,6 +221,8 @@ if(KNTWR_BUILD_RUNTIME)
     brain2/native_unit_select.cpp brain2/native_unit_policy.cpp brain2/native_unit_fatigue.cpp ai/kntwr_planner_search.cpp
     ai/kntwr_spiral.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp
     render/native_variant_identity.cpp
+    render/native_view_lifetime.cpp
+    render/native_snapshot_workers.cpp
     ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp ai/kntwr_engage_census.cpp
     animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_formation_census.cpp formation/kntwr_drag_ladder_hook.cpp)
   get_property(_kntwr_registered GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)

@@ -113,6 +113,9 @@ struct WorkerContext {
     kntwr_sweep::FpState fp;
     uint32_t build = 0;
     bool fp_managed = false;
+    // Override reentry must not overwrite the outer owned view/selected lists.
+    bool owned_active = false;
+    uint64_t owned_mutation_epoch = 0; // actual opaque invocations only
     // Off by default: 0x80E9D0 reads the +0x170 transform parent outside the copy.
     bool allow_foreign_transform = false;
     WorkerCandidates selected;
@@ -128,6 +131,17 @@ enum : uint32_t { CatalogStorageWordCount = 10 };
 void SampleCatalogStorage(const WorkerCatalog&, uint32_t out[CatalogStorageWordCount]);
 size_t HeapBytes(const WorkerCatalog&);
 size_t HeapBytes(const WorkerContext&);
+// Ordered-owner witness for discarding only an unpublished frontier suffix.
+// Advances immediately before actual opaque resolver callbacks.
+uint64_t OwnedMutationEpoch(const WorkerContext&) noexcept;
+// Compact owner continuation over the one shared catalog and borrowed sweep
+// outputs. Authenticated responses stay compact; overrides run on the owner with
+// native arguments and synchronized fields. Saves caller FP, uses 027F/1F80, and
+// restores canonical controls after untrusted native callbacks. No receiver copy/allocation.
+// Raw mover inputs stay within the base layout. Extended flags/transform and the
+// shape table are touched only at their reached native response/radius branches.
+bool ResolveOwned(WorkerContext&, void* agent, uint32_t identity,
+    const kntwr_sweep::Work&, const Aabb&, uint8_t& result);
 // agent is the >=0x680-byte participant copy; originalIdentity is only recorded.
 // nativeScratch is three pointers to the cloned R0/R1/R2 headers (read only).
 // False leaves agent unchanged (unsupported); real faults propagate. On success writes D4/DC,

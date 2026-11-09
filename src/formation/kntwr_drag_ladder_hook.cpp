@@ -95,6 +95,20 @@ void Snapshot(volatile U* out) {
 
 bool Installed() { return _InterlockedCompareExchange(&g_installed, 0, 0) != 0; }
 
+bool MatchesInstalled(U imageBase) {
+    if (!imageBase || !Installed()) return false;
+    const U site = imageBase + (kFilesPerRow - kPreferred);
+    if (site != g_site) return false;
+    unsigned char expected[8];
+    EncodeJmp(site, expected);
+    if (std::memcmp(g_patch, expected, sizeof expected) != 0) return false;
+    __try {
+        return BytesAre(site, g_patch);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool Install(U imageBase) {
     g_words[WRequested] = 1;
     if (!imageBase || Installed()) return Installed();

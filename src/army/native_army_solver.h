@@ -35,7 +35,7 @@
 // cmd_assign_calls / cmd_solved_kernel). Stop restores the original bytes (a refusal is reported and retried); a failed Start leaves the
 // native bytes.
 //
-// Row layout (kntwr_status::army_solver_words, KNTWR_ARMY_SOLVER_WORDS == 524), version 3: header 60 words (Word enum, labels
+// Row layout (kntwr_status::army_solver_words, KNTWR_ARMY_SOLVER_WORDS == 534), version 3: header 60 words (Word enum, labels
 // KNTWR_ARMY_SOLVER_LABELS; scans = sum over outer iterations of the candidate-list length; for every solve the KERNEL produced (memo solves and
 // shadow re-solves; timed_solves of them): cost_us = gather + table fill, loop_us = the rest of the loop, kernel_total_us = whole kernel call,
 // gather_us = gather alone; rdtsc ticks are converted with a QPC-calibrated rate measured at Start). Counters.profile is always 0 (census mode
@@ -48,9 +48,10 @@ namespace kntwr_army_solver {
 using U = uint32_t;
 constexpr U kVersion = 3;
 constexpr U kHeaderWords = 60, kTop = 16, kTickWords = 13, kSolveWords = 16;
-constexpr U kWords = kHeaderWords + kTop * kTickWords + kSolveWords * kTop;
-static_assert(kWords == 524, "army solver status row geometry (KNTWR_ARMY_SOLVER_WORDS)");
-enum Mode : U { ModeOff = 0, ModeMemo = 1, ModeShadow = 2, ModeForward = 3 /* tests/native_army_solver_chain_oracle.cpp only: clone chain + shim active, every solve runs the native solver */ };
+constexpr U kWorkerWords = 10;
+constexpr U kWords = kHeaderWords + kTop * kTickWords + kSolveWords * kTop + kWorkerWords;
+static_assert(kWords == 534, "army solver status row geometry (KNTWR_ARMY_SOLVER_WORDS)");
+enum Mode : U { ModeOff = 0, ModeMemo = 1, ModeShadow = 2, ModeForward = 3 /* chain oracle and --army-solver-workers: command route active without memo/shadow kernel replacement */ };
 enum Route : U { RouteR1, RouteR1b, RouteR2 };
 enum Word : U {
     Version, WMode, WStarted, Ticks, SolvesSeen, SolvesFlag1, SolvedKernel, Flag0Native, ForeignNative,

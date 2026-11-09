@@ -104,6 +104,34 @@ bool BandInvariant(const Inputs& in);      // the three speed-band multipliers l
 State Step(const Inputs& in, State state); // 0x670F40 body + 0x671230: add, hysteresis (from the current level), clamp
 bool ThresholdsOrdered(const Inputs& in);  // contract: ELow <= ET1 <= ... <= ET5 <= EHigh
 
+// Battle DOD uses the same per-man arithmetic, not the unit-average provider.
+// The stat/threshold template is captured once per coherent frontier; only these
+// compact modifiers vary by actual unit. No native address enters worker inputs.
+struct BattleUnitInputs {
+    int32_t ctrlB, ctrlC, rowAdd;
+    uint8_t environment; // 0, 1, or 2 (neither native environment branch)
+    uint8_t flags;       // bit0: U+18E, bit1: U+18F, bit2: U+190
+};
+struct BattleRowInputs {
+    U node20, activity;
+    bool speedGate;
+    float speed;
+    State state;
+};
+U BattleSharedStat(U receiver); // owner-only grouping identity, zero if nonshared/cold
+void CaptureBattleStats(U stat, U imageBase, Inputs& out);
+bool CaptureBattleUnit(U unit, BattleUnitInputs& out);
+void CaptureBattleRow(U receiver, BattleRowInputs& out, void (*afterNative)());
+// Source-ordered capture, never the native 670F40 numeric body. Bind-time
+// address+byte proofs elide immutable node predicates and the loaded E31490
+// getter; mismatches and cold getters retain the genuine callback.
+// beforeNative/afterNative run only for genuine native entries, never elisions.
+// beforeOwnedFp restores the frozen environment before speed comparisons;
+// pure comparisons/integer elisions do not create FP-control debt.
+void CaptureBattleSingle(U receiver, U imageBase, Inputs& out, State& before,
+                         void (*afterNative)(), void (*beforeNative)(bool) = nullptr,
+                         void (*beforeOwnedFp)() = nullptr);
+
 // ---- module ------------------------------------------------------------------------------------------------------------
 // Refusal codes of decide() (also the status word offsets above: word = kRefuseBase + code - 1).
 enum Reason : U {

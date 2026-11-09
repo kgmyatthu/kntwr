@@ -1,5 +1,6 @@
 // See native_formation_batch.h.  Every block cites the native VA it mirrors.
 #include "native_formation_batch.h"
+#include "../worker/kntwr_pool_census.h"
 
 #include <cstring>
 #include <xmmintrin.h>
@@ -176,6 +177,11 @@ static size_t FixedBytes(const Config& cfg) {
 
 size_t Batch::StorageBytes(const Config& cfg, size_t arenaBytes) { return FixedBytes(cfg) + Align(arenaBytes, 64); }
 
+void __fastcall Batch::Body(void* ctx, uint32_t chunk) {
+    Batch* b = static_cast<Batch*>(ctx);
+    b->RunJob(b->jobs_[b->order_[chunk]]);
+}
+
 Reason Batch::Init(void* storage, size_t storageBytes, const Config& cfg) {
     initialised_ = false;
     epochOpen_ = false;
@@ -232,6 +238,7 @@ Reason Batch::Init(void* storage, size_t storageBytes, const Config& cfg) {
     nat_.vectorAlloc = reinterpret_cast<void*(__cdecl*)(int, int)>(static_cast<uintptr_t>(V(va::kVectorAlloc)));
     nat_.heapFree = reinterpret_cast<void(__cdecl*)(void*)>(static_cast<uintptr_t>(V(va::kHeapFree)));
     constants_ = ns::Constants();
+    kntwr_pool_census::Name(&Batch::Body, "formarmy");
     initialised_ = true;
     return kOk;
 }
@@ -314,28 +321,68 @@ Reason Batch::Prepare(uint32_t command, uint32_t* unitIndex) {
     return Count(r);
 }
 
+Reason Batch::PrepareGenerated(uint32_t command, uint32_t formation, const AssignCall& call, uint32_t* unitIndex) {
+    if (unitIndex) *unitIndex = 0xFFFFFFFFu;
+    if (!initialised_) return Count(kNotInitialised);
+    if (!epochOpen_) return Count(kNoEpoch);
+    const size_t mark = cursor_;
+    Reason r;
+    __try {
+        r = PrepareGeneratedImpl(command, formation, call, unitIndex);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        r = kFault;
+    }
+    if (r != kOk) cursor_ = mark;
+    else ++stats_.prepared;
+    return Count(r);
+}
+
+Reason Batch::PrepareMen(UnitJob& j, uint32_t menArray, uint32_t unit, uint32_t generator) {
+    const ns::ArenaViews& v = j.views;
+    for (uint32_t i = 0; i < j.men; ++i) {
+        const uint32_t m = R32(menArray + 4 * i);
+        if (!m) return kNullMan;
+        uint8_t anchored = 0, officer = 0;
+        if (!ResolveClass(R32(m), &anchored, &officer)) return kUnknownManClass;
+        j.manPtr[i] = m;
+        v.manX[i] = Rd<float>(m + 0x48);
+        v.manZ[i] = Rd<float>(m + 0x50);
+        v.manAngle[i] = Rd<uint16_t>(m + 0x64);
+        v.manAnchored[i] = anchored;
+        const uint32_t k = officer ? R32(m + 0x66C) - constants_.markerBase : 0xFFFFFFFFu;
+        v.manMarker[i] = k <= 2u ? static_cast<uint8_t>(k) : 0xFF;
+        v.manSkipDistance[i] = Rd<uint8_t>(m + 0x1A8) != 0 ? 1 : 0;
+    }
+    j.unitFlag = nat_.unitPredicate(reinterpret_cast<void*>(static_cast<uintptr_t>(unit))) != 0 ? 1 : 0; // 0x54C8B0, owner thread
+    const uint32_t side = R32(unit + 0x2C);
+    j.modEligible = (generator == V(va::kGeneratorMod) && side != 0 && R32(side + 0x1C) == 2) ? 1 : 0;
+    return kOk;
+}
+
 Reason Batch::PrepareImpl(uint32_t cmd, uint32_t* outIndex) {
     if (jobCount_ >= cfg_.maxUnits) return kTableFull;
     if (cmd == 0) return kBadCommand;
-    const uint32_t formation = R32(cmd + 4);                       // 0x4B4A50
+    const uint32_t formation = R32(cmd + 4); // command path: 0x4B4A50
     if (formation == 0) return kBadCommand;
     if (R32(formation) != V(va::kFormationVtable)) return kNotInfantryFormation;
     for (uint32_t i = 0; i < jobCount_; ++i)
         if (jobs_[i].formation == formation) return kDuplicateFormation;
-    if (Rd<uint8_t>(formation + 0x278C) == 0) return kNotDirty;                 // 0x58120F
-    if (R32(formation + 0x2788) > cfg_.maxCooldown) return kCooldown;          // 0x581218
+    if (Rd<uint8_t>(formation + 0x278C) == 0) return kNotDirty;  // 0x58120F
+    if (R32(formation + 0x2788) > cfg_.maxCooldown) return kCooldown; // 0x581218
     const uint32_t men = R32(formation + 0x18);
     if (men == 0) return kNoMen;
     if (men > cfg_.maxMen) return kTooManyMen;
     const uint32_t menArray = R32(formation + 0x1C);
     const uint32_t layout = R32(formation + 0x628);
     const uint32_t unit = R32(formation + 0x510);
-    const uint32_t container = R32(cmd + 0x18);
     if (!menArray || !layout || !unit) return kBadFormation;
     const uint32_t layoutVtable = R32(layout);
     if (!layoutVtable) return kBadFormation;
     const uint32_t generator = R32(layoutVtable + 0x24);
     if (generator != V(va::kGeneratorStock) && generator != V(va::kGeneratorMod)) return kUnsupportedGenerator;
+    // 0x57B000 supplies the army command's container [cmd+0x28], float [cmd+0x2C], flag 1 and layout index -1.
+    const uint32_t container = R32(cmd + cfg_.commandContainerOffset);
+    const uint32_t fBits = R32(cmd + cfg_.commandFOffset);
     if (!container) return kBadContainer;
 
     // container: +0x10 child count, +0x14 child pointer array, +0x18 origin position object, +0x28 its frame
@@ -439,7 +486,7 @@ Reason Batch::PrepareImpl(uint32_t cmd, uint32_t* outIndex) {
 
     // ---- layout scalars (0x62FD60 reads layout+8,+0xC,+0x10,+0x14 and the command's f) ----
     in.men = men;
-    in.f = Rd<float>(cmd + 0x1C);
+    std::memcpy(&in.f, &fBits, sizeof(in.f));
     in.layout8 = Rd<float>(layout + 0x08);
     in.layoutC = Rd<float>(layout + 0x0C);
     in.layout10 = Rd<float>(layout + 0x10);
@@ -453,34 +500,86 @@ Reason Batch::PrepareImpl(uint32_t cmd, uint32_t* outIndex) {
     in.fpuControlWord = ReadFpuControlWord();
     for (uint32_t k = 0; k < 4; ++k) j.layoutBits[k] = R32(layout + 8 + 4 * k);
 
-    // ---- men ----
-    const ns::ArenaViews& v = j.views;
-    for (uint32_t i = 0; i < men; ++i) {
-        const uint32_t m = R32(menArray + 4 * i);
-        if (!m) return kNullMan;
-        uint8_t anchored = 0, officer = 0;
-        if (!ResolveClass(R32(m), &anchored, &officer)) return kUnknownManClass;
-        j.manPtr[i] = m;
-        v.manX[i] = Rd<float>(m + 0x48);
-        v.manZ[i] = Rd<float>(m + 0x50);
-        v.manAngle[i] = Rd<uint16_t>(m + 0x64);
-        v.manAnchored[i] = anchored;
-        const uint32_t k = officer ? R32(m + 0x66C) - constants_.markerBase : 0xFFFFFFFFu;
-        v.manMarker[i] = k <= 2u ? static_cast<uint8_t>(k) : 0xFF;
-        v.manSkipDistance[i] = Rd<uint8_t>(m + 0x1A8) != 0 ? 1 : 0;
-    }
-
-    // ---- unit ----
-    j.unitFlag = nat_.unitPredicate(reinterpret_cast<void*>(static_cast<uintptr_t>(unit))) != 0 ? 1 : 0;   // 0x54C8B0, main thread
-    const uint32_t side = R32(unit + 0x2C);
-    j.modEligible = (generator == V(va::kGeneratorMod) && side != 0 && R32(side + 0x1C) == 2) ? 1 : 0;
+    // ---- men / unit ----
+    j.men = men;
+    const Reason menReason = PrepareMen(j, menArray, unit, generator);
+    if (menReason != kOk) return menReason;
 
     j.formation = formation; j.command = cmd; j.container = container; j.layout = layout; j.unit = unit;
     j.menArray = menArray; j.generator = generator;
-    j.men = men; j.fBits = Bits(in.f);
-    j.layoutIndex = -1;                                        // 0x581200 -> 0x57AFC0 passes flag 1, layoutIndex -1
+    j.fBits = Bits(in.f);
+    j.layoutIndex = -1;
     j.flag = 1;
     j.fpuControlWord = in.fpuControlWord;
+    j.state = kPrepared;
+    if (outIndex) *outIndex = jobCount_;
+    ++jobCount_;
+    return kOk;
+}
+
+Reason Batch::PrepareGeneratedImpl(uint32_t cmd, uint32_t formation, const AssignCall& call, uint32_t* outIndex) {
+    if (jobCount_ >= cfg_.maxUnits) return kTableFull;
+    if (!cmd || !formation || call.formation != formation || !call.slotVec) return kBadCommand;
+    if (call.assignVec != formation + 0x518) return kCallArguments; // army-formation-closure.asm: "00555CDC lea eax, [esi + 0x518]"
+    if (R32(formation) != V(va::kFormationVtable)) return kNotInfantryFormation;
+    for (uint32_t i = 0; i < jobCount_; ++i)
+        if (jobs_[i].formation == formation) return kDuplicateFormation;
+    const uint32_t men = R32(formation + 0x18);
+    if (!men) return kNoMen;
+    if (men > cfg_.maxMen) return kTooManyMen;
+    const uint32_t menArray = R32(formation + 0x1C);
+    const uint32_t layout = R32(formation + 0x628);
+    const uint32_t unit = R32(formation + 0x510);
+    if (!menArray || !layout || !unit) return kBadFormation;
+    const uint32_t layoutVtable = R32(layout);
+    if (!layoutVtable) return kBadFormation;
+    const uint32_t generator = R32(layoutVtable + 0x24);
+    if (generator != V(va::kGeneratorStock) && generator != V(va::kGeneratorMod)) return kUnsupportedGenerator;
+
+    // Native 0x555CD5 has already emitted the real 36-byte records. 0x18F0A00's vector layout is count +8/data +0xC.
+    const uint32_t slotCount = R32(call.slotVec + 8);
+    const uint32_t slotData = R32(call.slotVec + 0xC);
+    if (slotCount > men || (slotCount && !slotData)) return kSlotCount;
+
+    UnitJob& j = jobs_[jobCount_];
+    std::memset(&j, 0, sizeof j);
+    j.manPtr = reinterpret_cast<uint32_t*>(Take(sizeof(uint32_t) * men, 16));
+    uint8_t* viewMemory = Take(ns::ArenaBytes(men, men), 16);
+    j.slots = reinterpret_cast<nf::Slot*>(Take(sizeof(nf::Slot) * men, 16));
+    if (!j.manPtr || !viewMemory || !j.slots) return kArenaFull;
+    ns::BindArena(viewMemory, men, men, &j.views);
+    j.men = men;
+    j.slotCount = slotCount;
+    for (uint32_t k = 0; k < slotCount; ++k) {
+        const uint32_t rec = slotData + 36u * k;
+        nf::Slot& s = j.slots[k];
+        s.flag = Rd<uint8_t>(rec);
+        s.x = Rd<float>(rec + 4); s.y = Rd<float>(rec + 8); s.z = Rd<float>(rec + 0xC);
+        s.cell = -1; s.frame = -1; // private indices are unused: only native world geometry feeds 0x18F0A00
+        s.angle = Rd<uint16_t>(rec + 0x18);
+        if (!R32(rec + 0x14)) { // 0x80E9D0 copies an unparented position unchanged
+            s.worldX = s.x; s.worldY = s.y; s.worldZ = s.z;
+        } else { // parent-relative record: retain the game's own transform on the tick thread
+            float w[3];
+            nat_.resolveWorld(reinterpret_cast<void*>(static_cast<uintptr_t>(rec + 4)), w);
+            s.worldX = w[0]; s.worldY = w[1]; s.worldZ = w[2];
+        }
+        s.yValid = 1; // native 0x555CD5 supplied terrain-correct Y; no worker terrain snapshot is claimed
+    }
+    const Reason menReason = PrepareMen(j, menArray, unit, generator);
+    if (menReason != kOk) return menReason;
+
+    j.formation = formation; j.command = cmd; j.container = 0; j.layout = layout; j.unit = unit;
+    j.menArray = menArray; j.generator = generator;
+    j.men = men; j.fBits = 0;
+    j.layoutIndex = call.layoutIndex;
+    j.flag = static_cast<uint8_t>(call.flag);
+    j.fpuControlWord = ReadFpuControlWord();
+    j.in.fpuControlWord = j.fpuControlWord;
+    for (uint32_t k = 0; k < 4; ++k) j.layoutBits[k] = R32(layout + 8 + 4 * k);
+    j.layoutResult.count = slotCount;
+    j.layoutResult.mark = R32(call.slotVec + 0x10);
+    j.slotsReady = 1;
     j.state = kPrepared;
     if (outIndex) *outIndex = jobCount_;
     ++jobCount_;
@@ -493,9 +592,14 @@ void Batch::RunJob(UnitJob& j) const {
     _mm_setcsr(kMxcsrDefault);
     nf::Result res;
     res.count = 0; res.mark = 0;
-    j.layoutStatus = nf::Generate(j.in, j.slots, j.men, &res);
-    j.layoutResult = res;
-    j.slotCount = res.count;
+    if (j.slotsReady) {
+        res = j.layoutResult; // R2 0x555CEB snapshot: native 0x555CD5 already generated these private slots
+        j.layoutStatus = nf::kOk;
+    } else {
+        j.layoutStatus = nf::Generate(j.in, j.slots, j.men, &res);
+        j.layoutResult = res;
+        j.slotCount = res.count;
+    }
     j.assignStatus = -1;
     j.reason = kOk;
     if (j.layoutStatus != nf::kOk) {
@@ -514,7 +618,9 @@ void Batch::RunJob(UnitJob& j) const {
         si.flagParam = j.flag;
         si.layoutIndex = j.layoutIndex;
         si.modEligible = j.modEligible;
-        j.assignStatus = ns::AssignUnit(si, constants_, j.views.entries, j.views.scratch, &j.assign);
+        ntw_solver::Workspace* workspace = workspaces_.get ? workspaces_.get(workspaces_.user) : nullptr;
+        j.assignStatus = workspace ? ns::AssignUnitSimd(si, constants_, *workspace, j.views.entries, j.views.scratch, &j.assign)
+                                   : ns::AssignUnit(si, constants_, j.views.entries, j.views.scratch, &j.assign);
         if (j.assignStatus == ns::kOk) {
             j.state = kExecuted;
         } else {
@@ -525,12 +631,7 @@ void Batch::RunJob(UnitJob& j) const {
     _mm_setcsr(savedCsr);
 }
 
-void __fastcall Batch::Body(void* ctx, uint32_t chunk) {
-    Batch* b = static_cast<Batch*>(ctx);
-    b->RunJob(b->jobs_[b->order_[chunk]]);
-}
-
-Reason Batch::Execute(const Dispatcher& d, uint32_t* jobsRun) {
+Reason Batch::Execute(const Dispatcher& d, uint32_t* jobsRun, const WorkspaceProvider& workspaces) {
     if (jobsRun) *jobsRun = 0;
     if (!initialised_ || !d.dispatch) return Count(kNotInitialised);
     if (!epochOpen_) return Count(kNoEpoch);
@@ -547,7 +648,9 @@ Reason Batch::Execute(const Dispatcher& d, uint32_t* jobsRun) {
         while (b > 0 && jobs_[order_[b - 1]].men < keyMen) { order_[b] = order_[b - 1]; --b; }
         order_[b] = key;
     }
+    workspaces_ = workspaces;
     d.dispatch(d.user, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Batch::Body)), n, this);   // returns after the barrier
+    workspaces_ = {};
     uint32_t ok = 0;
     for (uint32_t k = 0; k < n; ++k) {
         const UnitJob& j = jobs_[order_[k]];

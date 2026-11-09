@@ -70,6 +70,7 @@ extern "C" {
 #include "kntwr_clones.h"
 }
 #include "../core/kntwr_root_join.h"
+#define KNTWR_DEFINE_ARMY_PRIVATE_METADATA 1
 #include "kntwr_clone_specs.inc"
 
 enum kntwr_clone_error : uint32_t {

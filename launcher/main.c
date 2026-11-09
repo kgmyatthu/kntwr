@@ -282,6 +282,8 @@ typedef struct Options {
     BOOL brain_node_shadow;  /* Detached owner-only reference-node differential proof. */
     BOOL brain_fire_shadow;  /* Detached owner-only request-sequencer differential proof. */
     BOOL brain_finalizer_shadow; /* Owner-only private-copy rerun of proved 0x819770 calls, bit-exact compare. */
+    BOOL brain_kernel_shadow; /* Owner-side byte-for-byte shadow of K0-elided brain calls; qualification only. */
+    uint32_t brain_hot;        /* --brain-hot: independent stock-entry replacements, bits 20..25; never implied by all. */
     BOOL brain_parallel;     /* BRAIN2 Stage 2: per-soldier brain step on pool workers with guarded owner commit; requires census or quiet. */
     BOOL brain_quiet;        /* --brain-quiet: performance mode of --brain-parallel; owner runs the original step, no census/QPC bookkeeping. */
     BOOL brain_unit_shadow;  /* --brain-unit-shadow: per-unit brain Stage A; UnitDecision vs each soldier's native step, shadow only. */
@@ -306,8 +308,14 @@ typedef struct Options {
     BOOL tick_pcore;         /* --tick-pcore: pin the routed tick body to P cores on a hybrid CPU (va_watch_flags KNTWR_TICK_PCORE) */
     BOOL no_tick_pcore;      /* --no-tick-pcore: opt out of tick placement under --features all */
     BOOL tick_core_ab;       /* --tick-core-ab: measurement; even ticks on P, odd ticks on E cores (va_watch_flags KNTWR_TICK_CORE_AB) */
+    BOOL tick_spin_assist;   /* --tick-spin-assist: explicit scheduling-only wait assistance; never implied by --features all */
+    BOOL pool_census;        /* --pool-census: explicit measurement-only pool dispatch/chunk timing; never implied by --features all */
+    BOOL snapshot_workers;   /* --snapshot-workers: experimental chunked render snapshot dispatch; never implied by --features all */
+    BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
+    BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
+    BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL alloc_census;       /* --alloc-census: process-heap allocation callsite census (va_watch_flags KNTWR_ALLOC_CENSUS) */
     BOOL alloc_fix;          /* --alloc-fix: live pathfinder subnode reclamation (va_watch_flags KNTWR_ALLOC_FIX; mode=2 alone, mode=3 with --alloc-census) */
     BOOL no_alloc_fix;       /* --no-alloc-fix: opt out of --alloc-fix under --features all */
@@ -323,6 +331,7 @@ typedef struct Options {
     uint32_t wounded_pct;    /* PCT 1..100 (default KNTWR_WOUNDED_PCT_DEFAULT) */
     BOOL no_wounded;         /* --no-wounded: opt out of --wounded under --features all */
     BOOL large_battle;       /* explicit pre-battle identity schema; never implied by --features all */
+    BOOL deferred_tick_join; /* --deferred-tick-join: explicit render/tick overlap; never implied by --features all */
     BOOL no_cavalry_orbit;   /* --no-cavalry-orbit: opt out of cavalry_orbit (clears the default and the --features all implication) */
     BOOL gameplay_only;      /* --gameplay-only: replace the default feature set; no optimizations, all gameplay features (cavalry_orbit mask bit + implied --mounted-officer --drag-ladder --wounded); exclusive with --features */
     BOOL engage_census;      /* --engage-census: opt-in read-only AI engagement-depth diagnostic (KNTWR_ENGAGE_CENSUS); never implied by --features all */
@@ -394,6 +403,7 @@ typedef struct DllInfo {
     uint32_t ts, size_of_image, checksum;
     uint32_t dir_rva, dir_size;
     uint32_t start_rva, stop_rva, state_rva, profile_rva, trace_rva, variant_bootstrap_rva;
+    uint32_t army_parallel_rva, army_parallel_detail_rva;
 } DllInfo;
 
 typedef struct TickTrace {
@@ -419,6 +429,12 @@ typedef struct TickLog {
     char *receipt_storage;
     size_t receipt_capacity;
 } TickLog;
+
+/* Frozen standalone <II7Q> rows; not an extension of kntwr_status or its ABI. */
+typedef struct ArmyParallelProbe {
+    uint32_t version, sequence;
+    uint64_t completed, lane[6];
+} ArmyParallelProbe;
 
 typedef struct Run {
     Options opt;
@@ -449,6 +465,8 @@ typedef struct Run {
     kntwr_config cfg;
     kntwr_status last;
     uint32_t crash_tag;   /* acknowledgement tag of the last crash_words state printed (see kntwr_runtime.h crash_words[31]) */
+    ArmyParallelProbe army_parallel, army_parallel_detail;
+    BOOL have_army_parallel, have_army_parallel_detail;
     BOOL have_status, ever_armed, ever_full, stop_requested, stop_confirmed;
     BOOL game_exited;
     DWORD game_exit;
@@ -704,7 +722,8 @@ static const wchar_t *find_exports(rva_fn f, void *ctx, uint32_t dir_rva, uint32
     return found == n ? NULL : L"a required export is missing";
 }
 
-static const char *const k_export_names[6] = { "kntwr_start", "kntwr_stop", "kntwr_state", "kntwr_profile", "kntwr_trace", "kntwr_variant_bootstrap" };
+static const char *const k_export_names[8] = { "kntwr_start", "kntwr_stop", "kntwr_state", "kntwr_profile", "kntwr_trace", "kntwr_variant_bootstrap",
+    "g_army_parallel_probe", "g_army_parallel_detail_probe" };
 
 typedef struct LocalCtx {
     const uint8_t *v;
@@ -748,7 +767,7 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     const wchar_t *why;
     const IMAGE_DATA_DIRECTORY *ed;
     LocalCtx x;
-    uint32_t rvas[6];
+    uint32_t rvas[8];
     const IMAGE_SECTION_HEADER *s;
     size_t sec_end;
 
@@ -763,7 +782,7 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     if (sec_end > n) return L"section table is out of range";
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return L"no export directory";
     ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    why = find_exports(local_rva, &x, ed->VirtualAddress, ed->Size, k_export_names, 6, rvas);
+    why = find_exports(local_rva, &x, ed->VirtualAddress, ed->Size, k_export_names, 8, rvas);
     if (why) return why;
     s = section_of(&x, rvas[0]);
     if (!s || !(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return L"kntwr_start is not in an executable section";
@@ -796,6 +815,19 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
             (uint64_t)rvas[4] + sizeof(kntwr_trace_ring) > nt->OptionalHeader.SizeOfImage)
             return L"kntwr_trace is smaller than the trace ABI";
     }
+    {
+        unsigned i;
+        for (i = 6; i < 8; ++i) {
+            uint32_t ext;
+            s = section_of(&x, rvas[i]);
+            if (!s || (s->Characteristics & IMAGE_SCN_MEM_EXECUTE) || !(s->Characteristics & IMAGE_SCN_MEM_READ))
+                return L"army parallel probe is not in a readable data section";
+            ext = s->Misc.VirtualSize > s->SizeOfRawData ? s->Misc.VirtualSize : s->SizeOfRawData;
+            if ((uint64_t)rvas[i] + sizeof(ArmyParallelProbe) > (uint64_t)s->VirtualAddress + ext ||
+                (uint64_t)rvas[i] + sizeof(ArmyParallelProbe) > nt->OptionalHeader.SizeOfImage)
+                return L"army parallel probe is smaller than the frozen 64-byte row";
+        }
+    }
     out->ts = nt->FileHeader.TimeDateStamp;
     out->size_of_image = nt->OptionalHeader.SizeOfImage;
     out->checksum = nt->OptionalHeader.CheckSum;
@@ -807,6 +839,8 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     out->profile_rva = rvas[3];
     out->trace_rva = rvas[4];
     out->variant_bootstrap_rva = rvas[5];
+    out->army_parallel_rva = rvas[6];
+    out->army_parallel_detail_rva = rvas[7];
     return NULL;
 }
 
@@ -1297,7 +1331,7 @@ static const wchar_t *verify_remote_runtime(Run *r, uint32_t base)
     const wchar_t *why;
     uint8_t *dir;
     BufCtx bc;
-    uint32_t rvas[6];
+    uint32_t rvas[8];
     why = read_remote_ident(r->proc, base, TRUE, &id);
     if (why) return why;
     if (id.ts != r->dll.ts || id.size_of_image != r->dll.size_of_image || id.checksum != r->dll.checksum)
@@ -1313,11 +1347,12 @@ static const wchar_t *verify_remote_runtime(Run *r, uint32_t base)
     bc.b = dir;
     bc.base_rva = id.dir_rva;
     bc.size = id.dir_size;
-    why = find_exports(buf_rva, &bc, id.dir_rva, id.dir_size, k_export_names, 6, rvas);
+    why = find_exports(buf_rva, &bc, id.dir_rva, id.dir_size, k_export_names, 8, rvas);
     HeapFree(GetProcessHeap(), 0, dir);
     if (why) return why;
     if (rvas[0] != r->dll.start_rva || rvas[1] != r->dll.stop_rva || rvas[2] != r->dll.state_rva ||
-        rvas[3] != r->dll.profile_rva || rvas[4] != r->dll.trace_rva || rvas[5] != r->dll.variant_bootstrap_rva)
+        rvas[3] != r->dll.profile_rva || rvas[4] != r->dll.trace_rva || rvas[5] != r->dll.variant_bootstrap_rva ||
+        rvas[6] != r->dll.army_parallel_rva || rvas[7] != r->dll.army_parallel_detail_rva)
         return L"loaded module export RVAs differ from the validated DLL file";
     return NULL;
 }
@@ -1476,6 +1511,43 @@ static int remote_call(Run *r, uint32_t fn, uint32_t arg, DWORD timeout_ms, DWOR
 }
 
 /* ------------------------------------------------------------------------------------------------ status */
+static BOOL read_army_parallel_probe(Run *r, uint32_t rva, ArmyParallelProbe *out)
+{
+    unsigned i;
+    for (i = 0; i < 8; ++i) {
+        uint32_t before, after;
+        ArmyParallelProbe copy;
+        if (!remote_read(r->proc, r->dll_base + rva + 4, &before, 4)) return FALSE;
+        if (before & 1u) { Sleep(0); continue; }
+        if (!remote_read(r->proc, r->dll_base + rva, &copy, sizeof copy) ||
+            !remote_read(r->proc, r->dll_base + rva + 4, &after, 4)) return FALSE;
+        if (copy.version != 1u) return FALSE;
+        if (before != after || copy.sequence != before) continue;
+        *out = copy;
+        return TRUE;
+    }
+    return FALSE;
+}
+static void sample_army_parallel(Run *r)
+{
+    if (!r->opt.army_parallel) return;
+    if (read_army_parallel_probe(r, r->dll.army_parallel_rva, &r->army_parallel)) r->have_army_parallel = TRUE;
+    if (read_army_parallel_probe(r, r->dll.army_parallel_detail_rva, &r->army_parallel_detail)) r->have_army_parallel_detail = TRUE;
+}
+static void print_army_parallel(const Run *r)
+{
+    const ArmyParallelProbe *p = &r->army_parallel;
+    if (!r->opt.army_parallel) return;
+    if (!r->have_army_parallel) { say(L"Army parallel: waiting for a coherent probe row.\n"); return; }
+    say(L"Army parallel: stages=%I64u eligible=%I64u computed=%I64u committed=%I64u redo_mismatch=%I64u refused_top=%lu:%lu serial_fallback=%I64u",
+        p->completed, p->lane[0], p->lane[1], p->lane[2], p->lane[3],
+        (unsigned long)(p->lane[4] >> 32), (unsigned long)(uint32_t)p->lane[4], p->lane[5]);
+    if (r->have_army_parallel_detail)
+        say(L" commits_after_owner_fallback=%I64u started=%I64u startup_refusals=%I64u last_start_reason=%I64u last_start_detail=0x%08lX",
+            r->army_parallel_detail.lane[0], r->army_parallel_detail.lane[1], r->army_parallel_detail.lane[2],
+            r->army_parallel_detail.lane[4], (unsigned long)r->army_parallel_detail.lane[3]);
+    say(L"\n");
+}
 static BOOL read_status(Run *r, kntwr_status *out, const wchar_t **why)
 {
     int i;
@@ -1490,6 +1562,7 @@ static BOOL read_status(Run *r, kntwr_status *out, const wchar_t **why)
             *why = L"kntwr_state ABI/size does not match this launcher";
             return FALSE;
         }
+        sample_army_parallel(r);
         return TRUE;
     }
     *why = L"no coherent kntwr_state snapshot (sequence kept changing)";
@@ -2576,7 +2649,7 @@ static void print_army_residual(const uint32_t *w)
     }
 }
 /* Army solver (native_army_solver.h): header 60 words (KNTWR_ARMY_SOLVER_LABELS), top-16 tick table at 60 (13 words each) and top-16 solve table
-   at 268 (16 words each), longest solver time first, 524 words in all. Prints nothing when the module is off (version word 0). */
+/* at 268 (16 words each), longest solver time first; ten worker-batch words append at 524, 534 words in all. */
 #define SOLVER_TICK_TABLE 60u
 #define SOLVER_SOLVE_TABLE 268u
 #define SOLVER_ENTRY_WORDS 13u
@@ -2587,7 +2660,7 @@ static void print_army_solver(const uint32_t *w)
     if (!w[0]) return;
     say(L"army_solver v%lu: mode=%ls started=%lu ticks=%lu solves=%lu flag1=%lu kernel=%lu flag0_native=%lu foreign_native=%lu "
         L"fallback(too_large=%lu range=%lu list_state=%lu guard=%lu env=%lu) shadow(compares=%lu mismatch_solves=%lu entries=%lu eax=%lu)\n",
-        (unsigned long)w[0], w[1] == 1u ? L"memo" : L"shadow", (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[4],
+        (unsigned long)w[0], w[1] == 1u ? L"memo" : (w[1] == 2u ? L"shadow" : L"forward"), (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[4],
         (unsigned long)w[5], (unsigned long)w[6], (unsigned long)w[7], (unsigned long)w[8], (unsigned long)w[9], (unsigned long)w[10],
         (unsigned long)w[11], (unsigned long)w[12], (unsigned long)w[13], (unsigned long)w[14], (unsigned long)w[15], (unsigned long)w[16],
         (unsigned long)w[17]);
@@ -2605,6 +2678,10 @@ static void print_army_solver(const uint32_t *w)
         (unsigned long)w[55], (unsigned long)w[56]);
     say(L"  command route (57B021 rewrite): assignments=%lu solved_kernel=%lu gate_native=%lu (solve flags bit10 marks command origin)\n",
         (unsigned long)w[57], (unsigned long)w[58], (unsigned long)w[59]);
+    if (w[KNTWR_ARMY_SOLVER_WORKER_BASE] || w[KNTWR_ARMY_SOLVER_WORKER_BASE+1] || w[KNTWR_ARMY_SOLVER_WORKER_BASE+4])
+        say(L"  worker batch: batches=%lu prefetched=%lu hits=%lu stale_misses=%lu inline_fallbacks=%lu worker_us=%I64u gather_us=%I64u high_water=%lu\n",
+            (unsigned long)w[524], (unsigned long)w[525], (unsigned long)w[526], (unsigned long)w[527], (unsigned long)w[528],
+            ((unsigned __int64)w[530] << 32) | w[529], ((unsigned __int64)w[532] << 32) | w[531], (unsigned long)w[533]);
     for (i = 0; i < 16; ++i) {
         const uint32_t *e = w + SOLVER_TICK_TABLE + i * SOLVER_ENTRY_WORDS;
         if (!e[0] && !e[1]) continue;
@@ -2729,6 +2806,98 @@ static void print_wounded(const uint32_t *w)
     say(L"  wounded words:");
     for (i = 0; i < KNTWR_WOUNDED_WORDS; ++i) say(L" %hs=%lu", names[i], (unsigned long)w[i]);
     say(L"\n");
+}
+static const char *const k_brain_hot_names[KNTWR_BRAIN_HOT_WORDS] = {
+    "version", "requested", "installed", "bound", "bind_fail_mask", "bind_fail_va",
+    "install_fail_mask", "install_fail_va", "rollback_restored_mask", "rollback_failed_mask",
+    "restore_ok_mask", "restore_fail_mask", "restore_fail_va", "install_attempts", "restore_attempts", "bound_image"
+};
+static void print_brain_hot(const uint32_t *w)
+{
+    unsigned i;
+    if (w[0] != 1) return;
+    say(L"  brain_hot: requested=0x%06lX installed=0x%06lX bound=0x%06lX image=0x%08lX attempts=%lu restores=%lu\n",
+        (unsigned long)w[1], (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[15],
+        (unsigned long)w[13], (unsigned long)w[14]);
+    if (w[4] || w[6] || w[9] || w[11])
+        say(L"  brain_hot failures: bind=0x%06lX@0x%08lX install=0x%06lX@0x%08lX rollback_failed=0x%06lX restore=0x%06lX@0x%08lX\n",
+            (unsigned long)w[4], (unsigned long)w[5], (unsigned long)w[6], (unsigned long)w[7],
+            (unsigned long)w[9], (unsigned long)w[11], (unsigned long)w[12]);
+    say(L"  brain_hot words:");
+    for (i = 0; i < KNTWR_BRAIN_HOT_WORDS; ++i) say(L" %hs=%lu", k_brain_hot_names[i], (unsigned long)w[i]);
+    say(L"\n");
+}
+static void print_defer(const uint32_t *w)
+{
+    static const char *const names[KNTWR_DEFER_WORDS] = { KNTWR_DEFER_LABELS };
+    unsigned i;
+    if (!w[0]) return;
+    say(L"  defer: applied_this_run=%ls skips=%lu max_consecutive=%lu stash_hw=%lu depth=%lu stashed=%lu flushed=%lu forced_joins=%lu spawn_suppressed=%lu refusals=%lu\n",
+        w[2] ? L"APPLIED" : L"NOT-APPLIED", (unsigned long)w[3], (unsigned long)w[4], (unsigned long)w[5],
+        (unsigned long)w[9], (unsigned long)w[10], (unsigned long)w[6], (unsigned long)w[7], (unsigned long)w[8], (unsigned long)w[11]);
+    say(L"  defer words:");
+    for (i = 0; i < KNTWR_DEFER_WORDS; ++i) say(L" %hs=%lu", names[i], (unsigned long)w[i]);
+    say(L"\n");
+}
+static void print_tick_spin(const uint32_t *w)
+{
+    static const char *const names[KNTWR_TICK_SPIN_WORDS] = { KNTWR_TICK_SPIN_LABELS };
+    unsigned i;
+    if (!w[11]) return;
+    say(L"  tick spin:");
+    for (i = 0; i < KNTWR_TICK_SPIN_WORDS; ++i) say(L" %hs=%lu", names[i], (unsigned long)w[i]);
+    say(L"\n");
+}
+static void print_snapshot_workers(const uint32_t *w)
+{
+    static const char *const names[KNTWR_SNAPSHOT_WORKERS_WORDS] = { KNTWR_SNAPSHOT_WORKERS_LABELS };
+    unsigned i;
+    if (!w[0] || !w[1]) return;
+    say(L"  snapshot workers:");
+    for (i = 0; i < KNTWR_SNAPSHOT_WORKERS_WORDS; ++i) say(L" %hs=%lu", names[i], (unsigned long)w[i]);
+    say(L" wall_us_total=%I64u\n", s0_u64(w + 7));
+}
+/* Paired in-process TSC/QPC endpoints calibrate elapsed cycles, not CPU time. */
+static double pool_census_us_per_tsc(const uint32_t *w)
+{
+    const uint64_t qpc0 = s0_u64(w + 2), tsc0 = s0_u64(w + 4);
+    const uint64_t qpc1 = s0_u64(w + 6), tsc1 = s0_u64(w + 8), qpf = s0_u64(w + 10);
+    if (!w[0] || !qpf || qpc1 <= qpc0 || tsc1 <= tsc0) return 0.0;
+    return ((double)(qpc1 - qpc0) / (double)qpf) * 1000000.0 / (double)(tsc1 - tsc0);
+}
+static void pool_census_label(const uint32_t *row, char label[9])
+{
+    unsigned i;
+    for (i = 0; i < 8; ++i) label[i] = (char)(row[1 + i / 4] >> (8 * (i % 4)));
+    label[8] = 0;
+}
+static void print_pool_census(const uint32_t *w)
+{
+    const double us = pool_census_us_per_tsc(w);
+    unsigned i;
+    if (!w[0]) return;
+    say(L"  pool census: measurement-only v%lu rows=%lu; instrumentation perturbs timings\n",
+        (unsigned long)w[0], (unsigned long)w[1]);
+    say(L"    calibration: qpc0=%I64u tsc0=%I64u qpc1=%I64u tsc1=%I64u qpf=%I64u",
+        (unsigned long long)s0_u64(w + 2), (unsigned long long)s0_u64(w + 4),
+        (unsigned long long)s0_u64(w + 6), (unsigned long long)s0_u64(w + 8),
+        (unsigned long long)s0_u64(w + 10));
+    if (us > 0.0) say(L" us/tsc=%.9f\n", us);
+    else say(L" (not calibrated; elapsed microseconds unavailable)\n");
+    for (i = 0; i < KNTWR_POOL_CENSUS_ROWS; ++i) {
+        const uint32_t *q = w + KNTWR_POOL_CENSUS_HEADER_WORDS + i * KNTWR_POOL_CENSUS_ROW_WORDS;
+        char label[9];
+        if (!q[3]) continue;
+        pool_census_label(q, label);
+        say(L"    %hs body_va=0x%08lX dispatches=%lu chunks=%lu min_chunks=%lu max_chunks=%lu",
+            label, (unsigned long)q[0], (unsigned long)q[3], (unsigned long)q[4],
+            (unsigned long)q[15], (unsigned long)q[16]);
+        if (us > 0.0)
+            say(L" wall_sum_us=%.3f wall_max_us=%.3f chunk_sum_us=%.3f straggler_sum_us=%.3f straggler_max_us=%.3f",
+                (double)s0_u64(q + 5) * us, (double)s0_u64(q + 7) * us, (double)s0_u64(q + 9) * us,
+                (double)s0_u64(q + 11) * us, (double)s0_u64(q + 13) * us);
+        say(L"\n");
+    }
 }
 static void print_engage_census(const uint32_t *w)
 {
@@ -2972,6 +3141,11 @@ static void print_module_words(const kntwr_status *s, uint32_t brain_flags, uint
     print_anim_guard(s->anim_guard_words);
     print_drag_ladder(s->drag_ladder_words);
     print_wounded(s->wounded_words);
+    print_defer(s->defer_words);
+    print_tick_spin(s->tick_spin_words);
+    print_pool_census(s->pool_census);
+    print_snapshot_workers(s->snapshot_words);
+    print_brain_hot(s->brain_hot_words);
     print_engage_census(s->engage_census_words);
     print_ai_ctrl(s->ai_ctrl_reuse_words, ai_ctrl_flags);
     print_ai_prepass(s->ai_prepass_census_words);
@@ -4680,13 +4854,15 @@ static void sb_army_solver(Sb *b, const Run *r)
     static const char *const labels[SOLVER_TICK_TABLE] = { KNTWR_ARMY_SOLVER_LABELS };
     static const char *const tick_labels[13] = { KNTWR_ARMY_SOLVER_TICK_LABELS };
     static const char *const solve_labels[16] = { KNTWR_ARMY_SOLVER_SOLVE_LABELS };
+    static const char *const worker_labels[10] = { KNTWR_ARMY_SOLVER_WORKER_LABELS };
     const uint32_t *w = r->last.army_solver_words;
     unsigned i, j, first;
-    if (!(r->cfg.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW)) || !r->have_status || !w[0]) {
+    if ((!(r->cfg.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW)) &&
+        !(r->cfg.army_solver_flags & KNTWR_ARMY_SOLVER_WORKERS)) || !r->have_status || !w[0]) {
         sb_fmt(b, "  \"army_solver\": null,\n");
         return;
     }
-    sb_fmt(b, "  \"army_solver\": {\"mode\": \"%s\", \"words\": {", w[1] == 1u ? "memo" : "shadow");
+    sb_fmt(b, "  \"army_solver\": {\"mode\": \"%s\", \"words\": {", w[1] == 1u ? "memo" : (w[1] == 2u ? "shadow" : "forward"));
     for (i = 0; i < SOLVER_TICK_TABLE; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", labels[i], (unsigned long)w[i]);
     sb_fmt(b, "}, \"ticks\": [");
     for (i = 0, first = 1; i < 16; ++i) {
@@ -4704,7 +4880,9 @@ static void sb_army_solver(Sb *b, const Run *r)
         for (j = 0; j < 16; ++j) sb_fmt(b, "%s\"%s\": %lu", j ? ", " : "", solve_labels[j], (unsigned long)e[j]);
         sb_fmt(b, "}");
     }
-    sb_fmt(b, "], \"raw\": [");
+    sb_fmt(b, "], \"workers\": {");
+    for (i = 0; i < 10; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", worker_labels[i], (unsigned long)w[524+i]);
+    sb_fmt(b, "}, \"raw\": [");
     for (i = 0; i < KNTWR_ARMY_SOLVER_WORDS; ++i) sb_fmt(b, "%s%lu", i ? "," : "", (unsigned long)w[i]);
     sb_fmt(b, "]},\n");
 }
@@ -4821,6 +4999,132 @@ static void sb_wounded(Sb *b, const Run *r)
     sb_fmt(b, "  \"wounded\": {\"have_status\": %s, \"pct\": %lu, \"words\": {", r->have_status ? "true" : "false", (unsigned long)r->opt.wounded_pct);
     for (i = 0; i < KNTWR_WOUNDED_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)r->last.wounded_words[i]);
     sb_fmt(b, "}},\n");
+}
+static void sb_defer(Sb *b, const Run *r)
+{
+    static const char *const names[KNTWR_DEFER_WORDS] = { KNTWR_DEFER_LABELS };
+    unsigned i;
+    if (!r->opt.deferred_tick_join) {
+        sb_fmt(b, "  \"defer\": null,\n");
+        return;
+    }
+    sb_fmt(b, "  \"defer\": {\"have_status\": %s, \"words\": {", r->have_status ? "true" : "false");
+    for (i = 0; i < KNTWR_DEFER_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)r->last.defer_words[i]);
+    sb_fmt(b, "}},\n");
+}
+static void sb_tick_spin(Sb *b, const Run *r)
+{
+    static const char *const names[KNTWR_TICK_SPIN_WORDS] = { KNTWR_TICK_SPIN_LABELS };
+    unsigned i;
+    if (!r->opt.tick_spin_assist) {
+        sb_fmt(b, "  \"tick_spin\": null,\n");
+        return;
+    }
+    sb_fmt(b, "  \"tick_spin\": {\"have_status\": %s, \"words\": {", r->have_status ? "true" : "false");
+    for (i = 0; i < KNTWR_TICK_SPIN_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)r->last.tick_spin_words[i]);
+    sb_fmt(b, "}},\n");
+}
+static void sb_snapshot_workers(Sb *b, const Run *r)
+{
+    static const char *const names[KNTWR_SNAPSHOT_WORKERS_WORDS] = { KNTWR_SNAPSHOT_WORKERS_LABELS };
+    const uint32_t *w = r->last.snapshot_words;
+    unsigned i;
+    if (!r->opt.snapshot_workers) {
+        sb_fmt(b, "  \"snapshot_workers\": null,\n");
+        return;
+    }
+    sb_fmt(b, "  \"snapshot_workers\": {\"have_status\": %s, \"words\": {", r->have_status ? "true" : "false");
+    for (i = 0; i < KNTWR_SNAPSHOT_WORKERS_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)w[i]);
+    sb_fmt(b, "}, \"wall_us_total\": %I64u, \"raw\": [", s0_u64(w + 7));
+    for (i = 0; i < KNTWR_SNAPSHOT_WORKERS_WORDS; ++i) sb_fmt(b, "%s%lu", i ? "," : "", (unsigned long)w[i]);
+    sb_fmt(b, "]},\n");
+}
+static void sb_army_parallel(Sb *b, const Run *r)
+{
+    static const char *const names[6] = { "eligible", "computed", "committed", "redo_mismatch", "refused_top", "serial_fallback" };
+    const ArmyParallelProbe *p = &r->army_parallel;
+    unsigned i;
+    if (!r->opt.army_parallel) { sb_fmt(b, "  \"army_parallel\": null,\n"); return; }
+    sb_fmt(b, "  \"army_parallel\": {\"requested\": true, \"enabled\": %s, \"have_status\": %s, \"semantics\": \"frozen-stage-foreign-planner\", "
+        "\"serial_fallback_domain\": \"per-unit native redos (non-blocked stages) + once-per-stage for whole-stage blocks (per-unit increments suppressed for those stages) + once-per-activation admission refusal\", "
+        "\"stages\": %I64u, \"words\": {",
+        r->have_army_parallel_detail ? (r->army_parallel_detail.lane[1] ? "true" : "false") : "null",
+        r->have_army_parallel ? "true" : "false", p->completed);
+    for (i = 0; i < 6; ++i) sb_fmt(b, "%s\"%s\": %I64u", i ? ", " : "", names[i], p->lane[i]);
+    sb_fmt(b, "}, \"refused_reason\": %lu, \"refused_count\": %lu, \"commits_after_owner_fallback\": ",
+        (unsigned long)(p->lane[4] >> 32), (unsigned long)(uint32_t)p->lane[4]);
+    if (r->have_army_parallel_detail) sb_fmt(b, "%I64u", r->army_parallel_detail.lane[0]);
+    else sb_fmt(b, "null");
+    sb_fmt(b, ", \"raw\": [%I64u", p->completed);
+    for (i = 0; i < 6; ++i) sb_fmt(b, ",%I64u", p->lane[i]);
+    sb_fmt(b, "], \"startup\": ");
+    if (r->have_army_parallel_detail)
+        sb_fmt(b, "{\"refusals\": %I64u, \"last_reason\": %I64u, \"last_detail\": %I64u}",
+            r->army_parallel_detail.lane[2], r->army_parallel_detail.lane[4], r->army_parallel_detail.lane[3]);
+    else sb_fmt(b, "null");
+    sb_fmt(b, ", \"detail_raw\": ");
+    if (r->have_army_parallel_detail) {
+        sb_fmt(b, "[%I64u", r->army_parallel_detail.completed);
+        for (i = 0; i < 6; ++i) sb_fmt(b, ",%I64u", r->army_parallel_detail.lane[i]);
+        sb_fmt(b, "]");
+    } else sb_fmt(b, "null");
+    sb_fmt(b, "},\n");
+}
+static void sb_brain_hot(Sb *b, const Run *r)
+{
+    unsigned i;
+    if (!r->opt.brain_hot) {
+        sb_fmt(b, "  \"brain_hot\": null,\n");
+        return;
+    }
+    sb_fmt(b, "  \"brain_hot\": {\"have_status\": %s, \"requested\": %lu, \"words\": {",
+           r->have_status ? "true" : "false", (unsigned long)r->opt.brain_hot);
+    for (i = 0; i < KNTWR_BRAIN_HOT_WORDS; ++i)
+        sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_brain_hot_names[i], (unsigned long)r->last.brain_hot_words[i]);
+    sb_fmt(b, "}},\n");
+}
+static void sb_pool_census(Sb *b, const Run *r)
+{
+    const uint32_t *w = r->last.pool_census;
+    const double us = r->have_status ? pool_census_us_per_tsc(w) : 0.0;
+    unsigned i, n = 0;
+    if (!r->opt.pool_census) {
+        sb_fmt(b, "  \"pool_census\": null,\n");
+        return;
+    }
+    sb_fmt(b, "  \"pool_census\": {\"have_status\": %s, \"version\": %lu, \"row_count\": %lu, "
+              "\"calibration\": {\"qpc0\": %I64u, \"tsc0\": %I64u, \"qpc1\": %I64u, \"tsc1\": %I64u, "
+              "\"qpf\": %I64u, \"valid\": %s, \"us_per_tsc\": ",
+           r->have_status ? "true" : "false", (unsigned long)w[0], (unsigned long)w[1],
+           (unsigned long long)s0_u64(w + 2), (unsigned long long)s0_u64(w + 4),
+           (unsigned long long)s0_u64(w + 6), (unsigned long long)s0_u64(w + 8),
+           (unsigned long long)s0_u64(w + 10), us > 0.0 ? "true" : "false");
+    if (us > 0.0) sb_fmt(b, "%.12f", us);
+    else sb_fmt(b, "null");
+    sb_fmt(b, "}, \"rows\": [");
+    for (i = 0; i < KNTWR_POOL_CENSUS_ROWS; ++i) {
+        const uint32_t *q = w + KNTWR_POOL_CENSUS_HEADER_WORDS + i * KNTWR_POOL_CENSUS_ROW_WORDS;
+        char label[9];
+        if (!q[3]) continue;
+        pool_census_label(q, label);
+        sb_fmt(b, "%s{\"body_va\": \"0x%08lX\", \"label\": ", n++ ? ", " : "", (unsigned long)q[0]);
+        sb_astr(b, label);
+        sb_fmt(b, ", \"overflow\": %s, \"dispatches\": %lu, \"chunks\": %lu, ",
+               i == KNTWR_POOL_CENSUS_ROWS - 1u ? "true" : "false", (unsigned long)q[3], (unsigned long)q[4]);
+        if (us > 0.0)
+            sb_fmt(b, "\"wall_sum_us\": %.3f, \"wall_max_us\": %.3f, \"chunk_sum_us\": %.3f, "
+                      "\"straggler_sum_us\": %.3f, \"straggler_max_us\": %.3f, ",
+                   (double)s0_u64(q + 5) * us, (double)s0_u64(q + 7) * us, (double)s0_u64(q + 9) * us,
+                   (double)s0_u64(q + 11) * us, (double)s0_u64(q + 13) * us);
+        else
+            sb_fmt(b, "\"wall_sum_us\": null, \"wall_max_us\": null, \"chunk_sum_us\": null, "
+                      "\"straggler_sum_us\": null, \"straggler_max_us\": null, ");
+        sb_fmt(b, "\"min_chunks\": %lu, \"max_chunks\": %lu}", (unsigned long)q[15], (unsigned long)q[16]);
+    }
+    sb_fmt(b, "], \"words\": [");
+    for (i = 0; i < KNTWR_POOL_CENSUS_WORDS; ++i)
+        sb_fmt(b, "%s%lu", i ? "," : "", (unsigned long)w[i]);
+    sb_fmt(b, "]},\n");
 }
 static void sb_u32_array(Sb *b, const char *name, const uint32_t *w, unsigned n)
 {
@@ -5227,6 +5531,13 @@ static void sb_capacity(Sb *b, const Run *r)
     sb_fmt(b, "}, \"guarded_rebuild_attempts\": %lu, \"avoid_allocations\": %lu, \"avoid_frees\": %lu, "
         "\"serial_refusals\": %lu, \"active_bitmap_bytes\": %lu},\n",
         (unsigned long)c[27], (unsigned long)c[28], (unsigned long)c[29], (unsigned long)c[30], (unsigned long)c[31]);
+    {
+        static const char *const battle_names[KNTWR_BATTLE_WORDS] = { KNTWR_BATTLE_LABELS };
+        sb_fmt(b, "  \"battle_dod\": {\"count_domain\": \"persistent full-serial entity rows and ordered native action occurrences; formation cost rows are padded cost-plane rows, not men\", \"external_storage_domain\": \"retained shared capacities plus measured private grid and worker-stack VA; not exclusive CRT heap reservation\", \"words\": {");
+        for (i=0;i<KNTWR_BATTLE_WORDS;++i)
+            sb_fmt(b,"%s\"%s\": %lu",i ? ", " : "",battle_names[i],(unsigned long)r->last.battle_words[i]);
+        sb_fmt(b,"}},\n");
+    }
 }
 
 static void sb_collide(Sb *b, const Run *r)
@@ -5485,6 +5796,7 @@ static BOOL write_receipt(Run *r, int exit_code)
                         KNTWR_GRID_PROBATION_WORDS * 12u + KNTWR_GRID_PROBATION_CALLERS * 320u +
                         KNTWR_ARMY_B0_WORDS * 64u + KNTWR_BRAIN_S0_WORDS * 16u +
                         KNTWR_BRAIN_S0_HEADER_WORDS * 64u + KNTWR_BRAIN_S0_ROWS * 320u + KNTWR_BRAIN_UNIT_POLICY_WORDS * 48u +
+                        KNTWR_POOL_CENSUS_ROWS * 1024u + KNTWR_POOL_CENSUS_WORDS * 12u +
                         KNTWR_BRAIN_LOC_WORDS * 24u + KNTWR_ENGAGE_CENSUS_WORDS * 24u + 16384u + 8192u + 4096u];
     char ts[48];
     FILETIME now;
@@ -5616,7 +5928,13 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_fmt(&b, "  \"ai_poly_requested\": %s,\n  \"ai_prepass_flags\": %lu,\n", (r->opt.ai_prepass_flags & KNTWR_AI_POLY) ? "true" : "false",
            (unsigned long)r->opt.ai_prepass_flags);
     sb_fmt(&b, "  \"tick_pcore\": %s,\n", r->opt.tick_pcore ? "true" : "false");
+    sb_fmt(&b, "  \"tick_spin_requested\": %s,\n", r->opt.tick_spin_assist ? "true" : "false");
+    sb_fmt(&b, "  \"pool_census_requested\": %s,\n", r->opt.pool_census ? "true" : "false");
+    sb_fmt(&b, "  \"snapshot_workers_requested\": %s,\n", r->opt.snapshot_workers ? "true" : "false");
+    sb_fmt(&b, "  \"brain_hot_requested\": %s,\n  \"brain_hot_requested_mask\": %lu,\n",
+           r->opt.brain_hot ? "true" : "false", (unsigned long)r->opt.brain_hot);
     sb_fmt(&b, "  \"army_solver_memo\": %s,\n", r->opt.army_solver_memo ? "true" : "false");
+    sb_fmt(&b, "  \"army_solver_workers\": %s,\n", r->opt.army_solver_workers ? "true" : "false");
     sb_fmt(&b, "  \"alloc_census_requested\": %s,\n", r->opt.alloc_census ? "true" : "false");
     sb_fmt(&b, "  \"alloc_fix_requested\": %s,\n", r->opt.alloc_fix ? "true" : "false");
     sb_fmt(&b, "  \"arena_release_requested\": %s,\n", r->opt.arena_release ? "true" : "false");
@@ -5626,6 +5944,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_fmt(&b, "  \"drag_ladder_requested\": %s,\n", r->opt.drag_ladder ? "true" : "false");
     sb_fmt(&b, "  \"wounded_requested\": %s,\n", r->opt.wounded ? "true" : "false");
     sb_fmt(&b, "  \"large_battle_requested\": %s,\n", r->opt.large_battle ? "true" : "false");
+    sb_fmt(&b, "  \"deferred_tick_join_requested\": %s,\n", r->opt.deferred_tick_join ? "true" : "false");
     sb_fmt(&b, "  \"engage_census_requested\": %s,\n", r->opt.engage_census ? "true" : "false");
     sb_fmt(&b, "  \"va_floor_mib\": %lu,\n  \"va_hole_mib\": %lu,\n",
            (unsigned long)(r->opt.va_floor_mib ? r->opt.va_floor_mib : (KNTWR_MEMORY_MIN_AVAIL_VIRTUAL >> 20)),
@@ -5696,6 +6015,12 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_anim_guard(&b, r);
     sb_drag_ladder(&b, r);
     sb_wounded(&b, r);
+    sb_defer(&b, r);
+    sb_tick_spin(&b, r);
+    sb_pool_census(&b, r);
+    sb_snapshot_workers(&b, r);
+    sb_army_parallel(&b, r);
+    sb_brain_hot(&b, r);
     sb_engage_census(&b, r);
     sb_brain2(&b, r);
     if (r->have_status) {
@@ -5844,19 +6169,26 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, "],\n");
         }
         {
-            static const char *const names[52] = {"formation_words", "query_words", "path_words", "ballistic_words",
+            static const char *const names[53] = {"formation_words", "query_words", "path_words", "ballistic_words",
                                                   "formation_diag", "tick_words", "sim_words", "planner_words", "planner_walk_words",
-                                                  "ai_words", "ai_extra_words", "crash_words", "brain_words", "ai_slice_words", "ai_validation_words", "visual_words", "allocator_words", "ai_slice_site_words", "brain_state_words", "collision_words", "collide_words", "brain2_words", "collide_lod_words", "ai_ctrl_words", "ai_slice_budget_words", "ai_park_words", "loco_words", "loco_gate_words", "loco_service_words", "loco_grid_words", "loco_parallel_words", "sweep_words", "resolve_words", "env_words", "env_target_words", "resolve_frame_words", "loco_owned_words", "loco_owned_detail_words", "loco_owned_phase_words", "loco_owned_load_words", "loco_grid_v2_words", "collide_source_words", "memory_words", "collide_contact_words", "grid_probation_words", "loco_relink_words", "loco_cw_words", "loco_grid_build_words", "va_watch_words", "alloc_census_words", "arena_words", "overlay_words"};
-            const uint32_t *arrays[52] = {s->formation_words, s->query_words, s->path_words, s->ballistic_words,
+                                                  "ai_words", "ai_extra_words", "crash_words", "brain_words", "ai_slice_words", "ai_validation_words", "visual_words", "allocator_words", "ai_slice_site_words", "brain_state_words", "collision_words", "collide_words", "brain2_words", "collide_lod_words", "ai_ctrl_words", "ai_slice_budget_words", "ai_park_words", "loco_words", "loco_gate_words", "loco_service_words", "loco_grid_words", "loco_parallel_words", "sweep_words", "resolve_words", "env_words", "env_target_words", "resolve_frame_words", "loco_owned_words", "loco_owned_detail_words", "loco_owned_phase_words", "loco_owned_load_words", "loco_grid_v2_words", "collide_source_words", "memory_words", "collide_contact_words", "grid_probation_words", "loco_relink_words", "loco_cw_words", "loco_grid_build_words", "va_watch_words", "alloc_census_words", "arena_words", "overlay_words", "defer_words"};
+            const uint32_t *arrays[53] = {s->formation_words, s->query_words, s->path_words, s->ballistic_words,
                                           s->formation_diag, s->tick_words, s->sim_words, s->planner_words, s->planner_walk_words,
-                                          s->ai_words, s->ai_extra_words, s->crash_words, s->brain_words, s->ai_slice_words, s->ai_validation_words, s->visual_words, s->allocator_words, s->ai_slice_site_words, s->brain_state_words, s->collision_words, s->collide_words, s->brain2_words, s->collide_lod_words, s->ai_ctrl_words, s->ai_slice_budget_words, s->ai_park_words, s->loco_words, s->loco_gate_words, s->loco_service_words, s->loco_grid_words, s->loco_parallel_words, s->sweep_words, s->resolve_words, s->env_words, s->env_target_words, s->resolve_frame_words, s->loco_owned_words, s->loco_owned_detail_words, s->loco_owned_phase_words, s->loco_owned_load_words, s->loco_grid_v2_words, s->collide_source_words, s->memory_words, s->collide_contact_words, s->grid_probation_words, s->loco_relink_words, s->loco_cw_words, s->loco_grid_build_words, s->va_watch_words, s->alloc_census_words, s->arena_words, s->overlay_words};
-            const unsigned counts[52] = {16, 16, 24, 8, 192, 16, 16, 64, 16, 16, 32, 32, KNTWR_BRAIN_WORDS, 8, 8, 32, KNTWR_ALLOCATOR_WORDS, 2, KNTWR_BRAIN_STATE_WORDS, KNTWR_COLLISION_WORDS, KNTWR_COLLIDE_WORDS, KNTWR_BRAIN2_WORDS, KNTWR_COLLIDE_LOD_WORDS, 16, KNTWR_AI_SLICE_BUDGET_WORDS, 8, KNTWR_LOCO_WORDS, KNTWR_LOCO_GATE_WORDS, KNTWR_LOCO_SERVICE_WORDS, KNTWR_LOCO_GRID_WORDS, KNTWR_LOCO_PARALLEL_WORDS, KNTWR_SWEEP_WORDS, KNTWR_RESOLVE_WORDS, KNTWR_ENV_WORDS, KNTWR_ENV_TARGET_WORDS, KNTWR_RESOLVE_FRAME_WORDS, KNTWR_LOCO_OWNED_WORDS, KNTWR_LOCO_OWNED_DETAIL_WORDS, KNTWR_LOCO_OWNED_PHASE_WORDS, KNTWR_LOCO_OWNED_LOAD_WORDS, KNTWR_LOCO_GRID_V2_WORDS, KNTWR_COLLIDE_SOURCE_WORDS, KNTWR_MEMORY_WORDS, KNTWR_COLLIDE_CONTACT_WORDS, KNTWR_GRID_PROBATION_WORDS, KNTWR_LOCO_RELINK_WORDS, KNTWR_LOCO_CW_WORDS, KNTWR_LOCO_GRID_BUILD_WORDS, KNTWR_VA_WATCH_WORDS, KNTWR_ALLOC_CENSUS_WORDS, KNTWR_ARENA_WORDS, KNTWR_OVERLAY_WORDS};
+                                          s->ai_words, s->ai_extra_words, s->crash_words, s->brain_words, s->ai_slice_words, s->ai_validation_words, s->visual_words, s->allocator_words, s->ai_slice_site_words, s->brain_state_words, s->collision_words, s->collide_words, s->brain2_words, s->collide_lod_words, s->ai_ctrl_words, s->ai_slice_budget_words, s->ai_park_words, s->loco_words, s->loco_gate_words, s->loco_service_words, s->loco_grid_words, s->loco_parallel_words, s->sweep_words, s->resolve_words, s->env_words, s->env_target_words, s->resolve_frame_words, s->loco_owned_words, s->loco_owned_detail_words, s->loco_owned_phase_words, s->loco_owned_load_words, s->loco_grid_v2_words, s->collide_source_words, s->memory_words, s->collide_contact_words, s->grid_probation_words, s->loco_relink_words, s->loco_cw_words, s->loco_grid_build_words, s->va_watch_words, s->alloc_census_words, s->arena_words, s->overlay_words, s->defer_words};
+            const unsigned counts[53] = {16, 16, 24, 8, 192, 16, 16, 64, 16, 16, 32, 32, KNTWR_BRAIN_WORDS, 8, 8, 32, KNTWR_ALLOCATOR_WORDS, 2, KNTWR_BRAIN_STATE_WORDS, KNTWR_COLLISION_WORDS, KNTWR_COLLIDE_WORDS, KNTWR_BRAIN2_WORDS, KNTWR_COLLIDE_LOD_WORDS, 16, KNTWR_AI_SLICE_BUDGET_WORDS, 8, KNTWR_LOCO_WORDS, KNTWR_LOCO_GATE_WORDS, KNTWR_LOCO_SERVICE_WORDS, KNTWR_LOCO_GRID_WORDS, KNTWR_LOCO_PARALLEL_WORDS, KNTWR_SWEEP_WORDS, KNTWR_RESOLVE_WORDS, KNTWR_ENV_WORDS, KNTWR_ENV_TARGET_WORDS, KNTWR_RESOLVE_FRAME_WORDS, KNTWR_LOCO_OWNED_WORDS, KNTWR_LOCO_OWNED_DETAIL_WORDS, KNTWR_LOCO_OWNED_PHASE_WORDS, KNTWR_LOCO_OWNED_LOAD_WORDS, KNTWR_LOCO_GRID_V2_WORDS, KNTWR_COLLIDE_SOURCE_WORDS, KNTWR_MEMORY_WORDS, KNTWR_COLLIDE_CONTACT_WORDS, KNTWR_GRID_PROBATION_WORDS, KNTWR_LOCO_RELINK_WORDS, KNTWR_LOCO_CW_WORDS, KNTWR_LOCO_GRID_BUILD_WORDS, KNTWR_VA_WATCH_WORDS, KNTWR_ALLOC_CENSUS_WORDS, KNTWR_ARENA_WORDS, KNTWR_OVERLAY_WORDS, KNTWR_DEFER_WORDS};
             unsigned i, j;
-            for (i = 0; i < 52; ++i) {
+            for (i = 0; i < 53; ++i) {
                 sb_fmt(&b, "    \"%s\": [", names[i]);
                 for (j = 0; j < counts[i]; ++j) sb_fmt(&b, "%s%lu", j ? "," : "", (unsigned long)arrays[i][j]);
-                sb_fmt(&b, "]%s\n", i + 1 < 52 ? "," : "");
+                sb_fmt(&b, "],\n");
             }
+            sb_fmt(&b, "    ");
+            sb_u32_array(&b, "tick_spin_words", s->tick_spin_words, KNTWR_TICK_SPIN_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "snapshot_words", s->snapshot_words, KNTWR_SNAPSHOT_WORKERS_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "brain_hot_words", s->brain_hot_words, KNTWR_BRAIN_HOT_WORDS);
+            sb_fmt(&b, "\n");
             sb_put(&b, "  }\n", 4);
         }
     } else {
@@ -6780,6 +7112,7 @@ static int install_runtime(Run *r)
                          (r->opt.brain_node_shadow ? KNTWR_BRAIN_NODE_SHADOW : 0u) |
                          (r->opt.brain_fire_shadow ? KNTWR_BRAIN_FIRE_SHADOW : 0u) |
                          (r->opt.brain_finalizer_shadow ? KNTWR_BRAIN_FINALIZER_SHADOW : 0u) |
+                         (r->opt.brain_kernel_shadow ? KNTWR_BRAIN_KERNEL_SHADOW : 0u) |
                          (r->opt.brain_parallel ? KNTWR_BRAIN_PARALLEL : 0u) |
                          (r->opt.brain_quiet ? KNTWR_BRAIN_QUIET : 0u) |
                          (r->opt.brain_unit_shadow ? KNTWR_BRAIN_UNIT_SHADOW : 0u) |
@@ -6794,12 +7127,19 @@ static int install_runtime(Run *r)
                          ((r->opt.brain_unit_posture || r->opt.brain_unit_posture_shadow) ? KNTWR_BRAIN_UNIT_POSTURE : 0u) |
                          (r->opt.brain_unit_posture_shadow ? KNTWR_BRAIN_UNIT_POSTURE_SHADOW : 0u) |
                          ((r->opt.brain_unit_engage || r->opt.brain_unit_engage_shadow) ? KNTWR_BRAIN_UNIT_ENGAGE : 0u) |
-                         (r->opt.brain_unit_engage_shadow ? KNTWR_BRAIN_UNIT_ENGAGE_SHADOW : 0u);
+                         (r->opt.brain_unit_engage_shadow ? KNTWR_BRAIN_UNIT_ENGAGE_SHADOW : 0u) |
+                         r->opt.brain_hot;
     r->cfg.collide_flags = (r->opt.collide_contact_shadow ? KNTWR_COLLIDE_CONTACT_SHADOW : 0u) |
                            (r->opt.collide_contact_workers ? KNTWR_COLLIDE_CONTACT_WORKERS : 0u);
     r->cfg.va_watch_flags = (r->opt.va_watch ? KNTWR_VA_WATCH : 0u) | (r->opt.army_storm_census ? KNTWR_ARMY_STORM_CENSUS : 0u) |
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
+    r->cfg.army_solver_flags = r->opt.army_solver_workers ? KNTWR_ARMY_SOLVER_WORKERS : 0u;
+    r->cfg.scheduling_flags = (r->opt.tick_spin_assist ? KNTWR_TICK_SPIN_ASSIST : 0u) |
+                              (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
+                              (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
+                              (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
+                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
                              (r->opt.arena_release ? KNTWR_ARENA_RELEASE : 0u) | (r->opt.heap_optimize ? KNTWR_HEAP_OPTIMIZE : 0u) |
@@ -6814,7 +7154,8 @@ static int install_runtime(Run *r)
     r->cfg.ai_prepass_flags = r->opt.ai_prepass_flags;
     r->cfg.gameplay_flags = (r->opt.drag_ladder ? KNTWR_DRAG_LADDER : 0u) |
                             (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u) |
-                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u);
+                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u) |
+                            (r->opt.deferred_tick_join ? KNTWR_DEFERRED_TICK_JOIN : 0u);
     memcpy(local, &r->cfg, sizeof r->cfg);
     memcpy(local + sizeof r->cfg, r->dll_path, plen_bytes);
     {
@@ -7159,9 +7500,11 @@ static int monitor(Run *r)
             default: break;
             }
             print_status(&s, r->opt.mask);
+            print_army_parallel(r);
             last_stats = now_ms();
         } else if (s.phase == KNTWR_ACTIVE && now_ms() - last_stats >= 15000) {
             print_counters(&s);
+            print_army_parallel(r);
             last_stats = now_ms();
         }
         if (r->opt.va_watch && now_ms() - last_va >= 10000) { print_va_watch(&s, FALSE); last_va = now_ms(); }
@@ -7291,12 +7634,19 @@ static BOOL launch_game(Run *r)
     say(L"Launching: %ls\n  working directory: %ls\n", cmd, r->game_dir);
     if (r->opt.army_storm_census) say(L"  army storm census: ON, storm-gated sampler threshold %lu ms (0 = sampler unchanged)\n", (unsigned long)r->opt.army_storm_sample_ms);
     if (r->opt.army_solver_memo || r->opt.army_solver_shadow) say(L"  army solver: %ls\n", r->opt.army_solver_memo ? L"MEMO (kernel replaces the native flag=1 solver)" : L"SHADOW (native authoritative, kernel compared)");
+    if (r->opt.army_solver_workers) say(L"  army solver workers: ON (parallel supported solves; native ordered validated commit)\n");
     if (r->opt.alloc_census || r->opt.alloc_fix)
         say(L"  alloc: %ls\n", (r->opt.alloc_census && r->opt.alloc_fix) ? L"FIX + CENSUS (mode=3)" :
                                (r->opt.alloc_fix ? L"FIX (mode=2, zero-VA pathfinder subnode reclamation)" : L"CENSUS (mode=1, 32.25 MiB callsite table)"));
     if (r->opt.mounted_officer) say(L"  mounted officer: ON (%ls radius)\n", r->opt.mounted_officer_widen ? L"WIDENED" : L"infantry-spacing");
     if (r->opt.drag_ladder) say(L"  drag ladder: ON (GAMEPLAY change: files-per-row laddered at source, drag-out frontage snaps down to 60-file steps above 60 files; all multiplayer peers must use the same setting)\n");
     if (r->opt.wounded) say(L"  wounded: ON %lu%% (GAMEPLAY change: shot deaths enter the native wounded/crawl loops instead of a static corpse; all multiplayer peers must use the same setting)\n", (unsigned long)r->opt.wounded_pct);
+    if (r->opt.deferred_tick_join) say(L"  deferred tick join: ON (EXPERIMENTAL; orders can shift by one tick; every multiplayer peer must match)\n");
+    if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
+    if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
+    if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
+    if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
+    if (r->opt.army_parallel) say(L"  army parallel: ON (EXPERIMENTAL frozen-stage foreign/planner reads; 3-unit chunks, ordered native commits; never implied by --features all)\n");
     if (r->opt.engage_census) say(L"  engage census: ON (read-only observer after every routed tick)\n");
     if (r->opt.formation_census)
         say(L"  formation census: ON (%ls, every %lu ticks, csv %ls)\n", r->opt.activate ? L"in-process observer after every routed tick" : L"launcher-side ReadProcessMemory",
@@ -7521,6 +7871,12 @@ static void usage(void)
         L"  --brain-fire-shadow   requires brain2: compare request-sequencer supported paths on owner; unresolved services stay owner\n"
         L"  --brain-finalizer-shadow requires brain2: rerun each proved 0x819770 finalizer call on a private soldier copy on the\n"
         L"                        owner and compare it byte for byte with the live call (site6 witness finalizer_* words)\n"
+        L"  --brain-kernel-shadow requires brain2: owner-side byte-for-byte shadow of each K0-elided brain call (soldier row + LCG\n"
+        L"                        word unchanged); qualification only\n"
+        L"  --brain-hot LIST      independent native stock-entry candidates: finalizer,dispatch,step,modifier,helper,terrain or all.\n"
+        L"                        Opt-in only (never implied by --features all), no BRAIN2 dependency; excludes brain/brain2 and legacy\n"
+        L"                        BRAIN2 --brain-* routing/body options, but not cavalry_orbit. Status: brain_hot_words; the runtime stays\n"
+        L"                        process-pinned and a foreign restore mismatch fails closed rather than discarding a live hook.\n"
         L"  --brain-parallel      requires brain2, --brain-census or --brain-quiet: run the per-soldier brain step on pool workers over\n"
         L"                        private receiver copies; the owner validates, publishes and replays in worklist order; refused/stale\n"
         L"                        soldiers run serially. shadow modes imply serial gated census; none enables workers or duplicates events\n"
@@ -7584,6 +7940,8 @@ static void usage(void)
         L"                        Normal mode safely refuses before shared entity serial 65536 (includes secondary entities, not just men).\n"
         L"                        Large mode permits serials 0..262175; actual body/registry counts are separate. Hooks remain until world destruction.\n"
         L"                        Excludes experimental --features formation and ballistics; use --features all for the supported stack.\n"
+        L"  --deferred-tick-join EXPERIMENTAL, explicit opt-in (NOT implied by --features all): render against the last completed tick while an async tick runs.\n"
+        L"                        Order application can shift by one tick; every multiplayer peer must run the same setting. Words: defer_words; receipt defer.\n"
         L"  --gameplay-only       replace the default all,cavalry_orbit feature set: NO optimizations, every gameplay feature\n"
         L"                        (cavalry_orbit plus the implied --mounted-officer --drag-ladder --wounded at the default 33%).\n"
         L"                        The --no-* opt-outs and an explicit --wounded=PCT still apply; explicit positive switches and\n"
@@ -7661,6 +8019,20 @@ static void usage(void)
         L"                        private-clone route calls and proven native reader entries per routed tick; occupancy is separate\n"
         L"                        must be selected before the process first builds resident runtime clones\n");
     say(L"%ls",
+        L"\n  --battle-dod          EXPERIMENTAL divergent battle architecture; default OFF, never implied by --features all.\n"
+        L"                        Every multiplayer peer must use matching build, settings and inputs. Requires a routed tick.\n"
+        L"                        Owns preparation, collision, brain, formation, movement and presentation; implies --snapshot-workers and\n"
+        L"                        the brain hot finalizer. Activated errors fail closed, never revert to stock.\n");
+    say(L"%ls",
+        L"  --army-parallel      EXPERIMENTAL Stage B unit parallelism; requires --battle-dod. Default OFF, never implied by --features all.\n"
+        L"                        One joined compute phase in fixed 3-unit chunks; commits and native redos keep occurrence order.\n"
+        L"                        Foreign/planner reads are frozen at stage start even after a native redo; own-state/recorder/list witnesses\n"
+        L"                        still gate every commit. Receipt army_parallel; only active storm/legacy worker routes disable the stage.\n"
+        L"                        serial_fallback = per-unit native redos (non-blocked stages) + once-per-stage for whole-stage blocks\n"
+        L"                        (per-unit increments suppressed for those stages) + once-per-activation admission refusal.\n"
+        L"                        Startup admission refusal disables only army parallel, is counted/reported, and leaves the battle running.\n"
+        L"                        Dormant solver bits/owner memoization do not block.\n");
+    say(L"%ls",
         L"  --army-unit-shadow    requires profile or a simulation feature: item 4 Stage A instrumentation of the army per-unit\n"
         L"                        update (sites 18/101/103): per-unit 0x581F30 cost, owner-only reasons, RNG draws, foreign-unit\n"
         L"                        witness, command classes and projected site-18 time (army_unit_words, receipt army_unit);\n"
@@ -7687,6 +8059,16 @@ static void usage(void)
         L"  --no-tick-pcore       opt out of tick P-core placement only; conflicts with --tick-pcore and --tick-core-ab\n"
         L"  --tick-core-ab        measurement only, exclusive with --tick-pcore: even model ticks pinned to P, odd ticks to E cores,\n"
         L"                        so neighbouring ticks measure the in-run E-core penalty (tick-log flags bits 6/7).\n"
+        L"  --tick-spin-assist    EXPERIMENTAL, explicit opt-in only (never --features all): pool barrier up to 20000 spins and\n"
+        L"                        worker wake up to 96 polls (64 pauses between polls); scheduling-only, higher CPU use.\n"
+        L"                        Legacy 40 us tick-scoped IAT shim retained; installation does not establish that it is used.\n"
+        L"  --pool-census         measurement-only, explicit opt-in (never --features all); observes pool work inside/outside ticks.\n"
+        L"                        Pool body VA/label, dispatch wall, chunk occupancy and straggler timing in receipt/status;\n"
+        L"                        paired TSC/QPC calibration, 24 keyed rows plus overflow; instrumentation adds overhead.\n"
+        L"  --snapshot-workers    EXPERIMENTAL, explicit opt-in only (never --features all): replace the 78BE50 snapshot task's\n"
+        L"                        recursive TBB decomposition with 256-item ntw_pool chunks. Same 79FF50 body and arguments;\n"
+        L"                        original fallback for empty/malformed ranges and inline execution if the pool is unavailable.\n"
+        L"                        Unmeasured live; receipt/status counters report dispatches, items, chunks, fallbacks and wall time.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -7694,6 +8076,8 @@ static void usage(void)
         L"                        allocator calls are identical to native; counters in army_solver_words (receipt army_solver). Default off.\n"
         L"  --army-solver-shadow  same chain, native solver authoritative: the kernel re-solves a pre-call copy and the entries/EAX are\n"
         L"                        compared and counted (mismatches in army_solver); native and kernel times per solve/tick/top tables.\n"
+        L"  --army-solver-workers  opt-in parallel supported formation re-layout solves on the existing --workers pool (requires >=1).\n"
+        L"                        Owner gathers native snapshots; commit validates live slots and runs in original order. Independent of memo/shadow.\n"
         L"  --ai-deferred         with ai,ai_async2: deferred sliced thinks. The planner runs through a private node driver in\n"
         L"                        slices of B costed node calls (generate/child think/whole think; passes free) in the inter-tick\n"
         L"                        window; the next tick start joins only that slice; a finished think is consumed at the first\n"
@@ -7834,6 +8218,46 @@ static BOOL parse_features(const wchar_t *s, uint32_t *mask)
     return TRUE;
 }
 
+static BOOL parse_brain_hot(const wchar_t *s, uint32_t *mask)
+{
+    static const struct { const wchar_t *name; uint32_t bit; } candidates[] = {
+        {L"finalizer", KNTWR_BRAIN_HOT_FINALIZER}, {L"dispatch", KNTWR_BRAIN_HOT_DISPATCH},
+        {L"step", KNTWR_BRAIN_HOT_STEP}, {L"modifier", KNTWR_BRAIN_HOT_MODIFIER},
+        {L"helper", KNTWR_BRAIN_HOT_HELPER}, {L"terrain", KNTWR_BRAIN_HOT_TERRAIN}
+    };
+    wchar_t buf[256], *tok, *next;
+    uint32_t m = 0;
+    if (!*s || wcslen(s) >= 256) {
+        errsay(L"--brain-hot needs a nonempty list shorter than 256 characters.\n");
+        return FALSE;
+    }
+    wcscpy_s(buf, 256, s);
+    for (tok = buf; tok; tok = next) {
+        size_t i;
+        uint32_t bit = 0;
+        next = wcschr(tok, L',');
+        if (next) *next++ = 0;
+        if (!*tok) {
+            errsay(L"--brain-hot contains an empty item (leading, trailing, or repeated comma).\n");
+            return FALSE;
+        }
+        if (_wcsicmp(tok, L"all") == 0) bit = KNTWR_BRAIN_HOT_MASK;
+        for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i)
+            if (_wcsicmp(tok, candidates[i].name) == 0) { bit = candidates[i].bit; break; }
+        if (!bit) {
+            errsay(L"unknown --brain-hot item \"%ls\"; use all,finalizer,dispatch,step,modifier,helper,terrain.\n", tok);
+            return FALSE;
+        }
+        if (m & bit) {
+            errsay(L"duplicate --brain-hot item \"%ls\".\n", tok);
+            return FALSE;
+        }
+        m |= bit;
+    }
+    *mask = m;
+    return TRUE;
+}
+
 /* Returns 0 ok, 1 help, 2 version, -1 error.  2 is not a process exit code (process exit 2 is unsupported game). */
 static int parse_args(int argc, wchar_t **argv, Options *o)
 {
@@ -7891,6 +8315,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--brain-node-shadow")) o->brain_node_shadow = TRUE;
         else if (!wcscmp(name, L"--brain-fire-shadow")) o->brain_fire_shadow = TRUE;
         else if (!wcscmp(name, L"--brain-finalizer-shadow")) o->brain_finalizer_shadow = TRUE;
+        else if (!wcscmp(name, L"--brain-kernel-shadow")) o->brain_kernel_shadow = TRUE;
         else if (!wcscmp(name, L"--brain-parallel")) o->brain_parallel = TRUE;
         else if (!wcscmp(name, L"--brain-quiet")) o->brain_quiet = TRUE;
         else if (!wcscmp(name, L"--brain-unit-shadow")) o->brain_unit_shadow = TRUE;
@@ -7925,8 +8350,14 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--tick-pcore")) o->tick_pcore = TRUE;
         else if (!wcscmp(name, L"--no-tick-pcore")) o->no_tick_pcore = TRUE;
         else if (!wcscmp(name, L"--tick-core-ab")) o->tick_core_ab = TRUE;
+        else if (!wcscmp(name, L"--tick-spin-assist")) o->tick_spin_assist = TRUE;
+        else if (!wcscmp(name, L"--pool-census")) o->pool_census = TRUE;
+        else if (!wcscmp(name, L"--snapshot-workers")) o->snapshot_workers = TRUE;
+        else if (!wcscmp(name, L"--battle-dod")) { o->battle_dod = TRUE; o->snapshot_workers = TRUE; }
+        else if (!wcscmp(name, L"--army-parallel")) o->army_parallel = TRUE;
         else if (!wcscmp(name, L"--army-solver-memo")) o->army_solver_memo = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
+        else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--alloc-census")) o->alloc_census = TRUE;
         else if (!wcscmp(name, L"--alloc-fix")) o->alloc_fix = TRUE;
         else if (!wcscmp(name, L"--no-alloc-fix")) o->no_alloc_fix = TRUE;
@@ -7977,6 +8408,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         }
         else if (!wcscmp(name, L"--no-wounded")) o->no_wounded = TRUE;
         else if (!wcscmp(name, L"--large-battle")) o->large_battle = TRUE;
+        else if (!wcscmp(name, L"--deferred-tick-join")) o->deferred_tick_join = TRUE;
         else if (!wcscmp(name, L"--gameplay-only")) o->gameplay_only = TRUE;
         else if (!wcscmp(name, L"--army-storm-sample-ms")) {
             NEEDVAL();
@@ -8029,6 +8461,9 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
             NEEDVAL();
             if (!parse_features(val, &o->mask)) return -1;
             features_given = TRUE;
+        } else if (!wcscmp(name, L"--brain-hot")) {
+            NEEDVAL();
+            if (!parse_brain_hot(val, &o->brain_hot)) return -1;
         } else if (!wcscmp(name, L"--workers")) {
             NEEDVAL();
             if (!parse_uint(val, 1, 16, &o->workers)) { errsay(L"--workers must be 1..16.\n"); return -1; }
@@ -8302,6 +8737,11 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--tick-pcore/--tick-core-ab need a routed tick: add profile or a simulation feature (e.g. --features all).\n");
         return -1;
     }
+    if (o->tick_spin_assist &&
+        !(o->mask & (KNTWR_PROFILE | KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT))) {
+        errsay(L"--tick-spin-assist needs a routed tick: add profile or a simulation feature (e.g. --features all).\n");
+        return -1;
+    }
     if (o->engage_census &&
         !(o->mask & (KNTWR_PROFILE | KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT))) {
         errsay(L"--engage-census needs a routed tick: add profile or a simulation feature (e.g. --features all).\n");
@@ -8327,9 +8767,17 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--tick-pcore and --tick-core-ab are exclusive.\n");
         return -1;
     }
-    if ((o->army_solver_memo || o->army_solver_shadow) &&
+    if (o->army_parallel && !o->battle_dod) {
+        errsay(L"--army-parallel requires --battle-dod; it is never implied by --features all.\n");
+        return -1;
+    }
+    if ((o->army_solver_memo || o->army_solver_shadow || o->army_solver_workers) &&
         !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT))) {
-        errsay(L"--army-solver-memo/--army-solver-shadow need the manager-routed tick: add profile, ai, brain2, collide, collide_lod or loco (e.g. --features ai,profile).\n");
+        errsay(L"--army-solver-memo/--army-solver-shadow/--army-solver-workers need the manager-routed tick: add profile, ai, brain2, collide, collide_lod or loco (e.g. --features ai,profile).\n");
+        return -1;
+    }
+    if (o->army_solver_workers && o->workers < 1) {
+        errsay(L"--army-solver-workers needs the existing pool: add --workers 1 (or more).\n");
         return -1;
     }
     if (o->army_solver_memo && o->army_solver_shadow) {
@@ -8364,7 +8812,17 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--collide-contact-shadow and --collide-contact-workers are exclusive.\n");
         return -1;
     }
-    if ((o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow || o->brain_finalizer_shadow ||
+    if (o->brain_hot && ((o->mask & (KNTWR_BRAIN | KNTWR_BRAIN2)) ||
+        o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow || o->brain_finalizer_shadow || o->brain_kernel_shadow ||
+        o->brain_parallel || o->brain_quiet || o->brain_unit_shadow || o->brain_s0 || o->brain_locality ||
+        o->brain_locality_warm || o->brain_locality_prefetch || o->brain_locality_prefetch2 || o->brain_locality_mark ||
+        o->brain_unit_fatigue || o->brain_unit_fatigue_shadow || o->brain_unit_posture || o->brain_unit_posture_shadow ||
+        o->brain_unit_engage || o->brain_unit_engage_shadow)) {
+        errsay(L"--brain-hot replaces original stock entries directly and excludes --features brain,brain2 and every legacy BRAIN2 --brain-* routing/body option. "
+               L"It is independent of --features all and remains compatible with cavalry_orbit.\n");
+        return -1;
+    }
+    if ((o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow || o->brain_finalizer_shadow || o->brain_kernel_shadow ||
          o->brain_parallel || o->brain_quiet || o->brain_unit_shadow || o->brain_s0 || o->brain_locality) && !(o->mask & KNTWR_BRAIN2)) {
         errsay(L"--brain-census, --brain-timing, --brain-parallel, --brain-quiet, --brain-unit-shadow, --brain-s0, --brain-locality* and brain shadow options require --features brain2.\n");
         return -1;
@@ -8374,7 +8832,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if ((o->brain_unit_fatigue || o->brain_unit_posture || o->brain_unit_engage) &&
-        (o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow || o->brain_finalizer_shadow ||
+        (o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow || o->brain_finalizer_shadow || o->brain_kernel_shadow ||
          o->brain_parallel || o->brain_quiet || o->brain_unit_shadow)) {
         errsay(L"--brain-unit-* options own the serial site-6 occurrence call: they exclude --brain-census, --brain-timing, "
                L"--brain-parallel, --brain-quiet, --brain-unit-shadow and the brain shadow options (they combine with each other and --brain-s0).\n");
@@ -8385,7 +8843,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if (o->brain_quiet && (!o->brain_parallel || o->brain_census || o->brain_timing || o->brain_node_shadow ||
-                           o->brain_fire_shadow || o->brain_finalizer_shadow)) {
+                           o->brain_fire_shadow || o->brain_finalizer_shadow || o->brain_kernel_shadow)) {
         errsay(L"--brain-quiet requires --brain-parallel and excludes --brain-census, --brain-timing and the brain shadow options.\n");
         return -1;
     }
@@ -8394,12 +8852,12 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if (o->brain_s0 && (o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow ||
-                        o->brain_finalizer_shadow || o->brain_parallel || o->brain_quiet || o->brain_unit_shadow)) {
+                        o->brain_finalizer_shadow || o->brain_kernel_shadow || o->brain_parallel || o->brain_quiet || o->brain_unit_shadow)) {
         errsay(L"--brain-s0 owns the site-6 occurrence call and excludes every other --brain-* option except the --brain-unit-* options.\n");
         return -1;
     }
     if (o->brain_locality && (o->brain_census || o->brain_timing || o->brain_node_shadow || o->brain_fire_shadow ||
-                              o->brain_finalizer_shadow || o->brain_parallel || o->brain_quiet || o->brain_unit_shadow || o->brain_s0 ||
+                              o->brain_finalizer_shadow || o->brain_kernel_shadow || o->brain_parallel || o->brain_quiet || o->brain_unit_shadow || o->brain_s0 ||
                               o->brain_unit_fatigue || o->brain_unit_posture || o->brain_unit_engage)) {
         errsay(L"--brain-locality* owns the site-6 occurrence call and excludes every other --brain-* option (including --brain-s0 and --brain-unit-*).\n");
         return -1;
@@ -8547,6 +9005,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                          (r->opt.brain_node_shadow ? KNTWR_BRAIN_NODE_SHADOW : 0u) |
                          (r->opt.brain_fire_shadow ? KNTWR_BRAIN_FIRE_SHADOW : 0u) |
                          (r->opt.brain_finalizer_shadow ? KNTWR_BRAIN_FINALIZER_SHADOW : 0u) |
+                         (r->opt.brain_kernel_shadow ? KNTWR_BRAIN_KERNEL_SHADOW : 0u) |
                          (r->opt.brain_parallel ? KNTWR_BRAIN_PARALLEL : 0u) |
                          (r->opt.brain_quiet ? KNTWR_BRAIN_QUIET : 0u) |
                          (r->opt.brain_unit_shadow ? KNTWR_BRAIN_UNIT_SHADOW : 0u) |
@@ -8561,12 +9020,19 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                          ((r->opt.brain_unit_posture || r->opt.brain_unit_posture_shadow) ? KNTWR_BRAIN_UNIT_POSTURE : 0u) |
                          (r->opt.brain_unit_posture_shadow ? KNTWR_BRAIN_UNIT_POSTURE_SHADOW : 0u) |
                          ((r->opt.brain_unit_engage || r->opt.brain_unit_engage_shadow) ? KNTWR_BRAIN_UNIT_ENGAGE : 0u) |
-                         (r->opt.brain_unit_engage_shadow ? KNTWR_BRAIN_UNIT_ENGAGE_SHADOW : 0u);
+                         (r->opt.brain_unit_engage_shadow ? KNTWR_BRAIN_UNIT_ENGAGE_SHADOW : 0u) |
+                         r->opt.brain_hot;
     r->cfg.collide_flags = (r->opt.collide_contact_shadow ? KNTWR_COLLIDE_CONTACT_SHADOW : 0u) |
                            (r->opt.collide_contact_workers ? KNTWR_COLLIDE_CONTACT_WORKERS : 0u);
     r->cfg.va_watch_flags = (r->opt.va_watch ? KNTWR_VA_WATCH : 0u) | (r->opt.army_storm_census ? KNTWR_ARMY_STORM_CENSUS : 0u) |
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
+    r->cfg.army_solver_flags = r->opt.army_solver_workers ? KNTWR_ARMY_SOLVER_WORKERS : 0u;
+    r->cfg.scheduling_flags = (r->opt.tick_spin_assist ? KNTWR_TICK_SPIN_ASSIST : 0u) |
+                              (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
+                              (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
+                              (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
+                              (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
                              (r->opt.arena_release ? KNTWR_ARENA_RELEASE : 0u) | (r->opt.heap_optimize ? KNTWR_HEAP_OPTIMIZE : 0u) |
@@ -8581,10 +9047,11 @@ static int run_main(Run *r, int argc, wchar_t **argv)
     r->cfg.ai_prepass_flags = r->opt.ai_prepass_flags;
     r->cfg.gameplay_flags = (r->opt.drag_ladder ? KNTWR_DRAG_LADDER : 0u) |
                             (r->opt.wounded ? (KNTWR_WOUNDED | (r->opt.wounded_pct << KNTWR_WOUNDED_PCT_SHIFT)) : 0u) |
-                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u);
-    say(L"Effective config: mask=0x%08lX workers=%lu loco_flags=0x%08lX collide_flags=0x%08lX va_watch_flags=0x%08lX\n",
+                            (r->opt.large_battle ? KNTWR_LARGE_BATTLE : 0u) |
+                            (r->opt.deferred_tick_join ? KNTWR_DEFERRED_TICK_JOIN : 0u);
+    say(L"Effective config: mask=0x%08lX workers=%lu loco_flags=0x%08lX collide_flags=0x%08lX va_watch_flags=0x%08lX scheduling_flags=0x%08lX\n",
         (unsigned long)r->cfg.enabled_mask, (unsigned long)r->cfg.workers, (unsigned long)r->cfg.loco_flags,
-        (unsigned long)r->cfg.collide_flags, (unsigned long)r->cfg.va_watch_flags);
+        (unsigned long)r->cfg.collide_flags, (unsigned long)r->cfg.va_watch_flags, (unsigned long)r->cfg.scheduling_flags);
 
     if (r->opt.replay[0]) {
         wchar_t full[MAXP];
@@ -8621,6 +9088,12 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.mounted_officer) say(L"  mounted officer: ON (%ls radius)\n", r->opt.mounted_officer_widen ? L"WIDENED" : L"infantry-spacing");
         if (r->opt.drag_ladder) say(L"  drag ladder: ON (GAMEPLAY change: files-per-row laddered at source, drag-out frontage snaps down to 60-file steps above 60 files; all multiplayer peers must use the same setting)\n");
         if (r->opt.wounded) say(L"  wounded: ON %lu%% (GAMEPLAY change: shot deaths enter the native wounded/crawl loops instead of a static corpse; all multiplayer peers must use the same setting)\n", (unsigned long)r->opt.wounded_pct);
+        if (r->opt.deferred_tick_join) say(L"  deferred tick join: ON (EXPERIMENTAL; orders can shift by one tick; every multiplayer peer must match)\n");
+        if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
+        if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
+        if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
+        if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
+        if (r->opt.army_parallel) say(L"  army parallel: ON (EXPERIMENTAL frozen-stage foreign/planner reads; 3-unit chunks, ordered native commits; never implied by --features all)\n");
         if (r->opt.engage_census) say(L"  engage census: ON (read-only observer after every routed tick)\n");
         if (r->opt.allow_concurrent) say(L"  concurrent: ALLOWED (a second game instance may run; timings are not comparable between concurrent runs)\n");
         say(L"Validation complete; nothing was started.\n");

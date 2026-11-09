@@ -6,6 +6,7 @@
 #include <intrin.h>
 #include <string.h>
 #include "native_unit_fatigue.h"
+#include "native_brain_hot_step.h"
 #include "clones/kntwr_clones.h"
 
 namespace kntwr_unit_fatigue {
@@ -189,6 +190,144 @@ Reason ResolveUnitImpl(U unit, Chain& c, Inputs& in, UnitActivity& model) {
     return Admitted;
 }
 } // namespace
+
+U BattleSharedStat(U receiver) {
+    const U unit = D(receiver + 0x1F0);
+    if (!unit) return 0;
+    const U root = D(unit + 0x14);
+    if (!root || D(receiver + 0x28) != root) return 0;
+    const U model = D(root + 8);
+    if (!model) return 0;
+    const U holder = D(root + 0x2804C);
+    const U manager = holder ? D(holder + 0x10) : 0;
+    const U stat = manager ? D(manager + 0x6C0) : 0;
+    if (!stat || D(receiver + 0x514) != stat) return 0;
+    const U root2 = D(model);
+    const U holder2 = root2 ? D(root2 + 0x2804C) : 0;
+    const U manager2 = holder2 ? D(holder2 + 0x10) : 0;
+    if (!manager2 || !D(manager2 + 0x2C0)) return 0;
+    return stat;
+}
+
+void CaptureBattleStats(U stat, U imageBase, Inputs& out) {
+    out = {};
+    for (U e = 0; e < EntryCount; ++e)
+        out.entry[e] = static_cast<int32_t>(D(stat + kEntryOffset[e] + 0x5C));
+    const U delta = imageBase - 0x400000;
+    out.thrFast = F(delta + 0x1325CA8);
+    out.thrMed = F(delta + 0x131A7B0);
+    out.thrSlow = F(delta + 0x1325C88);
+}
+
+bool CaptureBattleUnit(U unit, BattleUnitInputs& out) {
+    const U root = D(unit + 0x14), model = D(root + 8);
+    const U controller = D(D(model + 0xB0) + 0x198);
+    const U record = D(D(controller + 0x10) + 8u * D(controller + 0x24));
+    const U environment = D(record + 0x10);
+    out.ctrlB = static_cast<int32_t>(D(controller + 0x2C));
+    out.ctrlC = static_cast<int32_t>(D(controller + 0x30));
+    out.environment = environment < 2 ? static_cast<uint8_t>(environment) : 2;
+    const U manager = D(D(D(model) + 0x2804C) + 0x10);
+    const U table = D(manager + 0x2C0);
+    const U index = Byte(unit + 0xD48);
+    if (index >= D(table + 0xC)) return false;
+    const U row = D(D(table + 0x10) + 4u * index);
+    if (!row) return false;
+    out.rowAdd = static_cast<int32_t>(D(row + 0x20));
+    out.flags = static_cast<uint8_t>((Byte(unit + 0x18E) == 1 ? 1 : 0) |
+        (Byte(unit + 0x18F) == 1 ? 2 : 0) | (Byte(unit + 0x190) == 1 ? 4 : 0));
+    return true;
+}
+
+void CaptureBattleRow(U receiver, BattleRowInputs& out, void (*afterNative)()) {
+    const U node = receiver + 0x22C;
+    out.node20 = reinterpret_cast<uint8_t(__thiscall*)(U)>(D(D(node) + 0x20))(node);
+    afterNative();
+    out.activity = D(receiver + 0x1B8);
+    out.speedGate = Byte(receiver + 0x118) == 1 &&
+        ((Byte(receiver + 0x110) & 1) || Byte(receiver + 0x117) == 0);
+    out.speed = F(receiver + 0x1A0);
+    out.state = {static_cast<int32_t>(D(receiver + 0x370)), D(receiver + 0x374)};
+}
+
+void CaptureBattleSingle(U receiver, U imageBase, Inputs& out, State& before,
+                         void (*afterNative)(), void (*beforeNative)(bool),
+                         void (*beforeOwnedFp)()) {
+    out = {};
+    const U delta = imageBase - 0x400000;
+    kntwr_brain_hot_step::Bind(imageBase);
+    // Native captures P before the predicate. Keep that operand even if the
+    // genuine callback changes A+28; later manager/stat/unit reads are fresh.
+    const U controller = D(D(D(D(receiver + 0x28) + 8) + 0xB0) + 0x198);
+    const U node = receiver + 0x22C;
+    out.node20 = kntwr_brain_hot_step::CapturePredicate(D(D(node) + 0x20), node, 24,
+        beforeNative, afterNative);
+    out.activity = D(receiver + 0x1B8);
+    const U cls = ActivityClass(out);
+    if (cls != 10) {
+        const U entry = static_cast<U>(kClassEntry[cls]);
+        out.entry[entry] = static_cast<int32_t>(D(D(receiver + 0x514) + kEntryOffset[entry] + 0x5C));
+    }
+    bool owned_fp = false;
+    const auto loadStats = [&]() {
+        const U manager = D(D(D(receiver + 0x28) + 0x2804C) + 0x10);
+        const U result = kntwr_brain_hot_step::CaptureGetter(delta + 0xE202F0, manager,
+            beforeNative, afterNative, owned_fp);
+        owned_fp = false;
+        return result;
+    };
+    out.envField = 2;
+    if (cls == 0) {
+        const U record = D(D(controller + 0x10) + 8u * D(controller + 0x24));
+        out.envField = D(record + 0x10);
+        if (out.envField < 2) {
+            const U entry = out.envField == 0 ? EEnv0 : EEnv1;
+            const U stat = loadStats();
+            out.entry[entry] = static_cast<int32_t>(D(stat + kEntryOffset[entry] + 0x5C));
+        }
+    }
+    // The environment loader may have changed the speed gate, speed or image
+    // thresholds. Snapshot these only at their actual source-order frontier.
+    out.speedGate = Byte(receiver + 0x118) == 1 &&
+        ((Byte(receiver + 0x110) & 1) || Byte(receiver + 0x117) == 0);
+    out.speed = F(receiver + 0x1A0);
+    out.thrFast = F(delta + 0x1325CA8);
+    out.thrMed = F(delta + 0x131A7B0);
+    out.thrSlow = F(delta + 0x1325C88);
+    if (out.speedGate) {
+        if (beforeOwnedFp) beforeOwnedFp();
+        const U entry = out.speed > out.thrFast ? EMulFast :
+            out.speed > out.thrMed ? EMulMed : out.speed > out.thrSlow ? EMulSlow : EntryCount;
+        owned_fp = true;
+        if (entry != EntryCount) {
+            const U stat = loadStats();
+            out.entry[entry] = static_cast<int32_t>(D(stat + kEntryOffset[entry] + 0x5C));
+        }
+    }
+    out.ctrlB = static_cast<int32_t>(D(controller + 0x2C));
+    out.ctrlC = static_cast<int32_t>(D(controller + 0x30));
+    out.hasUnit = D(receiver + 0x1F0) != 0;
+    if (out.hasUnit) {
+        const U root = D(D(D(receiver + 0x28) + 8));
+        const U manager = D(D(root + 0x2804C) + 0x10);
+        const U table = kntwr_brain_hot_step::CaptureGetter(delta + 0xE31490, manager,
+            beforeNative, afterNative, owned_fp);
+        owned_fp = false;
+        const U unit = D(receiver + 0x1F0);
+        const U index = Byte(unit + 0xD48);
+        const U row = index < D(table + 0xC) ? D(D(table + 0x10) + 4u * index) : 0;
+        out.rowAdd = static_cast<int32_t>(D(row + 0x20));
+        out.unitFlag18E = Byte(unit + 0x18E) == 1;
+        out.unitFlag18F = Byte(unit + 0x18F) == 1;
+        out.unitFlag190 = Byte(unit + 0x190) == 1;
+    }
+    // 671230 re-reads the current A+514 after all loaders; the activity entry
+    // above deliberately remains the value captured before those callbacks.
+    const U stat = D(receiver + 0x514);
+    for (U e = ELow; e < EntryCount; ++e)
+        out.entry[e] = static_cast<int32_t>(D(stat + kEntryOffset[e] + 0x5C));
+    before = {static_cast<int32_t>(D(receiver + 0x370)), D(receiver + 0x374)};
+}
 
 const uint8_t* ActivityCodes(UnitActivity activity, U& count) {
     if (activity == ActivityRest) { count = sizeof(kRestCodes); return kRestCodes; }

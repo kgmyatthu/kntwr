@@ -1,15 +1,17 @@
 #include "native_contact.h"
 #include "native_query_identity.h"
+#include "../battle/native_battle_intent.h"
+#include "../battle/native_battle_schedule.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
 #include <xmmintrin.h>
 #include <string.h>
 
-// Exact transcription of the decided part of 0x64CAD0 and its pure callees. Every SSE step is
-// the original scalar instruction with the original (destination, source) operand order, so NaN
-// payload selection matches as well; x87 FPATAN/FISTP/FABS run as the original instructions under
-// the installed control word. Evidence: analysis/native-contact-response.md.
+// Legacy arithmetic is an exact transcription of the decided part of 0x64CAD0 and its pure
+// callees. Selected battle stages reuse these decisions with shared fixed-SSE2 atan/full-turn
+// conversion and owned oriented radii instead of x87 FPATAN. The enclosing battle schedule
+// owns canonical controls and resets them after ordered native callbacks.
 #pragma float_control(precise, on, push)
 namespace kntwr_contact {
 namespace {
@@ -75,13 +77,14 @@ void ScrubAvoidTrailer(U bits) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-bool HasValidAvoidTrailer(U bits) {
+bool HasValidAvoidTrailer(U bits, U* native_callbacks) {
     if (!bits) return false;
     __try {
         // Resolve the CURRENT native page owner, not the default process heap: FF8350 may
         // fall back to HeapCreate. FF8950 returns {block,owner}; FF7FB0 frees owner+8.
         U allocation[2] = {};
         using ResolveOwner = void (__cdecl*)(U*, const void*);
+        if (native_callbacks) ++*native_callbacks;
         reinterpret_cast<ResolveOwner>(Va(0xff8950))(allocation, reinterpret_cast<const void*>(bits));
         U owner = allocation[1];
         if (allocation[0] != bits || !owner || L<U>(owner, 0) != Va(0x13ede38) ||
@@ -95,11 +98,18 @@ bool HasValidAvoidTrailer(U bits) {
                t[3] == (bits ^ kAvoidBitsetBytes ^ kAvoidTrailerXor);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+bool EnlargedBitset(U bits,U* native_callbacks) {
+    if (!bits) return false;
+    for (U i = 0; i < kEnlargedSlots; ++i)
+        if (static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0)) == bits)
+            return HasValidAvoidTrailer(bits,native_callbacks);
+    return false;
+}
 void RefreshAvoidActiveBytes() {
     U bytes = 0;
     for (U i = 0; i < kEnlargedSlots; ++i) {
         U block = static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0));
-        if (block && HasValidAvoidTrailer(block)) { bytes = kAvoidBitsetBytes; break; }
+        if (block && HasValidAvoidTrailer(block,nullptr)) { bytes = kAvoidBitsetBytes; break; }
     }
     _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(bytes));
 }
@@ -132,6 +142,36 @@ int Quantize(float angle, float scale) {
     __asm { fistp result }
     return result;
 }
+uint16_t OwnedAngle(float x, float z) {
+    // atan2(x,z): +Z=0, +X=16384, -Z=32768, -X=49152. Exact binary32 full-turn scale
+    // (stock 0x4622F983), then CVTSS2SI nearest-even under the owned canonical MXCSR.
+    const float radians = kntwr_battle::ComputeBattleAtanRadians(x, z);
+    const __m128 scale = _mm_castsi128_ps(_mm_cvtsi32_si128(0x4622F983));
+    return static_cast<uint16_t>(_mm_cvtss_si32(_mm_mul_ss(_mm_set_ss(radians), scale)));
+}
+U ContactAngle(const Stage& st, float x, float z) {
+    return st.ownedArithmetic ? OwnedAngle(x, z) : static_cast<U>(Quantize(Angle(x, z), st.angleScale));
+}
+bool ShapeThresholdAngle(uint16_t bias, float& threshold, U shapeR, U shapeS,
+    U angle, float rr, float rs, U headingR, U headingS) {
+    if (!shapeR && !shapeS) return false;
+    if (shapeR) {
+        const U index = static_cast<uint16_t>(angle - headingR) >> 8;
+        rr = Mul(L<float>(L<U>(shapeR, 0x18), index * 4), rr);
+    }
+    if (shapeS) {
+        const U index = static_cast<uint16_t>(static_cast<uint16_t>(angle - headingS) + bias) >> 8;
+        rs = Mul(L<float>(L<U>(shapeS, 0x18), index * 4), rs);
+    }
+    const float sum = Add(rr, rs);
+    threshold = Mul(sum, sum);
+    return true;
+}
+bool ShapeThreshold(uint16_t bias, float& threshold, U shapeR, U shapeS,
+    float dx, float dz, float rr, float rs, U headingR, U headingS) {
+    if (!shapeR && !shapeS) return false;
+    return ShapeThresholdAngle(bias, threshold, shapeR, shapeS, OwnedAngle(dx, dz), rr, rs, headingR, headingS);
+}
 float AbsX87(float value) {
     __asm { fld value }
     __asm { fabs }
@@ -158,20 +198,27 @@ U StubResult(const Stage& st, U slot, U self, bool& supported) {
     if (slot == st.stubFalse) return 0;
     if (slot == st.stubTrue) return 1;
     if (slot == st.stubOwner) return L<U>(self, 0x67C) != 0;
+    if (st.ownedArithmetic && st.ownerCapabilities) {
+        using Predicate = B (__thiscall*)(void*);
+        ++*st.replayNativeCallbacks;
+        const U result = reinterpret_cast<Predicate>(slot)(reinterpret_cast<void*>(self));
+        kntwr_battle::EstablishBattleFp();
+        return result;
+    }
     supported = false;
     return 0;
 }
 U ManagerBit(U bits, U serial, U serialCap = kStockAvoidSerialCap) {
     return serial < serialCap ? ((L<U>(bits, (serial >> 5) * 4) >> (serial & 31)) & 1) : 0;
 }
-bool ContactSerialsFit(const Stage& st, U r, U s) {
+bool ContactSerialsFit(const Stage& st, U r, U s, U* native_callbacks = nullptr) {
     __try {
         U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
         U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
         if (sr >= cap || ss >= cap) return false;
         if (sr < kStockAvoidSerialCap && ss < kStockAvoidSerialCap) return true;
         U bits = L<U>(st.avoid, 0x90);
-        return IsEnlargedBitset(bits) && L<U>(st.model, 0xc4) == bits &&
+        return EnlargedBitset(bits,native_callbacks) && L<U>(st.model, 0xc4) == bits &&
             (!st.combat || L<U>(st.combat, 0x90) == bits);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -197,7 +244,7 @@ bool Blocks(const Stage& st, U x, U y) {
     if (!Greater(Mul(sum, sum), d2)) return false;
     U shape = L<U>(y, 0x60);
     if (!shape) return true;
-    U angle = static_cast<U>(Quantize(Angle(dx, dz), st.angleScale));
+    U angle = ContactAngle(st, dx, dz);
     U index = static_cast<uint16_t>(static_cast<uint16_t>(angle - L<uint16_t>(y, 0x64)) + st.headingBias) >> 8;
     float scaled = Add(Mul(L<float>(L<U>(shape, 0x18), index * 4), yr), xr);
     return Greater(Mul(scaled, scaled), d2);
@@ -211,7 +258,7 @@ uint16_t Heading(const Stage& st, U a) {
     XZ q = SlotPosition(a + 0x160);
     float dx = Sub(q.x, L<float>(a, 0x48)), dz = Sub(q.z, L<float>(a, 0x50));
     if (!Greater(Add(Mul(dx, dx), Mul(dz, dz)), st.minDistance)) return L<uint16_t>(a, 0x64);
-    return static_cast<uint16_t>(Quantize(Angle(dx, dz), st.angleScale));
+    return static_cast<uint16_t>(ContactAngle(st, dx, dz));
 }
 bool Far(U a, float px, float pz) {
     if (L<B>(a, 0x118) != 1) return true;
@@ -231,7 +278,7 @@ void Facings(const Stage& st, U r, U s, float out[4]) {
     if (!gr && !gs) return;
     float sx = L<float>(s, 0x48), sz = L<float>(s, 0x50), rx = L<float>(r, 0x48), rz = L<float>(r, 0x50);
     float dx = Sub(sx, rx), dz = Sub(sz, rz);
-    U angle = static_cast<U>(Quantize(Angle(dx, dz), st.angleScale));
+    U angle = ContactAngle(st, dx, dz);
     U hr = Heading(st, r), hs = Heading(st, s);
     if (gr && (gs || !Far(r, sx, sz))) out[2] = FacingImpl(st, hr - angle);
     if (gs && (gr || !Far(s, rx, rz))) out[3] = FacingImpl(st, hs - static_cast<uint16_t>(angle + st.headingBias));
@@ -309,8 +356,12 @@ bool Overlap(const Stage& st, U r, U s) {
     float rr = L<float>(r, 0x58), rs = L<float>(s, 0x58);
     float sum = Add(rr, rs);
     float threshold = Mul(sum, sum);
-    if (reinterpret_cast<Radius>(st.leaf)(&threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
-            L<uint16_t>(r, 0x64), L<uint16_t>(s, 0x64))) {
+    const bool shaped = st.ownedArithmetic
+        ? ShapeThreshold(st.headingBias, threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
+                         L<uint16_t>(r, 0x64), L<uint16_t>(s, 0x64))
+        : reinterpret_cast<Radius>(st.leaf)(&threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
+                                          L<uint16_t>(r, 0x64), L<uint16_t>(s, 0x64)) != 0;
+    if (shaped) {
         if (!Greater(threshold, Add(Mul(dx, dx), Mul(dz, dz)))) return false;
     }
     float dy = Sub(L<float>(r, 0x4c), L<float>(s, 0x4c));
@@ -339,28 +390,10 @@ bool TrackerDistance(const Stage& st, U a, U b) {
 }
 
 namespace {
-void PredictBody(const Stage& st, Plan& p, U r, U s) {
+void PredictDecisions(const Stage& st, Plan& p, U r, U s, uint16_t flags) {
     using namespace port;
-    // Class identity first: a foreign receiver/argument may be a smaller object, so no LAND
-    // field is read (no first-chance fault) unless both tables are the LAND pair.
-    if (L<U>(L<U>(s, 0), 0x44) != st.thunk44 || L<U>(L<U>(r, 0), 0x40) != st.callback40) {
-        p.kind = KindForeign; return;
-    }
-    U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
-    // Different-team native predicates read this same full-serial bitmap.
-    if (sr >= cap || ss >= cap) { p.kind = KindSerialOutOfBounds; return; }
-    U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
-    p.trackerR = tr ? tr + 0x74c : 0; p.trackerS = ts ? ts + 0x74c : 0;
-    p.keyR = sr; p.keyS = ss;
-    uint16_t flags = 0;
-    if (L<U>(r, 0x1f0)) flags |= FlagRUnit;
-    if (L<U>(s, 0x1f0)) flags |= FlagSUnit;
-    if (L<U>(r, 0x44) != L<U>(s, 0x44)) {
-        // Different teams stay owner-original; their tracker distance gates feed the shadow only.
-        if (TrackerDistance(st, r, s)) flags |= FlagDistR;
-        if (TrackerDistance(st, s, r)) flags |= FlagDistS;
-        p.flags = flags; p.kind = KindDiffTeam; return;
-    }
+    const U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
+    const U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
     if (L<U>(L<U>(r, 0x28), 8) != st.model) { p.flags = flags; p.kind = KindUnsupported; return; }
     if (ManagerBit(st.avoidBits, sr, cap)) flags |= FlagBitR;
     if (ManagerBit(st.avoidBits, ss, cap)) flags |= FlagBitS;
@@ -387,9 +420,35 @@ void PredictBody(const Stage& st, Plan& p, U r, U s) {
     }
     p.flags = flags; p.kind = supported ? KindPort : KindUnsupported;
 }
+void PredictBody(const Stage& st, Plan& p, U r, U s) {
+    using namespace port;
+    // Class identity first: a foreign receiver/argument may be a smaller object, so no LAND
+    // field is read (no first-chance fault) unless both tables are the LAND pair.
+    if (L<U>(L<U>(s, 0), 0x44) != st.thunk44 || L<U>(L<U>(r, 0), 0x40) != st.callback40) {
+        p.kind = KindForeign; return;
+    }
+    U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
+    // Different-team native predicates read this same full-serial bitmap.
+    if (sr >= cap || ss >= cap) { p.kind = KindSerialOutOfBounds; return; }
+    U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
+    p.trackerR = tr ? tr + 0x74c : 0; p.trackerS = ts ? ts + 0x74c : 0;
+    p.keyR = sr; p.keyS = ss;
+    uint16_t flags = 0;
+    if (L<U>(r, 0x1f0)) flags |= FlagRUnit;
+    if (L<U>(s, 0x1f0)) flags |= FlagSUnit;
+    if (L<U>(r, 0x44) != L<U>(s, 0x44)) {
+        // Distance flags serve legacy Shadow/oracle diagnostics only; owned replay runs the native trackers.
+        if (!st.ownedArithmetic) {
+            if (TrackerDistance(st, r, s)) flags |= FlagDistR;
+            if (TrackerDistance(st, s, r)) flags |= FlagDistS;
+        }
+        p.flags = flags; p.kind = KindDiffTeam; return;
+    }
+    PredictDecisions(st, p, r, s, flags);
+}
 // Native storage remains a low-u16 clear list, not a result/identity vector.
 // The same sidecar used by the original-entry clone makes the visited decision.
-bool Track(U tracker, U serial) {
+bool Track(U tracker, U serial,U& native_callbacks) {
     const U key = static_cast<uint16_t>(serial);
     volatile U* word = reinterpret_cast<volatile U*>(tracker + 0x20 + (key >> 5) * 4);
     U bit = 1u << (key & 31);
@@ -398,6 +457,7 @@ bool Track(U tracker, U serial) {
     } else if (*word & bit) return false;
     *word = *word | bit;
     using Append = void (__thiscall*)(void*, const void*);
+    ++native_callbacks;
     reinterpret_cast<Append>(Va(0x56ee80))(reinterpret_cast<void*>(tracker + 0x2024), &key);
     return true;
 }
@@ -474,11 +534,7 @@ void ClearAvoidRegistry() {
     avoidModel = avoidModelBits = 0;
 }
 bool IsEnlargedBitset(U bits) {
-    if (!bits) return false;
-    for (U i = 0; i < kEnlargedSlots; ++i)
-        if (static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0)) == bits)
-            return HasValidAvoidTrailer(bits);
-    return false;
+    return EnlargedBitset(bits,nullptr);
 }
 void* __cdecl AllocBitset(U) {
     using AllocFn = void* (__cdecl*)(U);
@@ -500,7 +556,7 @@ void __cdecl FreeBitset(void* block, U) {
         avoidModel = avoidModelBits = 0;
     }
     ForgetEnlargedBlock(addr);
-    bool validTrailer = HasValidAvoidTrailer(addr);
+    bool validTrailer = HasValidAvoidTrailer(addr,nullptr);
     if (validTrailer) ScrubAvoidTrailer(addr);
     // Neither a registry address nor the clone's passed size proves the current allocation.
     U bytes = validTrailer ? kAvoidAllocBytes : kStockAvoidBitsetBytes;
@@ -527,7 +583,7 @@ bool AdoptModelBitset(U model) {
         }
         // A recycled address is never identity. A surviving valid trailer proves the previous
         // allocation's size and preserves its high bits; otherwise only the stock prefix exists.
-        bool prevEnlarged = HasValidAvoidTrailer(c4);
+        bool prevEnlarged = HasValidAvoidTrailer(c4,nullptr);
         using AllocFn = void* (__cdecl*)(U);
         using FreeFn = void (__cdecl*)(void*, U);
         void* fresh = reinterpret_cast<AllocFn>(Va(0x10d3140))(kAvoidAllocBytes);
@@ -569,11 +625,12 @@ void Start(U image_delta, U requested) {
     QueryPerformanceFrequency(&frequency);
 }
 U CurrentMode() { return mode; }
-bool BeginStage(Stage& st, void* modelPointer) {
-    if (!mode || !modelPointer) return false;
+static bool BeginStageCore(Stage& st, void* modelPointer, bool owned) {
+    if ((!owned && !mode) || !modelPointer) return false;
     ++stageNumber; Bump(Stages);
     memset(&st, 0, sizeof(st));
     st.delta = delta;
+    st.ownedArithmetic = owned;
     st.model = static_cast<U>(reinterpret_cast<uintptr_t>(modelPointer));
     ObserveAvoidSerials(st.model);
     __try {
@@ -582,17 +639,18 @@ bool BeginStage(Stage& st, void* modelPointer) {
         st.avoid = L<U>(st.model, 0xcc); st.combat = L<U>(st.model, 0xc8);
         if (!st.avoid) return false;
         st.avoidBits = L<U>(st.avoid, 0x90);
+        if (owned && !st.avoidBits) return false;
         bool enlarged = IsEnlargedBitset(st.avoidBits);
         st.avoidSerialCap = enlarged ? kAvoidSerialCap : kStockAvoidSerialCap;
         _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(enlarged ? kAvoidBitsetBytes : (st.avoidBits ? kStockAvoidBitsetBytes : 0u)));
         U table = L<U>(st.avoid, 0);
+        if (owned && (!table || !L<U>(table, 0x14))) return false;
         words[AvoidVtable] = static_cast<LONG>(table - delta);
         words[AvoidSlot14] = static_cast<LONG>(L<U>(table, 0x14) - delta);
         words[CombatVtable] = static_cast<LONG>(st.combat ? L<U>(st.combat, 0) - delta : 0);
-        // Identity pins: the manager built by 0x61A9C0 (vtable 0x1334234) whose slot +0x14 is
-        // 0x629140 -> 0x629240, the queue append that Shadow observes and Replay calls. Anything
-        // else runs every contact of this stage through the original callback.
-        if (table != Va(0x1334234) || L<U>(table, 0x14) != Va(0x629140)) { Bump(IdentityRefusals); return false; }
+        // Legacy shadow pins the observable queue implementation. The selected owner invokes
+        // the actual manager virtual as a capability; a different virtual never changes math.
+        if (!owned && (table != Va(0x1334234) || L<U>(table, 0x14) != Va(0x629140))) { Bump(IdentityRefusals); return false; }
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     st.callback40 = Va(0x64cad0); st.thunk44 = Va(0x64cc70);
     st.stubFalse = Va(0x462cb0); st.stubTrue = Va(0x447880); st.stubOwner = Va(0x5db820); st.leaf = Va(0x81a670);
@@ -604,6 +662,16 @@ bool BeginStage(Stage& st, void* modelPointer) {
     st.headingFactor = L<float>(Va(0x134955c), 0); st.half = L<float>(Va(0x1318038), 0);
     st.dominance = L<float>(Va(0x1325cf8), 0); st.lead = L<float>(Va(0x1325d24), 0);
     return true;
+}
+bool BeginStage(Stage& st, void* model) { return BeginStageCore(st, model, false); }
+bool BeginOwnedStage(Stage& st, void* model) {
+    return BeginStageCore(st, model, true);
+}
+bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
+    float dx, float dz, float rr, float rs, U headingR, U headingS) noexcept {
+    if (!shapeR && !shapeS) return false;
+    return ShapeThreshold(L<uint16_t>(0x150fbc4u + image_delta, 0), threshold,
+                          shapeR, shapeS, dx, dz, rr, rs, headingR, headingS);
 }
 void EndStage(Stage& st, U contacts) {
     if (L<uint16_t>(Va(0x150fbc4), 0) != st.headingBias || L<uint16_t>(Va(0x14d0844), 0) != st.angleGate) Bump(GlobalsChanged);
@@ -742,35 +810,215 @@ bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Origina
     }
     return true;
 }
-bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context) {
+namespace {
+bool PublishPlan(const Stage& st, const Plan& p, void* rp, void* sp, bool trackers,U& native_callbacks) {
+    const U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
+    __try {
+        if (trackers && p.trackerR && (p.flags & FlagSUnit)) {
+            if (Track(p.trackerR, p.keyS,native_callbacks)) Bump(TrackerReplays);
+            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
+        }
+        if (trackers && p.trackerS && (p.flags & FlagRUnit)) {
+            if (Track(p.trackerS, p.keyR,native_callbacks)) Bump(TrackerReplays);
+            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
+        }
+        if (p.flags & FlagWriteR) *reinterpret_cast<volatile B*>(r + 0x13c) = 1;
+        if (p.flags & FlagWriteS) *reinterpret_cast<volatile B*>(s + 0x13c) = 1;
+        if (p.flags & FlagAvoid) {
+            using Slot = U (__thiscall*)(void*, void*, void*);
+            ++native_callbacks;
+            reinterpret_cast<Slot>(L<U>(L<U>(st.avoid, 0), 0x14))(reinterpret_cast<void*>(st.avoid), rp, sp);
+            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
+        Bump(ReplayFaults); return false;
+    }
+    Bump(Replays);
+    return true;
+}
+U OwnerObject(const Stage& st,U slot, U self) {
+    using Get = U (__thiscall*)(void*);
+    ++*st.replayNativeCallbacks;
+    const U value = reinterpret_cast<Get>(slot)(reinterpret_cast<void*>(self));
+    kntwr_battle::EstablishBattleFp();
+    return value;
+}
+bool RelationshipFallback(const Stage& st,U r) {
+    const U owner = OwnerObject(st,L<U>(L<U>(r, 0), 0x9c), r);
+    if (!owner) return false;
+    const U count = L<U>(owner, 0x66c), items = L<U>(owner, 0x670);
+    for (U i = 0; i < count; ++i) if (L<B>(L<U>(items, i * 4), 0xec) == 1) return false;
+    return true;
+}
+// 0x62F750: unit membership and slot/owner virtuals are ordered capabilities. All
+// direction/projection/oriented-radius decisions stay on the selected SSE2 backend.
+bool OwnedRelationship(const Stage& st, U r, U s) {
+    const U unit = L<U>(r, 0x1f0);
+    if (!unit) return RelationshipFallback(st,r);
+    using Membership = B (__thiscall*)(void*, void*, void*);
+    ++*st.replayNativeCallbacks;
+    const U member = reinterpret_cast<Membership>(Va(0x535af0))(reinterpret_cast<void*>(unit + 0xa80),
+        reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
+    kntwr_battle::EstablishBattleFp();
+    if (member != 1) return RelationshipFallback(st,r);
+    const float rx = L<float>(r, 0x48), rz = L<float>(r, 0x50);
+    const float sx = L<float>(s, 0x48), sz = L<float>(s, 0x50);
+    float vx, vz, reach;
+    U slot = 0;
+    if (L<B>(r, 0x35b) == 1 && L<B>(r, 0x2e4) == 0) {
+        const U node = OwnerObject(st,Va(0x7ff390), r + 0x2cc);
+        slot = OwnerObject(st,L<U>(L<U>(node, 0), 0x3c), node);
+        if (!slot) slot = OwnerObject(st,L<U>(L<U>(node, 0), 0x40), node);
+    }
+    if (slot) {
+        const port::XZ q = port::SlotPosition(slot);
+        vx = Sub(q.x, rx); vz = Sub(q.z, rz); reach = L<float>(slot, 0x20);
+    } else if (!L<B>(r, 0x117)) {
+        const port::XZ q = port::SlotPosition(r + 0x160);
+        vx = Sub(q.x, rx); vz = Sub(q.z, rz); reach = L<float>(r, 0x148);
+    } else {
+        if (!port::Gate(r)) return RelationshipFallback(st,r);
+        const U heading = L<uint16_t>(r, 0x64);
+        vx = L<float>(Va(0x176cff8), heading * 8); vz = L<float>(Va(0x176cffc), heading * 8);
+        reach = L<float>(r, 0x148);
+    }
+    bool supported = true;
+    if (StubResult(st, L<U>(L<U>(r, 0), 0xf0), r, supported) == 1 &&
+        StubResult(st, L<U>(L<U>(s, 0), 0xf0), s, supported) == 0) return true;
+    float svx = L<float>(Va(0x14d0848), 0), svz = L<float>(Va(0x14d084c), 0), sreach = 0;
+    bool sgate = false;
+    if (!L<B>(s, 0x117)) {
+        sgate = true;
+        const port::XZ q = port::SlotPosition(s + 0x160);
+        svx = Sub(q.x, sx); svz = Sub(q.z, sz); sreach = L<float>(s, 0x148);
+    } else if (port::Gate(s)) {
+        sgate = true;
+        const U heading = L<uint16_t>(s, 0x64);
+        svx = L<float>(Va(0x176cff8), heading * 8); svz = L<float>(Va(0x176cffc), heading * 8);
+        sreach = L<float>(s, 0x148);
+    }
+    const float dx = Sub(rx, sx), dz = Sub(rz, sz);
+    if (!Greater(Add(Mul(vx, dx), Mul(vz, dz)), 0) &&
+        StubResult(st, L<U>(L<U>(r, 0), 0xf0), r, supported) != 1) {
+        // The native projection is onto the forward ray, not a clamped segment.
+        const float qx = Sub(Add(rx, vx), rx), qz = Sub(Add(rz, vz), rz);
+        const float length = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(Add(Mul(qx, qx), Mul(qz, qz)))));
+        float t = 0;
+        if (Greater(length, 0)) {
+            const float inverse = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(st.one), _mm_set_ss(length)));
+            t = Add(Mul(Mul(inverse, qx), Mul(inverse, Sub(sx, rx))),
+                    Mul(Mul(inverse, qz), Mul(inverse, Sub(sz, rz))));
+            if (Greater(0, t)) t = 0;
+        }
+        const float ax = Sub(sx, Add(rx, Mul(t, qx))), az = Sub(sz, Add(rz, Mul(t, qz)));
+        const float rr = L<float>(r, 0x58), rs = L<float>(s, 0x58), sum = Add(rr, rs);
+        float threshold = Mul(sum, sum);
+        const U shapeR = L<U>(r, 0x60), shapeS = L<U>(s, 0x60);
+        if (shapeR || shapeS) {
+            const U angle = OwnedAngle(ax, az);
+            // 62FBA4 stores the quantized angle in [esp+2c]; 62FC15 subtracts that
+            // same value for R's shape (index zero). Preserve this native quirk.
+            ShapeThresholdAngle(L<uint16_t>(Va(0x14d0650), 0), threshold, shapeR, shapeS,
+                angle, rr, rs, angle, L<uint16_t>(s, 0x64));
+        }
+        if (!Greater(Add(Mul(ax, ax), Mul(az, az)), threshold)) return RelationshipFallback(st,r);
+    }
+    if (!sgate || GreaterEqual(0, Add(Mul(svx, dx), Mul(svz, dz))) || GreaterEqual(reach, sreach)) return true;
+    return RelationshipFallback(st,r);
+}
+bool RebindOwnedStage(Stage& live, U model) {
+    if (!model) return false;
+    live.model = model; live.avoid = L<U>(model, 0xcc); live.combat = L<U>(model, 0xc8);
+    if (!live.avoid) return false;
+    live.avoidBits = L<U>(live.avoid, 0x90);
+    if (!live.avoidBits || !L<U>(live.avoid, 0) || !L<U>(L<U>(live.avoid, 0), 0x14)) return false;
+    live.avoidSerialCap = EnlargedBitset(live.avoidBits,live.replayNativeCallbacks) ? kAvoidSerialCap : kStockAvoidSerialCap;
+    const U manager = L<U>(model, 0xb0);
+    return !manager || L<U>(manager, 0x1f0) <= kAvoidSerialCap;
+}
+// Only Replay grants virtual execution. Worker Predict merely identifies an owner continuation.
+// Rebind/replan before any tracker/agent/queue effect; never switch to the old contact algorithm.
+bool ReplayOwnedContinuation(const Stage& entry, U r, U s, Original original, void* context,U& native_callbacks) {
+    __try {
+        if (L<U>(L<U>(s, 0), 0x44) != entry.thunk44 || L<U>(L<U>(r, 0), 0x40) != entry.callback40) {
+            Bump(OwnerCallbacks);
+            ++native_callbacks;
+            const bool ok = original(context, reinterpret_cast<void*>(s), reinterpret_cast<void*>(r));
+            kntwr_battle::EstablishBattleFp();
+            return ok;
+        }
+        Stage live = entry;
+        live.replayNativeCallbacks = &native_callbacks;
+        if (!RebindOwnedStage(live, L<U>(L<U>(r, 0x28), 8)) || !ContactSerialsFit(live, r, s,&native_callbacks)) return false;
+        live.ownerCapabilities = true;
+        const bool different = L<U>(r, 0x44) != L<U>(s, 0x44);
+        if (different && !live.combat) return false;
+        Plan fresh{};
+        if (!different) {
+            // Trackers precede opaque predicate virtuals in 0x64CAD0.
+            U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
+            if (tr && L<U>(s, 0x1f0)) { if (Track(tr + 0x74c, L<U>(s, 0x2c),native_callbacks)) Bump(TrackerReplays); kntwr_battle::EstablishBattleFp(); }
+            if (ts && L<U>(r, 0x1f0)) { if (Track(ts + 0x74c, L<U>(r, 0x2c),native_callbacks)) Bump(TrackerReplays); kntwr_battle::EstablishBattleFp(); }
+        } else {
+            // Ordered tracker/unit-pair append and shared combat-witness capabilities.
+            using Tracker = void (__thiscall*)(void*, void*, void*);
+            U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
+            if (tr) { ++native_callbacks; reinterpret_cast<Tracker>(Va(0x52edb0))(reinterpret_cast<void*>(tr + 0x74c), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s)); kntwr_battle::EstablishBattleFp(); }
+            if (ts) { ++native_callbacks; reinterpret_cast<Tracker>(Va(0x52edb0))(reinterpret_cast<void*>(ts + 0x74c), reinterpret_cast<void*>(s), reinterpret_cast<void*>(r)); kntwr_battle::EstablishBattleFp(); }
+            using Witness = B (__thiscall*)(void*, void*, void*);
+            ++native_callbacks;
+            const U combat = reinterpret_cast<Witness>(Va(0x664100))(reinterpret_cast<void*>(live.combat), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
+            kntwr_battle::EstablishBattleFp();
+            if (combat == 1) {
+                using Queue = void (__thiscall*)(void*, void*, void*);
+                ++native_callbacks;
+                reinterpret_cast<Queue>(Va(0x629240))(reinterpret_cast<void*>(live.combat), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
+                kntwr_battle::EstablishBattleFp(); Bump(Replays); return true;
+            }
+            bool supported = true;
+            bool sameArm = StubResult(live, L<U>(L<U>(r, 0), 0xec), r, supported) == 1 ||
+                StubResult(live, L<U>(L<U>(s, 0), 0xec), s, supported) == 1 ||
+                StubResult(live, L<U>(L<U>(r, 0), 0xe8), r, supported) == 1 ||
+                StubResult(live, L<U>(L<U>(s, 0), 0xe8), s, supported) == 1;
+            if (!sameArm) {
+                sameArm = OwnedRelationship(live, r, s) || OwnedRelationship(live, s, r);
+            }
+            if (!sameArm) { Bump(Replays); return true; }
+        }
+        PredictDecisions(live, fresh, r, s, 0);
+        if (fresh.kind != KindPort) return false;
+        return PublishPlan(live, fresh, reinterpret_cast<void*>(r), reinterpret_cast<void*>(s), false,native_callbacks);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        kntwr_battle::EstablishBattleFp(); Bump(ReplayFaults); return false;
+    }
+}
+}
+bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context,U& native_callbacks) {
+    native_callbacks = 0;
+    if (st.ownedArithmetic && (st.callback40 != Va(0x64cad0) || st.thunk44 != Va(0x64cc70))) return false;
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
+    if (st.ownedArithmetic && p.kind != KindPort) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
+    if (st.ownedArithmetic && (L<U>(L<U>(r, 0x28), 8) != st.model ||
+        L<U>(st.model, 0xcc) != st.avoid || L<U>(st.model, 0xc8) != st.combat))
+        return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
     if (p.kind == KindSerialOutOfBounds) return false;
-    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s)) return false;
-    if (p.kind != KindPort) { Bump(OwnerCallbacks); return original(context, sp, rp); }
-    // A stale plan may use the original only while its current bitmap supports both serials.
-    // Beyond the active contract, fail explicitly instead of letting native code write out of bounds.
+    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s,&native_callbacks)) return false;
+    if (p.kind != KindPort) { Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp); }
+    // Only the unselected legacy path may reuse the old body for a stale plan.
+    // Selected replay rebinds/replans before effects; no out-of-contract native write is permitted.
     if (p.flags & FlagUsedAvail) {
         U bits = L<U>(st.avoid, 0x90), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
         U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
         if (sr >= cap || ss >= cap) return false;
         if (bits != st.avoidBits || ManagerBit(bits, sr, cap) != ((p.flags & FlagBitR) ? 1u : 0u) ||
             ManagerBit(bits, ss, cap) != ((p.flags & FlagBitS) ? 1u : 0u)) {
-            Bump(ReplayRevalidated); Bump(OwnerCallbacks);
-            return original(context, sp, rp);
+            Bump(ReplayRevalidated);
+            if (st.ownedArithmetic) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
+            Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp);
         }
     }
-    __try {
-        if (p.trackerR && (p.flags & FlagSUnit) && Track(p.trackerR, p.keyS)) Bump(TrackerReplays);
-        if (p.trackerS && (p.flags & FlagRUnit) && Track(p.trackerS, p.keyR)) Bump(TrackerReplays);
-        if (p.flags & FlagWriteR) *reinterpret_cast<volatile B*>(r + 0x13c) = 1;
-        if (p.flags & FlagWriteS) *reinterpret_cast<volatile B*>(s + 0x13c) = 1;
-        if (p.flags & FlagAvoid) {
-            using Slot = U (__thiscall*)(void*, void*, void*);
-            reinterpret_cast<Slot>(L<U>(L<U>(st.avoid, 0), 0x14))(reinterpret_cast<void*>(st.avoid), rp, sp);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { Bump(ReplayFaults); return false; }
-    Bump(Replays);
-    return true;
+    return PublishPlan(st, p, rp, sp, true,native_callbacks);
 }
 void Sample(U out[WordCount]) { for (U i = 0; i < WordCount; ++i) out[i] = static_cast<U>(words[i]); }
 }

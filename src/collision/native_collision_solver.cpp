@@ -8,6 +8,7 @@
 #include <string.h>
 #include "loco/native_owned_grid.h"
 #include "native_contact.h"
+#include "../worker/kntwr_pool_census.h"
 
 #pragma float_control(precise, on, push)
 namespace kntwr_collide {
@@ -1085,9 +1086,10 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
             // same-team effects (or runs the original for every other plan kind).
             const kntwr_contact::Plan& plan=a.plans[a.acceptedFirst[i]+n];
             kntwr_contact::CountPlan(plan);
+            std::uint32_t native_callbacks=0;
             completed=binding.contact_mode==kntwr_contact::ModeShadow ?
                 kntwr_contact::Shadow(*j.contact,plan,contactIndex,r,s,&ContactOriginal,&j) :
-                kntwr_contact::Replay(*j.contact,plan,r,s,&ContactOriginal,&j);
+                kntwr_contact::Replay(*j.contact,plan,r,s,&ContactOriginal,&j,native_callbacks);
         } else completed=CallbackGuard(j,s,r);
         ++contactIndex;
         if (!completed) {
@@ -1262,6 +1264,7 @@ bool Start(const Binding& value) {
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
     QueryPerformanceFrequency(&frequency);
+    kntwr_pool_census::Name(&Chunk, "contact");
     return true;
 }
 U EstimateActivationBytes(const kntwr_workload::Capacity& capacity) {

@@ -2,6 +2,8 @@
 kntwr_runtime_sources(
   kntwr_runtime.cpp
   kntwr_alloc_census.cpp
+  kntwr_deferred_join.cpp
+  kntwr_tick_spin.cpp
 )
 # In-memory gameplay patch (data/*.ntwpatch embedded by tools/apply_ntwpatch.py embed). NOT a runtime DLL source: the launcher
 # (kntwr.exe) applies it to the suspended game before the first instruction runs, and the oracle links the same file.

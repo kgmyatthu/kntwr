@@ -21,8 +21,9 @@
 //     kernel read: the layout floats, the container with its class-A/B children, surface cells / ring nodes / frames, the
 //     men (pointer, x, z, angle, class, marker, skip flag), the unit flags.  Workers never see a game pointer.
 //   * Execute (main thread + persistent team): ONE dispatch for all prepared units (one chunk per unit, largest unit first),
-//     barrier on return, no polling, no per-unit hand-off, no allocation.  A chunk runs Generate -> ToSlotArrays -> AssignUnit
-//     on the unit's private block with MXCSR 0x1F80 and the x87 control word captured at Prepare.
+//     barrier on return, no polling, no per-unit hand-off, no allocation.  A chunk runs Generate (unless PrepareGenerated
+//     supplied a native-slot snapshot) -> ToSlotArrays -> AssignUnit on the unit's private block with MXCSR 0x1F80 and
+//     the x87 control word captured at Prepare.
 //   * Consume (main thread, original call site): re-reads the live men / unit / layout / slot records the original
 //     assignment reads, compares them bit-for-bit with the snapshot and only then writes the entry vector (formation+0x518)
 //     exactly as 0x5373F0 leaves it.  ANY difference returns kFallback and the caller runs the original 0x18F0A00 call.
@@ -30,11 +31,13 @@
 //     The port's slots are computed WITHOUT a terrain snapshot (Input::terrain == nullptr): terrain-resident records carry
 //     yValid = 0 and only their world x / z (which do not depend on Y) are used, to feed the assignment and to be compared
 //     with the real records.  The port's records are never written into the game: this module has no slot-record encoder, so
-//     an unknown-height record cannot reach the game.  Replacing the native generator would need a terrain-correct Y and a
-//     snapshot-equality proof of the whole container, which this module deliberately does not claim.
+//     an unknown-height record cannot reach the game.  R2 PrepareGenerated instead copies those native records at
+//     0x555CEB, marks their terrain Y valid, and skips the ported generator; workers still receive only private slots.
+//     Replacing the native generator would need a terrain-correct Y and a snapshot-equality proof of the whole container,
+//     which this module deliberately does not claim.
 //   * Main-thread-only items stay on the owner: 0x54C8B0 (unit predicate; its chain 0x55C9A0 -> 0x57ACA0 -> 0x57AC90 / 0x557450 was
 //     disassembled as pure reads of the unit's vector, with no writes and no indirect calls), the game allocator (0x445A50 /
-//     0xFF7EF0), 0x80E9D0 for parent-relative slot records (Consume only), the optional second consumer 0x539CA5.
+//     0xFF7EF0), 0x80E9D0 for parent-relative slot records (PrepareGenerated/Consume only), the optional second consumer 0x539CA5.
 //   * Prepare executes NO game callback that is not a pinned pure function.  The two callbacks the original generator reaches per
 //     surface cell / ring node are never called: ring link 0x6B7F50 (its 56-byte body is pinned at Init and re-implemented as
 //     reads, RingLink) and the cell's vtable[+0x10] frame receiver.  Their targets (link object vtable slot 0, cell vtable
@@ -128,6 +131,8 @@ struct Config {
     uint32_t maxNodes = 4096;         // ring nodes per unit
     uint32_t maxCooldown = 0;         // +0x2788 accepted at Prepare (0 = exactly the 0x581200 gate; the order of 0x580A30
                                       // relative to Prepare is not pinned, a larger value only trades wasted jobs for hits)
+    uint32_t commandFOffset = 0x1C;   // 0x581200 uses +0x1C; army command 0x5736B0 passes +0x2C to 0x57B000
+    uint32_t commandContainerOffset = 0x18; // 0x581200 uses +0x18; army 0x57B000 receives container at cmd+0x28
 };
 
 struct Stats {
@@ -141,6 +146,11 @@ struct Stats {
 struct Dispatcher {
     void(__stdcall* dispatch)(uint32_t user, uint32_t body, uint32_t chunks, void* ctx) = nullptr;
     uint32_t user = 0;
+};
+// Called from the dispatch body (and the serial Execute caller). Null = retain the scalar standalone Batch path.
+struct WorkspaceProvider {
+    ntw_solver::Workspace*(*get)(void* user) = nullptr;
+    void* user = nullptr;
 };
 
 // The four stack arguments of 0x18F0A00 plus its ECX formation receiver.
@@ -168,7 +178,7 @@ struct alignas(64) UnitJob {
     uint32_t layoutBits[4];                  // layout +8,+0xC,+0x10,+0x14 (diagnostic)
     int32_t layoutIndex;
     uint16_t fpuControlWord;
-    uint8_t flag, unitFlag, modEligible, pad0;
+    uint8_t flag, unitFlag, modEligible, slotsReady; // slotsReady: 0x555CEB native-slot snapshot, skip worker Generate
     uint32_t* manPtr;                        // men man pointers in formation+0x1C order
     ntw_formation::ArenaViews views;         // man / slot SoA, entries, scratch
     ntw_formation_layout::Piece* pieces;
@@ -195,8 +205,13 @@ public:
     void Begin();
     // Main thread.  `command` = the 0x581200 command object (formation = [cmd+4], container = [cmd+0x18], f = [cmd+0x1C]).
     Reason Prepare(uint32_t command, uint32_t* unitIndex);
+    // Main thread, at R2's existing assign hook. formation-command-callees.asm: "00576B3D call 0x7f2d70";
+    // army-formation-closure.asm: "00555CD5 call dword ptr [eax + 0x24]" then "00555CEB call 0x18f0a00".
+    // The container/layout stages cannot be gathered at army entry; this deepest available seam snapshots the real
+    // native 36-byte slots and moves only the two assignment solves to workers.
+    Reason PrepareGenerated(uint32_t command, uint32_t resolvedFormation, const AssignCall& call, uint32_t* unitIndex);
     // Main thread.  One dispatch for every prepared job; returns after the barrier.
-    Reason Execute(const Dispatcher& dispatcher, uint32_t* jobsRun);
+    Reason Execute(const Dispatcher& dispatcher, uint32_t* jobsRun, const WorkspaceProvider& workspaces = WorkspaceProvider());
     // Main thread, at the original 0x18F0A00 call (0x555CEB / 0x539CA5).  Single use per job.
     ConsumeResult Consume(const AssignCall& call);
     // Main thread, end of tick: counts jobs nobody consumed.
@@ -221,6 +236,8 @@ private:
     bool ResolveClass(uint32_t vtable, uint8_t* anchored, uint8_t* officer);
     int32_t AddFrame(UnitJob& j, uint32_t* framePtrs, uint32_t* frameCount, uint32_t capacity, uint32_t ptr);
     Reason PrepareImpl(uint32_t command, uint32_t* unitIndex);
+    Reason PrepareGeneratedImpl(uint32_t command, uint32_t resolvedFormation, const AssignCall& call, uint32_t* unitIndex);
+    Reason PrepareMen(UnitJob& job, uint32_t menArray, uint32_t unit, uint32_t generator);
     Reason ConsumeImpl(const AssignCall& call, ConsumeResult* out);
     Reason Commit(UnitJob& j, const AssignCall& call);
     void RunJob(UnitJob& j) const;
@@ -239,6 +256,7 @@ private:
     ManClass classes_[16] = {};
     uint32_t classCount_ = 0;
     bool initialised_ = false, epochOpen_ = false;
+    WorkspaceProvider workspaces_{};
     Stats stats_{};
 };
 

@@ -530,6 +530,156 @@ void HighDomain(const Image& patched, const Image& stock) {
     NativeGetterGeometry(patched, stock, true);
     kntwr_query_identity::SetManager(nullptr);
 }
+
+// Direct consumer seam: kntwr_query_seen over test-owned native bitmaps. No native image runs here;
+// only actual Seen results are asserted. More than 256 distinct bitmap addresses guarantee, by
+// pigeonhole, that some banks share any 256-way index of a thread's banks, without mirroring a hash.
+namespace bank_boundary {
+constexpr U kMain = 600, kWorker = 300, kWorkers = 2, kTotal = kMain + kWorker * kWorkers, kWords = 2048;
+static_assert(kMain > 256 && kWorker > 256, "every thread's bank count exceeds a 256-way index");
+std::vector<U> storage;
+U* Bm(U i) { return storage.data() + static_cast<size_t>(i) * kWords; }
+void NativeSet(U* bm, U serial) { bm[(serial & 0xFFFFu) >> 5] |= 1u << (serial & 31u); }
+void NativeClear(U* bm, U serial) { bm[(serial & 0xFFFFu) >> 5] &= ~(1u << (serial & 31u)); }
+U Peek(U* bm, U serial) { return kntwr_query_seen(bm, serial, 0); }
+// Query-consumer contract: Seen(mark=1), then the native dedup write for a first visit.
+U Visit(U* bm, U serial) {
+    const U seen = kntwr_query_seen(bm, serial, 1);
+    if (!seen) NativeSet(bm, serial);
+    return seen;
+}
+// Disjoint low-u16 ranges per role; every bank owns one serial of each role.
+U PreId(U i) { return 3000 + i; }                        // native page-zero bit set before first Seen
+U QId(U i) { return 5000 + i; }                          // second preexisting page-zero bit
+U UId(U i) { return ((1 + i % 5) << 16) | (10000 + i); } // high-page identity marked by Visit
+U LId(U i) { return 20000 + i; }                         // reset-lifetime identity
+
+void Prepare(U first, U count) {
+    for (U i = first; i < first + count; ++i) { NativeSet(Bm(i), PreId(i)); NativeSet(Bm(i), QId(i)); }
+}
+// First Seen on a bank copies native page zero; a different high page with the same low alias is not seen.
+void Create(U first, U count) {
+    for (U i = first; i < first + count; ++i) {
+        Require(Peek(Bm(i), PreId(i)) == 1, "preexisting native page-zero bit survives first bank creation");
+        Require(Peek(Bm(i), QId(i)) == 1, "second preexisting page-zero bit survives first bank creation");
+        Require(Peek(Bm(i), (1u << 16) | PreId(i)) == 0, "same low alias in another high page is not seen");
+    }
+}
+void Cross(U first, U count) {
+    for (U i = first; i < first + count; ++i) {
+        for (U j = first; j < first + count; ++j) {
+            Require((Peek(Bm(j), UId(i)) == 1) == (i == j), "bitmap banks never alias another bitmap's marks");
+            Require((Peek(Bm(j), PreId(i)) == 1) == (i == j), "preexisting page-zero bits never alias another bitmap");
+        }
+        Require(Peek(Bm(i), (7u << 16) | (UId(i) & 0xFFFFu)) == 0, "unmarked high page with a marked low alias");
+        Require(Peek(Bm(i), UId(i)) == 1, "own mark remains after every other bank was created and queried");
+    }
+}
+void Marks(U first, U count) {
+    for (U i = first; i < first + count; ++i) Require(Visit(Bm(i), UId(i)) == 0, "first visit of a high identity is unseen");
+}
+// A fresh generation: stale marks are gone, native page-zero bits are re-read, and Seen still works.
+void FreshGeneration(U first, U count) {
+    for (U i = first; i < first + count; ++i) {
+        Require(Peek(Bm(i), UId(i)) == 0 && Peek(Bm(i), UId(i)) == 0, "Stop discards marks and unmarked Seen stays unmarked");
+        Require(Peek(Bm(i), PreId(i)) == 1 && Peek(Bm(i), QId(i)) == 1, "new generation copies native page-zero bits");
+    }
+    Marks(first, count);
+    Cross(first, count);
+}
+// Stock 542AA0 clears one low bit; the next zero-bit visit starts a fresh lifetime for ALL high pages.
+void ResetLifetime(U first, U count) {
+    static const U highs[] = {0, 1, 2, 5, 0xFFFF};
+    for (U i = first; i < first + count; ++i) {
+        U* bm = Bm(i);
+        const U l = LId(i), neighbor = l ^ 1u, otherWord = l + 32;
+        for (U h : highs) Require(Visit(bm, (h << 16) | l) == 0, "first visit per high page is unseen");
+        for (U h : highs) Require(Visit(bm, (h << 16) | l) == 1, "second visit per high page is seen");
+        Require(Visit(bm, neighbor) == 0 && Visit(bm, (2u << 16) | neighbor) == 0, "same-word alias marks");
+        Require(Visit(bm, (1u << 16) | otherWord) == 0 && Visit(bm, (0xFFFFu << 16) | otherWord) == 0, "other-word marks");
+        NativeClear(bm, l);
+        Require(Visit(bm, (2u << 16) | l) == 0, "native clear starts a fresh lifetime for the marked page");
+        for (U h : {0u, 1u, 5u, 0xFFFFu})
+            Require(Peek(bm, (h << 16) | l) == 0, "native clear reset every other high page of that low alias");
+        Require(Peek(bm, (2u << 16) | l) == 1, "re-marked page is seen after the reset");
+        Require(Peek(bm, neighbor) == 1 && Peek(bm, (2u << 16) | neighbor) == 1, "native clear leaves adjacent-bit aliases");
+        Require(Peek(bm, (1u << 16) | otherWord) == 1 && Peek(bm, (0xFFFFu << 16) | otherWord) == 1,
+            "native clear leaves other-word marks");
+        Require(Peek(bm, (3u << 16) | l) == 0, "never-marked page is not seen");
+        // A copied page-zero bit follows the native bit: clear, then that identity is a fresh lifetime.
+        NativeClear(bm, QId(i));
+        Require(Peek(bm, QId(i)) == 0, "native clear resets a preexisting copied page-zero bit");
+        Require(Peek(bm, PreId(i)) == 1, "other preexisting page-zero bit is unchanged by the reset");
+        NativeSet(bm, QId(i)); // restore the native bit so a later generation copies it as page-zero state
+    }
+}
+
+struct Worker {
+    U first, count; HANDLE ready, go;
+};
+struct Probe { U* bm; U serial; U peek, visited, after; };
+DWORD WINAPI ProbeMain(void* context) {
+    Probe& p = *static_cast<Probe*>(context);
+    p.peek = Peek(p.bm, p.serial); p.visited = Visit(p.bm, p.serial); p.after = Peek(p.bm, p.serial);
+    return 0;
+}
+DWORD WINAPI WorkerMain(void* context) {
+    Worker& w = *static_cast<Worker*>(context);
+    Prepare(w.first, w.count); Create(w.first, w.count); Marks(w.first, w.count); Cross(w.first, w.count);
+    SetEvent(w.ready);                                // alive but quiescent while Stop executes
+    Require(WaitForSingleObject(w.go, 60000) == WAIT_OBJECT_0, "worker released after Stop");
+    FreshGeneration(w.first, w.count);                // stale per-thread state cannot survive the new generation
+    return 0;
+}
+
+void Run() {
+    kntwr_query_identity::Stop();                     // quiescent: nothing else touches Seen here
+    storage.assign(static_cast<size_t>(kTotal) * kWords, 0);
+    current = "query bank lookup: >256 bitmaps, preexisting bits, resets";
+    Worker workers[kWorkers]{};
+    HANDLE threads[kWorkers]{};
+    for (U t = 0; t < kWorkers; ++t) {
+        workers[t] = {kMain + t * kWorker, kWorker, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        Require(workers[t].ready && workers[t].go, "worker events");
+        threads[t] = CreateThread(nullptr, 0, &WorkerMain, &workers[t], 0, nullptr);
+        Require(threads[t] != nullptr, "worker thread created");
+    }
+    Prepare(0, kMain); Create(0, kMain); Marks(0, kMain); Cross(0, kMain);
+    ResetLifetime(0, kMain); ++cases;
+    // Caller-owned banks are per thread: concurrent workers on distinct bitmaps are populated too.
+    for (U t = 0; t < kWorkers; ++t)
+        Require(WaitForSingleObject(workers[t].ready, 60000) == WAIT_OBJECT_0, "worker populated its banks");
+    current = "query bank lookup: Stop with alive callers then reuse";
+    kntwr_query_identity::Stop();
+    FreshGeneration(0, kMain); ++cases;               // same alive caller thread, same bitmap addresses
+    for (U t = 0; t < kWorkers; ++t) SetEvent(workers[t].go);
+    Require(WaitForMultipleObjects(kWorkers, threads, TRUE, 60000) == WAIT_OBJECT_0, "workers finished");
+    for (HANDLE h : threads) CloseHandle(h);
+    for (const Worker& w : workers) { CloseHandle(w.ready); CloseHandle(w.go); }
+    current = "query bank lookup: thread isolation";
+    // Workers marked their own banks on bitmaps main never queried: only the native page-zero bit is shared.
+    for (U i = kMain; i < kTotal; ++i) {
+        Require(Peek(Bm(i), UId(i)) == 0, "another thread's bank marks are invisible");
+        Require(Peek(Bm(i), PreId(i)) == 1, "native page-zero bit is visible to every thread");
+    }
+    // And the reverse, with a live thread created after main's marks on the same bitmap address.
+    Probe probe{Bm(0), (9u << 16) | LId(0), 0, 0, 0};
+    Require(Visit(probe.bm, probe.serial) == 0 && Peek(probe.bm, probe.serial) == 1, "main marks its own bank");
+    HANDLE other = CreateThread(nullptr, 0, &ProbeMain, &probe, 0, nullptr);
+    Require(other != nullptr && WaitForSingleObject(other, 60000) == WAIT_OBJECT_0, "probe thread joined");
+    CloseHandle(other);
+    Require(probe.peek == 0 && probe.visited == 0 && probe.after == 1, "second thread has its own bank on the same bitmap");
+    Require(Peek(probe.bm, probe.serial) == 1, "main bank is unchanged by the second thread");
+    ++cases;
+    // Two Stops with no query between them, then reuse again with the same thread and bitmaps.
+    current = "query bank lookup: repeated generations";
+    kntwr_query_identity::Stop(); kntwr_query_identity::Stop();
+    FreshGeneration(0, kMain); ++cases;
+    kntwr_query_identity::Stop();
+    storage.clear(); storage.shrink_to_fit();
+}
+} // namespace bank_boundary
 } // namespace
 
 int main(int argc, char** argv) {
@@ -540,9 +690,11 @@ int main(int argc, char** argv) {
     Emit(patched);
     LowDomain(patched, stock);
     HighDomain(patched, stock);
+    bank_boundary::Run();
     kntwr_query_identity::Stop();
     if (clones.allocation) VirtualFree(clones.allocation, 0, MEM_RELEASE);
     std::printf("PASS native_query_identity_oracle: %u actual emitted-root cases; stock lowdomain equivalence; "
-        "full pointer identities 1/65535/65536/65537/119999; native geometry, order, reset, contexts and nested banks\n", cases);
+        "full pointer identities 1/65535/65536/65537/119999; native geometry, order, reset, contexts and nested banks; "
+        "direct Seen >256 banks, native-bit/high-page resets, Stop reuse, thread isolation\n", cases);
     return 0;
 }

@@ -1,6 +1,10 @@
 #include "native_finalizer.h"
+#include "battle/native_battle_intent.h"
 #include <string.h>
 #include <windows.h>
+#include <xmmintrin.h>
+
+#pragma fenv_access(on)
 
 static_assert(sizeof(void*) == 4, "0x819770 is the pinned Win32 x86 original");
 namespace kntwr_finalizer {
@@ -21,7 +25,455 @@ inline void Mix(U& h, U value) {
 inline U Detail(Refusal r) { return kDetailBase + r; }
 } // namespace
 
-void Bind(U imageBase) { g_delta = imageBase - 0x400000; g_bound = imageBase != 0; }
+namespace {
+// The hot body has process-lifetime binding: the mapped image and its native helpers remain
+// callable after shadow/reset transitions.  These addresses deliberately do not use g_delta.
+U s_hotBase, s_hotDelta;
+using PostureStep = void (__thiscall*)(U fsm);
+using SurfaceProbe = void (__thiscall*)(U model, const float* position, U surface);
+PostureStep s_postureStep;
+SurfaceProbe s_surfaceProbe;
+bool s_postureStock;
+
+inline U H(U va) { return va + s_hotDelta; }
+inline float F(U p) { return *reinterpret_cast<const float*>(p); }
+inline float& FR(U p) { return *reinterpret_cast<float*>(p); }
+inline U& DR(U p) { return *reinterpret_cast<U*>(p); }
+inline uint8_t& BR(U p) { return *reinterpret_cast<uint8_t*>(p); }
+inline void StoreW(U p, uint16_t value) { *reinterpret_cast<uint16_t*>(p) = value; }
+inline float Sqrt(float value) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value))); }
+inline float Min(float a, float b) { return _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+inline float Max(float a, float b) { return _mm_cvtss_f32(_mm_max_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+
+__declspec(noreturn) void FailOwnedReceiver() {
+    // An activated owned phase cannot fall back to the original after a stale binding.
+    RaiseFailFastException(nullptr, nullptr, 0);
+    __assume(0);
+}
+
+// The selected battle path uses a fixed SSE2 numerical environment. Native interactions
+// are still real owner-thread calls, but cannot leave a different environment behind.
+struct OwnedFp {
+    bool restore;
+    unsigned saved_mxcsr;
+    unsigned short saved_x87;
+    explicit OwnedFp(bool active) : restore(false), saved_mxcsr(0), saved_x87(0) {
+        if (!active) return;
+        saved_mxcsr = _mm_getcsr();
+        unsigned short control;
+        __asm { fnstcw control }
+        saved_x87 = control;
+        restore = control != 0x027f || (saved_mxcsr & 0xFFC0u) != 0x1f80;
+        if (restore) Canonical();
+        else kntwr_battle::BattleIntentEnvelopeSkipped();
+    }
+    static void Canonical() {
+        const unsigned short control = 0x027f;
+        _mm_setcsr(0x1f80);
+        __asm { fldcw control }
+    }
+    ~OwnedFp() {
+        if (!restore) return;
+        _mm_setcsr(saved_mxcsr);
+        const unsigned short control = saved_x87;
+        __asm { fldcw control }
+    }
+};
+
+// Only the hot pose/motion travels through the numerical kernel. Posture, attachments,
+// terrain and animation remain explicit ordered native interactions, never a receiver copy.
+struct CompactMotion {
+    U receiver;
+    bool owned;
+    float x, y, z, dx, dy, dz;
+    uint16_t heading;
+    explicit CompactMotion(U r) : receiver(r), owned(kntwr_battle::BattleIntentActive()) {
+        if (owned && !kntwr_battle::BattleIntentValidate(reinterpret_cast<void*>(r)))
+            FailOwnedReceiver();
+        Capture();
+    }
+    void Capture() {
+        x = F(receiver + 0x48); y = F(receiver + 0x4C); z = F(receiver + 0x50);
+        dx = F(receiver + 0xD4); dy = F(receiver + 0xD8); dz = F(receiver + 0xDC);
+        heading = W(receiver + 0x64);
+    }
+    void Publish() const {
+        FR(receiver + 0xD4) = dx;
+        FR(receiver + 0xD8) = dy;
+        FR(receiver + 0xDC) = dz;
+    }
+    ~CompactMotion() {
+        if (owned && !kntwr_battle::BattleIntentRecord(reinterpret_cast<void*>(receiver)))
+            FailOwnedReceiver();
+        Publish();
+    }
+};
+
+struct NativeInteraction {
+    CompactMotion& motion;
+    explicit NativeInteraction(CompactMotion& value) : motion(value) { motion.Publish(); }
+    ~NativeInteraction() {
+        if (motion.owned) {
+            OwnedFp::Canonical();
+            if (!kntwr_battle::BattleIntentValidate(reinterpret_cast<void*>(motion.receiver)))
+                FailOwnedReceiver();
+        }
+        motion.Capture();
+    }
+};
+
+uint16_t OwnedAtanHeading(float x, float z) {
+    const float angle = kntwr_battle::ComputeBattleAtanRadians(x, z);
+    const __m128 scaled = _mm_mul_ss(_mm_set_ss(angle), _mm_set_ss(10430.378350470453f));
+    return static_cast<uint16_t>(_mm_cvtss_si32(scaled));
+}
+uint16_t AtanHeading(float deltaX, float deltaZ) {
+    float angle, scaled;
+    int32_t raw;
+    __asm {
+        fld dword ptr [deltaX]
+        fld dword ptr [deltaZ]
+        fpatan
+        fstp dword ptr [angle]
+    }
+    scaled = angle * F(H(0x1325DAC));
+    __asm {
+        fld dword ptr [scaled]
+        fistp dword ptr [raw]
+    }
+    return static_cast<uint16_t>(raw);
+}
+
+int32_t HalfIndex(float scale, float coordinate, bool owned) {
+    const float product = scale * coordinate;
+    const float negativeHalf = -0.5f;
+    if (owned) return _mm_cvtss_si32(_mm_set_ss(product * 2.0f - 0.5f)) >> 1;
+    int32_t index;
+    __asm {
+        fld dword ptr [product]
+        fadd st(0), st(0)
+        fadd dword ptr [negativeHalf]
+        fistp dword ptr [index]
+    }
+    return index >> 1;
+}
+
+float ProbeSurface(U model, const float* position, U surface) {
+    // The original returns ST0 and the caller immediately rounds it to a float.  Keeping the
+    // mapped helper also lets a terrain implementation interpose on its ordinary call site.
+    s_surfaceProbe(model, position, surface);
+    float sample;
+    __asm { fstp dword ptr [sample] }
+    return sample;
+}
+
+void Transform(const U r, float* out) {
+    const U frame = D(r + 0x170);
+    const float x = F(r + 0x160), y = F(r + 0x164), z = F(r + 0x168);
+    if (!frame) {
+        out[0] = x; out[1] = y; out[2] = z;
+        return;
+    }
+    // Inline 7F4950, retaining its multiply/add grouping and its unused y result.
+    float ox = F(frame + 0xA0) * y;
+    ox = ox + F(frame + 0x9C) * x;
+    ox = ox + F(frame + 0xA4) * z;
+    out[0] = ox + F(frame + 0x80);
+    float oz = F(frame + 0xAC) * y;
+    oz = oz + F(frame + 0xA8) * x;
+    oz = oz + F(frame + 0xB0) * z;
+    out[1] = oz + F(frame + 0x84);
+    float oy = F(frame + 0xB8) * y;
+    oy = oy + F(frame + 0xB4) * x;
+    oy = oy + F(frame + 0xBC) * z;
+    out[2] = oy + F(frame + 0x88);
+}
+
+void Posture(const U r, CompactMotion& motion) {
+    const U state = D(r + 0xF8);
+    if (s_postureStock && !state) {
+        if (motion.owned) kntwr_battle::BattleIntentEnvelopeSkipped();
+        return;
+    }
+    const U table = D(r + 0xF4);
+    if (s_postureStock && state == H(0x1454198) && D(state) == H(0x1346A84) &&
+        D(H(0x1346A84)) == H(0x44C230) && D(H(0x1346A84) + 8) == H(0x7DE750) &&
+        table && D(table + 8) == H(0x5D66E0) && D(table + 0x3C) == H(0x5D6FB0)) {
+        // The verified rest next/update/getter cycle is idempotent for every budget.
+        FR(r + 0x148) = (B(r + 0x110) & 1) && B(r + 0x118) ? F(r + 0x10C) : 0.0f;
+        StoreW(r + 0x140, W(H(0x150FB24)));
+        if (motion.owned) kntwr_battle::BattleIntentEnvelopeSkipped();
+        return;
+    }
+    NativeInteraction interaction(motion);
+    s_postureStep(r + 0xF4);
+}
+
+void __fastcall FinalizerEntry(uint8_t* receiver, void*) {
+    const U r = reinterpret_cast<U>(receiver);
+    CompactMotion motion(r);
+    OwnedFp fp(motion.owned);
+    DR(r + 0x1A0) = 0;
+    DR(r + 0x154) = 0;
+    if (B(r + 0x18C) == 1) {
+        DR(r + 0x154) = 1;
+        return;
+    }
+    BR(r + 0x11A) = 0;
+    BR(r + 0x131) = 0;
+    BR(r + 0x198) = 0;
+
+    const float posX = motion.x, posZ = motion.z;
+    float transformed[3];
+    Transform(r, transformed);
+    const float outX = transformed[0], outZ = transformed[2];
+    FR(r + 0x11C) = outX;
+    FR(r + 0x120) = outZ;
+    const U frame = D(r + 0x170);
+    const uint16_t targetHeading = frame ? static_cast<uint16_t>(W(frame + 0x1E4) + W(r + 0x16C)) : W(r + 0x16C);
+    const float dx = outX - posX, dz = outZ - posZ;
+    uint16_t moveHeading = motion.owned ? OwnedAtanHeading(dx, dz) : AtanHeading(dx, dz);
+
+    U attached = D(r + 0x18);
+    if (attached) {
+        BR(r + 0x130) = 1;
+        uint16_t attachedHeading = W(H(0x150FB24));
+        const U object = D(attached + 0x24);
+        using AttachedHeading = uint8_t (__thiscall*)(U self, uint16_t* heading, float yaw);
+        NativeInteraction interaction(motion);
+        const uint8_t accepted = reinterpret_cast<AttachedHeading>(D(D(object) + 0x30))(
+            object, &attachedHeading, F(r + 0x20));
+        if (accepted == 1) moveHeading = attachedHeading;
+    } else {
+        BR(r + 0x130) = 0;
+    }
+
+    if (B(r + 0x110) & 3) {
+        const U entry = H(0x176CFF8) + static_cast<U>(targetHeading) * 8;
+        const float dot = F(entry + 4) * dz + F(entry) * dx;
+        if (0.0f > dot) BR(r + 0x11A) = 1;
+    }
+
+    DR(r + 0x104) = D(r + 0x15C);
+    if (D(D(r) + 0x84) == H(0x659220)) {
+        if (D(r + 0x1B8) - 0x19u <= 1) DR(r + 0x104) = 0x40C90FDB;
+    } else {
+        using TurnRate = void (__thiscall*)(U self, U output);
+        NativeInteraction interaction(motion);
+        reinterpret_cast<TurnRate>(D(D(r) + 0x84))(r, r + 0x104);
+    }
+
+    const float distance = Sqrt(dx * dx + dz * dz);
+    FR(r + 0x144) = distance;
+    if (distance > 0.0f) StoreW(r + 0x124, static_cast<uint16_t>(moveHeading - motion.heading));
+    else StoreW(r + 0x124, W(H(0x150FB24)));
+    StoreW(r + 0x126, static_cast<uint16_t>(targetHeading - motion.heading));
+
+    const float requested = F(r + 0x194), maximum = F(r + 0x10C);
+    FR(r + 0x128) = 0.0f > requested ? 0.0f : requested > maximum ? maximum : requested;
+    DR(r + 0x148) = 0;
+    StoreW(r + 0x140, W(H(0x150FB24)));
+    const int32_t tick = static_cast<int32_t>(D(D(D(r + 0x28) + 8) + 0x58));
+    double modelTick = static_cast<double>(tick);
+    modelTick += *reinterpret_cast<const double*>(H(0x1318130) + 8 * (static_cast<U>(tick) >> 31));
+    float scaledTick = static_cast<float>(modelTick);
+    scaledTick = scaledTick * F(H(0x131A7B0));
+    BR(r + 0x13D) = F(r + 0x138) > scaledTick ? 1 : 0;
+    Posture(r, motion);
+
+    if (B(r + 0x117) == 0 || (B(r + 0x110) & 1)) DR(r + 0x154) = B(r + 0x119) == 1 ? 2 : 1;
+    StoreW(r + 0xE0, static_cast<uint16_t>(W(r + 0xE0) + W(r + 0x140)));
+    if (B(r + 0xB6) == 1 || D(r + 0x18)) BR(r + 0x131) = 0;
+
+    float dirX = F(H(0x150FCA0)), dirZ = F(H(0x150FCA4));
+    const bool headingMode = B(H(0x150FBA4)) != 0 || (B(r + 0x110) & 0x40) != 0 || B(r + 0x116) == 1;
+    if (!headingMode) {
+        const U index = static_cast<uint16_t>(W(r + 0xE0) + motion.heading);
+        dirX = F(H(0x176CFF8) + index * 8);
+        dirZ = F(H(0x176CFFC) + index * 8);
+    } else if (F(r + 0x144) > 0.0f) {
+        const float inverse = F(H(0x1318048)) / F(r + 0x144);
+        dirX = dx * inverse;
+        dirZ = dz * inverse;
+    } else {
+        const float vx = F(r + 0x8C), vz = F(r + 0x94);
+        const float length2 = vz * vz + vx * vx;
+        if (length2 > 0.0f) {
+            const float inverse = F(H(0x1318048)) / Sqrt(length2);
+            dirZ = inverse * vz;
+            dirX = inverse * vx;
+        }
+    }
+
+    const float s158 = F(r + 0x158);
+    const U model = D(D(r + 0x28) + 8);
+    const U surface = D(r + 0x10);
+    U cellType;
+    if (surface) cellType = D(surface + 0x5C);
+    else if (D(r + 0x18)) cellType = 0x15;
+    else {
+        const U grid = D(model + 0xA0), bias = D(grid + 0x10), limit = D(grid + 0x14);
+        const U row = bias + static_cast<U>(HalfIndex(F(grid + 0x24), posZ, motion.owned));
+        const U column = bias + static_cast<U>(HalfIndex(F(grid + 0x24), posX, motion.owned));
+        const U clippedRow = limit < row ? limit : row, clippedColumn = limit < column ? limit : column;
+        const U index = (clippedRow << (B(grid + 8) & 31)) + clippedColumn;
+        const U cell = D(D(grid) + index * 4);
+        BR(r + 0x198) = static_cast<uint8_t>((cell >> 8) & 1);
+        cellType = cell & 0xFF;
+    }
+    DR(r + 0x19C) = cellType;
+
+    attached = D(r + 0x18);
+    float stepScale;
+    if (!attached) {
+        const float step = (F(r + 0x128) + s158) * F(H(0x131A7B0));
+        const float minimum = F(H(0x1318034)), maximumStep = F(r + 0x58);
+        float probeDistance = minimum;
+        if (!(minimum > step)) probeDistance = step > maximumStep ? maximumStep : step;
+        const float probe[2] = {dirX * probeDistance + posX, posZ + dirZ * probeDistance};
+        float sample;
+        {
+            NativeInteraction interaction(motion);
+            sample = ProbeSurface(model, probe, surface);
+        }
+        const float slope = (sample - motion.y) / probeDistance;
+        FR(r + 0x1A0) = slope;
+        float base = F(H(0x1318048));
+        if (slope > 0.0f) {
+            float denominator = slope * F(H(0x1325D1C));
+            denominator = denominator + base;
+            base = base / denominator;
+        } else if (0.0f > slope) {
+            base = Min(base - slope, F(H(0x131A7B8)));
+        }
+        stepScale = base * F(r + 0x1A4);
+        FR(r + 0x1A4) = stepScale;
+    } else {
+        stepScale = F(r + 0x1A4);
+    }
+
+    float scaledSpeed = stepScale * F(r + 0x148);
+    FR(r + 0x148) = scaledSpeed;
+    float finalSpeed = F(r + 0x128);
+    const float speedBudget = stepScale * s158;
+    if (B(r + 0xEC) == 1) {
+        if (scaledSpeed > finalSpeed) {
+            float slowdown = F(r + 0xBC) * dirZ;
+            slowdown = slowdown + F(r + 0xB8) * dirX;
+            slowdown = slowdown * F(r + 0x6C);
+            slowdown = slowdown * F(H(0x1325CDC));
+            if (0.0f > slowdown) slowdown = 0.0f;
+            else if (slowdown > F(r + 0x10C)) slowdown = F(r + 0x10C);
+            finalSpeed = Max(slowdown, finalSpeed);
+        }
+    } else {
+        DR(r + 0x148) = 0;
+        scaledSpeed = 0.0f;
+    }
+    if (scaledSpeed > finalSpeed) {
+        float difference = scaledSpeed - finalSpeed;
+        const float budget = speedBudget * F(H(0x131A7B0));
+        difference = Min(difference, budget);
+        finalSpeed = finalSpeed + difference;
+    } else if (finalSpeed > scaledSpeed) {
+        float difference = scaledSpeed - finalSpeed;
+        const float floorSpeed = F(r + 0x100) * F(H(0x134958C));
+        difference = Max(difference, floorSpeed);
+        finalSpeed = finalSpeed + difference;
+    }
+
+    if (!D(r + 0x18)) {
+        float displacementZ = finalSpeed * dirZ;
+        displacementZ = displacementZ * F(H(0x131A7B0));
+        displacementZ = displacementZ + motion.dz;
+        float displacementX = finalSpeed * dirX;
+        displacementX = displacementX * F(H(0x131A7B0));
+        displacementX = displacementX + motion.dx;
+        motion.dz = displacementZ;
+        motion.dx = displacementX;
+        if (B(r + 0x116) != 1) return;
+
+        const float projectionBaseX = motion.x, projectionBaseZ = motion.z;
+        const float projectX = F(r + 0x11C) - projectionBaseX, projectZ = F(r + 0x120) - projectionBaseZ;
+        const float remainderX = (motion.x + motion.dx) - projectionBaseX;
+        const float remainderZ = (motion.z + motion.dz) - projectionBaseZ;
+        const float length2 = projectX * projectX + projectZ * projectZ;
+        const float length = Sqrt(length2);
+        float dot = 0.0f;
+        if (length > 0.0f) {
+            const float inverse = F(H(0x1318048)) / length;
+            const float x = inverse * projectX, rx = inverse * remainderX;
+            const float first = x * rx;
+            const float z = inverse * projectZ, rz = inverse * remainderZ;
+            const float second = z * rz;
+            dot = first + second;
+        }
+        if (!(B(r + 0x110) & 1)) dot = Min(dot, F(H(0x1318048)));
+        float finalX = dot * projectX;
+        finalX = finalX + projectionBaseX;
+        finalX = finalX - motion.x;
+        float finalZ = dot * projectZ;
+        finalZ = finalZ + projectionBaseZ;
+        finalZ = finalZ - motion.z;
+        motion.dz = finalZ;
+        motion.dx = finalX;
+        return;
+    }
+
+    const U object = D(D(r + 0x18) + 0x24);
+    using AttachedDirections = const float* (__thiscall*)(U self, float yaw);
+    const float* directions;
+    {
+        NativeInteraction interaction(motion);
+        directions = reinterpret_cast<AttachedDirections>(D(D(object) + 0x2C))(object, F(r + 0x20));
+    }
+    const float attachedX = directions[3] - directions[0];
+    const float attachedY = directions[4] - directions[1];
+    const float attachedZ = directions[5] - directions[2];
+    const float length2 = attachedX * attachedX + attachedY * attachedY + attachedZ * attachedZ;
+    if (length2 > 0.0f) {
+        const float inverse = F(H(0x1318048)) / Sqrt(length2);
+        float x = inverse * attachedX, y = inverse * attachedY, z = inverse * attachedZ;
+        x = x * finalSpeed;
+        y = y * finalSpeed;
+        z = z * finalSpeed;
+        const float tenth = F(H(0x131A7B0));
+        x = x * tenth;
+        y = y * tenth;
+        z = z * tenth;
+        const float displacementY = y + motion.dy;
+        const float displacementX = motion.dx + x;
+        motion.dy = displacementY;
+        motion.dx = displacementX;
+        const float displacementZ = motion.dz + z;
+        motion.dz = displacementZ;
+    } else {
+        float displacementZ = finalSpeed * dirZ;
+        displacementZ = displacementZ * F(H(0x131A7B0));
+        displacementZ = displacementZ + motion.dz;
+        float displacementX = finalSpeed * dirX;
+        displacementX = displacementX * F(H(0x131A7B0));
+        displacementX = displacementX + motion.dx;
+        motion.dz = displacementZ;
+        motion.dx = displacementX;
+    }
+}
+
+} // namespace
+
+void Bind(U imageBase) {
+    g_delta = imageBase - 0x400000;
+    g_bound = imageBase != 0;
+    if (!imageBase || s_hotBase) return;
+    s_hotBase = imageBase;
+    s_hotDelta = imageBase - 0x400000;
+    s_postureStep = reinterpret_cast<PostureStep>(H(0x10FC370));
+    s_surfaceProbe = reinterpret_cast<SurfaceProbe>(H(0x5574A0));
+    s_postureStock = B(H(0x10FC370)) == 0x53 && B(H(0x10FBBD0)) == 0x56;
+}
+
+// Return a pinned-image entry with the original ECX=this, no-stack-argument ABI.
+U NativeEntry() { return s_hotBase ? reinterpret_cast<U>(&FinalizerEntry) : 0; }
 
 // Posture-FSM tables are accepted by content: every slot the closure reaches must hold a recovered target
 // (native_finalizer.h, analysis/native-brain-unknowns.md §18). The 13 state singletons carry their image vtables

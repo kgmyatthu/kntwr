@@ -20,10 +20,12 @@ struct Bank {
     const uint32_t* native;
     Page* pages;
 };
+constexpr uint32_t bankBucketCount = 256;
 SRWLOCK allocationLock = SRWLOCK_INIT;
 Bank* allBanks = nullptr;
 volatile LONG generation = 1;
-__declspec(thread) Bank* threadBanks = nullptr;
+// Fixed 1 KiB per thread on x86; bucket chains have no population limit.
+__declspec(thread) Bank* threadBankBuckets[bankBucketCount] = {};
 __declspec(thread) LONG threadGeneration = 0;
 void (__cdecl* volatile capacityFailure)(uint32_t) = nullptr;
 
@@ -47,10 +49,18 @@ Page* NewPage(uint32_t high) {
     p->high = high;
     return p;
 }
+uint32_t BankBucket(const uint32_t* native) {
+    const uint32_t key = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(native));
+    return (key * 2654435761u) >> 24;
+}
 Bank& FindBank(const uint32_t* native) {
     const LONG current = InterlockedCompareExchange(&generation, 0, 0);
-    if (threadGeneration != current) { threadBanks = nullptr; threadGeneration = current; }
-    for (Bank* b = threadBanks; b; b = b->threadNext) if (b->native == native) return *b;
+    if (threadGeneration != current) {
+        std::memset(threadBankBuckets, 0, sizeof(threadBankBuckets));
+        threadGeneration = current;
+    }
+    Bank*& head = threadBankBuckets[BankBucket(native)];
+    for (Bank* b = head; b; b = b->threadNext) if (b->native == native) return *b;
     auto* b = static_cast<Bank*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Bank)));
     if (!b) Exhausted();
     b->native = native;
@@ -58,8 +68,8 @@ Bank& FindBank(const uint32_t* native) {
     // If the creation counter crossed 65536 inside this query, existing native
     // bits belong to serials in page zero. Do not forget these earlier visits.
     std::memcpy(b->pages->bits, native, sizeof(b->pages->bits));
-    b->threadNext = threadBanks;
-    threadBanks = b;
+    b->threadNext = head;
+    head = b;
     AcquireSRWLockExclusive(&allocationLock);
     b->allNext = allBanks;
     allBanks = b;

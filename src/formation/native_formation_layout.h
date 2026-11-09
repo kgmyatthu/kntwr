@@ -116,6 +116,12 @@ int Generate(const Input& in, Slot* out, uint32_t capacity, Result* result);
 // Exact port of stock cdecl 0x642C90 (x87 trunc). Hook and oracles call this; do not copy the math.
 uint32_t FilesPerRow(float w, float l8, float l10);
 
+// Owner-only: borrow the existing 65536 {sin,cos} table. No second layout/table authority.
+inline const float* NativeAngleTable(uint32_t imageBase) noexcept {
+    return reinterpret_cast<const float*>(
+        static_cast<uintptr_t>(imageBase - 0x400000u + 0x176CFF8u));
+}
+
 // Adapter to ntw_formation::SlotInput (native_formation_slot.h): slotX = worldX, slotZ = worldZ, slotAngle = angle.
 void ToSlotArrays(const Slot* slots, uint32_t count, float* slotX, float* slotZ, uint16_t* slotAngle);
 

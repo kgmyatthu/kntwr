@@ -13,6 +13,7 @@
 #include <intrin.h>
 #include <limits>
 #include <malloc.h>
+#include <new>
 #include <immintrin.h>
 #include <xmmintrin.h>
 
@@ -27,6 +28,12 @@ struct Totals {
     uint32_t evals = 0, distinct = 0, iter = 0, done = 0, swaps = 0, removals = 0, scans = 0;
     uint64_t fillTicks = 0;
 };
+
+bool CanonicalOwnedFp() {
+    uint16_t controlWord = 0;
+    __asm { fnstcw controlWord }
+    return controlWord == 0x027Fu && (_mm_getcsr() & 0xFFC0u) == 0x1F80u;
+}
 
 // 0x5281D0 after the pose call, in its exact SSE operation order and OPERAND order (every step is the same scalar SSE
 // instruction the original executes: subss, mulss x2, addss | comiss | sqrtss, divss | mulss x2, mulss x2, addss | minss |
@@ -116,8 +123,14 @@ struct Workspace {
     uint32_t valid[(kMaxM * kMaxM + 31u) / 32u];   // census: distinct-pair bitset, key = a * m + s (scalar loop)
     alignas(16) float table[kS * kS];   // kSimd T[man id][slot] (row stride S): cost, or def for a null man / null slot
     alignas(16) float tableT[kS * kS];  // kSimd TT[slot][man id] = T transposed
+    // Immutable row-fill description while the synchronous dispatcher is running.
+    uint32_t rowM, rowStride, rowBlocks;
+    float rowZero, rowOne, rowWeight, rowDefault;
+    bool rowOwned;
+    uint8_t rowDone[kS / 4];
 };
 static_assert(sizeof(Workspace) <= 12u * 1024u * 1024u, "workspace budget");
+static_assert(alignof(Workspace) <= 64, "caller workspace alignment");
 
 bool Avx2Supported() {
     int r[4] = {0, 0, 0, 0};
@@ -133,12 +146,66 @@ bool Avx2Supported() {
 Workspace* CreateWorkspace() {
     void* p = _aligned_malloc(sizeof(Workspace), 64);
     if (!p) return nullptr;
-    Workspace* w = static_cast<Workspace*>(p);
+    Workspace* w = new (p) Workspace;
     w->avx2 = Avx2Supported() ? 1u : 0u;
+    w->rowBlocks = 0;
     return w;
 }
 void DestroyWorkspace(Workspace* w) { _aligned_free(w); }
 uint64_t WorkspaceBytes() { return sizeof(Workspace); }
+uint32_t WorkspaceAlignment() { return 64; }
+
+Workspace* BindWorkspace(void* memory, uint64_t bytes) {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(memory);
+    if (!memory || bytes < sizeof(Workspace) || (address & (WorkspaceAlignment() - 1u)) != 0 ||
+        address > std::numeric_limits<uintptr_t>::max() - sizeof(Workspace)) return nullptr;
+    Workspace* w = new (memory) Workspace;
+    w->avx2 = 0;  // Binding never queries hardware; the owned path is always SSE2.
+    w->rowBlocks = 0;
+    return w;
+}
+
+bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
+    if (w.rowBlocks == 0 || beginBlock > endBlock || endBlock > w.rowBlocks) return false;
+    if (w.rowOwned && !CanonicalOwnedFp()) return false;
+    const uint32_t m = w.rowM, S = w.rowStride;
+    const __m128 vz = _mm_set1_ps(w.rowZero), vo = _mm_set1_ps(w.rowOne), vw = _mm_set1_ps(w.rowWeight);
+    const __m128 vdef = _mm_set1_ps(w.rowDefault);
+    float* const T = w.table;
+    float* const TT = w.tableT;
+    for (uint32_t block = beginBlock; block < endBlock; ++block) {
+        const uint32_t rb = block * 4u;
+        for (uint32_t a = rb; a < rb + 4u; ++a) {
+            float* const row = T + static_cast<size_t>(a) * S;
+            if (a < m && w.manPtr[a]) {
+                const __m128 bx = _mm_set1_ps(w.gmx[a]), bz = _mm_set1_ps(w.gmz[a]);
+                const __m128 b0 = _mm_set1_ps(w.gt0[a]), b1 = _mm_set1_ps(w.gt1[a]);
+                for (uint32_t s0 = 0; s0 < S; s0 += 4) {
+                    const __m128 c = PairCostPs(_mm_load_ps(w.gsx + s0), _mm_load_ps(w.gsz + s0),
+                                               bx, bz, b0, b1, vz, vo, vw);
+                    _mm_store_ps(row + s0, Select(
+                        _mm_castsi128_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(w.ghs + s0))), c, vdef));
+                }
+            } else {
+                for (uint32_t s0 = 0; s0 < S; s0 += 4) _mm_store_ps(row + s0, vdef);
+            }
+        }
+        // Only these four T rows are read; their matching TT columns are disjoint from every other block's writes.
+        for (uint32_t cb = 0; cb < S; cb += 4) {
+            __m128 r0 = _mm_load_ps(T + static_cast<size_t>(rb + 0) * S + cb);
+            __m128 r1 = _mm_load_ps(T + static_cast<size_t>(rb + 1) * S + cb);
+            __m128 r2 = _mm_load_ps(T + static_cast<size_t>(rb + 2) * S + cb);
+            __m128 r3 = _mm_load_ps(T + static_cast<size_t>(rb + 3) * S + cb);
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 0) * S + rb, r0);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 1) * S + rb, r1);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 2) * S + rb, r2);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 3) * S + rb, r3);
+        }
+        w.rowDone[block] = 1;
+    }
+    return true;
+}
 
 bool ListInitialized(const Env& env) {
     if (!env.listGuard || !env.tlsIndex) return false;
@@ -176,6 +243,33 @@ void Gather(Workspace& w, const Env& env, const Entry12* e, uint32_t m) {
             env.pose(reinterpret_cast<void*>(static_cast<uintptr_t>(sp + 4u)), nullptr, out);   // 0x5281D0: ECX = slot + 4
             w.slot[i].x = out[0];
             w.slot[i].z = out[2];
+        }
+    }
+}
+
+// The worker form gathers the same SoA without dereferencing a native object. Entry ids are 1-based; zero is null.
+void GatherSnapshot(Workspace& w, const Snapshot& s, const Entry12* e, uint32_t m) {
+    for (uint32_t i = 0; i < m; ++i) {
+        const uint32_t mp = e[i].man;
+        w.manPtr[i] = mp;
+        if (mp) {
+            const uint32_t a = mp - 1;
+            ManRec& r = w.man[i];
+            r.x = s.manX[a];
+            r.z = s.manZ[a];
+            const uint16_t ang = s.manAngle[a];
+            r.t0 = s.angleTable[2u * ang];
+            r.t1 = s.angleTable[2u * ang + 1u];
+            w.curMan[i] = static_cast<int32_t>(i);
+        } else {
+            w.curMan[i] = -1;
+        }
+        const uint32_t sp = e[i].slot;
+        w.hasSlot[i] = sp != 0;
+        if (sp) {
+            const uint32_t slot = sp - 1;
+            w.slot[i].x = s.slotX[slot];
+            w.slot[i].z = s.slotZ[slot];
         }
     }
 }
@@ -403,6 +497,31 @@ __declspec(noinline) uint32_t ScanAvx2(const Workspace& w, const float* rowT, co
     return found;
 }
 
+// Prepare immutable SoA once on the owner before dispatching disjoint four-row blocks.
+void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool owned) {
+    const uint32_t S = (m + 1u + 3u) & ~3u;
+    w.rowM = m;
+    w.rowStride = S;
+    w.rowBlocks = S / 4u;
+    w.rowZero = env.zero;
+    w.rowOne = env.one;
+    w.rowWeight = env.pairWeight;
+    w.rowDefault = def;
+    w.rowOwned = owned;
+    std::memset(w.rowDone, 0, w.rowBlocks);
+    for (uint32_t i = 0; i < m; ++i) {
+        const bool hm = w.manPtr[i] != 0, hs = w.hasSlot[i] != 0;
+        w.gmx[i] = hm ? w.man[i].x : 0.0f;  w.gmz[i] = hm ? w.man[i].z : 0.0f;
+        w.gt0[i] = hm ? w.man[i].t0 : 0.0f; w.gt1[i] = hm ? w.man[i].t1 : 0.0f;
+        w.gsx[i] = hs ? w.slot[i].x : 0.0f; w.gsz[i] = hs ? w.slot[i].z : 0.0f;
+        w.ghs[i] = hs ? 0xFFFFFFFFu : 0u;
+    }
+    for (uint32_t i = m; i < S; ++i) {
+        w.gmx[i] = w.gmz[i] = w.gt0[i] = w.gt1[i] = w.gsx[i] = w.gsz[i] = 0.0f;
+        w.ghs[i] = 0u;
+    }
+}
+
 // RunSimd = the first-improvement solver (limit == 0) re-expressed over
 //   * two eager cost tables T[man id][slot] and TT[slot][man id] (cost, or `def` for a null man / null slot, so a pair's
 //     nA / nB values are plain lookups; the man id of a null man is `m`, a row/column that is all `def`), filled with the
@@ -419,8 +538,6 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
     const float kNegInf = -std::numeric_limits<float>::infinity();
     const float kPosInf = std::numeric_limits<float>::infinity();
     const __m128 vzs = _mm_set_ss(env.zero), vos = _mm_set_ss(env.one), vws = _mm_set_ss(env.pairWeight);   // scalar PairCost
-    const __m128 vz = _mm_set1_ps(env.zero), vo = _mm_set1_ps(env.one), vw = _mm_set1_ps(env.pairWeight);   // packed PairCost
-    const __m128 vdef = _mm_set1_ps(def);
     const ManRec* const man = w.man;
     const SlotRec* const slot = w.slot;
     float* const lcost = w.lcost; float* const leff = w.leff; float* const lkey = w.lkey;
@@ -431,40 +548,6 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
     const uint32_t S = (m + 1u + 3u) & ~3u;                  // table stride == rows (>= m + 1, multiple of 4)
     uint32_t evals = 0;
 
-    // ---- SoA snapshots by man id / by slot, then the eager tables ----
-    const uint64_t f0 = __rdtsc();
-    for (uint32_t i = 0; i < m; ++i) {
-        const bool hm = w.manPtr[i] != 0, hs = w.hasSlot[i] != 0;
-        w.gmx[i] = hm ? w.man[i].x : 0.0f;  w.gmz[i] = hm ? w.man[i].z : 0.0f;
-        w.gt0[i] = hm ? w.man[i].t0 : 0.0f; w.gt1[i] = hm ? w.man[i].t1 : 0.0f;
-        w.gsx[i] = hs ? w.slot[i].x : 0.0f; w.gsz[i] = hs ? w.slot[i].z : 0.0f;
-        w.ghs[i] = hs ? 0xFFFFFFFFu : 0u;
-    }
-    for (uint32_t i = m; i < S; ++i) {
-        w.gmx[i] = w.gmz[i] = w.gt0[i] = w.gt1[i] = w.gsx[i] = w.gsz[i] = 0.0f;
-        w.ghs[i] = 0u;
-    }
-    for (uint32_t a = 0; a < S; ++a) {                       // T[a][s]: man a at slot s (def when either is null)
-        float* const row = T + static_cast<size_t>(a) * S;
-        if (a < m && w.manPtr[a]) {
-            const __m128 bx = _mm_set1_ps(w.gmx[a]), bz = _mm_set1_ps(w.gmz[a]), b0 = _mm_set1_ps(w.gt0[a]), b1 = _mm_set1_ps(w.gt1[a]);
-            for (uint32_t s0 = 0; s0 < S; s0 += 4) {
-                const __m128 c = PairCostPs(_mm_load_ps(w.gsx + s0), _mm_load_ps(w.gsz + s0), bx, bz, b0, b1, vz, vo, vw);
-                _mm_store_ps(row + s0, Select(_mm_castsi128_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(w.ghs + s0))), c, vdef));
-            }
-        } else {
-            for (uint32_t s0 = 0; s0 < S; s0 += 4) _mm_store_ps(row + s0, vdef);
-        }
-    }
-    for (uint32_t rb = 0; rb < S; rb += 4)                   // TT[s][a] = T[a][s]
-        for (uint32_t cb = 0; cb < S; cb += 4) {
-            __m128 r0 = _mm_load_ps(T + static_cast<size_t>(rb + 0) * S + cb), r1 = _mm_load_ps(T + static_cast<size_t>(rb + 1) * S + cb);
-            __m128 r2 = _mm_load_ps(T + static_cast<size_t>(rb + 2) * S + cb), r3 = _mm_load_ps(T + static_cast<size_t>(rb + 3) * S + cb);
-            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 0) * S + rb, r0); _mm_store_ps(TT + static_cast<size_t>(cb + 1) * S + rb, r1);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 2) * S + rb, r2); _mm_store_ps(TT + static_cast<size_t>(cb + 3) * S + rb, r3);
-        }
-    tot.fillTicks = __rdtsc() - f0;
 
     // ---- 0x5027B0 phase 1 (scalar, native-exact costs, m evaluations); list order == entry order ----
     for (uint32_t i = 0; i < m; ++i) {
@@ -621,8 +704,9 @@ Outcome Fail(Counters* c, FallbackReason r) {
 }
 
 // Argument validation; returns kReasonNone and m on success.
-FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, const Entry12* end, uint32_t* m) {
-    if (!ctx || !begin || !end || !env.angleTable || !env.pose) return kReasonEnv;
+FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, const Entry12* end, uint32_t* m,
+                     bool gathered = false) {
+    if (!ctx || !begin || !end || !env.angleTable || (!env.pose && !gathered)) return kReasonEnv;
     const uintptr_t b = reinterpret_cast<uintptr_t>(begin), e = reinterpret_cast<uintptr_t>(end);
     if (e < b || (e - b) % sizeof(Entry12) != 0) return kReasonRange;
     const size_t n = (e - b) / sizeof(Entry12);
@@ -632,7 +716,9 @@ FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, con
 }
 
 Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, const float* ctx, Entry12* begin,
-                  Entry12* end, uint32_t limit, float thr, uint32_t* eax, Counters* counters) {
+                  Entry12* end, uint32_t limit, float thr, uint32_t* eax, Counters* counters,
+                  const Snapshot* snapshot = nullptr,
+                  CostRowDispatcher dispatch = nullptr, void* dispatchContext = nullptr, bool owned = false) {
     const uint64_t t0 = __rdtsc();
     const bool census = counters && counters->profile != 0;
     const bool tel = counters && counters->telemetry != 0;   // INPUT flag: survives the clear below
@@ -643,7 +729,7 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     }
     uint32_t m = 0;
     if (!eax) return Fail(counters, kReasonEnv);
-    if (const FallbackReason r = Check(env, ctx, begin, end, &m)) return Fail(counters, r);
+    if (const FallbackReason r = Check(env, ctx, begin, end, &m, snapshot != nullptr)) return Fail(counters, r);
     if (replicate) {
         if (!env.listGlobal || !env.alloc || !env.release) return Fail(counters, kReasonEnv);
         if (!env.listGuard || !env.tlsIndex) return Fail(counters, kReasonEnv);
@@ -652,15 +738,29 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     }
     const float def = ctx[0], nos = ctx[1];
     const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2) && limit == 0 && !census;
-    const bool useAvx2 = w.avx2 != 0 && policy != kSimdSse;
+    const bool useAvx2 = policy != kSimdSse && w.avx2 != 0;
     if (simd) {                                              // packed path preconditions: nothing written yet on failure
         if ((_mm_getcsr() & 0x1F80u) != 0x1F80u) return Fail(counters, kReasonFpEnv);   // an unmasked exception could trap in garbage lanes
         if (!(def >= -FLT_MAX) || !(nos >= -FLT_MAX) || !(env.pairWeight >= 0.0f)) return Fail(counters, kReasonCtx);
     }
 
-    Gather(w, env, begin, m);
+    if (snapshot) GatherSnapshot(w, *snapshot, begin, m);
+    else Gather(w, env, begin, m);
     const uint64_t t1 = __rdtsc();
     Totals tot;
+    if (simd) {
+        const uint64_t f0 = __rdtsc();
+        PrepareCostRows(w, env, def, m, owned);
+        bool filled = dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks);
+        if (filled) {
+            for (uint32_t block = 0; block < w.rowBlocks; ++block)
+                if (!w.rowDone[block]) { filled = false; break; }
+        }
+        w.rowBlocks = 0;
+        if (owned && !CanonicalOwnedFp()) return Fail(counters, kReasonFpEnv);
+        if (!filled) return Fail(counters, kReasonDispatch);
+        tot.fillTicks = __rdtsc() - f0;
+    }
     if (simd) {
         if (useAvx2) { if (tel) RunSimd<true, true>(w, env, def, nos, m, thr, tot); else RunSimd<true, false>(w, env, def, nos, m, thr, tot); }
         else { if (tel) RunSimd<false, true>(w, env, def, nos, m, thr, tot); else RunSimd<false, false>(w, env, def, nos, m, thr, tot); }
@@ -701,6 +801,38 @@ Outcome Solve(Workspace& w, const Env& env, const float* ctx, Entry12* begin, En
 Outcome SolveCopy(Workspace& w, const Env& env, const float* ctx, Entry12* copyBegin, Entry12* copyEnd, uint32_t limit,
                   float thr, uint32_t* eax, Counters* counters) {
     return SolveImpl(kSimd, false, w, env, ctx, copyBegin, copyEnd, limit, thr, eax, counters);
+}
+
+Outcome SolveGathered(Workspace& w, const Snapshot& snapshot, const float* ctx, Entry12* begin, Entry12* end,
+                      uint32_t limit, float thr, uint32_t* eax, Counters* counters) {
+    if (!snapshot.manX || !snapshot.manZ || !snapshot.manAngle || !snapshot.slotX || !snapshot.slotZ ||
+        !snapshot.angleTable) return kFallback;
+    Env env = {};
+    env.angleTable = snapshot.angleTable;
+    env.zero = snapshot.zero;
+    env.one = snapshot.one;
+    env.pairWeight = snapshot.pairWeight;
+    return SolveImpl(kSimd, false, w, env, ctx, begin, end, limit, thr, eax, counters, &snapshot);
+}
+
+Outcome SolveGatheredOwned(Workspace& w, const Snapshot& snapshot, uint32_t manCount, uint32_t slotCount,
+                           const float* ctx, Entry12* begin, Entry12* end, uint32_t limit, float thr,
+                           uint32_t* eax, CostRowDispatcher dispatch, void* dispatchContext, Counters* counters) {
+    if (manCount > kMaxM) return Fail(counters, kReasonTooLarge);
+    if (!snapshot.manX || !snapshot.manZ || !snapshot.manAngle || !snapshot.slotX || !snapshot.slotZ ||
+        !snapshot.angleTable) return Fail(counters, kReasonEnv);
+    Env env = {};
+    env.angleTable = snapshot.angleTable;
+    env.zero = snapshot.zero;
+    env.one = snapshot.one;
+    env.pairWeight = snapshot.pairWeight;
+    uint32_t m = 0;
+    if (const FallbackReason r = Check(env, ctx, begin, end, &m, true)) return Fail(counters, r);
+    for (uint32_t i = 0; i < m; ++i)
+        if (begin[i].man > manCount || begin[i].slot > slotCount) return Fail(counters, kReasonShape);
+    if (!CanonicalOwnedFp()) return Fail(counters, kReasonFpEnv);
+    return SolveImpl(kSimdSse, false, w, env, ctx, begin, end, limit, thr, eax, counters,
+                     &snapshot, dispatch, dispatchContext, true);
 }
 
 Outcome SolveWith(Policy policy, bool replicateList, Workspace& w, const Env& env, const float* ctx, Entry12* begin,

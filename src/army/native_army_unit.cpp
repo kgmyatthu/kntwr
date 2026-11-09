@@ -18,11 +18,18 @@ constexpr U kSnapshotUnits = 2048, kSnapshotCells = 64;
 constexpr U kListCap = 1024, kAttachedCap = 64, kFormationCap = 8;
 constexpr U kFlagAggregation = 1, kFlagNeighbour = 2;
 constexpr U kAggregationCells = 4, kNeighbourCells = 18;
+constexpr U kForeignCensusCells = kListCap * (kAggregationCells + kNeighbourCells);
+constexpr U kMemberListCap = 1u << 20;
 
 U D(U a) { return *reinterpret_cast<const volatile U*>(static_cast<uintptr_t>(a)); }
 U B(U a) { return *reinterpret_cast<const volatile uint8_t*>(static_cast<uintptr_t>(a)); }
 
 struct Slot { U key, stamp, flags; };
+struct HashSample { U base, bytes, hash; };
+struct WriteCensus {
+    U modelCounter, modelValid, members, cells;
+    HashSample member[kMemberSample], foreign[kForeignCensusCells];
+};
 struct Storage {
     kntwr_region::Table table;
     Slot foreign[kSetSlots]; // per occurrence (stamp = occurrence number)
@@ -30,11 +37,13 @@ struct Storage {
     U tickCosts[kTickCapacity];
     U snapshot[kSnapshotUnits * kSnapshotCells];
     uint8_t own[kUnitObjectBytes + 8 * kInfantryFormationBytes + kListCap * 4]; // B0 first-order own-state copy
+    Slot censusForeign[kSetSlots]; // separate from Stage A's pre-neighbour/post-aggregation witness
+    WriteCensus census;
 };
 
 Storage* g_s;
 U g_words[kWords];
-U g_delta, g_workers, g_ai2, g_inStage, g_inUnit, g_model, g_tick, g_haveTick, g_tickN;
+U g_delta, g_workers, g_ai2, g_inStage, g_inUnit, g_model, g_tick, g_haveTick, g_tickN, g_stageThread;
 U g_stageStamp, g_occurrenceStamp, g_stageOccurrences, g_distinct, g_seenUsed, g_queries;
 U (*g_planner)();
 LARGE_INTEGER g_frequency;
@@ -42,6 +51,8 @@ unsigned long long g_unitQ, g_strictQ, g_dynamicQ, g_stageQ, g_observerQ, g_snap
                    g_reasonQ[kReasons], g_commandQ[kCommands];
 // B0 (native_army_unit.h): row, QPC accumulators per us word, per-occurrence FSM gate state, stage recorder manager.
 U g_b0[kB0Words];
+// Parallel owner diagnostics survive shadow Reset and do not require shadow activation.
+U g_parallelRefusals[8];
 unsigned long long g_b0Q[kB0Words];
 U g_inFsm, g_lastManager, g_haveManager, g_stageManager;
 struct FsmOccurrence { U calls, transition, stepped, stepState, unknown; LONGLONG observerQ; };
@@ -429,6 +440,153 @@ static U CopyOwn(const B0Probe& p) {
     --kntwr::probeDepth;
     return ok ? n : ~0u;
 }
+
+// B0 v2 endpoint censuses. All native bytes (including graph/list loads) are guarded; the post pass uses
+// the same captured addresses, never a newly selected object, and re-proves all ranges after the native.
+static bool HashSpan(U base, U bytes, U& hash) {
+    bool ok = false;
+    ++kntwr::probeDepth;
+    __try {
+        if (base && g_s->table.Readable(base, bytes, g_queries)) {
+            U h = 2166136261u;
+            for (U i = 0; i < bytes; ++i) h = (h ^ B(base + i)) * 16777619u;
+            hash = h; ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    --kntwr::probeDepth;
+    return ok;
+}
+static bool ReadModelCounter(U& value) {
+    bool ok = false;
+    ++kntwr::probeDepth;
+    __try {
+        if (g_model && g_s->table.Readable(g_model + 0x5C, 4, g_queries)) {
+            value = D(g_model + 0x5C); ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    --kntwr::probeDepth;
+    return ok;
+}
+static void CensusCell(U base, U bytes = 4) {
+    WriteCensus& c = g_s->census;
+    U hash;
+    if (c.cells < kForeignCensusCells && HashSpan(base, bytes, hash))
+        c.foreign[c.cells++] = {base, bytes, hash};
+    else ++g_b0[ForeignCensusUnreadable];
+}
+static void CaptureForeign(U u, U flag, U& used) {
+    bool fresh;
+    Slot* const s = Insert(g_s->censusForeign, g_occurrenceStamp, u, used, fresh);
+    if (!s) { ++g_b0[ForeignCensusUnreadable]; return; }
+    if (s->flags & flag) return;
+    s->flags |= flag;
+    kntwr_region::Table& t = g_s->table;
+    if (!t.Readable(u, kUnitBytes, g_queries)) { ++g_b0[ForeignCensusUnreadable]; return; }
+    if (flag == kFlagAggregation) {
+        CensusCell(u + 0xD9E, 1); CensusCell(u + 0xC00); CensusCell(u + 0xC2C);
+        const U context = D(u + 0xC00);
+        const U model = context && t.Readable(context + 8, 4, g_queries) ? D(context + 8) : 0;
+        const U manager = model && t.Readable(model + 0xB0, 4, g_queries) ? D(model + 0xB0) : 0;
+        CensusCell(manager ? manager + 0x2704 : 0, 1);
+    } else {
+        CensusCell(u + 0xADC);
+        const U f = D(u + 0xADC);
+        if (f) CensusCell(f + 0x670);
+        for (U o = 0xB0; o <= 0xB8; o += 4) CensusCell(u + o);
+        CensusCell(u + 0xC0);
+        const U transform = D(u + 0xC0);
+        if (transform) {
+            for (U o = 0x80; o <= 0x88; o += 4) CensusCell(transform + o);
+            for (U o = 0x9C; o <= 0xBC; o += 4) CensusCell(transform + o);
+        }
+    }
+}
+static void CaptureForeignList(U count, U data, U self, U flag, U& used) {
+    if (!count) return;
+    if (count > kListCap || !g_s->table.Readable(data, count * 4, g_queries)) {
+        ++g_b0[ForeignCensusUnreadable]; return;
+    }
+    for (U i = 0; i < count; ++i) {
+        const U other = D(data + 4 * i);
+        if (other && other != self) CaptureForeign(other, flag, used);
+    }
+}
+static void CaptureMembers(U u) {
+    WriteCensus& c = g_s->census;
+    kntwr_region::Table& t = g_s->table;
+    if (!u || !t.Readable(u + 0x2CC, 8, g_queries)) { ++g_b0[MemberCensusUnreadable]; return; }
+    const U count = D(u + 0x2CC), data = D(u + 0x2D0);
+    if (count > kMemberListCap) { ++g_b0[MemberCensusUnreadable]; return; }
+    const U samples = count < kMemberSample ? count : kMemberSample;
+    for (U i = 0; i < samples; ++i) {
+        const U index = i < 4 ? i : count - (samples - i);
+        if (data > ~0u - 4 * index || !t.Readable(data + 4 * index, 4, g_queries)) {
+            ++g_b0[MemberCensusUnreadable]; continue;
+        }
+        const U member = D(data + 4 * index);
+        // A duplicate pointer is one object, even when it occupies multiple sampled indices.
+        bool duplicate = false;
+        for (U j = 0; j < c.members; ++j) if (c.member[j].base == member) duplicate = true;
+        if (duplicate) continue;
+        U hash;
+        if (HashSpan(member, kMemberObjectBytes, hash)) c.member[c.members++] = {member, kMemberObjectBytes, hash};
+        else ++g_b0[MemberCensusUnreadable];
+    }
+}
+static void CaptureWriteCensus(U u) {
+    WriteCensus& c = g_s->census;
+    c.members = c.cells = 0;
+    g_s->table.Clear();
+    c.modelValid = ReadModelCounter(c.modelCounter) ? 1u : 0u;
+    ++kntwr::probeDepth;
+    __try { CaptureMembers(u); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ++g_b0[MemberCensusUnreadable]; }
+    --kntwr::probeDepth;
+    ++kntwr::probeDepth;
+    __try {
+        kntwr_region::Table& t = g_s->table;
+        if (u && t.Readable(u + 0x1EC, 4, g_queries)) {
+            const U container = D(u + 0x1EC);
+            if (container && t.Readable(container + 0xD8, 0x20, g_queries)) {
+                U used = 0;
+                CaptureForeignList(D(container + 0xF0), D(container + 0xF4), u, kFlagAggregation, used);
+                const U candidates = D(container + 0xD8);
+                if (candidates && t.Readable(candidates + 0x44, 8, g_queries))
+                    CaptureForeignList(D(candidates + 0x44), D(candidates + 0x48), u, kFlagNeighbour, used);
+                else if (candidates) ++g_b0[ForeignCensusUnreadable];
+            } else if (container) ++g_b0[ForeignCensusUnreadable];
+        } else ++g_b0[ForeignCensusUnreadable];
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ++g_b0[ForeignCensusUnreadable]; }
+    --kntwr::probeDepth;
+}
+static U CompareSamples(const HashSample* samples, U count, U sampledWord, U changedWord, U unreadableWord) {
+    U changed = 0;
+    for (U i = 0; i < count; ++i) {
+        U hash;
+        if (!HashSpan(samples[i].base, samples[i].bytes, hash)) { ++g_b0[unreadableWord]; continue; }
+        ++g_b0[sampledWord];
+        if (hash != samples[i].hash) { ++g_b0[changedWord]; ++changed; }
+    }
+    return changed;
+}
+static void FinishWriteCensus() {
+    const WriteCensus& c = g_s->census;
+    g_s->table.Clear();
+    U counter;
+    const bool modelValid = ReadModelCounter(counter);
+    if (!c.modelValid || !modelValid) ++g_b0[Model5cUnreadableOccurrences];
+    else {
+        const U delta = counter - c.modelCounter;
+        if (delta) {
+            ++g_b0[Model5cOccurrencesWithDelta]; g_b0[Model5cTotalDelta] += delta;
+            if (delta > g_b0[Model5cMaxDeltaPerOccurrence]) g_b0[Model5cMaxDeltaPerOccurrence] = delta;
+        }
+    }
+    if (CompareSamples(c.member, c.members, MembersSampled, MembersChanged, MemberCensusUnreadable))
+        ++g_b0[OccurrencesWithMemberWrites];
+    if (CompareSamples(c.foreign, c.cells, ForeignCellsSampled, ForeignCellsChanged, ForeignCensusUnreadable))
+        ++g_b0[OccurrencesWithForeignWrites];
+}
 static bool ReadFsm(U s, U& table, U& state) {
     kntwr_region::Table& t = g_s->table;
     bool ok = false;
@@ -472,12 +630,14 @@ static void AccountB0(bool observed, U reasons, U detail, U steps, unsigned long
     if (g_occ.stepped) wq[FsmStateRows + g_occ.stepState * kFsmStride + 2] += uq;
     if (g_occ.transition) Add(TransitionOccurrences, uq);
     const B0Probe& p = a.probe;
+    U combination = ~0u;
     if (p.readable) {
         w[FormationInfantry] += p.infantry; w[FormationOther] += p.other; w[FormationUnreadable] += p.unreadable;
         w[ScratchNSum] += p.nMax; w[MembersSum] += p.members;
         if (p.nMax > w[ScratchNMax]) { w[ScratchNMax] = p.nMax; w[ScratchBytesMax] = p.nMax * (28 + 4); }
         w[QueueCommandsSum] += p.queue; w[QueueUnreadable] += p.queueBad;
         U seen = 0;
+        bool complete = !p.unreadable && !p.queueBad && p.commands == p.queue;
         for (U i = 0; i < p.commands; ++i) {
             if (p.commandState[i] != ~0u) ++w[SecondaryStateCounts + SecondaryStateIndex(p.commandState[i])];
             U row = kQueueClasses;
@@ -486,11 +646,19 @@ static void AccountB0(bool observed, U reasons, U detail, U steps, unsigned long
                 row = w[QueueClassDistinct]++;
                 w[QueueClassRows + row * kQueueStride] = p.commandClass[i];
             }
-            if (row == kQueueClasses) { ++w[QueueClassOverflow]; continue; }
+            if (row == kQueueClasses) { ++w[QueueClassOverflow]; complete = false; continue; }
             ++w[QueueClassRows + row * kQueueStride + 1];
             seen |= 1u << row;
         }
         for (U r = 0; r < kQueueClasses; ++r) if (seen >> r & 1) wq[QueueClassRows + r * kQueueStride + 2] += uq;
+        if (complete) combination = seen;
+    }
+    for (U r = 0; r < kQueueCombinations; ++r) {
+        const U row = QueueCombinationRows + r * kQueueCombinationStride;
+        if (w[row + 1] && w[row] != combination) continue;
+        if (!w[row + 1]) w[row] = combination;
+        if (w[row + 1] != ~0u) ++w[row + 1];
+        break;
     }
     const bool probes = p.readable && b.probe.readable;
     const bool reserved = probes && b.probe.queue > p.queue;
@@ -548,14 +716,17 @@ bool Start(const Binding& binding) {
 }
 void Stop() {
     if (g_s) VirtualFree(g_s, 0, MEM_RELEASE);
-    g_s = nullptr; g_inStage = g_inUnit = g_inFsm = 0;
+    g_s = nullptr; g_inStage = g_inUnit = g_inFsm = g_stageThread = 0;
 }
 void Reset() {
     memset(g_words, 0, sizeof(g_words));
     g_unitQ = g_strictQ = g_dynamicQ = g_stageQ = g_observerQ = g_snapshotQ = g_rngQ = g_unreadableQ = 0;
     memset(g_reasonQ, 0, sizeof(g_reasonQ)); memset(g_commandQ, 0, sizeof(g_commandQ));
     g_haveTick = g_tickN = g_stageStamp = g_occurrenceStamp = g_stageOccurrences = 0;
-    if (g_s) { memset(g_s->foreign, 0, sizeof(g_s->foreign)); memset(g_s->seen, 0, sizeof(g_s->seen)); }
+    if (g_s) {
+        memset(g_s->foreign, 0, sizeof(g_s->foreign)); memset(g_s->seen, 0, sizeof(g_s->seen));
+        memset(g_s->censusForeign, 0, sizeof(g_s->censusForeign));
+    }
     memset(g_b0, 0, sizeof(g_b0)); memset(g_b0Q, 0, sizeof(g_b0Q)); g_occ = {};
     g_haveManager = g_lastManager = g_stageManager = 0;
 }
@@ -564,6 +735,7 @@ bool Started() { return g_s != nullptr; }
 U Stage(void* container, U model, Native native) {
     if (!g_s || g_inStage || g_inUnit) return native(container);
     g_inStage = 1;
+    g_stageThread = GetCurrentThreadId();
     const LONGLONG s0 = Now();
     kntwr_region::Table& t = g_s->table;
     t.Clear();
@@ -603,7 +775,7 @@ U Stage(void* container, U model, Native native) {
 }
 
 U Unit(void* unit, U list, Native native) {
-    if (!g_s || !g_inStage || g_inUnit) return native(unit);
+    if (!g_s || !g_inStage || g_inUnit || g_stageThread != GetCurrentThreadId()) return native(unit);
     g_inUnit = 1;
     const LONGLONG t0 = Now();
     const U u = static_cast<U>(reinterpret_cast<uintptr_t>(unit));
@@ -617,6 +789,7 @@ U Unit(void* unit, U list, Native native) {
     const U copied = pre0.probe.readable ? CopyOwn(pre0.probe) : ~0u;
     const LONGLONG c1 = Now();
     g_occ = {};
+    CaptureWriteCensus(u);
     const U planner0 = g_planner ? g_planner() : 0;
     const LONGLONG a = Now();
     const U result = native(unit);
@@ -625,6 +798,7 @@ U Unit(void* unit, U list, Native native) {
     Observe(u, false, post);
     const LONGLONG o1 = Now();
     ObserveB0(u, post0);
+    FinishWriteCensus();
     const LONGLONG o2 = Now();
 
     const LONGLONG q = (b - a) - g_occ.observerQ; // the FSM gate's own reads are instrumentation, not unit cost
@@ -707,7 +881,18 @@ U Fsm(void* fsm, Native native) {
     g_inFsm = 0;
     return result;
 }
-void SnapshotB0(U* words) { memcpy(words, g_b0, sizeof(g_b0)); }
+void PublishParallelRefusals(const U* words) {
+    memcpy(g_parallelRefusals, words, sizeof(g_parallelRefusals));
+}
+void SnapshotB0(U* words) {
+    memcpy(words, g_b0, sizeof(g_b0));
+    memcpy(words + B0Reserved184, g_parallelRefusals, sizeof(g_parallelRefusals));
+}
 
 void Snapshot(U* words) { memcpy(words, g_words, sizeof(g_words)); }
+
+U BattleFormation(U unit) noexcept { return unit ? D(unit + 0xADC) : 0; }
+U BattleFormationCommand(U formation) noexcept {
+    return formation ? D(formation + 0x460) : 0;
+}
 } // namespace kntwr_army_unit

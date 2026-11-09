@@ -3,7 +3,7 @@
 
 namespace kntwr_loco {
 // Borrowed immutable publication. Lifetime ends at the next Stage entry,
-// CaptureGrid attempt (including refusal), or Stop: every array is rewritten in place by the next
+// grid/registry capture attempt (including refusal), or Stop: every array is rewritten in place by the next
 // build (only record/serial/incarnation/active/inserted identity is double-buffered across epochs).
 // Primary slots (including null holes) retain registry indices; unique secondary records follow.
 // Bounds are inclusive and inserted==0 means absent. Compact rows are ordered by ascending native
@@ -24,5 +24,12 @@ struct GridView {
     // (cell_count words). The build uses bit 31 of these words as a transient tally; published values never carry it.
     const uint32_t* cell_dense;
     const uint32_t* node_type;
+};
+// Fresh registry identity only; never a geometry publication. Primary null holes
+// retain their indices and unique secondary records follow. Borrowed until the
+// next grid/registry capture attempt (including refusal), or Stop.
+struct RegistryView {
+    uint32_t count;
+    const uint32_t *record, *serial;
 };
 }

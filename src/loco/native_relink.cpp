@@ -2,6 +2,7 @@
 #include <intrin.h>
 #include <string.h>
 #include "native_relink.h"
+#include "../worker/kntwr_pool_census.h"
 
 static_assert(sizeof(void*) == 4, "native relink apply is a Win32 x86 adapter");
 
@@ -114,6 +115,10 @@ void PlanPhase(const MoveLog& log, const U* weights, U total, U tasks, U* rowLo,
     if (start < bins) { rowLo[task] = start << log.binShift; rowHi[task] = log.geometry.maximum; ++active; }
 }
 } // namespace
+
+void RegisterRelinkPoolBody() {
+    kntwr_pool_census::Name(&RelinkChunk, "relink");
+}
 
 RelinkBatchView RelinkViewOf(const MoveLog& log) {
     return {log.ops + log.batchBegin, log.count - log.batchBegin, log.oldCells, log.heads, log.shift, log.geometry.maximum};

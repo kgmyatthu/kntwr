@@ -94,12 +94,25 @@ enum FallbackReason : uint32_t {
     kReasonEnv = 5,            // null Env member / null argument
     kReasonFpEnv = 6,          // kSimd only: MXCSR exception masks are not all set (a packed lane could trap)
     kReasonCtx = 7,            // kSimd only: ctx def/nos < -FLT_MAX or NaN, or Env::pairWeight < 0 (the -inf key / cost >= 0 assumptions)
+    kReasonDispatch = 8,       // owned row dispatcher failed or did not complete every four-row block
+    kReasonShape = 9,          // owned gathered ids exceed the declared snapshot bounds
 };
 
 struct Workspace;              // owner-private buffers (capacity kMaxM); one per solving thread
 Workspace* CreateWorkspace();  // nullptr if the allocation fails
 void DestroyWorkspace(Workspace*);
 uint64_t WorkspaceBytes();     // sizeof(Workspace) (~11.4 MiB)
+
+// Caller-owned storage: no allocation, CPU query or destruction/free is performed by binding. The returned workspace
+// lives until that storage is reused; never pass it to DestroyWorkspace. nullptr means insufficient/misaligned storage.
+uint32_t WorkspaceAlignment();
+Workspace* BindWorkspace(void* memory, uint64_t bytes);
+
+// Synchronous coarse row-fill seam. Each block owns FOUR T rows and the corresponding FOUR TT columns. Dispatch must
+// finish every block exactly once before returning true; false fails the owned solve without replay or entry publication.
+// A null dispatcher executes the identical row computation serially. Fill is valid only during the dispatch callback.
+using CostRowDispatcher = bool (*)(void* context, Workspace&, uint32_t fourRowBlocks);
+bool FillCostRowBlocks(Workspace&, uint32_t beginBlock, uint32_t endBlock);
 
 enum Outcome : int { kSolved = 0, kFallback = 1 };   // kFallback: nothing written, caller runs native 0x502770
 
@@ -117,6 +130,31 @@ Outcome Solve(Workspace&, const Env&, const float* ctx, Entry12* begin, Entry12*
 // (no Env::alloc/release traffic, no list guard / count check); counters + resulting copy + eax.
 Outcome SolveCopy(Workspace&, const Env&, const float* ctx, Entry12* copyBegin, Entry12* copyEnd, uint32_t limit, float thr,
                   uint32_t* eax, Counters*);
+
+// Worker-safe gathered form. Entry12.man/slot are 1-based indices into these arrays (0 = null), never native pointers.
+// Same kSimd/scalar policy and EAX/result-bit contract as SolveCopy, with no native read, pose callback, TLS/global-list
+// access or allocation. One Workspace per participating thread is required.
+struct Snapshot {
+    const float* manX;
+    const float* manZ;
+    const uint16_t* manAngle;
+    const float* slotX;
+    const float* slotZ;
+    const float* angleTable;
+    float zero;
+    float one;
+    float pairWeight;
+};
+Outcome SolveGathered(Workspace&, const Snapshot&, const float* ctx, Entry12* begin, Entry12* end, uint32_t limit,
+                      float thr, uint32_t* eax, Counters*);
+
+// Selected, caller-owned form: bounded 1-based ids, fixed SSE2 (never CPUID/AVX2), no native access or allocation.
+// Slots may exceed kMaxM; the entry range and manCount may not. limit != 0 uses the same scalar SSE cost policy without
+// filling eager tables. Requires canonical x87 CW=0x027F and MXCSR controls=0x1F80 (status flags may be set).
+// kFallback here is an explicit refusal, NEVER permission to execute the stock solver; entries/eax are unchanged.
+Outcome SolveGatheredOwned(Workspace&, const Snapshot&, uint32_t manCount, uint32_t slotCount, const float* ctx,
+                           Entry12* begin, Entry12* end, uint32_t limit, float thr, uint32_t* eax,
+                           CostRowDispatcher dispatch, void* dispatchContext, Counters*);
 
 // Oracle/benchmark hook: force the loop policy.  kDirect = scalar loop (any limit), kSimd = packed loop for limit == 0 (limit != 0 and
 // census mode still run the scalar loop) with the best ISA of this CPU (AVX2 when Avx2Supported(), else SSE); kSimdSse / kSimdAvx2 force

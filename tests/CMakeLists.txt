@@ -128,7 +128,7 @@ endforeach()
 kntwr_host_module(kntwr_module_query_cache OUTPUT native_ballistics_query_cache
   OBJECTS kntwr_ballistics_query_cache kntwr_ballistics_collision)
 kntwr_host_module(kntwr_module_formation_runtime OUTPUT native_formation_runtime
-  OBJECTS kntwr_formation_runtime kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_worker_dispatch)
+  OBJECTS kntwr_formation_runtime kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_formation_solver kntwr_worker_dispatch)
 
 add_test(NAME kntwr_module_audit_query_cache
   COMMAND kntwr_pe_audit "$<TARGET_FILE:kntwr_module_query_cache>"
@@ -219,22 +219,35 @@ kntwr_harness(native_ballistics_query_cache_harness STD 20 FP strict
 add_dependencies(native_ballistics_query_cache_harness kntwr_module_query_cache kntwr_payload_worker_dispatch)
 
 kntwr_harness(native_formation_slot_harness STD 17 FP strict
-  SOURCES native_formation_slot_harness.cpp OBJECTS kntwr_formation_slot LIBS bcrypt)
+  SOURCES native_formation_slot_harness.cpp "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  OBJECTS kntwr_formation_slot kntwr_formation_solver kntwr_worker_dispatch
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_army_solver_workers_oracle STD 20 FP strict
+  SOURCES native_army_solver_workers.cpp OBJECTS kntwr_formation_slot kntwr_formation_solver
+  INCLUDES "${KNTWR_SRC}/formation" LIBS bcrypt)
+add_test(NAME kntwr_army_solver_workers COMMAND native_army_solver_workers_oracle)
+set_tests_properties(kntwr_army_solver_workers PROPERTIES LABELS "native;unit" TIMEOUT 300)
+kntwr_note_registered(kntwr_army_solver_workers)
 kntwr_harness(native_formation_solver_oracle STD 20 FP strict
   SOURCES native_formation_solver_oracle.cpp "${KNTWR_SRC}/formation/native_formation_solver.cpp"
-  INCLUDES "${KNTWR_SRC}/formation" LIBS bcrypt)
+    "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  OBJECTS kntwr_worker_dispatch
+  INCLUDES "${KNTWR_SRC}/formation" "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_army_solver_chain_oracle STD 20 FP strict
   SOURCES native_army_solver_chain_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
+          "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+          "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
           "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+  OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_formation_layout_oracle STD 20 FP strict
   SOURCES native_formation_layout_oracle.cpp OBJECTS kntwr_formation_layout LIBS bcrypt)
 kntwr_harness(native_formation_batch_harness STD 20 FP strict
   SOURCES native_formation_batch_harness.cpp
-  OBJECTS kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_worker_dispatch LIBS bcrypt)
+  OBJECTS kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_formation_solver kntwr_worker_dispatch LIBS bcrypt)
 kntwr_harness(native_formation_runtime_smoke STD 20 FP strict
   SOURCES native_formation_batch_harness.cpp DEFINES NFR_RUNTIME_SMOKE
-  OBJECTS kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_worker_dispatch
+  OBJECTS kntwr_formation_batch kntwr_formation_layout kntwr_formation_slot kntwr_formation_solver kntwr_worker_dispatch
   INCLUDES "${KNTWR_SRC}/formation" LIBS bcrypt)
 add_dependencies(native_formation_runtime_smoke kntwr_module_formation_runtime)
 kntwr_harness(native_path_workspace_oracle STD 17 FP strict
@@ -314,6 +327,26 @@ kntwr_harness(native_wounded_oracle STD 20 FP strict
 add_test(NAME kntwr_wounded COMMAND native_wounded_oracle)
 set_tests_properties(kntwr_wounded PROPERTIES LABELS "native" TIMEOUT 60)
 kntwr_note_registered(kntwr_wounded)
+# Opt-in deferred tick join: pinned entry bytes, disabled patch identity, and the owned order FIFO (no live process).
+kntwr_harness(native_deferred_join_oracle STD 20 FP strict
+  SOURCES native_deferred_join_oracle.cpp "${KNTWR_SRC}/core/kntwr_deferred_join.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+# Opt-in tick spin assist: import-slot proof and deterministic fake waits/QPC (no live process).
+kntwr_harness(native_tick_spin_oracle STD 20 FP strict
+  SOURCES native_tick_spin_oracle.cpp "${KNTWR_SRC}/core/kntwr_tick_spin.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include"
+  DEFINES KNTWR_TICK_SPIN_TESTING LIBS bcrypt)
+# Opt-in snapshot workers: pinned vtable proof and deterministic serial/pool/inline item coverage.
+kntwr_harness(native_snapshot_workers_oracle STD 20 FP strict
+  SOURCES native_snapshot_workers_oracle.cpp "${KNTWR_SRC}/render/native_snapshot_workers.cpp"
+          "${KNTWR_SRC}/battle/native_battle_presentation.cpp"
+          "${KNTWR_SRC}/render/native_view_lifetime.cpp"
+          "${KNTWR_SRC}/battle/native_battle_state.cpp"
+          "${KNTWR_SRC}/battle/native_battle_identity.cpp"
+          "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+          "${KNTWR_SRC}/worker/native_worker_dispatch.c"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include"
+  LIBS bcrypt)
 # Isolated adapter graph: no game image, native movement, input, or live processes.
 kntwr_harness(native_cavalry_runtime_oracle STD 20 FP strict
   SOURCES native_cavalry_runtime.cpp "${KNTWR_SRC}/army/native_cavalry_orbit.cpp"
@@ -357,6 +390,30 @@ kntwr_harness(native_exclusion_identity_oracle STD 20 FP strict
 kntwr_harness(native_variant_identity_oracle STD 20 FP strict
   SOURCES native_variant_identity_oracle.cpp "${KNTWR_SRC}/render/native_variant_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+# Battle qualification links the production consumers and their actual adapters, never a substitute graph.
+set(_battle_runtime_sources ${KNTWR_RUNTIME_SOURCES})
+if(NOT _battle_runtime_sources)
+  get_property(_battle_runtime_sources GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)
+endif()
+# Independent native brain entries use the same strict FP recipe as the product DLL.
+kntwr_harness(native_brain_hot_finalizer_oracle STD 20 FP strict
+  SOURCES native_brain_hot_finalizer_oracle.cpp "${KNTWR_SRC}/brain2/native_finalizer.cpp"
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_brain_hot_dispatch_oracle STD 20 FP strict
+  SOURCES native_brain_hot_dispatch_oracle.cpp "${KNTWR_SRC}/brain2/native_brain_hot_dispatch.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+# Hot-step K1 guard seams pull the production adapter graph; link the runtime domain.
+kntwr_harness(native_brain_hot_step_oracle STD 20 FP strict
+  SOURCES native_brain_hot_step_oracle.cpp ${_battle_runtime_sources}
+  OBJECTS kntwr_worker_dispatch kntwr_ballistics_helpers kntwr_ballistics_collision kntwr_ballistics_query_cache
+    kntwr_formation_slot kntwr_formation_layout kntwr_formation_batch kntwr_formation_runtime
+    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_CURRENT_SOURCE_DIR}/support" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_brain_hot_helpers_oracle STD 20 FP strict
+  SOURCES native_brain_hot_helpers_oracle.cpp "${KNTWR_SRC}/brain2/native_brain_hot_helpers.cpp"
+          "${KNTWR_SRC}/loco/native_env.cpp" "${KNTWR_SRC}/loco/native_sweep.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${KNTWR_SRC}/loco" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_brain2_oracle STD 20 FP strict
   SOURCES native_brain2_oracle.cpp "${KNTWR_SRC}/brain2/native_brain2.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
           "${KNTWR_SRC}/brain2/native_node.cpp" "${KNTWR_SRC}/brain2/native_node_projection.cpp" "${KNTWR_SRC}/brain2/native_fire.cpp"
@@ -381,8 +438,11 @@ kntwr_harness(native_formation_residual_oracle STD 20 FP strict
           "${KNTWR_SRC}/army/native_formation_queue.cpp"
           "${KNTWR_SRC}/army/native_army_storm.cpp"
           "${KNTWR_SRC}/army/native_army_solver.cpp"
+          "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+          "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
           "${KNTWR_SRC}/formation/native_formation_solver.cpp"
           "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+  OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 # Untouched mapped 581E80 (formation command queue walk) versus the diagnostic port: observer off/on, call-through erase.
 kntwr_harness(native_formation_queue_oracle STD 20 FP strict
@@ -397,8 +457,11 @@ kntwr_harness(native_formation_command_split_oracle STD 20 FP strict
           "${KNTWR_SRC}/army/native_formation_queue.cpp"
           "${KNTWR_SRC}/army/native_army_storm.cpp"
           "${KNTWR_SRC}/army/native_army_solver.cpp"
+          "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+          "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
           "${KNTWR_SRC}/formation/native_formation_solver.cpp"
           "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+  OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 # Per-unit brain Stage A: synthetic soldiers/units (no image); links kntwr_brain2::RunWorklist for the observer seam.
 kntwr_harness(native_unit_brain_oracle STD 20 FP strict
@@ -419,6 +482,22 @@ kntwr_harness(native_army_unit_oracle STD 20 FP strict
 add_test(NAME kntwr_army_unit_oracle COMMAND native_army_unit_oracle)
 set_tests_properties(kntwr_army_unit_oracle PROPERTIES LABELS "synthetic;shadow" TIMEOUT 120)
 kntwr_note_registered(kntwr_army_unit_oracle)
+# Army Stage B: execute the same mapped private kernel with serial and parallel ordinal commits.
+kntwr_harness(native_army_parallel_oracle STD 20 FP strict
+  SOURCES native_army_parallel_oracle.cpp "${KNTWR_SRC}/army/native_army_private.cpp"
+          "${KNTWR_SRC}/army/native_army_parallel.cpp" "${KNTWR_SRC}/army/native_army_unit.cpp"
+          "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+          "${KNTWR_SRC}/formation/kntwr_drag_ladder_hook.cpp"
+  OBJECTS kntwr_formation_layout
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
+  file(TO_NATIVE_PATH "${KNTWR_STOCK_IMAGE}" _army_parallel_stock_arg)
+  add_test(NAME kntwr_army_parallel_oracle COMMAND native_army_parallel_oracle --image "${_army_parallel_stock_arg}")
+  set_tests_properties(kntwr_army_parallel_oracle PROPERTIES LABELS "native;image;army" TIMEOUT 300)
+  kntwr_note_registered(kntwr_army_parallel_oracle)
+else()
+  kntwr_note_skipped(kntwr_army_parallel_oracle "missing KNTWR_STOCK_IMAGE")
+endif()
 kntwr_harness(native_node_oracle STD 20 FP strict
   SOURCES native_node_oracle.cpp "${KNTWR_SRC}/brain2/native_node.cpp" "${KNTWR_SRC}/brain2/native_node_projection.cpp"
           "${KNTWR_SRC}/brain2/native_brain2.cpp" "${KNTWR_SRC}/brain2/native_fire.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
@@ -436,6 +515,11 @@ kntwr_harness(native_move_node_oracle STD 20 FP strict
           "${KNTWR_SRC}/brain2/native_finalizer.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" LIBS bcrypt)
 # The native and owned follow-node paths share mounted-officer placement.
+# Finalizer's selected owner binding is linked even for unselected stock-parity oracles.
+foreach(_consumer native_brain_hot_finalizer_oracle native_brain2_oracle native_brain_workers_oracle native_unit_brain_oracle native_node_oracle native_move_node_oracle)
+  target_sources(${_consumer} PRIVATE "${KNTWR_SRC}/battle/native_battle_intent.cpp"
+    "${KNTWR_SRC}/battle/native_battle_state.cpp" "${KNTWR_SRC}/battle/native_battle_identity.cpp")
+endforeach()
 foreach(_consumer native_brain2_oracle native_brain_workers_oracle native_unit_brain_oracle native_node_oracle native_move_node_oracle)
   target_sources(${_consumer} PRIVATE "${KNTWR_SRC}/army/kntwr_mounted_officer.cpp")
 endforeach()
@@ -444,11 +528,13 @@ kntwr_harness(native_unit_posture_engage_oracle STD 20 FP strict
   SOURCES native_unit_posture_engage_oracle.cpp "${KNTWR_SRC}/brain2/native_unit_posture_engage.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" LIBS bcrypt)
 # Per-unit fatigue (S4): the ported 670F40 arithmetic against the mapped original, unit model, gate ABI, provider through the
-# shared module on a manager/registry fixture.
+# shared module on a manager/registry fixture; links the production runtime domain (hot-step K0 seams pull the adapter graph).
 kntwr_harness(native_unit_fatigue_oracle STD 20 FP strict
-  SOURCES native_unit_fatigue_oracle.cpp "${KNTWR_SRC}/brain2/native_unit_fatigue.cpp"
-          "${KNTWR_SRC}/brain2/native_unit_policy.cpp" "${KNTWR_SRC}/brain2/native_unit_select.cpp"
-  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" LIBS bcrypt)
+  SOURCES native_unit_fatigue_oracle.cpp ${_battle_runtime_sources}
+  OBJECTS kntwr_worker_dispatch kntwr_ballistics_helpers kntwr_ballistics_collision kntwr_ballistics_query_cache
+    kntwr_formation_slot kntwr_formation_layout kntwr_formation_batch kntwr_formation_runtime
+    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_fire_oracle STD 20 FP strict
   SOURCES native_fire_oracle.cpp "${KNTWR_SRC}/brain2/native_fire.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" LIBS bcrypt)
@@ -457,7 +543,8 @@ kntwr_harness(native_loco_oracle STD 20 FP strict
           "${KNTWR_SRC}/loco/native_sweep.cpp" "${KNTWR_SRC}/loco/native_resolve.cpp" "${KNTWR_SRC}/loco/native_env.cpp"
           "${KNTWR_SRC}/collision/native_collision_solver.cpp" "${KNTWR_SRC}/collision/native_contact.cpp"
           "${KNTWR_SRC}/collision/native_query_identity.cpp"
-  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco" DEFINES KNTWR_LOCO_ORACLE=1 LIBS bcrypt)
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco"
+  DEFINES KNTWR_LOCO_ORACLE=1 KNTWR_BATTLE_QUALIFICATION_LIBRARY LIBS bcrypt)
 kntwr_harness(native_sweep_oracle STD 20 FP strict
   SOURCES native_sweep_oracle.cpp "${KNTWR_SRC}/loco/native_sweep.cpp"
           "${KNTWR_SRC}/collision/native_query_identity.cpp"
@@ -466,6 +553,31 @@ kntwr_harness(native_resolve_oracle STD 20 FP strict
   SOURCES native_resolve_oracle.cpp "${KNTWR_SRC}/loco/native_resolve.cpp" "${KNTWR_SRC}/loco/native_sweep.cpp"
           "${KNTWR_SRC}/collision/native_query_identity.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/loco" LIBS bcrypt)
+# Shared resolver/contact angle arithmetic uses the production intent numeric kernel.
+foreach(_consumer native_loco_oracle native_resolve_oracle native_collision_solver_oracle native_contact_oracle native_exclusion_identity_oracle)
+  target_sources(${_consumer} PRIVATE "${KNTWR_SRC}/battle/native_battle_intent.cpp"
+    "${KNTWR_SRC}/battle/native_battle_state.cpp" "${KNTWR_SRC}/battle/native_battle_identity.cpp")
+endforeach()
+target_sources(native_loco_oracle PRIVATE
+  "${KNTWR_SRC}/battle/native_battle_adapter.cpp"
+  "${KNTWR_SRC}/battle/native_battle_units.cpp"
+  "${KNTWR_SRC}/army/native_army_unit.cpp"
+  "${KNTWR_SRC}/brain2/native_brain_hot_step.cpp"
+  "${KNTWR_SRC}/battle/native_battle_brain.cpp"
+  "${KNTWR_SRC}/brain2/native_unit_fatigue.cpp"
+  "${KNTWR_SRC}/brain2/native_unit_policy.cpp"
+  "${KNTWR_SRC}/brain2/native_unit_select.cpp"
+  "${KNTWR_SRC}/battle/native_battle_movement.cpp"
+  "${KNTWR_SRC}/battle/native_battle_roles.cpp"
+  "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  $<TARGET_OBJECTS:kntwr_worker_dispatch>)
+target_sources(native_contact_oracle PRIVATE
+  "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  $<TARGET_OBJECTS:kntwr_worker_dispatch>)
+target_sources(native_collision_solver_oracle PRIVATE "${KNTWR_SRC}/battle/native_battle_schedule.cpp")
+target_sources(native_exclusion_identity_oracle PRIVATE
+  "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  $<TARGET_OBJECTS:kntwr_worker_dispatch>)
 kntwr_harness(native_env_oracle STD 20 FP strict
   SOURCES native_env_oracle.cpp "${KNTWR_SRC}/loco/native_env.cpp" "${KNTWR_SRC}/loco/native_sweep.cpp"
           "${KNTWR_SRC}/collision/native_query_identity.cpp"
@@ -478,6 +590,36 @@ if(TARGET kntwr_runtime)
     INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
   add_dependencies(native_runtime_lifecycle kntwr_runtime)
 endif()
+
+foreach(_battle_target native_battle_determinism native_battle_consumers)
+  set(_battle_driver)
+  set(_battle_defines KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+  if(_battle_target STREQUAL "native_battle_determinism")
+    set(_battle_driver native_battle_determinism.cpp)
+    list(APPEND _battle_defines KNTWR_BATTLE_DETERMINISM_DRIVER)
+  endif()
+  kntwr_harness(${_battle_target} STD 20 FP strict
+    SOURCES ${_battle_driver} native_battle_consumers.cpp native_battle_capacity.cpp ${_battle_runtime_sources}
+    OBJECTS kntwr_worker_dispatch kntwr_ballistics_helpers kntwr_ballistics_collision kntwr_ballistics_query_cache
+      kntwr_formation_slot kntwr_formation_layout kntwr_formation_batch kntwr_formation_runtime
+      kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch
+    DEFINES ${_battle_defines} INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+  if(KNTWR_HAVE_IMAGE)
+    add_test(NAME kntwr_${_battle_target} COMMAND ${_battle_target} --image "${KNTWR_IMAGE_ARG}")
+    set_tests_properties(kntwr_${_battle_target} PROPERTIES LABELS "image;battle" TIMEOUT 300)
+    kntwr_note_registered(kntwr_${_battle_target})
+  else()
+    kntwr_note_skipped(kntwr_${_battle_target} "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  endif()
+endforeach()
+kntwr_harness(native_battle_capacity STD 20 FP strict
+  SOURCES native_battle_capacity.cpp "${KNTWR_SRC}/battle/native_battle_state.cpp"
+    "${KNTWR_SRC}/battle/native_battle_identity.cpp" "${KNTWR_SRC}/battle/native_battle_storage.cpp"
+    "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+  OBJECTS kntwr_worker_dispatch INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
+add_test(NAME kntwr_native_battle_capacity COMMAND native_battle_capacity)
+set_tests_properties(kntwr_native_battle_capacity PROPERTIES LABELS "synthetic;battle" TIMEOUT 120)
+kntwr_note_registered(kntwr_native_battle_capacity)
 # In-memory gameplay patch: the applier (src/core/kntwr_gameplay_patch.c, also linked into kntwr.exe) against the loader-equivalent
 # patched image. Needs the STOCK game file (KNTWR_STOCK_IMAGE) next to the generated patched image.
 kntwr_harness(native_gameplay_patch_oracle STD 20 FP strict
@@ -489,6 +631,7 @@ kntwr_asset(_solver_table native-formation-angle-table-28252.bin)
 if(NOT _solver_table)
   kntwr_note_skipped(kntwr_army_solver_chain "missing native-formation-angle-table-28252.bin")
   kntwr_note_skipped(kntwr_army_solver_chain_stock_cache "missing native-formation-angle-table-28252.bin")
+  kntwr_note_skipped(kntwr_brain_hot_finalizer_oracle "missing native-formation-angle-table-28252.bin")
 elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
   file(TO_NATIVE_PATH "${KNTWR_STOCK_IMAGE}" _solver_stock_arg)
   add_test(NAME kntwr_army_solver_chain
@@ -498,9 +641,14 @@ elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
   set_tests_properties(kntwr_army_solver_chain kntwr_army_solver_chain_stock_cache PROPERTIES LABELS "image;assets" TIMEOUT 3600)
   kntwr_note_registered(kntwr_army_solver_chain)
   kntwr_note_registered(kntwr_army_solver_chain_stock_cache)
+  add_test(NAME kntwr_brain_hot_finalizer_oracle
+    COMMAND native_brain_hot_finalizer_oracle "${_solver_stock_arg}" "${_solver_table}")
+  set_tests_properties(kntwr_brain_hot_finalizer_oracle PROPERTIES LABELS "image;assets" TIMEOUT 300)
+  kntwr_note_registered(kntwr_brain_hot_finalizer_oracle)
 else()
   kntwr_note_skipped(kntwr_army_solver_chain "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
   kntwr_note_skipped(kntwr_army_solver_chain_stock_cache "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+  kntwr_note_skipped(kntwr_brain_hot_finalizer_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
 endif()
 
 # Visual identity exercises native stock functions and installs its production hooks directly.
@@ -510,8 +658,23 @@ if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
     COMMAND native_variant_identity_oracle "${_variant_stock_arg}")
   set_tests_properties(kntwr_variant_identity_oracle PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_variant_identity_oracle)
+  add_test(NAME kntwr_brain_hot_dispatch_oracle
+    COMMAND native_brain_hot_dispatch_oracle "${_variant_stock_arg}")
+  set_tests_properties(kntwr_brain_hot_dispatch_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_brain_hot_dispatch_oracle)
+  add_test(NAME kntwr_brain_hot_step_oracle
+    COMMAND native_brain_hot_step_oracle "${_variant_stock_arg}")
+  set_tests_properties(kntwr_brain_hot_step_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_brain_hot_step_oracle)
+  add_test(NAME kntwr_brain_hot_helpers_oracle
+    COMMAND native_brain_hot_helpers_oracle "${_variant_stock_arg}")
+  set_tests_properties(kntwr_brain_hot_helpers_oracle PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_brain_hot_helpers_oracle)
 else()
   kntwr_note_skipped(kntwr_variant_identity_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+  kntwr_note_skipped(kntwr_brain_hot_dispatch_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+  kntwr_note_skipped(kntwr_brain_hot_step_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+  kntwr_note_skipped(kntwr_brain_hot_helpers_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
 endif()
 
 if(KNTWR_HAVE_IMAGE)
@@ -624,6 +787,15 @@ if(KNTWR_HAVE_IMAGE)
   add_test(NAME kntwr_wounded_hook COMMAND native_wounded_hook_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_wounded_hook PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_wounded_hook)
+  add_test(NAME kntwr_deferred_join COMMAND native_deferred_join_oracle "${KNTWR_IMAGE_ARG}")
+  set_tests_properties(kntwr_deferred_join PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_deferred_join)
+  add_test(NAME kntwr_tick_spin COMMAND native_tick_spin_oracle "${KNTWR_IMAGE_ARG}")
+  set_tests_properties(kntwr_tick_spin PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_tick_spin)
+  add_test(NAME kntwr_snapshot_workers COMMAND native_snapshot_workers_oracle "${KNTWR_IMAGE_ARG}")
+  set_tests_properties(kntwr_snapshot_workers PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_snapshot_workers)
   add_test(NAME kntwr_terrain_merge_guard COMMAND native_terrain_merge_guard_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_terrain_merge_guard PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_terrain_merge_guard)
@@ -713,6 +885,7 @@ else()
   endforeach()
   kntwr_note_skipped(kntwr_query_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   kntwr_note_skipped(kntwr_exclusion_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  kntwr_note_skipped(kntwr_tick_spin "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   if(TARGET native_runtime_lifecycle)
     kntwr_note_skipped(kntwr_runtime_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endif()

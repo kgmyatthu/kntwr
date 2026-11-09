@@ -26,15 +26,18 @@
 #include "collision/native_query_identity.h"
 #include "collision/native_exclusion_identity.h"
 #include "worker/native_worker_dispatch.h"
+#include "worker/kntwr_pool_census.h"
 #include "ballistics/native_ballistics_abi.h"
 #include "ballistics/native_ballistics_query_cache.h"
 #include "brain2/native_brain2.h"
 #include "brain2/native_brain_workers.h"
 #include "brain2/native_unit_brain.h"
 #include "army/native_army_unit.h"
+#include "army/native_army_parallel.h"
 #include "army/native_army_storm.h"
 #include "army/native_formation_residual.h"
 #include "army/native_army_solver.h"
+#include "army/native_army_solver_workers.h"
 #include "army/native_cavalry_runtime.h"
 #include "army/kntwr_cavalry_intent_hook.h"
 #include "formation/native_formation_solver.h"
@@ -72,11 +75,24 @@
 #include "ai/kntwr_engage_census.h"
 #include "formation/kntwr_formation_census.h"
 #include "formation/kntwr_drag_ladder_hook.h"
+#include "core/kntwr_deferred_join.h"
+#include "core/kntwr_tick_spin.h"
 #include "animation/kntwr_wounded_hook.h"
 #include "core/kntwr_alloc_census.h"
 #include "core/kntwr_topology.h"
 #include "render/kntwr_arena_release.h"
+#include "render/native_view_lifetime.h"
 #include "render/native_variant_identity.h"
+#include "render/native_snapshot_workers.h"
+#include "brain2/native_brain_hot.h"
+#include "brain2/native_brain_hot_step.h"
+#include "battle/native_battle.h"
+
+// Private measurement seams; not part of the public battle runtime interface.
+namespace kntwr_battle {
+void Site2Snapshot() noexcept;
+void Site2Compare() noexcept;
+}
 
 using U = uint32_t;
 using Init = U (__stdcall *)(void*);
@@ -118,7 +134,13 @@ HANDLE stopEvent, budgetWakeEvent, monitorThread;
 SRWLOCK apiLock=SRWLOCK_INIT;
 volatile LONG life = Never, enabled = 0, tickOwner = 0, quiesced = 1;
 U epochMask, imageBase, imageSize, delta, slotCount, generation;
+// Admission and physical patch ownership are separate: a refused final restore
+// may leave only the process-resident native-forward continuation reachable.
+volatile LONG tickAdmissionClosed=0, tickRouteNativeOnly=0;
 U failure, failureDetail;
+// TEMP lossless builder provenance; the public error remains Runtime CloneError
+// with the builder's unmodified detail, not a foreign-enum reinterpretation.
+volatile U g_last_clone_builder_failure[2]={0,0};
 kntwr_config config;
 kntwr_clone_set clones;
 U cloneBindings[KNTWR_BIND_COUNT]; // the exact table the primary clone set was built with (BRAIN2 Stage 2 rebuilds its worker family from it)
@@ -129,7 +151,7 @@ Module formation, query, path;
 volatile U* pathStorage;
 volatile U* formationDiag;
 constexpr U kBrainSlotCount = KNTWR_BRAIN_SLOTS;
-constexpr U kMaxSlots = 11 + kBrainSlotCount + kntwr_ai_census::kPinCount + kntwr_ai_async2::kPinCount + kntwr_prepass::kNodeThinkSlotCount + 2 + 2 + 2 + 1 + 1 + kntwr_alloc_census::kSlotCount; // batch64 + formation + task + planner walk + visual + brain vtables + ai census pins + ai_async2 pins + prepass node/presize slots + the PS observer slot, with margin + the spiral fallback/controller gates + the storm census R2/R1 route slots + the solver's second R1 slot + the --ai-record-test alternate delegate slot + alloc census provider slots
+constexpr U kMaxSlots = 12 + kBrainSlotCount + kntwr_ai_census::kPinCount + kntwr_ai_async2::kPinCount + kntwr_prepass::kNodeThinkSlotCount + 2 + 2 + 2 + 1 + 1 + kntwr_alloc_census::kSlotCount; // batch64 + snapshot execute + formation + task + planner walk + visual + brain vtables + ai census pins + ai_async2 pins + prepass node/presize slots + the PS observer slot, with margin + the spiral fallback/controller gates + the storm census R2/R1 route slots + the solver's second R1 slot + the --ai-record-test alternate delegate slot + alloc census provider slots
 Slot slots[kMaxSlots + 1]; // +1: the cavalry go-command slot (0x132BA04+0x118); AddSlot has no bounds check, so the table owns the spare entry
 Slot avoidSlots[5]; // model construction/destruction must stay guarded before the first active tick
 volatile LONG capacityEntryDepth;
@@ -160,9 +182,23 @@ CapacityEntry capacityEntries[]={
 U censusSlotFirst, censusSlotEnd; // [first,end) of the AI census pins inside slots[] for the current generation
 U allocCensusSlotFirst, allocCensusSlotEnd; // [first,end) of the alloc census provider slots inside slots[]
 U allocCensusRequestedMode; // 0 = off, 1 = --alloc-census, 2 = --alloc-fix (captured at kntwr_start before status reset)
-static_assert(1+6+1+1+1+kBrainSlotCount+kntwr_ai_census::kPinCount+kntwr_ai_async2::kPinCount+kntwr_prepass::kNodeThinkSlotCount+2+2+2+1+1+kntwr_alloc_census::kSlotCount<=kMaxSlots, "slot table holds every possible hook");
+static_assert(1+1+6+1+1+1+kBrainSlotCount+kntwr_ai_census::kPinCount+kntwr_ai_async2::kPinCount+kntwr_prepass::kNodeThinkSlotCount+2+2+2+1+1+kntwr_alloc_census::kSlotCount<=kMaxSlots, "slot table holds every possible hook");
 __declspec(align(64)) ntw_pool pool;
 bool poolReady, poolOwned; // ownership also covers an init-unwind whose join needs retrying
+U poolSpinWords[4]; // monitor-owned snapshot retained when pool shutdown clears its storage
+struct PoolCensusName { U body; char label[8]; };
+PoolCensusName poolCensusNames[64];
+U poolCensusNameCount;
+// Main, path, and formation each own one pool. Snapshots survive teardown and
+// seed the next activation, so rows remain cumulative for this runtime Start.
+struct PoolCensusSource {
+    ntw_pool* identity;
+    ntw_pool* live;
+    ntw_pool_census_row rows[KNTWR_POOL_CENSUS_ROWS];
+    U rowCount;
+};
+PoolCensusSource poolCensusSources[3];
+ULONGLONG poolCensusQpc0, poolCensusTsc0, poolCensusQpf;
 bool collideSampleReady; // current runtime start has initialized solver counters; stop retains final samples
 bool collideSafetyReady; // owned solver or lazy native-audit activation; retained across VA retirement
 bool locoSampleReady, locoRunning; // locoSampleReady: current runtime start has initialized loco counters (stop retains final samples); locoRunning: module Start succeeded and Stop is pending
@@ -197,6 +233,18 @@ template<class T> U FnAddress(T p) { return static_cast<U>(reinterpret_cast<uint
 U V(U preferred) { return preferred + delta; }
 U Export(const char* name) { return FnAddress(GetProcAddress(selfModule, name)); }
 LONG Load(volatile LONG* value) { return _InterlockedCompareExchange(value, 0, 0); }
+bool BattleDod() { return (config.scheduling_flags&KNTWR_BATTLE_DOD)!=0; }
+__declspec(noreturn) void BattleFail(U detail) {
+    RaiseFailFastException(nullptr,nullptr,0);
+    TerminateProcess(GetCurrentProcess(),detail);
+    __assume(0);
+}
+void BattleCanonicalFp() {
+    const unsigned short cw=0x027f;
+    const U mxcsr=0x1f80;
+    __asm fldcw cw
+    __asm ldmxcsr mxcsr
+}
 void PublishAllocatorStatus() { // caller holds the lifecycle sequence; result is published last by its worker
     for (U row=0;row<KNTWR_ALLOCATOR_THREADS;++row) {
         const U at=row*KNTWR_ALLOCATOR_ROW_WORDS;
@@ -287,6 +335,7 @@ bool SampleVirtualMemory(bool force,ULONGLONG* available=nullptr,ULONGLONG* larg
         // Require the breach on 2 consecutive periodic samples before latching to filter transient 1-sample dips.
         if(!force && (lowTotal || lowHole)) {
             if(++vaBreachStreak>=2) {
+                if(BattleDod()) BattleFail(0xD0D00001u);
                 // Stage entry observes this latch before touching either module. A stage
                 // already in progress finishes; its tick owner protects the retained arenas.
                 _InterlockedExchange(&budgetReleasePending,1);
@@ -320,8 +369,11 @@ bool VirtualBudget(ULONGLONG reservation=0,bool activation=false,bool post=false
     }
     return true;
 }
-void PublishMemory() { // lifecycle sequence is held by the monitor
+void PublishMemory() { // lifecycle sequence is held by the caller
     for(U i=0;i<KNTWR_MEMORY_WORDS;++i) kntwr_state.memory_words[i]=memoryWords[i];
+    U battle[KNTWR_BATTLE_WORDS]{};
+    kntwr_battle::Snapshot(battle);
+    for(U i=0;i<KNTWR_BATTLE_WORDS;++i) kntwr_state.battle_words[i]=battle[i];
 }
 void VaWatchSample() {
     if(!(config.va_watch_flags&(KNTWR_VA_WATCH|KNTWR_HEAP_OPTIMIZE))) return;
@@ -456,6 +508,7 @@ volatile LONG gateDepth;
 // One admission envelope for the native tick entry and the resident TASK clone.
 // The native scheduler owns its mode and pending-task join; these words own only
 // our route. They never change root+2829C, root+282A0, or option 0x4B.
+// The separate explicit deferred-join module may defer that native join without changing these fields.
 constexpr U kNativeTickEntry=0x57df40u;
 constexpr unsigned char kNativeTickStock[8]={0x8b,0x44,0x24,0x08,0x83,0xec,0x14,0x53};
 constexpr unsigned char kTickRouteTail[8]={0x43,0xd7,0x8a,0x91,0x6e,0x25,0xb0,0xfc};
@@ -811,6 +864,11 @@ COLLISION_FP_MARKER(CollisionNumericEndGate, CollisionNumericEnd)
 #undef COLLISION_FP_MARKER
 void CollideLodPrepare(void* manager);
 U __fastcall CollisionStageGate(void* manager) {
+    if(BattleDod()) {
+        if(!Epoch(kManagerRouted) || !kntwr_battle::Collision()) BattleFail(0xD0D00005u);
+        BattleCanonicalFp();
+        return 0;
+    }
     collisionAttemptFlags=0;
     collisionGrowthKinds=0;
     SampleCapacity(Address(manager));
@@ -849,6 +907,11 @@ U __fastcall CollisionStageGate(void* manager) {
 // Timed site 13: the ACTIVE clone's call of the army movement loop 0x531AF0 (ECX = manager, plain ret; the result is unused by the caller).
 // Only the tick-owner thread inside a LOCO epoch enters the module; every other caller, tick or generation runs the original loop.
 U __fastcall LocoMoveGate(void* manager) {
+    if(BattleDod()) {
+        if(!Epoch(kManagerRouted) || !kntwr_battle::Movement()) BattleFail(0xD0D00006u);
+        BattleCanonicalFp();
+        return 0;
+    }
     if (Epoch(KNTWR_LOCO) && !(static_cast<U>(Load(&budgetDisabledMask))&KNTWR_LOCO))
         return kntwr_loco::Stage(manager);
     return reinterpret_cast<Manager>(V(0x531af0))(manager);
@@ -857,11 +920,34 @@ static_assert(kntwr_army_unit::kWords==KNTWR_ARMY_UNIT_WORDS, "army unit status 
 static_assert(kntwr_army_unit::kB0Words==KNTWR_ARMY_B0_WORDS, "army B0 status word contract");
 static_assert(kntwr_army_storm::kWords==KNTWR_ARMY_STORM_WORDS, "army storm status word contract");
 static_assert(kntwr_army_solver::kWords==KNTWR_ARMY_SOLVER_WORDS, "army solver status word contract");
+static_assert(kntwr_army_solver::kWorkerWords==KNTWR_ARMY_SOLVER_WORKER_WORDS && KNTWR_ARMY_SOLVER_WORKER_BASE==524,
+              "army solver worker telemetry appends after the solve table");
+using FormationAssignCall=U(__fastcall*)(void*,void*,U,U,U,U);
+using FormationCacheCall=U(__fastcall*)(void*,void*,U,U,U);
+FormationAssignCall legacyFormationAssign=nullptr;
+FormationCacheCall legacyFormationCacheAssign=nullptr;
+U __fastcall FormationAssignmentRoute(void* receiver,void* edx,U slots,U flag,U entries,U layout) {
+    if(BattleDod() && kntwr_battle::Active()) {
+        kntwr_battle::FormationAssignGate(receiver,edx,slots,flag,entries,layout);
+        return 0; // the native assignment call's continuation does not consume EAX
+    }
+    return legacyFormationAssign(receiver,edx,slots,flag,entries,layout);
+}
+U __fastcall FormationCacheAssignmentRoute(void* cache,void* edx,U slots,U flag,U entries) {
+    if(BattleDod() && kntwr_battle::Active()) {
+        // This binding replaces the THREE-argument wrapper, not its assignment call.
+        // Retain 4B4A50 and the -1 layout argument; 539CA5 inside it is owned.
+        return reinterpret_cast<FormationCacheCall>(V(0x539C90))(cache,edx,slots,flag,entries);
+    }
+    return legacyFormationCacheAssign(cache,edx,slots,flag,entries);
+}
 // --army-storm-census gate: the tick owner inside a routed epoch with the census bit (the bit is feature-independent, so it is not
 // part of epochMask).
 bool StormEpoch() { return (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)!=0 && Epoch(kRouted); }
 // --army-solver-memo/-shadow gate: the tick owner inside a routed epoch with either solver bit and a started module.
 bool SolverEpoch() { return (config.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))!=0 && kntwr_army_solver::Started() && Epoch(kRouted); }
+// Workers opt into R2 only; keeping this separate prevents combined census+workers flags from rerouting R1.
+bool WorkerRoute2Epoch() { return (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0 && kntwr_army_solver::Started() && Epoch(kRouted); }
 static_assert(kntwr_brain_s0::kWords==KNTWR_BRAIN_S0_WORDS, "brain S0 status word contract");
 static_assert(kntwr_brain_locality::kWords==KNTWR_BRAIN_S0_WORDS && KNTWR_BRAIN_LOC_WORDS==KNTWR_BRAIN_S0_WORDS,
               "brain locality census reuses the S0 status row");
@@ -876,11 +962,30 @@ static_assert(kntwr_unit_policy::kWords==KNTWR_BRAIN_UNIT_POLICY_WORDS && kntwr_
 // sites 101/103 (that clone's calls of 0x581F30, ECX = unit). Only the tick owner inside an epoch with the feature
 // enters the module; the unit update always runs exactly once and its EAX is returned. Inside the epoch it runs as the
 // ARMY_UNIT clone (instruction-identical to 0x581F30 except its FSM update call 58202E, bound to ArmyFsmGate: B0).
+bool ArmyParallelEpoch() {
+    return (config.scheduling_flags&KNTWR_ARMY_PARALLEL) && kntwr_army_parallel::Started() &&
+        BattleDod() && kntwr_battle::Active() && Epoch(kRouted);
+}
+U __fastcall ArmyParallelNativeMain(void* unit) {
+    const auto native=reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]);
+    if (Epoch(KNTWR_ARMY_UNIT_SHADOW)) return kntwr_army_unit::Unit(unit,0,native);
+    if (StormEpoch()) return kntwr_army_storm::Unit(unit,0,reinterpret_cast<kntwr_army_storm::Native>(native));
+    return native(unit);
+}
 U __fastcall ArmyStageGate(void* container) {
+    // Existing pinned site-18 entry 0x580390: 83 EC 08 53 55 56 57 8B F9; native 0x5804C0 later calls 0x581F30.
+    kntwr_army_solver_workers::PrefetchArmy(container);
     const auto native=reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UPDATE]);
-    return Epoch(KNTWR_ARMY_UNIT_SHADOW) ? kntwr_army_unit::Stage(container,world.model,native) : native(container);
+    const bool parallel=ArmyParallelEpoch();
+    // Only active interference blocks Stage B. Dormant --battle-dod solver request bits
+    // are not worker activity, and owner-only SOLVER_MEMO never blocks this phase.
+    if (parallel) kntwr_army_parallel::BeginStage(container,world.model,StormEpoch() || WorkerRoute2Epoch());
+    const U result=Epoch(KNTWR_ARMY_UNIT_SHADOW) ? kntwr_army_unit::Stage(container,world.model,native) : native(container);
+    if (parallel) kntwr_army_parallel::EndStage();
+    return result;
 }
 U __fastcall ArmyUnitGateMain(void* unit) {
+    if (ArmyParallelEpoch()) return kntwr_army_parallel::Unit(unit,&ArmyParallelNativeMain);
     if (!Epoch(KNTWR_ARMY_UNIT_SHADOW)) return reinterpret_cast<kntwr_army_unit::Native>(V(0x581f30))(unit);
     return kntwr_army_unit::Unit(unit,0,reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]));
 }
@@ -921,10 +1026,21 @@ U __fastcall ArmyFormationGate(void* unit) {
 // --army-solver-memo/-shadow: on the tick owner inside a routed epoch the same gates enter the dedicated SOLVER clone of the target instead
 // of the original (same ABI), so its flag=1 solves reach kntwr_army_solver::SolveGate; the census (when also on) brackets whichever target runs.
 U __fastcall StormRoute2Gate(void* command) {
-    const bool solver=SolverEpoch();
+    const bool workerScope=WorkerRoute2Epoch();
+    const bool solver=SolverEpoch() || workerScope;
+    if (workerScope) {
+        void* formation=nullptr;
+        // formation-command-executes.asm 00581AF6 `mov ecx,esi`; 00581AF8 `call 0x4b4a50`: resolve the command itself.
+        // The byte-[cmd+0x3C]==0 branch (00581AF0/00581AF4) needs no formation for its short-circuit eligibility.
+        if (*reinterpret_cast<volatile unsigned char*>(reinterpret_cast<U>(command)+0x3c)!=0)
+            formation=reinterpret_cast<void*(__thiscall*)(void*)>(V(0x4b4a50))(command);
+        kntwr_army_solver_workers::Route2Begin(command,formation);
+    }
     const auto native=reinterpret_cast<kntwr_army_storm::Native>(solver ? clones.entries[KNTWR_CLONE_SOLVER_581AE0] : V(0x581ae0));
     if (solver) kntwr_army_solver::NoteRoute(kntwr_army_solver::RouteR2);
-    return StormEpoch() ? kntwr_army_storm::Route2(command,native) : native(command);
+    const U result=StormEpoch() ? kntwr_army_storm::Route2(command,native) : native(command);
+    if (workerScope) kntwr_army_solver_workers::Route2End();
+    return result;
 }
 U __fastcall StormRoute1Gate(void* state, void* edx, U arg) {
     const bool solver=SolverEpoch();
@@ -1272,6 +1388,7 @@ void TraceTick(kntwr_trace_entry& e, U tick, U tid, U duration, U interval, bool
         kntwr_form_residual::TickEnd(e.tick,siteUs[18],stormTick,static_cast<unsigned long long>(start),duration); // same classification: the residual row's top ticks are the census's; start = this invocation's QPC identity
     }
     if (routed && (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) kntwr_army_solver::TickEnd(e.tick); // closes the solver's per-tick table with the same tick id
+    if (routed) kntwr_army_solver_workers::TickEnd(); // non-routed contention paths may run while the tick owner still has a live batch
 }
 void PublishTrace(kntwr_trace_entry& e, LONGLONG end) {
     e.qpc_end_lo=static_cast<U>(end); e.qpc_end_hi=static_cast<U>(static_cast<uint64_t>(end)>>32);
@@ -1298,7 +1415,9 @@ enum AiCompletionWord : U { AtThinkCount, AtThinkUs, AtThinkMaxUs, AtBarrierCoun
                             AtThinkHistogram, AtBarrierHistogram=AtThinkHistogram+9 };
 static_assert(AtBarrierHistogram+9==KNTWR_AI_COMPLETION_WORDS,"AI completion histogram layout");
 volatile U aiThreadId;
+enum AiSlotState : LONG { AiSlotIdle=0, AiSlotPublished=1, AiSlotClaimed=2 };
 volatile LONG aiBusy, aiRunning, aiInThink, aiStop;
+// This handoff owns only the synchronous one-slot job, never the AI_ASYNC2 queue or slice.
 HANDLE aiThread, aiWake, aiDone;
 AiJob aiJob;
 bool aiPending; // tick-owner only: a published job has not yet been joined, even if it already completed
@@ -1334,6 +1453,7 @@ U __stdcall WorkerAllocatorInit(U, U workerIndex) {
     for (U i=0;i<KNTWR_ALLOCATOR_ROW_WORDS;++i) row[i]=0;
     row[1]=GetCurrentThreadId();
     if (workerIndex<NTW_POOL_MAX_WORKERS) visualArenaIndex=workerIndex+1;
+    kntwr_army_solver_workers::SetWorkerIndex(workerIndex+1);
     U result=2, stage=2;
     ++kntwr::probeDepth; // startup failures are admission failures, not gameplay crash captures
     __try {
@@ -1408,11 +1528,8 @@ DWORD WINAPI AiWorkerMain(void*) {
     for (;;) {
         if (WaitForSingleObject(aiWake,INFINITE)!=WAIT_OBJECT_0) return GetLastError();
         if (Load(&aiStop)) return 0;
-        AiJob job=aiJob; // an async owner may publish the next job as soon as this one is released
         if (Load(&ai2Armed) && kntwr_ai_async2::Deferred()) { // deferred schedule: run the open count-budgeted slice
             while (kntwr_ai_async2::WorkerSlice(&Ai2DeferEnter,&Ai2DeferLeave)) {}
-            if (!aiPending) { _InterlockedExchange(&aiBusy,0); continue; }
-            job=aiJob; // a watchdog-fallback synchronous job uses the ordinary one-slot path below
         } else if (Load(&ai2Armed)) { // KNTWR_AI_ASYNC2 boundary schedule: run every published whole call in FIFO order
             U planner=0, flag=0;
             while (kntwr_ai_async2::WorkerNext(&planner,&flag)) {
@@ -1427,9 +1544,11 @@ DWORD WINAPI AiWorkerMain(void*) {
                 Ai2NoteScratch();
                 kntwr_ai_async2::WorkerEnd(Micro(begin.QuadPart,finish.QuadPart));
             }
-            if (!aiPending) { _InterlockedExchange(&aiBusy,0); continue; }
-            job=aiJob; // a watchdog-fallback synchronous job uses the ordinary one-slot path below
         }
+        // Queue/lease wakes may remain signaled across the fallback transition. Claim
+        // the one-slot publication exactly once, then acquire its current payload.
+        if (_InterlockedCompareExchange(&aiBusy,AiSlotClaimed,AiSlotPublished)!=AiSlotPublished) continue;
+        const AiJob job=aiJob;
         _InterlockedExchange(&aiRunning,1);
         LARGE_INTEGER begin, finish;
         QueryPerformanceCounter(&begin);
@@ -1448,7 +1567,7 @@ DWORD WINAPI AiWorkerMain(void*) {
             AiHistogram(AtThinkHistogram,us);
         }
         _InterlockedExchange(&aiRunning,0);
-        _InterlockedExchange(&aiBusy,0);
+        _InterlockedExchange(&aiBusy,AiSlotIdle);
         SetEvent(aiDone); // release all game frames and publish their writes before the owner continues
     }
 }
@@ -1477,14 +1596,17 @@ bool AiDispatch(U object, U method, U flag, U kind) {
     aiJob.tlsValid=tls && Word(tls,aiJob.tlsEpoch) ? 1u : 0u;
     if (!ResetEvent(aiDone)) { ++aiWords[10]; return false; }
     aiPending=true;
-    _InterlockedExchange(&aiBusy,1);
+    _InterlockedExchange(&aiBusy,AiSlotPublished);
     if (kind==AiController) aiCtrlWords[15]=1;
     if (!SetEvent(aiWake)) {
-        _InterlockedExchange(&aiBusy,0);
-        if (kind==AiController) aiCtrlWords[15]=0;
-        aiPending=false;
         ++aiWords[10];
-        return false; // no worker was woken: the caller may execute the original exactly once
+        if (_InterlockedCompareExchange(&aiBusy,AiSlotIdle,AiSlotPublished)==AiSlotPublished) {
+            if (kind==AiController) aiCtrlWords[15]=0;
+            aiPending=false;
+            return false; // cancelled before worker ownership: the caller may execute the original once
+        }
+        // Already claimed or completed: preserve aiPending so the owner consumes
+        // this job's completion event instead of replaying the native call.
     }
     ++aiSliceWords[AsSlices]; aiSliceWords[AsMaxSlices]=1;
     if (kind==AiController) {
@@ -1793,7 +1915,7 @@ bool AiStart() {
     if (!aiDone) aiDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if (!aiWake || !aiDone) { RecordError(ThreadError,GetLastError()); return false; }
     _InterlockedExchange(&aiStop,0);
-    _InterlockedExchange(&aiBusy,0);
+    _InterlockedExchange(&aiBusy,AiSlotIdle);
     _InterlockedExchange(&aiRunning,0);
     aiPending=false;
     ResetEvent(aiWake); ResetEvent(aiDone);
@@ -2318,6 +2440,7 @@ bool Brain2Start() {
                            config.brain_flags&KNTWR_BRAIN_NODE_SHADOW,
                            config.brain_flags&KNTWR_BRAIN_FIRE_SHADOW,
                            config.brain_flags&KNTWR_BRAIN_FINALIZER_SHADOW);
+    kntwr_brain_hot_step::SetKernelShadow((config.brain_flags&KNTWR_BRAIN_KERNEL_SHADOW)!=0); // decl owned by B2K0 in brain2/native_brain_hot_step.h
     kntwr_brain2::SetOccurrenceRunner(nullptr);
     const bool units=(config.brain_flags&kUnitBrainBits)!=0;
     if (units && !BrainUnitPolicyStart()) return false;
@@ -2365,6 +2488,11 @@ void Brain2Release() {
     kntwr_brain_workers::Stop(); kntwr_brain2::Release();
 }
 void __fastcall BrainKernelGate(void* g) {
+    if(BattleDod()) {
+        if(!Epoch(kManagerRouted) || !kntwr_battle::Brain()) BattleFail(0xD0D00007u);
+        BattleCanonicalFp();
+        return;
+    }
     using Loop = void (__fastcall*)(void*);
     if (!Epoch(KNTWR_BRAIN2) || !clones.allocation) {
         reinterpret_cast<Loop>(V(0x585d10))(g);
@@ -2372,6 +2500,17 @@ void __fastcall BrainKernelGate(void* g) {
     }
     if (kntwr_brain_workers::Started() && kntwr_brain_workers::RunWorklist(Address(g),clones.entries)) return;
     kntwr_brain2::RunWorklist(Address(g),clones.entries);
+}
+U __fastcall BattlePreparationGate(void* armies) {
+    if(!Epoch(kManagerRouted) || !kntwr_battle::BeginPreparation(WordOrZero(world.model+0x58)))
+        BattleFail(0xD0D00008u);
+    BattleCanonicalFp();
+    kntwr_battle::Site2Snapshot();
+    const U result=reinterpret_cast<Manager>(clones.entries[KNTWR_CLONE_ARMIES])(armies);
+    BattleCanonicalFp();
+    kntwr_battle::Site2Compare();
+    if(!kntwr_battle::FinishPreparation()) BattleFail(0xD0D00009u);
+    return result;
 }
 
 // Main-thread visual apply, 0x779E60: ECX=this, one unused stack dword, void / ret 4.
@@ -2591,20 +2730,23 @@ bool ActivationBoundary(void* model) {
     }
     return captured;
 }
-U __fastcall TickGate(void* model, void* edx, U a, U b) {
+U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     const LONG depth=_InterlockedIncrement(&gateDepth);
-    const U mask=static_cast<U>(Load(&enabled));
+    U mask=static_cast<U>(Load(&enabled));
     if (!(mask&kRouted)) {
         ActivationBoundary(model);
-        // The normal engine has one tick executor; a competing entry must not
-        // enter native code during the short activation capture.
+        // Earlier census captures stay native. The FINAL owned activation
+        // publishes enabled inside this boundary, before this continuation.
         while (Load(&activationCapture.state)==2) Sleep(0);
-        U result=0;
-        __try {
-            result=NativeTickOriginal(model,edx,a,b);
-            if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) kntwr_alloc_census::ReclaimTick(Address(model));
-        } __finally { _InterlockedDecrement(&gateDepth); }
-        return result;
+        if(BattleDod()) mask=static_cast<U>(Load(&enabled));
+        if(!(mask&kRouted)) {
+            U result=0;
+            __try {
+                result=NativeTickOriginal(model,edx,a,b);
+                if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) kntwr_alloc_census::ReclaimTick(Address(model));
+            } __finally { _InterlockedDecrement(&gateDepth); }
+            return result;
+        }
     }
     const U tid=GetCurrentThreadId();
     LARGE_INTEGER start, end;
@@ -2624,6 +2766,7 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
     memset(siteUs,0,sizeof(siteUs));
     memset(siteCalls,0,sizeof(siteCalls));
     if (_InterlockedCompareExchange(&tickOwner,static_cast<LONG>(tid),0)!=0) {
+        if(BattleDod()) BattleFail(0xD0D00002u);
         const U r=NativeTickOriginal(model,edx,a,b);
         QueryPerformanceCounter(&end);
         SimRecord(start.QuadPart,end.QuadPart,tid,false);
@@ -2637,6 +2780,7 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
     }
     const U currentMask=static_cast<U>(Load(&enabled));
     if (!(currentMask&kRouted) || !BoundModel(Address(model))) {
+        if(BattleDod() && currentMask) BattleFail(0xD0D00003u);
         _InterlockedExchange(&tickOwner,0);
         const U r=NativeTickOriginal(model,edx,a,b);
         QueryPerformanceCounter(&end);
@@ -2670,7 +2814,9 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
     U result=0;
     bool traced=false, ai2Published=false;
     if (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) kntwr_form_residual::TickBegin(); // owner + model guards passed: scope of this one invocation (closed by TraceTick's TickEnd or aborted below)
+    kntwr_army_solver_workers::TickBegin();
     __try {
+        if(BattleDod() && !kntwr_battle::BeginTick()) BattleFail(0xD0D0000Bu);
         Ai2TickStart(); // one effect seam: service a posted worker call; join only an already-complete batch
         AiBarrier(); // no previous tick is permitted to retain native AI frames
         if (currentMask & KNTWR_CAVALRY_ORBIT) kntwr_cavalry::BeginTick(Address(model), modelTick);
@@ -2678,20 +2824,30 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
         if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) kntwr_alloc_census::ReclaimTick(Address(model));
         Ai2TickEnd(); ai2Published=true; AiBarrier(); // normal completion is included in the tick duration
         if (currentMask & KNTWR_CAVALRY_ORBIT) kntwr_cavalry::EndTick();
+        if(BattleDod()) {
+            BattleCanonicalFp();
+            const auto outcome=Load(&worldDestruction)==WorldIntact ?
+                kntwr_battle::FinishTick() : kntwr_battle::RetireTick();
+            if(outcome==kntwr_battle::BattleTickResult::Error) BattleFail(0xD0D0000Au);
+            BattleCanonicalFp();
+        }
         QueryPerformanceCounter(&end);
         const U bodyUs=Micro(start.QuadPart,end.QuadPart);
         SimRecord(start.QuadPart,end.QuadPart,tid,true);
         TraceTick(trace,modelTick,tid,bodyUs,interval,true,start.QuadPart);
-        if (census) { CoreSample(end.QuadPart); trace.flags|=CoreFlags(entryE,placed); }
+        if (census && Load(&worldDestruction)==WorldIntact) { CoreSample(end.QuadPart); trace.flags|=CoreFlags(entryE,placed); }
         traced=true;
-        if (config.va_watch_flags&KNTWR_ENGAGE_CENSUS) kntwr_engage_census::Tick(Address(model),modelTick); // read-only observer, after the tick body is published
-        if (config.va_watch_flags&KNTWR_FORMATION_CENSUS) kntwr_formation_census::Tick(Address(model),modelTick); // read-only observer (calls the engine's own slot generator), after the engage census
+        if(Load(&worldDestruction)==WorldIntact) {
+            if (config.va_watch_flags&KNTWR_ENGAGE_CENSUS) kntwr_engage_census::Tick(Address(model),modelTick);
+            if (config.va_watch_flags&KNTWR_FORMATION_CENSUS) kntwr_formation_census::Tick(Address(model),modelTick);
+        }
     } __finally {
         coreCensus.active=false;
         if (placed) SetThreadAffinityMask(GetCurrentThread(),priorAffinity);
         if (!ai2Published) Ai2TickAbort();
         AiBarrier();
         if (!traced && (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)) kntwr_form_residual::TickAbort(); // TraceTick never closed this invocation: discard + account its limited/formation work before the next owner can begin
+        if (!traced) kntwr_army_solver_workers::TickAbort();
         epochMask=0; _InterlockedExchange(&tickOwner,0);
         if(Load(&budgetReleasePending)) {
             // Yield this completed tick to the monitor exactly once instead of
@@ -2708,6 +2864,27 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
     }
     return result;
 }
+// Scope the entire native/clone invocation, including non-profiled native fallbacks.
+// Only this tick executor writes the flag; worker readers may miss one bounded window.
+U __fastcall TickGate(void* model, void* edx, U a, U b) {
+    const bool owned=BattleDod();
+    const bool spin=(config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST)!=0;
+    alignas(16) unsigned char fp[512];
+    if(owned) { __asm { fxsave fp } BattleCanonicalFp(); }
+    if(spin) kntwr_tick_spin::TickBegin();
+    U result=0;
+    __try { result=TickGateBody(model,edx,a,b); }
+    __finally {
+        if(spin) kntwr_tick_spin::TickEnd();
+        if(owned) { __asm { fxrstor fp } }
+    }
+    return result;
+}
+// Park outside TickRoute's guarded entry/exit IP range, without owning depth.
+// Stop can therefore prove complete invocation drain while new callers wait.
+void __cdecl WaitTickAdmission() {
+    while(Load(&tickAdmissionClosed)) Sleep(1);
+}
 // ECX/EDX and both native stack arguments are passed unchanged; the native return
 // value and ret 8 convention are preserved. Count the ENTIRE TickGate call,
 // including foreign-model fallback and its final profiling epilogue.
@@ -2720,7 +2897,21 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
 __declspec(naked) U __fastcall TickRoute(void*, void*, U, U) {
     __asm {
         pushfd
+    admission_retry:
+        cmp dword ptr [tickAdmissionClosed], 0
+        jne admission_wait
         lock inc dword ptr [tickRouteDepth]
+        cmp dword ptr [tickAdmissionClosed], 0
+        je admission_ready
+        lock dec dword ptr [tickRouteDepth]
+    admission_wait:
+        pushad
+        call WaitTickAdmission
+        popad
+        jmp admission_retry
+    admission_ready:
+        cmp dword ptr [tickRouteNativeOnly], 0
+        jne native_only
         cmp dword ptr [tickRouteInstalled], 0
         je native_only
         popfd
@@ -2774,6 +2965,27 @@ bool TickRouteRange(U& begin,U& end) {
     }
     return false;
 }
+bool CloseTickAdmission() {
+    U begin=0,end=0;
+    if(!TickRouteRange(begin,end)) { RecordError(SlotConflict,V(kNativeTickEntry)); return false; }
+    _InterlockedExchange(&tickAdmissionClosed,1);
+    const ULONGLONG deadline=GetTickCount64()+kStopTimeoutMs;
+    for(;;) {
+        bool quiet=false;
+        {
+            const kntwr_entry_patch::Guard guard(begin,end,&tickRouteDepth);
+            kntwr_entry_patch::FrozenThreads peers;
+            quiet=peers.Freeze(V(kNativeTickEntry),8,guard);
+        }
+        if(quiet) return true;
+        if(GetTickCount64()>=deadline) {
+            _InterlockedExchange(&tickAdmissionClosed,0);
+            RecordError(StopTimeout,V(kNativeTickEntry));
+            return false;
+        }
+        Sleep(1);
+    }
+}
 bool InstallTickRoute() {
     if (!(config.enabled_mask&kRouted)) return true;
     if (Load(&tickRouteInstalled)) return true;
@@ -2796,6 +3008,7 @@ bool InstallTickRoute() {
             RecordError(SlotConflict,site); return false;
         }
         if (kntwr_entry_patch::Swap8(site,kNativeTickStock,tickRoutePatch,8,guard,[] {
+            _InterlockedExchange(&tickRouteNativeOnly,0);
             _InterlockedExchange(&tickRouteInstalled,1);
         })) return true;
         if (GetTickCount64()>=deadline) { RecordError(StopTimeout,site); return false; }
@@ -2939,6 +3152,137 @@ void __cdecl CapacityFree(void* block,U bytes) {
     __try { kntwr_contact::FreeBitset(block,bytes); }
     __finally { _InterlockedDecrement(&capacityEntryDepth); }
 }
+U privateSystemBody=0;
+__declspec(naked) void __fastcall PrivateSystemBody(void*,void*) {
+    __asm {
+        sub esp,38h
+        push ebx
+        mov ebx,ecx
+        jmp dword ptr [privateSystemBody]
+    }
+}
+// The entry's PUSHAD/PUSHFD image stays on its own stack until final return.
+// Only this pointer and the aligned full FXSAVE image cross the C++ boundary;
+// nested SYSTEM destruction therefore needs neither TLS nor shared scratch.
+struct alignas(16) SystemDestructionCpu {
+    unsigned char fx[512];
+    U* registers;
+};
+static_assert(offsetof(SystemDestructionCpu,registers)==512,"SYSTEM CPU frame layout");
+// Restore native input only at the actual body call. The separate C++ bridge
+// frame keeps its nonvolatile registers even when the native body changes them.
+// On return, capture native output BEFORE CLD/FP normalization/bookkeeping.
+__declspec(naked) void __cdecl CallSystemDestructionBody(
+    SystemDestructionCpu*,kntwr_arena_release::SystemDestroyCall) {
+    __asm {
+        push ebp
+        push ebx
+        push esi
+        push edi
+        mov eax,[esp+20]
+        mov edx,[esp+24]
+        push eax
+        push edx
+        mov ecx,[eax+512]
+        fxrstor [eax]
+        push dword ptr [ecx+32]
+        push dword ptr [ecx+28]
+        push dword ptr [ecx+24]
+        push dword ptr [ecx+20]
+        push dword ptr [ecx+16]
+        push dword ptr [ecx+12]
+        push dword ptr [ecx+8]
+        push dword ptr [ecx+4]
+        push dword ptr [ecx]
+        popad
+        popfd
+        call dword ptr [esp]
+        pushfd
+        pushad
+        cld
+        mov eax,[esp+40]
+        fxsave [eax]
+        mov edi,[eax+512]
+        mov esi,esp
+        mov ecx,9
+        rep movsd
+        fninit
+        push 1F80h
+        ldmxcsr [esp]
+        add esp,4
+        add esp,44
+        pop edi
+        pop esi
+        pop ebx
+        pop ebp
+        ret
+    }
+}
+void InvokeSystemDestruction(void* system,void*,kntwr_arena_release::SystemDestroyCall body,
+                             SystemDestructionCpu* cpu) {
+    // Only the original entry passes a null body and owns the arena gate claim.
+    const bool originalEntry=!body;
+    _InterlockedIncrement(&capacityEntryDepth);
+    __try {
+        const U root=Address(system),model=WordOrZero(root+8),capturedGeneration=generation;
+        const bool matching=root && model && root==world.root && model==world.model &&
+            WordOrZero(model)==root;
+        const bool ownsTransition=matching &&
+            _InterlockedCompareExchange(&worldDestruction,WorldDestroying,WorldIntact)==WorldIntact;
+        const std::uint64_t incarnation=BattleDod() ? kntwr_native_view::RetireSystem(root) : 0;
+        if(!body) body=reinterpret_cast<kntwr_arena_release::SystemDestroyCall>(
+            static_cast<uintptr_t>(kntwr_arena_release::OriginalSystemBodyCallAddress()));
+        CallSystemDestructionBody(cpu,body); // one native body/prologue; no task/join duplication
+        if(ownsTransition && generation==capturedGeneration && world.root==root && world.model==model)
+            _InterlockedExchange(&worldDestruction,WorldDestroyed);
+        if(incarnation) kntwr_native_view::EndSystem(root,incarnation);
+    } __finally {
+        // Exceptional native exit bypasses the bridge's normal ABI reset.
+        // Leave WorldDestroying resident, but always release this entry depth.
+        __asm {
+            cld
+            fninit
+            push 1F80h
+            ldmxcsr [esp]
+            add esp,4
+        }
+        _InterlockedDecrement(&capacityEntryDepth);
+        if(originalEntry) kntwr_arena_release::EndOriginalSystemObservation();
+    }
+}
+// Save before ANY C++ code, including original-target resolution. The native
+// body's output replaces the entry image, so post-bookkeeping cannot change
+// EAX, flags (including DF), any other GPR, or x87/MXCSR/XMM state seen by caller.
+#define SYSTEM_DESTRUCTION_ENTRY(name,body) \
+    __declspec(naked) void __fastcall name(void*,void*) { \
+        __asm pushfd \
+        __asm pushad \
+        __asm mov ebp,esp \
+        __asm sub esp,528 \
+        __asm and esp,-16 \
+        __asm fxsave [esp] \
+        __asm mov dword ptr [esp+512],ebp \
+        __asm cld \
+        __asm fninit \
+        __asm push 1F80h \
+        __asm ldmxcsr [esp] \
+        __asm add esp,4 \
+        __asm mov eax,esp \
+        __asm push eax \
+        __asm push body \
+        __asm push dword ptr [ebp+20] \
+        __asm push dword ptr [ebp+24] \
+        __asm call InvokeSystemDestruction \
+        __asm add esp,16 \
+        __asm fxrstor [esp] \
+        __asm mov esp,ebp \
+        __asm popad \
+        __asm popfd \
+        __asm ret \
+    }
+SYSTEM_DESTRUCTION_ENTRY(OriginalSystemDestruction,0)
+SYSTEM_DESTRUCTION_ENTRY(PrivateSystemDestruction,offset PrivateSystemBody)
+#undef SYSTEM_DESTRUCTION_ENTRY
 U CapacityDestroyWorld(void* receiver,void* edx,U flags,U rootOffset,U clone) {
     _InterlockedIncrement(&capacityEntryDepth);
     const U root=WordOrZero(Address(receiver)+rootOffset);
@@ -2948,6 +3292,7 @@ U CapacityDestroyWorld(void* receiver,void* edx,U flags,U rootOffset,U clone) {
     const bool ownsTransition=matching &&
         _InterlockedCompareExchange(&worldDestruction,WorldDestroying,WorldIntact)==WorldIntact;
     U result=0;
+    const std::uint64_t viewIncarnation=BattleDod() ? kntwr_native_view::RetireSystem(root) : 0;
     __try {
         using Destroy=U (__fastcall*)(void*,void*,U);
         result=reinterpret_cast<Destroy>(clones.entries[clone])(receiver,edx,flags);
@@ -2957,6 +3302,7 @@ U CapacityDestroyWorld(void* receiver,void* edx,U flags,U rootOffset,U clone) {
         if(ownsTransition && generation==capturedGeneration &&
            world.root==root && world.model==model)
             _InterlockedExchange(&worldDestruction,WorldDestroyed);
+        if(viewIncarnation) kntwr_native_view::EndSystem(root,viewIncarnation);
     } __finally { _InterlockedDecrement(&capacityEntryDepth); }
     return result;
 }
@@ -3072,6 +3418,7 @@ void SnapshotArmyStorm() {
 void SnapshotArmySolver() {
     U words[KNTWR_ARMY_SOLVER_WORDS];
     kntwr_army_solver::Snapshot(words);
+    kntwr_army_solver_workers::Snapshot(words+KNTWR_ARMY_SOLVER_WORKER_BASE);
     for (U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) kntwr_state.army_solver_words[i]=words[i];
 }
 // --army-storm-census: the formation residual row (all zero without the census; kntwr_form_residual::Snapshot is a memcpy).
@@ -3102,6 +3449,7 @@ void SnapshotAiCtrl() {
 bool clonesCensus; // resident private clones were emitted with reader edge gates (census cannot be added to a resident arena)
 bool BuildClones() {
     if (clones.allocation) {
+        privateSystemBody=clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY];
         if ((config.enabled_mask&KNTWR_GRID_CENSUS) && !clonesCensus) { RecordError(CloneError,0x7f000001u); return false; }
         return true;
     }
@@ -3119,6 +3467,11 @@ bool BuildClones() {
     bindings[KNTWR_BIND_ARMY_PREP]=FnAddress(&ArmyPrepGate);
     bindings[KNTWR_BIND_ARMY_FORMATION]=FnAddress(&ArmyFormationGate);
     kntwr_army_solver::Bind(delta,bindings); // solver gates (inert until Start: they forward to the originals)
+    // These selection gates remain valid in the resident clone arena across sessions.
+    legacyFormationAssign=reinterpret_cast<FormationAssignCall>(bindings[KNTWR_BIND_SOLVER_ASSIGN]);
+    legacyFormationCacheAssign=reinterpret_cast<FormationCacheCall>(bindings[KNTWR_BIND_SOLVER_CACHE_ASSIGN]);
+    bindings[KNTWR_BIND_SOLVER_ASSIGN]=FnAddress(&FormationAssignmentRoute);
+    bindings[KNTWR_BIND_SOLVER_CACHE_ASSIGN]=FnAddress(&FormationCacheAssignmentRoute);
     kntwr_form_residual::Bind(delta,bindings); // CLONE_FORM_UPDATE's nine gates (inert outside a census Formation occurrence)
     bindings[KNTWR_BIND_TICK_ENTRY]=FnAddress(&TickRoute);
     bindings[KNTWR_BIND_BAL_MANAGER]=FnAddress(&BallisticGate);
@@ -3166,6 +3519,10 @@ bool BuildClones() {
     bindings[KNTWR_BIND_AVOID_FREE]=FnAddress(&CapacityFree);
     bindings[KNTWR_BIND_QUERY_MANAGER]=Address(&kntwr_query_identity::manager);
     bindings[KNTWR_BIND_QUERY_DEPTH]=Address(&capacityQueryDepth);
+    bindings[KNTWR_BIND_VIEW_SYSTEM_EMPTY]=kntwr_arena_release::EmptySystemCallAddress();
+    // Private copies remain callable in every feature mode, including while
+    // optional native-view observers are stopped.
+    bindings[KNTWR_BIND_VIEW_SYSTEM_DESTROY]=FnAddress(&PrivateSystemDestruction);
     bindings[KNTWR_BIND_QUERY_SEEN]=FnAddress(&CapacityQuerySeen);
     bindings[KNTWR_BIND_QUERY_CREATION_GUARD]=FnAddress(&CapacityCreation);
     bindings[KNTWR_BIND_QUERY_WRITE_GUARD]=FnAddress(&CapacityWrite);
@@ -3208,6 +3565,13 @@ bool BuildClones() {
     kntwr_clones_grid_callback((config.enabled_mask&KNTWR_GRID_CENSUS) ? FnAddress(&kntwr_grid_census_call) : 0);
     const U error=kntwr_build_clones(imageBase,bindings,&clones,&detail);
     kntwr_clones_grid_callback(0);
+    if(error) {
+        g_last_clone_builder_failure[0]=error;
+        g_last_clone_builder_failure[1]=detail;
+        RecordError(CloneError,detail);
+        return false;
+    }
+    privateSystemBody=clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY];
     if (!error) memcpy(cloneBindings,bindings,sizeof(cloneBindings));
     clonesCensus=!error && (config.enabled_mask&KNTWR_GRID_CENSUS);
     // ACTIVE site 2 is still timed inclusively; its callee is the ARMIES clone,
@@ -3237,12 +3601,141 @@ bool BuildClones() {
     privateTick=clones.entries[KNTWR_CLONE_TICK]; privateManager=clones.entries[KNTWR_CLONE_BAL_MANAGER];
     return true;
 }
+void PoolCensusNameBody(U body, const char* label) {
+    U index=0;
+    for (;index<poolCensusNameCount;++index) if (poolCensusNames[index].body==body) break;
+    if (index==poolCensusNameCount) {
+        if (index==_countof(poolCensusNames)) return;
+        ++poolCensusNameCount;
+    }
+    poolCensusNames[index].body=body;
+    bool end=false;
+    for (U i=0;i<8;++i) {
+        const char ch=end ? '\0' : label[i];
+        poolCensusNames[index].label[i]=ch;
+        if (!ch) end=true;
+    }
+}
+bool PoolCensusSnapshot(PoolCensusSource& source) {
+    if (!source.live) return true;
+    ntw_pool_census_row rows[KNTWR_POOL_CENSUS_ROWS];
+    const volatile ntw_pool* live=source.live;
+    for (U attempt=0;attempt<4;++attempt) {
+        const U epoch=live->census_epoch;
+        if (epoch&1u) continue;
+        _ReadWriteBarrier();
+        const U count=live->census_row_count;
+        if (count>KNTWR_POOL_CENSUS_ROWS) continue;
+        const volatile U* from=reinterpret_cast<const volatile U*>(live->census_rows);
+        U* to=reinterpret_cast<U*>(rows);
+        for (U i=0;i<sizeof(rows)/sizeof(U);++i) to[i]=from[i];
+        _ReadWriteBarrier();
+        if (epoch!=live->census_epoch) continue;
+        memcpy(source.rows,rows,sizeof(rows)); source.rowCount=count;
+        return true;
+    }
+    return false; // publish the previous complete snapshot, never torn 64-bit totals
+}
+void PoolCensusPool(ntw_pool* storage, bool starting) {
+    if (!(config.scheduling_flags&KNTWR_POOL_CENSUS)) return;
+    for (PoolCensusSource& source:poolCensusSources) {
+        if (source.identity && source.identity!=storage) continue;
+        source.identity=storage;
+        if (starting) {
+            memcpy(storage->census_rows,source.rows,sizeof(source.rows));
+            storage->census_row_count=source.rowCount;
+            source.live=storage;
+        } else {
+            // Dispatch owners drained before teardown: the epoch must be stable.
+            (void)PoolCensusSnapshot(source); source.live=nullptr;
+        }
+        return;
+    }
+}
+void ResetPoolCensus() {
+    memset(poolCensusSources,0,sizeof(poolCensusSources));
+    memset(poolCensusNames,0,sizeof(poolCensusNames)); poolCensusNameCount=0;
+    poolCensusQpc0=poolCensusTsc0=poolCensusQpf=0;
+    const bool enabled=(config.scheduling_flags&KNTWR_POOL_CENSUS)!=0;
+    kntwr_pool_census::Enabled()=enabled;
+    kntwr_pool_census::Sink()=enabled ? &PoolCensusNameBody : nullptr;
+    kntwr_pool_census::Pools()=enabled ? &PoolCensusPool : nullptr;
+    if (enabled) {
+        LARGE_INTEGER frequency, sample;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&sample); poolCensusTsc0=__rdtsc();
+        poolCensusQpc0=sample.QuadPart; poolCensusQpf=frequency.QuadPart;
+    }
+}
+void PoolCensusPut64(U* words, ULONGLONG value) {
+    words[0]=static_cast<U>(value); words[1]=static_cast<U>(value>>32);
+}
+void PublishPoolCensus() {
+    if (!(config.scheduling_flags&KNTWR_POOL_CENSUS)) return;
+    ntw_pool_census_row rows[KNTWR_POOL_CENSUS_ROWS]={};
+    U count=0;
+    for (PoolCensusSource& source:poolCensusSources) {
+        if (!source.identity) continue;
+        (void)PoolCensusSnapshot(source);
+        for (U i=0;i<source.rowCount;++i) {
+            const ntw_pool_census_row& from=source.rows[i];
+            if (!from.dispatches) continue;
+            U index=0;
+            if (i==KNTWR_POOL_CENSUS_ROWS-1) index=KNTWR_POOL_CENSUS_ROWS-1;
+            else {
+                for (;index<count && index<KNTWR_POOL_CENSUS_ROWS-1;++index)
+                    if (rows[index].body==from.body) break;
+                if (index==KNTWR_POOL_CENSUS_ROWS-1) count=KNTWR_POOL_CENSUS_ROWS;
+                else if (index==count) ++count;
+            }
+            ntw_pool_census_row& to=rows[index];
+            if (!to.dispatches) { to=from; if (index==KNTWR_POOL_CENSUS_ROWS-1) to.body=0; }
+            else {
+                to.dispatches+=from.dispatches; to.chunks+=from.chunks;
+                to.wall_sum+=from.wall_sum; if (from.wall_max>to.wall_max) to.wall_max=from.wall_max;
+                to.chunk_sum+=from.chunk_sum; to.straggler_sum+=from.straggler_sum;
+                if (from.straggler_max>to.straggler_max) to.straggler_max=from.straggler_max;
+                if (from.min_chunks<to.min_chunks) to.min_chunks=from.min_chunks;
+                if (from.max_chunks>to.max_chunks) to.max_chunks=from.max_chunks;
+            }
+            if (index==KNTWR_POOL_CENSUS_ROWS-1) count=KNTWR_POOL_CENSUS_ROWS;
+        }
+    }
+    U words[KNTWR_POOL_CENSUS_WORDS]={};
+    LARGE_INTEGER sample; QueryPerformanceCounter(&sample);
+    const ULONGLONG tsc=__rdtsc();
+    words[0]=KNTWR_POOL_CENSUS_VERSION; words[1]=count;
+    PoolCensusPut64(words+2,poolCensusQpc0); PoolCensusPut64(words+4,poolCensusTsc0);
+    PoolCensusPut64(words+6,sample.QuadPart); PoolCensusPut64(words+8,tsc);
+    PoolCensusPut64(words+10,poolCensusQpf);
+    for (U i=0;i<count;++i) {
+        const ntw_pool_census_row& row=rows[i];
+        U* out=words+KNTWR_POOL_CENSUS_HEADER_WORDS+i*KNTWR_POOL_CENSUS_ROW_WORDS;
+        out[0]=row.body;
+        if (i==KNTWR_POOL_CENSUS_ROWS-1) { out[1]=0x7265766fu; out[2]=0x776f6c66u; } // overflow
+        else for (U n=0;n<poolCensusNameCount;++n) if (poolCensusNames[n].body==row.body) {
+            memcpy(out+1,poolCensusNames[n].label,8); break;
+        }
+        out[3]=row.dispatches; out[4]=row.chunks;
+        PoolCensusPut64(out+5,row.wall_sum); PoolCensusPut64(out+7,row.wall_max);
+        PoolCensusPut64(out+9,row.chunk_sum); PoolCensusPut64(out+11,row.straggler_sum);
+        PoolCensusPut64(out+13,row.straggler_max); out[15]=row.min_chunks; out[16]=row.max_chunks;
+    }
+    StateBegin();
+    for (U i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) kntwr_state.pool_census[i]=words[i];
+    StateEnd();
+}
 bool StartPool() {
     if (poolReady) return true;
     if (poolOwned) { RecordError(PoolError,NTW_POOL_E_STATE); return false; }
     ntw_pool_config c={NTW_POOL_ABI,config.workers,0u,{FnAddress(&CreateEventW),FnAddress(&CloseHandle),
         FnAddress(&SetEvent),FnAddress(&WaitForSingleObject),FnAddress(&CreateThread),FnAddress(&ntw_pool_worker_start)},
-        FnAddress(&WorkerAllocatorInit),0};
+        FnAddress(&WorkerAllocatorInit),0,0,0,0};
+    if (config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST) {
+        c.spin_barrier=kntwr_tick_spin::kPoolBarrierSpins;
+        c.spin_worker_polls=kntwr_tick_spin::kPoolWorkerPolls;
+    }
+    c.census_enabled=(config.scheduling_flags&KNTWR_POOL_CENSUS)!=0;
     const U error=ntw_pool_init(&pool,&c);
     poolOwned=error==NTW_POOL_OK || error==NTW_POOL_E_JOIN;
     if (error) {
@@ -3253,6 +3746,9 @@ bool StartPool() {
         RecordError(PoolError,error);
         return false;
     }
+    kntwr_pool_census::Pool(&pool,true);
+    kntwr_pool_census::Name(&VisualChunk,"visual");
+    kntwr_pool_census::Name(&bal_worker,"ballist");
     poolReady=true; return true;
 }
 bool StartModule(Module& module, void* cfg) {
@@ -3287,7 +3783,7 @@ bool CaptureWorkloadImpl() {
     activationCapacity.records=((recordsNeed ? recordsNeed : 1u)+255u)&~255u;
     activationCapacity.cells=1;
     ULONGLONG memberships=0;
-    const bool spatial=nextSerial>65536 || (config.enabled_mask&KNTWR_COLLIDE) ||
+    const bool spatial=BattleDod() || nextSerial>65536 || (config.enabled_mask&KNTWR_COLLIDE) ||
         ((config.enabled_mask&KNTWR_LOCO) && (config.loco_flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)));
     if(spatial) {
         const U grid=LodWord(world.model,0xA4);
@@ -3449,7 +3945,7 @@ bool PrepareActivationWorkload() {
         }
         return true;
     }
-    if(!NeedsActivationWorkload() && WordOrZero(world.army+0x1F0)<=65536 &&
+    if(!BattleDod() && !NeedsActivationWorkload() && WordOrZero(world.army+0x1F0)<=65536 &&
        !WordOrZero(world.model+0xC4)) return true;
     bool ready=false;
     if(!CaptureAtTick(&CaptureWorkload,&ready) || !ready) {
@@ -3492,8 +3988,11 @@ void SampleMemoryStorage() {
         (query.state ? query.state[NQC_S_STORAGE_BYTES] : 0)+(pathStorage ? *pathStorage : 0)+
         kntwr_unit_policy::StorageBytes()+ // retained unit-policy storage (allocated once, kept for the process)
         static_cast<U>(kntwr_army_solver::StorageBytes())+ // solver workspace (allocated at kntwr_army_solver::Start, freed at Stop)
+        static_cast<U>(kntwr_army_solver_workers::StorageBytes())+ // opt-in batch arena plus per-participant workspaces
         kntwr_alloc_census::StorageBytes()+ // alloc census open-addressing tables (allocated at Start, freed at Stop)
-        kntwr_brain_locality::StorageBytes(); // retained locality census storage (allocated once, kept for the process)
+        kntwr_brain_locality::StorageBytes()+
+        static_cast<U>(kntwr_battle::StorageBytes())+ // shared loco bytes already counted above
+        static_cast<U>(kntwr_native_view::StorageBytes());
     ULONGLONG total=0;
     for(U i=KNTWR_MEM_LOCO_BYTES;i<=KNTWR_MEM_OTHER_BYTES;++i) total+=memoryWords[i];
     memoryWords[KNTWR_MEM_TOTAL_BYTES]=total>UINT32_MAX ? UINT32_MAX : static_cast<U>(total);
@@ -3547,16 +4046,20 @@ void RetireBudgetOwned() {
     StateBegin(); PublishMemory(); StateEnd();
 }
 bool StartModules() {
-    const U mask=config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask));
+    const U mask=(config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask)))&
+        ~(BattleDod() ? (KNTWR_BRAIN2|KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD) : 0u);
     const bool brainParallel=(mask&KNTWR_BRAIN2) && (config.brain_flags&KNTWR_BRAIN_PARALLEL);
     // The unit shadow's decision dispatch uses the pool when there are workers, else it runs on the tick owner.
     const bool brainUnit=(mask&KNTWR_BRAIN2) && (config.brain_flags&KNTWR_BRAIN_UNIT_SHADOW);
     const bool brainUnitPool=brainUnit && config.workers;
+    const bool solverWorkers=!BattleDod() && (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0;
+    const bool snapshotWorkers=(config.scheduling_flags&KNTWR_SNAPSHOT_WORKERS)!=0;
+    const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
     const U poolMask=KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO;
-    const ULONGLONG stacks=(((mask&poolMask) || brainParallel || brainUnitPool) ? static_cast<ULONGLONG>(config.workers)*
+    const ULONGLONG stacks=(((mask&poolMask) || brainParallel || brainUnitPool || solverWorkers || snapshotWorkers || armyParallel) ? static_cast<ULONGLONG>(config.workers)*
         defaultStackBytes : 0)+((mask&KNTWR_AI_ASYNC) ? 1u<<20 : 0);
     if(!VirtualBudget(stacks)) return false;
-    if(!CollideLodActivate()) { RecordError(StorageError,KNTWR_COLLIDE_LOD); return false; }
+    if(!BattleDod() && !CollideLodActivate()) { RecordError(StorageError,KNTWR_COLLIDE_LOD); return false; }
     if ((mask & KNTWR_AI_ASYNC) && !AiStart()) return false;
     // The unit-policy storage is allocated once and retained for the process: budget it before the first allocation.
     if ((mask & KNTWR_BRAIN2) && (config.brain_flags&kUnitBrainBits) && !kntwr_unit_policy::StorageBytes() &&
@@ -3565,8 +4068,12 @@ bool StartModules() {
         !kntwr_brain_locality::StorageBytes() &&
         !VirtualBudget(kntwr_brain_locality::RequiredStorageBytes())) return false;
     if ((mask & KNTWR_BRAIN2) && !Brain2Start()) return false;
-    if (((mask & (KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO)) || brainParallel || brainUnitPool) &&
+    if (((mask & (KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO)) || brainParallel || brainUnitPool || solverWorkers || snapshotWorkers || armyParallel) &&
         !StartPool()) return false;
+    if (snapshotWorkers) {
+        const kntwr_snapshot_workers::Binding binding={delta,&ntw_pool_dispatch,&pool,0,0};
+        if (!kntwr_snapshot_workers::Start(binding)) { RecordError(ModuleError,KNTWR_SNAPSHOT_WORKERS); return false; }
+    }
     if (brainParallel && !BrainWorkersStart()) return false;
     if (brainUnit && !BrainUnitStart()) return false;
     if (mask & KNTWR_ARMY_UNIT_SHADOW) {
@@ -3574,18 +4081,48 @@ bool StartModules() {
             (mask&KNTWR_AI_CENSUS) ? &kntwr_ai_census::OwnerCalls : nullptr,(mask&KNTWR_AI_ASYNC2) ? 1u : 0u};
         if (!kntwr_army_unit::Start(binding)) { RecordError(ModuleError,KNTWR_ARMY_UNIT_SHADOW); return false; }
     }
+    if (armyParallel) {
+        // Optional accelerator admission must not call VirtualBudget/RecordError:
+        // rejecting this private arena disables only parallel army, never the battle.
+        ULONGLONG available=0, largestHole=0;
+        const bool measured=SampleVirtualMemory(true,&available,&largestHole);
+        const bool budget=measured &&
+            available>=kntwr_army_parallel::RequiredStorageBytes()+KNTWR_MEMORY_MIN_AVAIL_VIRTUAL &&
+            largestHole>=KNTWR_MEMORY_MIN_LARGEST_HOLE;
+        if (!budget) {
+            ++memoryWords[KNTWR_MEM_BUDGET_REFUSALS];
+            kntwr_army_parallel::RefuseStartup(kntwr_army_parallel::StartFailure::Budget,
+                measured ? static_cast<U>((available<largestHole ? available : largestHole)>>20) : memoryWords[KNTWR_MEM_ERROR]);
+        } else {
+            const kntwr_army_parallel::Binding binding={imageBase,&ntw_pool_dispatch,Address(&pool),config.workers,&tickOwner,nullptr};
+            (void)kntwr_army_parallel::Start(binding); // refusal is counted; native ordinal execution remains active
+        }
+    }
     if (config.va_watch_flags & KNTWR_ARMY_STORM_CENSUS) {
         const kntwr_army_storm::Binding binding={imageBase,(config.va_watch_flags&KNTWR_ARMY_STORM_SAMPLE_MASK)>>KNTWR_ARMY_STORM_SAMPLE_SHIFT};
         if (!kntwr_army_storm::Start(binding)) { RecordError(ModuleError,KNTWR_ARMY_STORM_CENSUS); return false; }
         if (!kntwr_form_residual::Start(clones.entries[KNTWR_CLONE_FORM_UPDATE],clones.entries[KNTWR_CLONE_CMD_581CA0],clones.entries[KNTWR_CLONE_CMD_4F84C0])) { RecordError(ModuleError,KNTWR_ARMY_STORM_CENSUS); return false; } // the private command-split chain is armed only when both of its entries exist
     }
-    if (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) { // clones are built: the solver forwards AssignGate to CLONE_SOLVER_18F0A00
-        if (!VirtualBudget(ntw_solver::WorkspaceBytes())) return false; // the workspace is allocated by Start below, per activation
-        const kntwr_army_solver::Binding binding={delta,(config.va_watch_flags&KNTWR_ARMY_SOLVER_SHADOW) ? kntwr_army_solver::ModeShadow : kntwr_army_solver::ModeMemo,
+    if (solverWorkers) {
+        if (!VirtualBudget(kntwr_army_solver_workers::RequiredStorageBytes(config.workers))) return false;
+        const kntwr_army_solver_workers::Binding binding={delta,&ntw_pool_dispatch,Address(&pool),config.workers,&tickOwner};
+        if (!kntwr_army_solver_workers::Start(binding)) { RecordError(ModuleError,KNTWR_ARMY_SOLVER_WORKERS); return false; }
+    }
+    if (!BattleDod() && (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) { // legacy-only private workspace
+        if (!VirtualBudget(ntw_solver::WorkspaceBytes())) return false; // the additional owner workspace is allocated by Start below
+    }
+    if (!BattleDod() && ((config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) || solverWorkers)) {
+        const kntwr_army_solver::Mode mode=(config.va_watch_flags&KNTWR_ARMY_SOLVER_SHADOW) ? kntwr_army_solver::ModeShadow :
+            (config.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO) ? kntwr_army_solver::ModeMemo : kntwr_army_solver::ModeForward;
+        const kntwr_army_solver::Binding binding={delta,mode,
                                                  clones.entries[KNTWR_CLONE_SOLVER_18F0A00],clones.entries[KNTWR_CLONE_SOLVER_5373F0],
-                                                 (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) ? &kntwr_form_residual::NoteLimitedSolve : nullptr, // limited-solve timing only while the census runs (residual Start above)
-                                                 clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted}; // command route: native 57B000's call 555CA0 is rewritten while started (the SolverEpoch test)
-        if (!kntwr_army_solver::Start(binding)) { RecordError(ModuleError,config.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)); return false; }
+                                                 (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) ? &kntwr_form_residual::NoteLimitedSolve : nullptr,
+                                                 clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted};
+        if (!kntwr_army_solver::Start(binding)) {
+            const U solverFlag = config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW);
+            RecordError(ModuleError,solverFlag ? solverFlag : config.army_solver_flags);
+            return false;
+        }
     }
     if (config.va_watch_flags & (KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
         const U mode=allocCensusRequestedMode ? allocCensusRequestedMode : kntwr_alloc_census::kModeCensus;
@@ -3726,6 +4263,8 @@ bool FindVisualSlot(U& address) {
 bool BuildSlots() {
     slotCount=0;
     if (config.enabled_mask & KNTWR_BATCH64) AddSlot(0x1345374,0x78bac0,clones.entries[KNTWR_CLONE_BATCH_WORKER]);
+    if (config.scheduling_flags & KNTWR_SNAPSHOT_WORKERS)
+        AddSlot(kntwr_snapshot_workers::kExecuteSlot,kntwr_snapshot_workers::kExecuteVa,FnAddress(&kntwr_snapshot_workers::ExecuteGate));
     if (config.enabled_mask & KNTWR_FORMATION) {
         const U tables[]={0x13239b0,0x13239f0,0x1323a30,0x1323a70,0x1323ab0,0x1323af0};
         for (U table:tables) AddSlot(table+4,0x581200,clones.entries[KNTWR_CLONE_FORM_COMMAND]);
@@ -3744,6 +4283,8 @@ bool BuildSlots() {
     if (config.va_watch_flags & (KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) {
         AddSlot(0x1325474,0x581ae0,FnAddress(&StormRoute2Gate));
         AddSlot(0x1331e74,0x617510,FnAddress(&StormRoute1Gate));
+    } else if (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) {
+        AddSlot(0x1325474,0x581ae0,FnAddress(&StormRoute2Gate)); // R2 only; workers do not broaden into R1 state-enter
     }
     // --army-solver-memo/-shadow (and --army-storm-census, which times the entry): the second R1 state-enter (0x1332110 = 0x611CF0), entered
     // through SolverRoute1bGate (SOLVER_65D7D0 clone chain with a solver bit, the original with census only).
@@ -3771,9 +4312,10 @@ bool BuildSlots() {
         AddSlot(0x132ba04 + 0x118, 0x5dce70, FnAddress(&CavalryGoGate));
         AddSlot(0x1324080, 0x529d80, FnAddress(&CavalryAttackRowDtorGate)); // attack-row dtor slot 0: retained-intent observation
     }
-    // Keep original entry slots intact in BRAIN2 observe/census mode. Its optional
-    // timing is independent of the older profiling-family slot publication.
-    if ((config.enabled_mask & KNTWR_BRAIN) && !(config.enabled_mask & KNTWR_BRAIN2))
+    // Owned battle dispatch recognizes the native entry families directly; legacy
+    // profiling thunks must not hide their capabilities or unit associations.
+    // Site 6 timing and owned phase/row receipts remain the selected observers.
+    if (!BattleDod() && (config.enabled_mask & KNTWR_BRAIN) && !(config.enabled_mask & KNTWR_BRAIN2))
         for (const BrainTable& t:kBrainTables) AddSlot(t.table+kBrainSlotOffset,t.original,BrainEntryThunk(t.site));
     if (config.enabled_mask & KNTWR_VISUAL) {
         U address=0;
@@ -3880,6 +4422,11 @@ bool CaptureAtTick(void (*capture)(void*), void* context) {
     activationCapture.capture=nullptr; activationCapture.context=nullptr; activationCapture.model=0;
     return completed;
 }
+U ModuleStorageBytes() {
+    return (formation.state ? formation.state[NFR_S_STORAGE_BYTES] : 0)+(query.state ? query.state[NQC_S_STORAGE_BYTES] : 0)+
+        (pathStorage ? *pathStorage : 0)+
+        (records ? sizeof(bal_record)*kProjectileCapacity : 0)+static_cast<U>(kntwr_native_view::StorageBytes());
+}
 void SampleCounters() {
     SampleVirtualMemory(false);
     SampleMemoryStorage();
@@ -3894,9 +4441,7 @@ void SampleCounters() {
     kntwr_state.ballistic_committed=ballistic.st_committed;
     kntwr_state.collision_cache_hits=query.state ? query.state[NQC_S_CACHE_HITS] : 0;
     kntwr_state.worker_chunks=chunks+(formation.state ? formation.state[NFR_S_WORKER_CHUNKS] : 0);
-    const U held=(formation.state ? formation.state[NFR_S_STORAGE_BYTES] : 0)+(query.state ? query.state[NQC_S_STORAGE_BYTES] : 0)+
-        (pathStorage ? *pathStorage : 0)+
-        (records ? sizeof(bal_record)*kProjectileCapacity : 0);
+    const U held=ModuleStorageBytes();
     kntwr_state.storage_bytes=held;
     kntwr_state.retained_bytes=held+clones.allocation_bytes;
     kntwr_state.path_fallbacks=path.state ? path.state[NPR_S_FALLBACKS] : 0;
@@ -4023,7 +4568,12 @@ void SampleCounters() {
         for (U i=0;i<KNTWR_LOCO_OWNED_WORDS;++i) kntwr_state.loco_owned_words[i]=locoOwnedWords[i];
         for (U i=0;i<KNTWR_LOCO_OWNED_DETAIL_WORDS;++i) kntwr_state.loco_owned_detail_words[i]=locoOwnedDetailWords[i];
         for (U i=0;i<KNTWR_LOCO_OWNED_PHASE_WORDS;++i) kntwr_state.loco_owned_phase_words[i]=locoOwnedPhaseWords[i];
-        for (U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) kntwr_state.loco_owned_load_words[i]=locoOwnedLoadWords[i];
+        // TEMP: the selected admission failure was published at the protected
+        // capture. Do not replace that tail with this inactive sampler's zeros.
+        if(!(BattleDod() &&
+             ((kntwr_state.loco_owned_load_words[kntwr_loco::OwnedLoadFailureReason]&0xFFFFFu)==0x00020008u ||
+              (kntwr_state.loco_owned_load_words[kntwr_loco::OwnedLoadFailureReason]&0xFF000000u)==0xBA000000u)))
+            for (U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) kntwr_state.loco_owned_load_words[i]=locoOwnedLoadWords[i];
         for (U i=0;i<KNTWR_LOCO_GRID_V2_WORDS;++i) kntwr_state.loco_grid_v2_words[i]=locoGridV2Words[i];
         for (U i=0;i<KNTWR_LOCO_RELINK_WORDS;++i) kntwr_state.loco_relink_words[i]=locoRelinkWords[i];
         for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=locoCwWords[i];
@@ -4073,11 +4623,21 @@ void SampleCounters() {
     StateEnd();
     RetireBudgetOwned();
 }
+void PublishTickSpin();
+void PublishSnapshotWorkers();
 bool StopModules() {
     const ULONGLONG deadline=GetTickCount64()+kStopTimeoutMs;
     while (Load(&tickOwner) || Load(&visualOwner)) {
         if (GetTickCount64()>=deadline) { RecordError(StopTimeout,0); return false; }
         Sleep(1);
+    }
+    // A remaining assignment hook owns the whole battle dependency graph.
+    // Restore both routes before stopping ANY module, snapshot reader or pool.
+    if(BattleDod() && !kntwr_battle::DisarmFormation()) {
+        RecordError(ModuleError,KNTWR_BATTLE_DOD);
+        SampleMemoryStorage();
+        StateBegin(); PublishMemory(); StateEnd();
+        return false;
     }
     Module* modules[]={&path,&query,&formation};
     bool all=true;
@@ -4099,9 +4659,21 @@ bool StopModules() {
                                  arenaKeepHooks ? kntwr_arena_release::StopMode::KeepHooks : kntwr_arena_release::StopMode::Detach);
     }
     SampleCounters();
+    PublishSnapshotWorkers();
+    kntwr_snapshot_workers::Stop(); // tick and visual owners drained; final counters remain published
+    if(BattleDod()) {
+        if(!kntwr_battle::Stop()) {
+            RecordError(ModuleError,KNTWR_BATTLE_DOD);
+            SampleMemoryStorage();
+            StateBegin(); PublishMemory(); StateEnd();
+            return false;
+        }
+        StateBegin(); PublishMemory(); StateEnd(); // retain completed counters, publish active=0
+    }
     kntwr_collide::Stop(); // tick owner and every synchronous solver dispatch have drained; counters retained
     collideSafetyReady=false;
     kntwr_army_unit::Stop(); // the tick owner has drained; counters are retained (sampled above)
+    kntwr_army_parallel::Stop(); // same joined owner drain; standalone probe counters remain available
     kntwr_army_storm::Stop();
     kntwr_form_residual::Stop();
     if (config.enabled_mask & KNTWR_CAVALRY_ORBIT) {
@@ -4114,6 +4686,7 @@ bool StopModules() {
     }
     if (config.va_watch_flags&KNTWR_FORMATION_CENSUS) kntwr_formation_census::Stop(); // tick owner drained: flush the buffered rows, rewrite the summary
     if (!kntwr_army_solver::Stop()) { RecordError(SlotConflict,0x57b021u); all=false; } // same drain: the final counters stay published; a refused restore of the 57B000 call site fails this stop closed
+    else kntwr_army_solver_workers::Stop(); // no live 555CEB consumer remains when its arena/workspaces are freed
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
         kntwr_alloc_census::ReclaimTick(world.model);
         kntwr_alloc_census::Stop();
@@ -4126,15 +4699,47 @@ bool StopModules() {
     }
     CollideLodStop();
     if (all && poolOwned) {
+        PublishTickSpin(); // dispatch owners drained; retain counters before shutdown zeroes the pool
+        kntwr_pool_census::Pool(&pool,false);
         poolReady=false;
         const U error=ntw_pool_shutdown(&pool);
         if (error) { RecordError(PoolError,error); all=false; }
         else poolOwned=false;
     }
+    PublishPoolCensus(); // include retained private-pool rows even without the shared pool
+    if(BattleDod()) {
+        // Phase counters retain their history; current owned storage must reflect the drained resources.
+        SampleMemoryStorage();
+        StateBegin(); PublishMemory(); StateEnd();
+    }
     return all;
 }
 bool Ai2ReceiversValid() { return world.model && BoundModel(world.model); }
-bool Deactivate() {
+__declspec(noreturn) void BattleCleanupFatal() {
+    RecordError(ModuleError,KNTWR_BATTLE_DOD);
+    // Post-commit cleanup is not retryable: preserve truthful diagnostics, but
+    // never reopen mixed algorithms or strand a live simulation indefinitely.
+    SampleMemoryStorage();
+    StateBegin(); PublishMemory(); StateEnd();
+    Phase(KNTWR_FAILED);
+    BattleFail(0xD0D0000Du);
+}
+__declspec(noreturn) void NativeViewFailure(U detail) {
+    RecordError(ModuleError,detail);
+    SampleMemoryStorage();
+    StateBegin(); PublishMemory(); StateEnd();
+    Phase(KNTWR_FAILED);
+    BattleFail(detail);
+}
+bool Deactivate(bool terminal=false) {
+    // A previous ordinary transition may have completed owned teardown and
+    // refused only the physical entry restore. Never re-run stopped modules.
+    if(BattleDod() && Load(&tickRouteNativeOnly) && Load(&tickRouteInstalled) && !Load(&enabled)) {
+        if(terminal) return Load(&tickAdmissionClosed) || CloseTickAdmission();
+        if(!RemoveTickRoute()) return false;
+        _InterlockedExchange(&tickAdmissionClosed,0);
+        return true;
+    }
     // WM_CLOSE removes the engine global before native world teardown ends.
     // Neither a missing global nor stale readable backpointers prove lifetime.
     // A completed matching outer destructor is authoritative even when freed
@@ -4159,25 +4764,56 @@ bool Deactivate() {
         RecordError(CapacityError,0xCA140001u);
         return false; // keep tick routing, full-width arena/pool and all callbacks alive
     }
-    // KNTWR_AI_ASYNC2 first, while ticks are still routed: its tick-start join is the servicing path of a worker call
-    // posted in the inter-tick window. Quiesce closes admission and drains (servicing or aborting on this thread when
-    // no tick comes) before routing stops; otherwise the worker's borrowed frame would stay blocked forever.
+    const bool dod=BattleDod();
+    if(dod) {
+        Phase(KNTWR_RESTORING);
+        if(!CloseTickAdmission()) { Phase(KNTWR_FAILED); return false; }
+        // Refusal here changes NO algorithm or dependency. Reopen the complete
+        // owned mode; both call sites are one frozen transaction.
+        if(!kntwr_battle::DisarmFormation()) {
+            RecordError(ModuleError,KNTWR_BATTLE_DOD);
+            SampleMemoryStorage();
+            StateBegin(); PublishMemory(); StateEnd();
+            Phase(KNTWR_FAILED);
+            _InterlockedExchange(&tickAdmissionClosed,0);
+            return false;
+        }
+    }
+    // Quiescence may change owned execution state, so selected DOD performs it
+    // only AFTER committing both native formation routes, with admission shut.
     const bool ai2Quiet=kntwr_ai_async2::Quiesce(500,kStopTimeoutMs,&Ai2ReceiversValid);
     _InterlockedExchange(&enabled,0);
-    Phase(KNTWR_RESTORING);
+    if(!dod) Phase(KNTWR_RESTORING);
     bool ok=true;
-    if (!ai2Quiet) { RecordError(StopTimeout,KNTWR_AI_ASYNC2); return false; }
-    if (!AiDrain()) return false; // the tick's lifetime barrier must release every native AI frame first
-    if (!RemoveTickRoute()) return false; // whole invocations drained; late TASK continuations are native-only
+    if (!ai2Quiet) {
+        RecordError(StopTimeout,KNTWR_AI_ASYNC2);
+        if(dod) BattleCleanupFatal();
+        return false;
+    }
+    if (!AiDrain()) {
+        if(dod) BattleCleanupFatal();
+        return false;
+    }
+    if (!dod && !RemoveTickRoute()) return false;
     for (U i=slotCount;i;--i)
-        if ((slots[i-1].owned || slots[i-1].protectionDirty) && !SwapSlot(slots[i-1],false)) ok=false;
-    if (!StopModules()) ok=false;
+        if ((slots[i-1].owned || slots[i-1].protectionDirty) && !SwapSlot(slots[i-1],false)) {
+            if(dod) BattleCleanupFatal();
+            ok=false;
+        }
+    if (!StopModules()) {
+        if(dod) BattleCleanupFatal();
+        ok=false;
+    }
     kntwr_poly::Release(); // --ai-poly*: slots are restored and the AI worker drained; a thread somehow still inside keeps its buffer (Release never frees an in-flight evaluation)
     // Keep the old generation identity/provider through the joined-world
     // boundary until external native callbacks have returned as well.
     const ULONGLONG queryDeadline=GetTickCount64()+kStopTimeoutMs;
     while(ok && !CapacityCallsQuiet()) {
-        if(GetTickCount64()>=queryDeadline) { RecordError(StopTimeout,0xCA170001u); ok=false; break; }
+        if(GetTickCount64()>=queryDeadline) {
+            RecordError(StopTimeout,0xCA170001u);
+            if(dod) BattleCleanupFatal();
+            ok=false; break;
+        }
         Sleep(1);
     }
     if (ok) {
@@ -4198,7 +4834,31 @@ bool Deactivate() {
         }
         StateBegin(); kntwr_state.root=0; kntwr_state.model=0; kntwr_state.active_mask=0; StateEnd();
     }
+    if(dod && !terminal) {
+        // All owned dependencies are gone. A refused final physical unpatch can
+        // retain only this resident native-forward bridge, never the owned mode.
+        _InterlockedExchange(&tickRouteNativeOnly,1);
+        if(!RemoveTickRoute()) ok=false;
+        else _InterlockedExchange(&tickAdmissionClosed,0);
+    }
     return ok;
+}
+void PublishActivation() {
+    SampleMemoryStorage();
+    const U held=ModuleStorageBytes();
+    ++generation;
+    _InterlockedExchange(&enabled,static_cast<LONG>(config.enabled_mask));
+    StateBegin(); kntwr_state.generation=generation;
+    kntwr_state.active_mask=config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask));
+    kntwr_state.phase=KNTWR_ACTIVE;
+    kntwr_state.ai_slice_words[AsParked]=0; kntwr_state.ai_slice_words[AsThread]=aiThreadId;
+    kntwr_state.visual_words[VwSlot]=visualWords[VwSlot];
+    PublishAllocatorStatus();
+    kntwr_state.storage_bytes=held;
+    kntwr_state.retained_bytes=held+clones.allocation_bytes;
+    PublishMemory();
+    StateEnd();
+    if (config.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_set_active(true);
 }
 bool Activate(const World& candidate) {
     world=candidate;
@@ -4276,12 +4936,15 @@ bool Activate(const World& candidate) {
     }
     if (config.enabled_mask & KNTWR_CAVALRY_ORBIT) kntwr_cavalry::Bind(imageBase);
     // Site 6 (the ACTIVE clone's call of the entity loop 0x585D10) stays timed either way; only its callee changes with the feature.
-    siteCallees[6]=(config.enabled_mask&KNTWR_BRAIN2) ? FnAddress(&BrainKernelGate) : V(0x585d10);
-    siteCallees[13]=(config.enabled_mask&KNTWR_LOCO) ? FnAddress(&LocoMoveGate) : V(0x531af0);
+    siteCallees[2]=BattleDod() ? FnAddress(&BattlePreparationGate) : clones.entries[KNTWR_CLONE_ARMIES];
+    siteCallees[6]=(BattleDod() || (config.enabled_mask&KNTWR_BRAIN2)) ? FnAddress(&BrainKernelGate) : V(0x585d10);
+    siteCallees[13]=(BattleDod() || (config.enabled_mask&KNTWR_LOCO)) ? FnAddress(&LocoMoveGate) : V(0x531af0);
     const bool armyUnit=(config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW)!=0;
+    const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
+    const bool solverWorkers=(config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0;
     const bool armyStorm=(config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)!=0; // exclusive with armyUnit (validated)
-    siteCallees[18]=armyUnit ? FnAddress(&ArmyStageGate) : clones.entries[KNTWR_CLONE_ARMY_UPDATE];
-    siteCallees[101]=armyUnit ? FnAddress(&ArmyUnitGateMain) : armyStorm ? FnAddress(&StormUnitGateMain) : V(0x581f30);
+    siteCallees[18]=(armyUnit || solverWorkers || armyParallel) ? FnAddress(&ArmyStageGate) : clones.entries[KNTWR_CLONE_ARMY_UPDATE];
+    siteCallees[101]=(armyUnit || armyParallel) ? FnAddress(&ArmyUnitGateMain) : armyStorm ? FnAddress(&StormUnitGateMain) : V(0x581f30);
     siteCallees[103]=armyUnit ? FnAddress(&ArmyUnitGateAlternate) : armyStorm ? FnAddress(&StormUnitGateAlternate) : V(0x581f30);
     CollideLodReset();
     siteCallees[5]=FnAddress(&CollisionStageGate); // capacity safety is not an optional feature
@@ -4290,13 +4953,16 @@ bool Activate(const World& candidate) {
     siteCallees[106]=collisionCensusEnabled ? clones.entries[KNTWR_CLONE_COLLIDE_Q] : V(0x81a790);
     StateBegin(); kntwr_state.root=world.root; kntwr_state.model=world.model; kntwr_state.phase=KNTWR_ACTIVATING; StateEnd();
     if (!BuildSlots() || !InstallTickRoute() || !VirtualBudget(0,true) || !PrepareActivationWorkload() || !StartModules() ||
-        !VirtualBudget(0,false,true)) { Deactivate(); return false; }
+        !VirtualBudget(0,false,true)) {
+        if(!BattleDod()) Deactivate();
+        return false;
+    }
     // Cavalry retained intent: the 542AE0 flush entry detour goes in after the adapter Bind (its fixed atomic
     // publication/cancel state is the detour's only payload) and strictly before this activation exposes the
     // dtor slot or the cavalry epoch. A refusal (foreign bytes at the pinned entry) fails the activation closed.
     if ((config.enabled_mask & KNTWR_CAVALRY_ORBIT) && !kntwr_cavalry_intent_hook::Install(imageBase)) {
         RecordError(SlotConflict,0x542ae0u);
-        Deactivate();
+        if(!BattleDod()) Deactivate();
         return false;
     }
     SampleMemoryStorage();
@@ -4382,8 +5048,15 @@ bool Activate(const World& candidate) {
     for (U i=0;i<8;++i) kntwr_state.ai_park_words[i]=0;
     StateEnd();
     for (U i=0;i<slotCount;++i)
-        if (!slots[i].owned && !SwapSlot(slots[i],true)) { Deactivate(); return false; }
-    if (!kntwr_arena_release::Start(imageBase,config.va_watch_flags,world.root,config.main_thread_id)) { RecordError(SlotConflict,0x1340aacu); Deactivate(); return false; }
+        if (!slots[i].owned && !SwapSlot(slots[i],true)) {
+            if(!BattleDod()) Deactivate();
+            return false;
+        }
+    if (!kntwr_arena_release::Start(imageBase,config.va_watch_flags,world.root,config.main_thread_id)) {
+        RecordError(SlotConflict,0x1340aacu);
+        if(!BattleDod()) Deactivate();
+        return false;
+    }
     World now; bool asynchronous=false;
     if (!FindWorld(now,asynchronous) || !SameWorld(world,now)) {
         arenaKeepHooks=FindWorld(now,asynchronous) && SameWorld(world,now);
@@ -4392,16 +5065,103 @@ bool Activate(const World& candidate) {
         if (clean) Phase(KNTWR_WAITING_BATTLE);
         return clean && !failure;
     }
-    ++generation;
-    _InterlockedExchange(&enabled,static_cast<LONG>(config.enabled_mask));
-    StateBegin(); kntwr_state.generation=generation;
-    kntwr_state.active_mask=config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask));
-    kntwr_state.phase=KNTWR_ACTIVE;
-    kntwr_state.ai_slice_words[AsParked]=0; kntwr_state.ai_slice_words[AsThread]=aiThreadId;
-    kntwr_state.visual_words[VwSlot]=visualWords[VwSlot]; // the slot is known at activation; counters follow at the next poll
-    PublishAllocatorStatus();
-    StateEnd();
-    if (config.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_set_active(true);
+    if(BattleDod()) {
+        const kntwr_battle::BattleBinding binding={imageBase,world.army,world.model,&pool,
+            kntwr_battle::kBattleScheduleMaxPartitions,activationCapacity,reinterpret_cast<const volatile U*>(&tickOwner),&epochMask,kManagerRouted,
+            (config.enabled_mask & KNTWR_PROFILE) != 0};
+        struct BattleActivation {
+            const kntwr_battle::BattleBinding* binding;
+            bool committed,budgetRejected;
+            U failedStage;
+            kntwr_loco::BattleActivationFailure refusal;
+        };
+        BattleActivation activation={&binding,false,false,0x00050008u,{}};
+        // This is the FINAL capture: census, admission, allocation, native routes
+        // and publication form one handoff to this invocation's owned tick.
+        if(!CaptureAtTick([](void* opaque) {
+            auto& context=*static_cast<BattleActivation*>(opaque);
+            std::uint64_t reservation=0;
+            kntwr_battle::AdmissionParts parts{};
+            const auto rollback=[&context]() {
+                if(!kntwr_battle::Stop()) {
+                    RecordError(ModuleError,context.failedStage);
+                    SampleMemoryStorage();
+                    StateBegin(); PublishMemory(); StateEnd();
+                    Phase(KNTWR_FAILED);
+                    BattleFail(0xD0D0000Cu);
+                }
+            };
+            // TEMP: requested groups only; actual held storage is published
+            // separately by the normal memory sampler.
+            const auto publishBudgetParts=[&parts]() {
+                StateBegin();
+                kntwr_state.loco_owned_load_words[kntwr_loco::OwnedLoadActual]=static_cast<U>(parts.arenaBytes>>20);
+                kntwr_state.loco_owned_load_words[kntwr_loco::OwnedLoadDetail]=static_cast<U>(parts.sharedVirtualBytes>>20);
+                kntwr_state.loco_owned_load_words[kntwr_loco::OwnedLoadFailureReason]=
+                    0xBA000000u|static_cast<U>((parts.sharedCRTBytes+parts.portsBytes)>>20);
+                StateEnd();
+            };
+            const auto publishRefusal=[&context]() {
+                context.failedStage=context.refusal.reason;
+                U words[KNTWR_LOCO_OWNED_LOAD_WORDS]={};
+                kntwr_loco::SampleOwnedLoad(words);
+                words[kntwr_loco::OwnedLoadFailureReason]=context.refusal.reason;
+                words[kntwr_loco::OwnedLoadActual]=context.refusal.actual;
+                words[kntwr_loco::OwnedLoadDetail]=context.refusal.detail;
+                words[kntwr_loco::OwnedLoadException]=
+                    context.refusal.reason==0x1FF20008u ? context.refusal.actual : 0;
+                StateBegin();
+                for(U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i)
+                    kntwr_state.loco_owned_load_words[i]=words[i];
+                StateEnd();
+            };
+            context.failedStage=0x00010008u;
+            if(!kntwr_battle::Start(*context.binding)) return;
+            context.failedStage=0x00020008u;
+            if(!kntwr_battle::PrepareAdmission(reservation,context.refusal)) {
+                publishRefusal(); rollback(); return;
+            }
+            // First guard covers the checked max(final-layout,scratch) arena.
+            if(!VirtualBudget(reservation)) {
+                context.budgetRejected=true;
+                rollback(); return;
+            }
+            context.failedStage=0x00060008u;
+            if(!kntwr_battle::ReserveAdmission()) { rollback(); return; }
+            context.failedStage=0x00020008u;
+            if(!kntwr_battle::RequiredRemainingBytes(reservation,parts,context.refusal)) {
+                publishRefusal(); rollback(); return;
+            }
+            // Available VA ALREADY excludes the candidate. This charge contains
+            // only future shared grid/CRT/Ports allocations, not the arena again.
+            if(!VirtualBudget(reservation)) {
+                context.budgetRejected=true;
+                publishBudgetParts(); rollback(); return;
+            }
+            context.failedStage=0x00030008u;
+            if(!kntwr_battle::Activate([](void* opaqueCheck) {
+                auto& checked=*static_cast<BattleActivation*>(opaqueCheck);
+                if(VirtualBudget(0,false,true)) return true;
+                checked.budgetRejected=true;
+                return false;
+            },&context)) {
+                if(context.budgetRejected) publishBudgetParts();
+                rollback(); return;
+            }
+            context.failedStage=0x00040008u;
+            if(!kntwr_snapshot_workers::BindBattlePresentation(kntwr_battle::Presentation(),
+                [](void*) { BattleFail(0xD0D00004u); },nullptr)) {
+                rollback(); return;
+            }
+            PublishActivation();
+            context.committed=true;
+        },&activation) || !activation.committed) {
+            if(!activation.budgetRejected) RecordError(ModuleError,activation.failedStage);
+            // Monitor owns terminal cleanup; retain world/routes until admission
+            // closes across the COMPLETE provider/identity/AI teardown.
+            return false;
+        }
+    } else PublishActivation();
     return true;
 }
 void CadenceReset() { cadence={}; }
@@ -4438,9 +5198,56 @@ void PublishWounded() { // monitor thread: counters of the --wounded state-commi
     static_assert(kntwr_wounded_hook::kWords==KNTWR_WOUNDED_WORDS, "hook words fill wounded_words");
     StateBegin(); kntwr_wounded_hook::Snapshot(kntwr_state.wounded_words); StateEnd();
 }
+void PublishDeferredJoin() { // monitor thread: opt-in deferred gate/spawn counters and FIFO gauge
+    if (!(config.gameplay_flags&KNTWR_DEFERRED_TICK_JOIN)) return;
+    static_assert(kntwr_deferred_join::kWords==KNTWR_DEFER_WORDS, "deferred words fill defer_words");
+    StateBegin(); kntwr_deferred_join::Snapshot(kntwr_state.defer_words); StateEnd();
+}
+void PublishTickSpin() { // monitor thread: atomically sample live pool counters, retain after shutdown
+    if (!(config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST)) return;
+    static_assert(kntwr_tick_spin::kWords==KNTWR_TICK_SPIN_WORDS, "spin words fill tick_spin_words");
+    U words[KNTWR_TICK_SPIN_WORDS];
+    kntwr_tick_spin::CopyWords(words);
+    if (poolOwned) {
+        poolSpinWords[0]=Load(reinterpret_cast<volatile LONG*>(&pool.st_barrier_spins_entered));
+        poolSpinWords[1]=Load(reinterpret_cast<volatile LONG*>(&pool.st_barrier_spin_hits));
+        poolSpinWords[2]=Load(reinterpret_cast<volatile LONG*>(&pool.st_worker_poll_hits));
+        poolSpinWords[3]=Load(reinterpret_cast<volatile LONG*>(&pool.st_worker_poll_fallbacks));
+    }
+    words[kntwr_tick_spin::PoolBarrierSpins]=poolSpinWords[0];
+    words[kntwr_tick_spin::PoolBarrierHits]=poolSpinWords[1];
+    words[kntwr_tick_spin::PoolWorkerPollHits]=poolSpinWords[2];
+    words[kntwr_tick_spin::PoolWorkerPollFallbacks]=poolSpinWords[3];
+    StateBegin();
+    for (U i=0;i<KNTWR_TICK_SPIN_WORDS;++i) kntwr_state.tick_spin_words[i]=words[i];
+    StateEnd();
+}
+void PublishSnapshotWorkers() {
+    if (!(config.scheduling_flags&KNTWR_SNAPSHOT_WORKERS)) return;
+    static_assert(kntwr_snapshot_workers::kWords==KNTWR_SNAPSHOT_WORKERS_WORDS, "snapshot words fill snapshot_words");
+    StateBegin(); kntwr_snapshot_workers::Snapshot(kntwr_state.snapshot_words); StateEnd();
+}
+void PublishBrainHot() {
+    if (!(config.brain_flags&KNTWR_BRAIN_HOT_MASK)) return;
+    static_assert(kntwr_brain_hot::WordCount==KNTWR_BRAIN_HOT_WORDS, "brain-hot words fill brain_hot_words");
+    StateBegin(); kntwr_brain_hot::Snapshot(kntwr_state.brain_hot_words); StateEnd();
+}
 DWORD WINAPI Monitor(void*) {
     if (!LoadEntries()) RecordError(MissingExport,0);
     if (!failure) BuildClones();
+    // Keep source hashing pristine, then observe original/copied construction,
+    // every SYSTEM destruction path and healthy native owner callbacks.
+    if(!failure && !kntwr_arena_release::StartObservers(imageBase,&NativeViewFailure,
+            &OriginalSystemDestruction,BattleDod()))
+        RecordError(SlotConflict,0x549199u);
+    if (!failure && (config.brain_flags&KNTWR_BRAIN_HOT_MASK)) {
+        if (!kntwr_brain_hot::Bind(imageBase,config.brain_flags&KNTWR_BRAIN_HOT_MASK)) RecordError(SlotConflict,imageBase);
+        else {
+            const U refused=kntwr_brain_hot::Install(config.brain_flags&KNTWR_BRAIN_HOT_MASK);
+            if (refused) RecordError(SlotConflict,refused);
+        }
+        PublishBrainHot();
+    }
     if(!failure) {
         kntwr_exclusion_identity::SetFailure(&FailCollisionCapacity);
         const U engine=WordOrZero(V(0x14a418c)), root=WordOrZero(engine+0xF8);
@@ -4505,6 +5312,12 @@ DWORD WINAPI Monitor(void*) {
         (void)kntwr_wounded_hook::Install(imageBase,(config.gameplay_flags&KNTWR_WOUNDED_PCT_MASK)>>KNTWR_WOUNDED_PCT_SHIFT);
         PublishWounded();
     }
+    if (!failure && (config.gameplay_flags&KNTWR_DEFERRED_TICK_JOIN)) {
+        // Explicit opt-in only: gate 0x5F9440 may render against the last completed tick while retaining
+        // the pending task; mid-spawn guard 0x5EE092 prevents double-spawn. Failed paired install is a no-op.
+        (void)kntwr_deferred_join::Install(imageBase);
+        PublishDeferredJoin();
+    }
     if (!failure) {
         // Terrain-analyser merge predicate fast rejection (always on, no switch): the displacement of the call at 0x62CA2B points at the guard, which answers only pairs the native
         // predicate provably rejects; restored at stop. A refusal (modified bytes) leaves the native call untouched.
@@ -4523,6 +5336,7 @@ DWORD WINAPI Monitor(void*) {
         if (error) RecordError(ThreadError,error);
     }
     U previousTick=0;
+    bool tickSpinAttempted=false;
     if (!failure) Phase(KNTWR_WAITING_BATTLE);
     HANDLE wakeEvents[2]={stopEvent,budgetWakeEvent};
     while (!failure) {
@@ -4542,8 +5356,13 @@ DWORD WINAPI Monitor(void*) {
         PublishAnimGuard();
         PublishDragLadder();
         PublishWounded();
+        PublishDeferredJoin();
+        PublishTickSpin();
+        PublishPoolCensus();
+        PublishSnapshotWorkers();
         if (Load(&enabled)) {
-            // Preserve native 5F9440/5EE050 joins, scheduling and mode writes.
+            // Preserve native 5F9440/5EE050 joins, scheduling and mode writes unless the explicit
+            // --deferred-tick-join module is active; that module alone owns its guarded skip/flush path.
             // Both synchronous calls and TASK enter the same route; +2829C
             // selects native scheduling, not world identity. No assumption
             // about a pending task's mode is needed for admission or teardown.
@@ -4574,34 +5393,50 @@ DWORD WINAPI Monitor(void*) {
         }
         tickLastStart=0;
         if (!Activate(candidate)) break;
+        if (!tickSpinAttempted && (config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST)) {
+            tickSpinAttempted=true; // refuse an alien IAT owner once, never chain or retry blindly
+            (void)kntwr_tick_spin::Install(imageBase);
+            PublishTickSpin();
+        }
         SampleCounters();
     }
     bool clean=true;
+    if (config.scheduling_flags&KNTWR_TICK_SPIN_ASSIST) {
+        // Restore before detaching; process-lifetime pin keeps parked shim return addresses safe.
+        // A restore refusal is diagnostic, never a reason to block the remaining teardown.
+        if (!kntwr_tick_spin::Remove()) RecordError(SlotConflict,kntwr_tick_spin::kWaitIatVa);
+        PublishTickSpin();
+    }
     bool hooks=false;
     for (U i=0;i<slotCount;++i) hooks=hooks || slots[i].owned || slots[i].protectionDirty;
-    if (hooks || Load(&tickRouteInstalled) || Load(&enabled) || formation.ready || query.ready || path.ready || poolReady || kntwr_arena_release::HooksInstalled())
-        clean=Deactivate();
-    if (Load(&tickRouteInstalled)) {
-        // A refused drain/foreign entry patch is not permission to tear down
-        // a tick's borrowed modules, AI worker, sampler, or crash observer.
-        // Keep the failed runtime resident; stop reports the recorded refusal.
+    if (hooks || Load(&tickRouteInstalled) || Load(&enabled) || formation.ready || query.ready || path.ready || poolReady ||
+        kntwr_arena_release::HooksInstalled() || (BattleDod() && world.root))
+        clean=Deactivate(true);
+    const bool terminalDod=BattleDod() && clean && Load(&tickAdmissionClosed) && !Load(&enabled);
+    if ((Load(&tickRouteInstalled) && !terminalDod) || (BattleDod() && !clean)) {
+        // A precommit refusal retains the entire coherent owned mode. Successful
+        // terminal DOD cleanup instead keeps admission shut through EVERY outer
+        // provider/identity/AI teardown below, before the final physical unpatch.
         _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED);
         _InterlockedExchange(&life,Failed);
         return 0;
     }
     if(!SwapCapacityEntries(false)) {
+        if(terminalDod) BattleCleanupFatal();
         _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
     }
     const bool retainLargeVariant=kntwr_variant_identity::LargeSchema();
     if(!retainLargeVariant && !kntwr_variant_identity::Restore()) {
         RecordError(CapacityError,kntwr_variant_identity::LastError());
+        if(terminalDod) BattleCleanupFatal();
         _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
     }
     if(!kntwr_exclusion_identity::Restore(true)) {
         RecordError(CapacityError,kntwr_exclusion_identity::LastError());
+        if(terminalDod) BattleCleanupFatal();
         _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;
     }
@@ -4619,6 +5454,13 @@ DWORD WINAPI Monitor(void*) {
     if (clean && (config.enabled_mask&KNTWR_BRAIN2)) Brain2Release(); // dispatch drained; no owner occurrence can still use its context
     CrashRemove();
     kntwr_profile_stop();
+    if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {
+        if (kntwr_brain_hot::InstalledMask()) {
+            const U refused=kntwr_brain_hot::Remove();
+            if (refused) { RecordError(SlotConflict,refused); clean=false; }
+        }
+        PublishBrainHot();
+    }
     // Cavalry flush detour: a refusal inside StopModules left it live with the adapter state resident (that stop
     // already reported failure). Retry once more at the final teardown; only a successful removal lets the last
     // owner-locked adapter state go. A second refusal keeps both resident and fails this stop closed.
@@ -4642,6 +5484,11 @@ DWORD WINAPI Monitor(void*) {
         if (!kntwr_wounded_hook::Remove()) { RecordError(SlotConflict,kntwr_wounded_hook::kCommitSite); clean=false; } // restore the state-commit bytes before the final publish
         PublishWounded();
     }
+    if (config.gameplay_flags&KNTWR_DEFERRED_TICK_JOIN) {
+        // The existing root-destructor pin still joins native pending work. Remove only our detours and discard our unapplied stash.
+        if (!kntwr_deferred_join::Remove()) { RecordError(SlotConflict,kntwr_deferred_join::kGateSite); clean=false; }
+        PublishDeferredJoin();
+    }
     if (config.enabled_mask&KNTWR_AI_CENSUS) { // sampler joined, slots restored: publish the final totals
         StateBegin(); kntwr_ai_census::Snapshot(kntwr_state.ai_census_words,CensusSlotsOwned()); StateEnd();
     }
@@ -4651,6 +5498,19 @@ DWORD WINAPI Monitor(void*) {
     kntwr_ai_async2::DeferredSnapshot(kntwr_state.ai_deferred_words);
     SnapshotAiCtrl();
     StateEnd();
+    if(!kntwr_arena_release::StopObservers()) {
+        RecordError(SlotConflict,0x549199u);
+        if(terminalDod) BattleCleanupFatal();
+        clean=false;
+    }
+    if(terminalDod) {
+        if(!clean) BattleCleanupFatal();
+        SampleMemoryStorage();
+        StateBegin(); PublishMemory(); StateEnd();
+        _InterlockedExchange(&tickRouteNativeOnly,1);
+        if(!RemoveTickRoute()) clean=false;
+        _InterlockedExchange(&tickAdmissionClosed,0);
+    }
     _InterlockedExchange(&quiesced,clean ? 1 : 0);
     Phase(failure ? KNTWR_FAILED : KNTWR_STOPPED);
     _InterlockedExchange(&life,failure ? Failed : Stopped);
@@ -4674,10 +5534,15 @@ static U StartImpl(void* raw) {
         ((next.enabled_mask&KNTWR_COLLIDE_LOD) && (next.enabled_mask&(KNTWR_COLLIDE|KNTWR_FORMATION))) ||
         (next.collide_flags&~KNTWR_COLLIDE_FLAGS_VALID) || (next.collide_flags && !(next.enabled_mask&KNTWR_COLLIDE)) ||
         ((next.collide_flags&KNTWR_COLLIDE_CONTACT_SHADOW) && (next.collide_flags&KNTWR_COLLIDE_CONTACT_WORKERS)) ||
-        (next.brain_flags&~KNTWR_BRAIN_FLAGS_VALID) || (next.brain_flags && !(next.enabled_mask&KNTWR_BRAIN2)) ||
+        (next.brain_flags&~KNTWR_BRAIN_FLAGS_VALID) ||
+        ((next.brain_flags&KNTWR_BRAIN_LEGACY_FLAGS_VALID) && !(next.enabled_mask&KNTWR_BRAIN2)) ||
+        // Native hot entries replace the original stock bodies directly. They cannot share BRAIN/BRAIN2 vtable or clone routing,
+        // nor legacy BRAIN2 body substitutions; this refusal is independent of cavalry's enabled-mask compatibility.
+        ((next.brain_flags&KNTWR_BRAIN_HOT_MASK) &&
+         ((next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2)) || (next.brain_flags&KNTWR_BRAIN_LEGACY_FLAGS_VALID))) ||
         ((next.brain_flags&KNTWR_BRAIN_PARALLEL) && (!(next.brain_flags&(KNTWR_BRAIN_CENSUS|KNTWR_BRAIN_QUIET)) || !next.workers)) ||
         ((next.brain_flags&KNTWR_BRAIN_QUIET) && (!(next.brain_flags&KNTWR_BRAIN_PARALLEL) ||
-         (next.brain_flags&(KNTWR_BRAIN_CENSUS|KNTWR_BRAIN_TIMING|KNTWR_BRAIN_NODE_SHADOW|KNTWR_BRAIN_FIRE_SHADOW|KNTWR_BRAIN_FINALIZER_SHADOW)))) ||
+         (next.brain_flags&(KNTWR_BRAIN_CENSUS|KNTWR_BRAIN_TIMING|KNTWR_BRAIN_NODE_SHADOW|KNTWR_BRAIN_FIRE_SHADOW|KNTWR_BRAIN_FINALIZER_SHADOW|KNTWR_BRAIN_KERNEL_SHADOW)))) ||
         // The unit shadow observes kntwr_brain2::RunWorklist; the Stage 2 owner walk would bypass it.
         ((next.brain_flags&KNTWR_BRAIN_UNIT_SHADOW) && (next.brain_flags&(KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET))) ||
         // --brain-s0 owns the occurrence call (BRAIN_S0 family, census off): it excludes every other brain flag except the
@@ -4693,7 +5558,7 @@ static U StartImpl(void* raw) {
         (next.brain_flags&KNTWR_BRAIN_UNIT_POSTURE_SHADOW && !(next.brain_flags&KNTWR_BRAIN_UNIT_POSTURE)) ||
         (next.brain_flags&KNTWR_BRAIN_UNIT_ENGAGE_SHADOW && !(next.brain_flags&KNTWR_BRAIN_UNIT_ENGAGE)) ||
         ((next.brain_flags&kUnitBrainBits) && (next.brain_flags&(KNTWR_BRAIN_CENSUS|KNTWR_BRAIN_TIMING|KNTWR_BRAIN_NODE_SHADOW|
-            KNTWR_BRAIN_FIRE_SHADOW|KNTWR_BRAIN_FINALIZER_SHADOW|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET|KNTWR_BRAIN_UNIT_SHADOW))) ||
+            KNTWR_BRAIN_FIRE_SHADOW|KNTWR_BRAIN_FINALIZER_SHADOW|KNTWR_BRAIN_KERNEL_SHADOW|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET|KNTWR_BRAIN_UNIT_SHADOW))) ||
         (next.loco_flags&~KNTWR_LOCO_FLAGS_VALID) || (next.loco_flags && !(next.enabled_mask&KNTWR_LOCO)) ||
         ((next.loco_flags&(KNTWR_LOCO_PARALLEL|KNTWR_LOCO_SHADOW)) && !(next.loco_flags&KNTWR_LOCO_CLONE)) ||
         ((next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) && !(next.loco_flags&KNTWR_LOCO_PARALLEL)) ||
@@ -4742,6 +5607,13 @@ static U StartImpl(void* raw) {
                                 ((next.ai_ctrl_flags&KNTWR_AI_CTRL_CENSUS) && (next.ai_ctrl_flags&(KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY))) ||
                                 ((next.ai_ctrl_flags&KNTWR_AI_CTRL_VERIFY) && !(next.ai_ctrl_flags&(KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY))))) ||
         (next.gameplay_flags&~KNTWR_GAMEPLAY_FLAGS_VALID) || // --drag-ladder / --wounded: stand alone (no manager route needed: their seams are installed at monitor start)
+        (next.army_solver_flags&~KNTWR_ARMY_SOLVER_FLAGS_VALID) ||
+        (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
+        ((next.scheduling_flags&KNTWR_BATTLE_DOD) &&
+            (!(next.enabled_mask&kManagerRouted) || (next.enabled_mask&KNTWR_FORMATION) || !next.main_thread_id)) ||
+        ((next.scheduling_flags&KNTWR_ARMY_PARALLEL) && !(next.scheduling_flags&KNTWR_BATTLE_DOD)) ||
+        ((next.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) &&
+            (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || !next.workers)) ||
         // Large-mode native query entry detours precede module admission. The
         // opt-in ballistics cache requires unchanged native query source pins.
         ((next.gameplay_flags&KNTWR_LARGE_BATTLE) &&
@@ -4800,12 +5672,19 @@ static U StartImpl(void* raw) {
         }
         CloseHandle(monitorThread); monitorThread=nullptr;
     }
+    kntwr_battle::ResetReceipt();
+    StateBegin(); PublishMemory(); StateEnd(); // no retained proof can leak into a new/failed session
     failure=failureDetail=0;
     if (!MainImage(next.image_base)) { _InterlockedExchange(&life,before); return BadImage; }
-    if ((next.gameplay_flags&KNTWR_LARGE_BATTLE) && !PinLargeRuntime()) {
+    if (((next.gameplay_flags&KNTWR_LARGE_BATTLE) || (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD)) ||
+         (next.brain_flags&KNTWR_BRAIN_HOT_MASK)) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
     }
     config=next;
+    if(BattleDod()) {
+        config.scheduling_flags|=KNTWR_SNAPSHOT_WORKERS;
+        config.brain_flags|=KNTWR_BRAIN_HOT_FINALIZER;
+    }
     // Worker pool (shared by loco class-wrapper workers, collide contact workers, path, formation, ...): never more workers than
     // max(1, usable logical processors - 2), usable = process affinity at start. Published as kntwr_state.workers below.
     { DWORD_PTR affinity=0, systemAffinity=0;
@@ -4842,6 +5721,8 @@ static U StartImpl(void* raw) {
     memset(vaWords,0,sizeof(vaWords)); vaNextSample=0; vaStart=0;
     collideSampleReady=false; // retained solver words belong to the previous start until the next activation
     locoSampleReady=false; // retained loco words belong to the previous start until the next activation
+    memset(poolSpinWords,0,sizeof(poolSpinWords));
+    ResetPoolCensus();
     Brain2Reset(); kntwr_army_unit::Reset(); kntwr_army_storm::Reset(); kntwr_form_residual::Reset(); kntwr_army_solver::Reset();
     CollideLodReset();
     avoidKeepHooks=false; collideSafetyReady=false;
@@ -4924,6 +5805,16 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_DRAG_LADDER_WORDS;++i) kntwr_state.drag_ladder_words[i]=0;
     kntwr_wounded_hook::ResetRow();
     for (U i=0;i<KNTWR_WOUNDED_WORDS;++i) kntwr_state.wounded_words[i]=0;
+    kntwr_deferred_join::ResetRow();
+    for (U i=0;i<KNTWR_DEFER_WORDS;++i) kntwr_state.defer_words[i]=0;
+    kntwr_tick_spin::ResetRow();
+    for (U i=0;i<KNTWR_TICK_SPIN_WORDS;++i) kntwr_state.tick_spin_words[i]=0;
+    for (U i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) kntwr_state.pool_census[i]=0;
+    for (U i=0;i<KNTWR_BRAIN_HOT_WORDS;++i) kntwr_state.brain_hot_words[i]=0;
+    if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {
+        kntwr_state.brain_hot_words[kntwr_brain_hot::Version]=kntwr_brain_hot::kVersion;
+        kntwr_state.brain_hot_words[kntwr_brain_hot::Requested]=config.brain_flags&KNTWR_BRAIN_HOT_MASK;
+    }
     kntwr_engage_census::Snapshot(kntwr_state.engage_census_words); // zero row (Reset above) or the armed header
     for (U cls=0;cls<KNTWR_IDLE_NODE_CLASSES;++cls) {
         for (U i=0;i<KNTWR_NODE_WORDS;++i) kntwr_state.idle_node_words[cls][i]=0;
@@ -4961,9 +5852,14 @@ static U StartImpl(void* raw) {
     kntwr_ai_async2::RouteSnapshot(kntwr_state.ai_async2_route_words);
     kntwr_ai_async2::DeferredSnapshot(kntwr_state.ai_deferred_words);
     StateEnd();
+    PublishPoolCensus();
     DWORD tid=0;
     HANDLE thread=CreateThread(nullptr,0,Monitor,nullptr,CREATE_SUSPENDED,&tid);
-    if (!thread) { RecordError(ThreadError,GetLastError()); CrashRemove(); Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return ThreadError; }
+    if (!thread) {
+        RecordError(ThreadError,GetLastError());
+        if(!kntwr_arena_release::StopObservers()) _InterlockedExchange(&quiesced,0);
+        CrashRemove(); Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return ThreadError;
+    }
     StateBegin(); kntwr_state.monitor_thread=tid; StateEnd();
     _InterlockedExchange(&quiesced,0);
     if (ResumeThread(thread)==static_cast<DWORD>(-1)) {
@@ -4971,6 +5867,7 @@ static U StartImpl(void* raw) {
         CrashRemove();
         TerminateThread(thread,ThreadError); // suspended thread has never executed or acquired a lock
         CloseHandle(thread); _InterlockedExchange(&quiesced,1);
+        if(!kntwr_arena_release::StopObservers()) _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return ThreadError;
     }
     monitorThread=thread;

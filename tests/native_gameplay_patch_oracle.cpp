@@ -953,6 +953,7 @@ struct RootFixture {
 static RootFixture* gRootFixture;
 static void* gRootThis;
 static void* gRootEntry;
+static void* gRootPrivateBody;
 static bool gRootThroughCaller;
 static uint32_t gRootCallStack, gRootReturnStack, gRootSavedEbx;
 static RootRegisters gRootRegisters, gRootReturnRegisters;
@@ -1046,6 +1047,16 @@ __declspec(naked) static void RootContinuation() {
         pop ebx
         lea esp, [esp + 38h]
         ret
+    }
+}
+// Native __thiscall body seam: the authored join no longer owns these six entry bytes.
+// Replay 83 EC 38 53 8B D9 exactly once, then enter the pinned private BODY continuation.
+__declspec(naked) static void __fastcall RootPrivateNativeBody(void*, void*) {
+    __asm {
+        sub esp, 38h
+        push ebx
+        mov ebx, ecx
+        jmp gRootPrivateBody
     }
 }
 __declspec(naked) static void RootInvoke() {
@@ -1248,6 +1259,7 @@ static void RunPrivateRootLifetime(const Case& c, uint32_t base, bool production
     }
     uint32_t bindings[KNTWR_BIND_COUNT];
     for (uint32_t& binding : bindings) binding = reinterpret_cast<uint32_t>(&RootUnexpectedBinding);
+    bindings[KNTWR_BIND_VIEW_SYSTEM_DESTROY] = reinterpret_cast<uint32_t>(&RootPrivateNativeBody);
     Bytes before(m.base, m.base + c.pp.soi);
     if (negatives) {
         // Every entry byte is significant, including the installed detour displacement and its sixth-byte NOP.
@@ -1274,6 +1286,7 @@ static void RunPrivateRootLifetime(const Case& c, uint32_t base, bool production
     // No call edge, join instruction or generated offset is replaced. The private body's cleanup boundary is the
     // same controlled continuation used by the native fixture; the live body is a failing sentinel, not a fallback.
     RootWriteJump(mem, clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY], reinterpret_cast<void*>(&RootContinuation));
+    gRootPrivateBody = reinterpret_cast<void*>(clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY]);
     RootWriteJump(mem, base + 0x1A8A66, reinterpret_cast<void*>(&RootUnexpectedNativeBody));
     RootWriteJump(mem, base + 0xEA7A1B, reinterpret_cast<void*>(&RootDestroy));
     RootWriteJump(mem, base + 0xE6E016, reinterpret_cast<void*>(&RootFree));
@@ -1329,8 +1342,11 @@ static void RunRootLifetimeChild() {
     }
     DWORD code = 1;
     const BOOL got = GetExitCodeProcess(pi.hProcess, &code);
+    const DWORD exitError = got ? ERROR_SUCCESS : GetLastError();
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    Require(wait == WAIT_OBJECT_0 && got && code == 0, "isolated executable root-lifetime oracle passes");
+    RequireF(wait == WAIT_OBJECT_0 && got && code == 0,
+             "isolated executable root-lifetime oracle passes (wait=%#lx got=%d error=%lu exit=%#010lx)",
+             wait, got, exitError, code);
 }
 
 int main(int argc, char** argv) {

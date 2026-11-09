@@ -1,6 +1,7 @@
 // Bit-exact memoised flag=1 slot solver, runtime side (native_army_solver.h). Owner-thread only; writes only its own row and the entries /
 // allocator state the kernel replicates (ntw_solver).
 #include "native_army_solver.h"
+#include "native_army_solver_workers.h"
 #include "formation/native_formation_solver.h"
 #include "clones/kntwr_clones.h"
 #include "core/kntwr_entry_patch.h"
@@ -152,7 +153,7 @@ U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end
     }
     ++g_total.seen;
     if (!viaShim) ++g_total.direct;
-    if (g_mode == ModeForward) { if (limit != 0) { ++g_total.flag0; return NativeLimited(native, ctx, edx, begin, end, limit, thr); } ++g_total.flag1; return native(ctx, edx, begin, end, limit, thr); } // oracle only: chain + shim live, every solve native
+    if (g_mode == ModeForward) { if (limit != 0) { ++g_total.flag0; return NativeLimited(native, ctx, edx, begin, end, limit, thr); } ++g_total.flag1; return native(ctx, edx, begin, end, limit, thr); } // workers/chain oracle: every missed solve stays native
     if (limit != 0) { ++g_total.flag0; return NativeLimited(native, ctx, edx, begin, end, limit, thr); }
     ++g_total.flag1;
     if (begin == end) { ++g_total.empty; return native(ctx, edx, begin, end, limit, thr); } // empty range (data may be null): nothing to solve, no kernel call
@@ -220,7 +221,7 @@ U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end
     return eax;
 }
 // Common assignment scope: both the ordinary 555CEB route and the formerly native cache assignment use the same solver gates.
-U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin origin) {
+U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin origin, bool workerR2 = false) {
     const U f = static_cast<U>(reinterpret_cast<uintptr_t>(formation));
     const U members = Bits(f + kMembersOffset);
     ++g_total.assignCalls; g_total.membersSum += members;
@@ -235,7 +236,13 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     if (!g_assignDepth++) g_ownerTid = GetCurrentThreadId();
     g_curFormation = f; g_curMembers = members;
     const LONGLONG scopeT0 = censusTimed ? Now() : 0;
-    const U r = reinterpret_cast<NativeAssign>(target)(formation, edx, a1, a2, a3, a4);
+    U r = 0;
+    bool committed = false;
+    if (workerR2)
+        committed = kntwr_army_solver_workers::TryCommitR2(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
+    else if (origin == Origin::Command)
+        committed = kntwr_army_solver_workers::TryCommit(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
+    if (!committed) r = reinterpret_cast<NativeAssign>(target)(formation, edx, a1, a2, a3, a4);
     if (censusTimed) { g_total.assignScopeQ += static_cast<u64>(Now() - scopeT0); ++g_total.assignScopeCalls; }
     if (g_assignDepth) --g_assignDepth; // saturates: Stop()/Reset() may have cleared the depth while the occurrence was live
     g_curFormation = savedFormation; g_curMembers = savedMembers;
@@ -247,7 +254,10 @@ U __fastcall AssignGate(void* formation, void* edx, U a1, U a2, U a3, U a4) {
     const bool command = g_pendingCommand != 0;   // set by CommandAssignGate on this thread for exactly the 555CA0 that is entered next
     g_pendingCommand = 0;
     if (!g_started) return reinterpret_cast<NativeAssign>(g_nativeAssign)(formation, edx, a1, a2, a3, a4);
-    return RunAssign(formation, edx, a1, a2, a3, a4, g_cloneAssign, command ? Origin::Command : Origin::Ordinary);
+    // R2's 0x576B3D container and native 0x555CD5 layout generation have completed at this existing 0x555CEB hook.
+    // Only the assignment solves are parked; PrepareRoute2 returns false outside the exact 0x581AE0 scope.
+    const bool workerR2 = kntwr_army_solver_workers::PrepareRoute2(formation, a1, a2, a3, static_cast<int32_t>(a4));
+    return RunAssign(formation, edx, a1, a2, a3, a4, g_cloneAssign, command ? Origin::Command : Origin::Ordinary, workerR2);
 }
 // 57AC3B: replay the fully pinned 539C90 wrapper. Run 15 selects its stock 5373F0 or overlaid 18F0A00 target.
 // Keep the native 4B4A50 call and argument order; neither the cache vector nor its allocation/free lifetime is changed here.
@@ -406,7 +416,7 @@ void Bind(U delta, uint32_t* bindings) {
 
 bool Start(const Binding& binding) {
     if (!Stop()) return false;   // a previous command route that could not be restored stays armed for the retry; never start over it
-    if (binding.mode != ModeMemo && binding.mode != ModeShadow && binding.mode != ModeForward) return false; // ModeForward: oracle only (the runtime never passes it)
+    if (binding.mode != ModeMemo && binding.mode != ModeShadow && binding.mode != ModeForward) return false; // ModeForward: workers or chain oracle, native solver on every miss
     g_delta = binding.delta;
     g_mode = binding.mode;
     // The native solver the gates replace/shadow is the original 0x502770 (prologue `mov eax, fs:[2C]`); refuse any other bytes there.

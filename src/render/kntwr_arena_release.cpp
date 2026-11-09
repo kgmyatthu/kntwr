@@ -6,7 +6,10 @@
 #include <intrin.h>
 #include <stdint.h>
 #include <string.h>
+#include <algorithm>
 #include "render/kntwr_arena_release.h"
+#include "core/kntwr_entry_patch.h"
+#include "core/kntwr_root_join.h"
 
 namespace kntwr_arena_release {
 namespace {
@@ -78,6 +81,258 @@ U g_trim_under[4] = {}; // 0: scene+0x2D8, 1: ctx+0x80, 2: ctx+0xCC, 3: ctx+0x11
 U g_trim_hw[4] = {};
 
 ArenaSlot g_slots[3] = {};
+volatile LONG g_observer_depth = 0;
+volatile LONG g_observing = 0;
+volatile LONG g_tracking_views = 0;
+U g_empty_resume = 0, g_display_resume = 0;
+U g_system_resume = 0, g_original_system_call = 0;
+U g_scalar_factory_resume = 0;
+U g_owner_native = 0;
+SystemDestroyCall g_system_original_callback = nullptr;
+ArenaSlot g_owner_slot = {};
+// TEMP: actual native registration key, sampled while EBX still owns it.
+// Private only; never dereference these captured addresses after the source call.
+volatile U g_last_native_registration_key[3] = {};
+// TEMP: M2, its vtable, and vt+0x60 target at the cold constructor reservation.
+// Values only; no later access to the saved M2 or vtable is permitted.
+volatile U g_last_scalar_factory_key[3] = {};
+struct BirthHook {
+    U address, span;
+    unsigned char stock[10], patch[8];
+    DWORD protection;
+    bool owned, dirty;
+};
+// View birth stores, common SYSTEM destructor, and bounded scalar-factory probe.
+BirthHook g_birth[4] = {};
+
+void __cdecl ObserveEmpty(U system) {
+    if(!_InterlockedCompareExchange(&g_tracking_views,0,0)) {
+        *reinterpret_cast<volatile U*>(static_cast<uintptr_t>(system+0x28200u))=0;
+        return;
+    }
+    kntwr_native_view::StoreEmptySystem(system);
+}
+void __cdecl ObserveDisplay(U system,U outer,U manager) {
+    if(!_InterlockedCompareExchange(&g_tracking_views,0,0)) {
+        *reinterpret_cast<volatile U*>(static_cast<uintptr_t>(system+0x28200u))=outer;
+        return;
+    }
+    g_last_native_registration_key[0]=manager;
+    const U table=manager ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(manager)) : 0;
+    g_last_native_registration_key[1]=table;
+    g_last_native_registration_key[2]=table ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(table)+4) : 0;
+    kntwr_native_view::StoreDisplay(system,outer);
+}
+void __cdecl ObserveOwnedDisplay(U outer,U caller) {
+    if(!_InterlockedCompareExchange(&g_tracking_views,0,0) ||
+       caller!=g_delta+0x469554u || !outer) return;
+    const U table=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer));
+    if(table!=g_delta+0x1340104u ||
+       g_owner_slot.original!=g_delta+0x76F5B0u) return;
+    // Authority is the healthy M1 owner dispatch, not this non-owning cell.
+    const U system=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x14u));
+    const U model=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x1Cu));
+    const U context=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x70u));
+    // AdoptLive owns the SYSTEM alias read under the retirement lock. A dead
+    // SYSTEM can already be freed while this still-owned outer is dispatching.
+    if(system && model) kntwr_native_view::AdoptLive(system,model,outer,context);
+    // The healthy callback uses lookupRoot, but does not establish ownership
+    // of its optional +0x54 factory. Do not dereference an unproven M2 here.
+}
+
+#pragma code_seg(push, ".text$nvh")
+__declspec(naked) void EmptySystemCall() {
+    __asm {
+        pushfd
+        cmp dword ptr [g_tracking_views],0
+        jne observed
+        mov dword ptr [ebp+28200h],0
+        popfd
+        ret
+    observed:
+        lock inc dword ptr [g_observer_depth]
+        pushad
+        mov esi,esp
+        sub esp,210h
+        and esp,0FFFFFFF0h
+        fxsave [esp]
+        cld
+        push ebp
+        call ObserveEmpty
+        add esp,4
+        fxrstor [esp]
+        mov esp,esi
+        popad
+        lock dec dword ptr [g_observer_depth]
+        popfd
+        ret
+    }
+}
+__declspec(naked) void EmptyStoreHook() {
+    __asm {
+        pushfd
+        lock inc dword ptr [g_observer_depth]
+        pushad
+        mov esi,esp
+        sub esp,210h
+        and esp,0FFFFFFF0h
+        fxsave [esp]
+        cld
+        push ebp
+        call ObserveEmpty
+        add esp,4
+        fxrstor [esp]
+        mov esp,esi
+        popad
+        lock dec dword ptr [g_observer_depth]
+        popfd
+        jmp dword ptr [g_empty_resume]
+    }
+}
+__declspec(naked) void DisplayStoreHook() {
+    __asm {
+        pushfd
+        lock inc dword ptr [g_observer_depth]
+        pushad
+        mov esi,esp
+        sub esp,210h
+        and esp,0FFFFFFF0h
+        fxsave [esp]
+        cld
+        push ebx
+        push ecx
+        push eax
+        call ObserveDisplay
+        add esp,12
+        fxrstor [esp]
+        mov esp,esi
+        popad
+        lock dec dword ptr [g_observer_depth]
+        popfd
+        mov ecx,ebx
+        jmp dword ptr [g_display_resume]
+    }
+}
+__declspec(naked) void OriginalSystemHook() {
+    __asm {
+        pushfd
+        lock inc dword ptr [g_observer_depth]
+        popfd
+        // The runtime CPU envelope owns this claim through its finally.
+        // No C++ may run before that envelope or after its native output restore.
+        jmp dword ptr [g_system_original_callback]
+    }
+}
+__declspec(naked) void OriginalSystemBody() {
+    __asm {
+        sub esp,38h
+        push ebx
+        mov ebx,ecx
+        jmp dword ptr [g_system_resume]
+    }
+}
+__declspec(naked) void OwnedDisplayHook() {
+    __asm {
+        pushfd
+        lock inc dword ptr [g_observer_depth]
+        pushad
+        mov esi,esp
+        sub esp,210h
+        and esp,0FFFFFFF0h
+        fxsave [esp]
+        cld
+        push dword ptr [esi+36]
+        push dword ptr [esi+24]
+        call ObserveOwnedDisplay
+        add esp,8
+        fxrstor [esp]
+        mov esp,esi
+        popad
+        lock dec dword ptr [g_observer_depth]
+        popfd
+        jmp dword ptr [g_owner_native]
+    }
+}
+__declspec(naked) void ScalarFactoryHook() {
+    __asm {
+        pushfd
+        lock inc dword ptr [g_observer_depth]
+        pushad
+        mov edx,dword ptr [esp+24]
+        mov dword ptr [g_last_scalar_factory_key],edx
+        mov edx,dword ptr [esp+28]
+        mov dword ptr [g_last_scalar_factory_key+4],edx
+        mov eax,dword ptr [edx+60h]
+        mov dword ptr [g_last_scalar_factory_key+8],eax
+        popad
+        lock dec dword ptr [g_observer_depth]
+        popfd
+        push dword ptr [g_scalar_factory_resume]
+        jmp dword ptr [eax+0BCh]
+    }
+}
+#pragma code_seg(pop)
+
+U HookEnd(U begin,U resume_address) {
+    const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
+    for(U offset=0;offset+6<=256;++offset) {
+        U operand=0;
+        memcpy(&operand,code+offset+2,4);
+        if(code[offset]==0xFF && code[offset+1]==0x25 && operand==resume_address) return begin+offset+6;
+    }
+    return 0;
+}
+
+U ScalarFactoryEnd(U begin) {
+    const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
+    for(U offset=0;offset+12<=256;++offset) {
+        U operand=0;
+        memcpy(&operand,code+offset+2,4);
+        // PUSH [resume]; JMP [EAX+0xBC] preserves the native CALL's return address.
+        if(code[offset]==0xFF && code[offset+1]==0x35 &&
+           operand==static_cast<U>(reinterpret_cast<uintptr_t>(&g_scalar_factory_resume)) &&
+           code[offset+6]==0xFF && code[offset+7]==0xA0 &&
+           code[offset+8]==0xBC && code[offset+9]==0x00 &&
+           code[offset+10]==0x00 && code[offset+11]==0x00) return begin+offset+12;
+    }
+    return 0;
+}
+
+U EmptyCallEnd(U begin) {
+    const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
+    for(U offset=0;offset+10<=256;++offset) {
+        U operand=0;
+        memcpy(&operand,code+offset+4,4);
+        // The observed return is after POPAD; LOCK DEC [depth]; POPFD; RET.
+        // Include the earlier non-observing return in the same guarded span.
+        if(code[offset]==0x61 && code[offset+1]==0xF0 && code[offset+2]==0xFF && code[offset+3]==0x0D &&
+           operand==static_cast<U>(reinterpret_cast<uintptr_t>(&g_observer_depth)) &&
+           code[offset+8]==0x9D && code[offset+9]==0xC3) return begin+offset+10;
+    }
+    return 0;
+}
+bool ObserverGuard(U& begin,U& end) {
+    const U starts[]={
+        static_cast<U>(reinterpret_cast<uintptr_t>(&EmptyStoreHook)),
+        static_cast<U>(reinterpret_cast<uintptr_t>(&DisplayStoreHook)),
+        static_cast<U>(reinterpret_cast<uintptr_t>(&EmptySystemCall)),
+        static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemHook)),
+        static_cast<U>(reinterpret_cast<uintptr_t>(&OwnedDisplayHook)),
+        static_cast<U>(reinterpret_cast<uintptr_t>(&ScalarFactoryHook))};
+    const U ends[]={
+        HookEnd(starts[0],static_cast<U>(reinterpret_cast<uintptr_t>(&g_empty_resume))),
+        HookEnd(starts[1],static_cast<U>(reinterpret_cast<uintptr_t>(&g_display_resume))),
+        EmptyCallEnd(starts[2]),
+        HookEnd(starts[3],static_cast<U>(reinterpret_cast<uintptr_t>(&g_system_original_callback))),
+        HookEnd(starts[4],static_cast<U>(reinterpret_cast<uintptr_t>(&g_owner_native))),
+        ScalarFactoryEnd(starts[5])};
+    begin=starts[0];end=ends[0];
+    for(U i=0;i<6;++i) {
+        if(!ends[i]) return false;
+        begin=(std::min)(begin,starts[i]);end=(std::max)(end,ends[i]);
+    }
+    return true;
+}
 
 inline U V(U va) { return va + g_delta; }
 
@@ -133,6 +388,42 @@ bool SwapArenaSlot(ArenaSlot& slot, bool install) {
     if (prior == expected) slot.owned = install;
     const bool prot_ok = RestoreSlotProtection(slot);
     return prot_ok && (prior == expected);
+}
+
+bool SwapBirthFrozen(BirthHook& hook,bool install) {
+    const auto* from=install ? hook.stock : hook.patch;
+    const auto* to=install ? hook.patch : hook.stock;
+    if(memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),from,8)) return false;
+    DWORD old=0;
+    if(!VirtualProtect(reinterpret_cast<void*>(static_cast<uintptr_t>(hook.address)),8,PAGE_EXECUTE_READWRITE,&old)) return false;
+    if(install) hook.protection=old;
+    hook.dirty=true;
+    LONGLONG expected=0,replacement=0;
+    memcpy(&expected,from,8); memcpy(&replacement,to,8);
+    const bool changed=_InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONGLONG*>(static_cast<uintptr_t>(hook.address)),replacement,expected)==expected;
+    if(changed) {
+        hook.owned=install;
+        FlushInstructionCache(GetCurrentProcess(),reinterpret_cast<void*>(static_cast<uintptr_t>(hook.address)),8);
+    }
+    DWORD ignored=0;
+    if(VirtualProtect(reinterpret_cast<void*>(static_cast<uintptr_t>(hook.address)),8,hook.protection,&ignored)) hook.dirty=false;
+    return changed && !hook.dirty;
+}
+bool BirthPeersQuiet(const kntwr_entry_patch::FrozenThreads& peers) {
+    // Entry-instruction safety only: a pre-hook destructor can already be in
+    // a native callee (or beyond the JOIN's tail jump) with an unrelated EIP.
+    // This check does not establish destruction quiescence from that stack.
+    for(U index=0;index<peers.count;++index) {
+        CONTEXT context{}; context.ContextFlags=CONTEXT_CONTROL;
+        if(!GetThreadContext(peers.handles[index],&context)) {
+            if(WaitForSingleObject(peers.handles[index],0)==WAIT_OBJECT_0) continue;
+            return false;
+        }
+        for(const auto& hook:g_birth)
+            if(context.Eip>hook.address && context.Eip<hook.address+hook.span) return false;
+    }
+    return true;
 }
 
 U GetGlobalScene() {
@@ -244,7 +535,7 @@ U TrimArenaTail(U arena, U keep_blocks) {
     return freed;
 }
 
-void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals) {
+void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals, U system, U context) {
     if (!(g_flags & KNTWR_ARENA_RELEASE) || !arena || slot_idx >= 4u) return;
     const U cnt = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena + 8u));
     if (used_blocks + kTrimMarginBlocks < cnt) {
@@ -253,6 +544,8 @@ void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals) {
             U keep = g_trim_hw[slot_idx] + kTrimMarginBlocks;
             if (keep < 1u) keep = 1u;
             if (keep < used_blocks) keep = used_blocks;
+            kntwr_native_view::Mutation trim;
+            (void)trim.Begin(system,context,false);
             const U freed = TrimArenaTail(arena, keep);
             if (freed) {
                 ++g_words[kWTrimEvents];
@@ -297,6 +590,12 @@ void ExecuteTeardown(U scene, U ctx) {
         return;
     }
     if (_InterlockedCompareExchange(&g_teardown_done, 1, 0) != 0) return;
+    // Close borrowed native views before the managed pools, not only before
+    // the native destructor that runs after these releases.
+    const U system=ctx ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx+4u)) : g_root;
+    kntwr_native_view::Mutation contextRetirement, sceneMutation;
+    if(ctx) (void)contextRetirement.Begin(system,ctx,true);
+    if(scene) (void)sceneMutation.Begin(system,0,false);
 
     U scene_freed = 0u, pose_freed = 0u, scratch_freed = 0u;
     if (scene) {
@@ -393,9 +692,9 @@ void RunHeapOptimize(bool is_watermark) {
 
 void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
     const U ctx = static_cast<U>(reinterpret_cast<uintptr_t>(ctx_ptr));
+    const U owner=ctx ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx+4u)) : 0;
     if (ctx) {
         g_last_ctx = ctx;
-        const U owner = *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx + 4u));
         if (owner) {
             const ResolveSceneFn resolve_scene = reinterpret_cast<ResolveSceneFn>(static_cast<uintptr_t>(V(kResolveSceneVa)));
             const U sc = resolve_scene(owner);
@@ -428,7 +727,7 @@ void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
     const U arena_used = ctx + 0x80u + slot_used * 0x4Cu;
     const U pose_used = CountUsedBlocks(arena_used);
 
-    CheckTrimArena(arena_used, 1u + slot_used, pose_used, kTrimWindowPingPongEvals);
+    CheckTrimArena(arena_used, 1u + slot_used, pose_used, kTrimWindowPingPongEvals,owner,ctx);
 
     const U cnt0 = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_p0 + 8u));
     const U cnt1 = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_p1 + 8u));
@@ -439,7 +738,7 @@ void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
 
     const U arena_scr = ctx + 0x118u;
     const U scr_used  = CountUsedBlocks(arena_scr);
-    CheckTrimArena(arena_scr, 3u, scr_used, kTrimWindowFrames);
+    CheckTrimArena(arena_scr, 3u, scr_used, kTrimWindowFrames,owner,ctx);
 
     const U cnt_scr = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_scr + 8u));
     g_words[kWScratchBlocksCur]  = cnt_scr;
@@ -471,7 +770,7 @@ U __fastcall SceneResetGate(void* scene_ptr, void* edx) {
 
     if (arena_scene && _InterlockedCompareExchange(&g_active, 0, 0) != 0) {
         const U sc_used = CountUsedBlocks(arena_scene);
-        CheckTrimArena(arena_scene, 0u, sc_used, kTrimWindowFrames);
+        CheckTrimArena(arena_scene, 0u, sc_used, kTrimWindowFrames,g_root,0);
         const U cnt_sc = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_scene + 8u));
         g_words[kWSceneBlocksCur]  = cnt_sc;
         g_words[kWSceneBlocksUsed] = sc_used;
@@ -484,6 +783,9 @@ U __fastcall SceneResetGate(void* scene_ptr, void* edx) {
 void* __fastcall RenderRootDtorGate(void* render_root, void* edx, U flags) {
     const U rr = static_cast<U>(reinterpret_cast<uintptr_t>(render_root));
     const U ctx = rr ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(rr + 0x70u)) : 0u;
+    const U system=rr ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(rr+0x14u)) : 0;
+    kntwr_native_view::Mutation retirement;
+    (void)retirement.Begin(system,ctx,true);
     ExecuteTeardown(GetGlobalScene(), ctx);
 
     const RenderRootDtorFn orig = reinterpret_cast<RenderRootDtorFn>(static_cast<uintptr_t>(V(kRenderRootDtorOrigVa)));
@@ -497,7 +799,204 @@ void* __fastcall RenderRootDtorGate(void* render_root, void* edx, U flags) {
 
 } // namespace
 
+uint32_t EmptySystemCallAddress() {
+    return static_cast<U>(reinterpret_cast<uintptr_t>(&EmptySystemCall));
+}
+uint32_t OriginalSystemBodyCallAddress() {
+    return g_original_system_call;
+}
+void EndOriginalSystemObservation() {
+    _InterlockedDecrement(&g_observer_depth);
+}
+
+bool ObserversInstalled() {
+    return _InterlockedCompareExchange(&g_observing,0,0)!=0;
+}
+
+bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
+                    SystemDestroyCall original_system,bool observe_views) {
+    if(ObserversInstalled())
+        return g_base==image_base && g_system_original_callback==original_system &&
+            (_InterlockedCompareExchange(&g_tracking_views,0,0)!=0)==observe_views;
+    if(!original_system) return false;
+    g_base=image_base; g_delta=image_base-kPreferredBase;
+    g_system_original_callback=original_system;
+    if(observe_views && !kntwr_native_view::Start(on_failure)) return false;
+    const unsigned char empty[10]={0xC7,0x85,0x00,0x82,0x02,0x00,0x00,0x00,0x00,0x00};
+    const unsigned char display[8]={0x89,0x88,0x00,0x82,0x02,0x00,0x8B,0xCB};
+    for(auto& hook:g_birth) hook={};
+    if(observe_views) {
+        g_birth[0].address=V(0x593DBCu);g_birth[0].span=10;
+        g_birth[1].address=V(0x549199u);g_birth[1].span=8;
+        g_birth[3].address=V(0x716321u);g_birth[3].span=6;
+        const unsigned char scalar[8]={0xFF,0x90,0xBC,0x00,0x00,0x00,0x8B,0x4B};
+        memcpy(g_birth[3].stock,scalar,sizeof(scalar));
+    }
+    g_birth[2].address=V(KNTWR_ROOT_ENTRY_VA);g_birth[2].span=6;
+    memcpy(g_birth[0].stock,empty,sizeof(empty));memcpy(g_birth[1].stock,display,sizeof(display));
+    memcpy(g_birth[2].stock,reinterpret_cast<const void*>(static_cast<uintptr_t>(g_birth[2].address)),8);
+    const bool native_join=memcmp(g_birth[2].stock,kntwr_root_installed_entry,6)==0;
+    if((!native_join && memcmp(g_birth[2].stock,kntwr_root_original_entry,6)) ||
+       (native_join && memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(KNTWR_ROOT_JOIN_VA))),
+                              kntwr_root_join,sizeof(kntwr_root_join)))) {
+        (void)kntwr_native_view::Stop();return false;
+    }
+    g_system_resume=V(KNTWR_ROOT_BODY_VA);
+    g_original_system_call=native_join ? V(KNTWR_ROOT_JOIN_VA) :
+        static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemBody));
+    g_empty_resume=V(0x593DC6u);g_display_resume=V(0x5491A1u);
+    g_scalar_factory_resume=V(0x716327u);
+    const U targets[4]={static_cast<U>(reinterpret_cast<uintptr_t>(&EmptyStoreHook)),
+                        static_cast<U>(reinterpret_cast<uintptr_t>(&DisplayStoreHook)),
+                        static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemHook)),
+                        static_cast<U>(reinterpret_cast<uintptr_t>(&ScalarFactoryHook))};
+    for(U i=0;i<4;++i) {
+        if(!g_birth[i].address) continue;
+        memcpy(g_birth[i].patch,g_birth[i].stock,8);
+        g_birth[i].patch[0]=0xE9;
+        const U relative=targets[i]-g_birth[i].address-5;
+        memcpy(g_birth[i].patch+1,&relative,4);
+        // Entries #2 and #3 displace six bytes. The two following pinned
+        // body bytes stay identical in the atomic eight-byte store.
+        if(i==2 || i==3) g_birth[i].patch[5]=0x90;
+    }
+    const U destructorTarget=static_cast<U>(reinterpret_cast<uintptr_t>(&RenderRootDtorGate));
+    const bool destructorWasOwned=g_slots[2].owned;
+    if(observe_views) {
+    if(g_slots[2].owned || g_slots[2].protection_dirty) {
+        if(g_slots[2].address!=V(kRenderRootDtorSlotVa) ||
+           g_slots[2].original!=V(kRenderRootDtorOrigVa) || g_slots[2].replacement!=destructorTarget) {
+            (void)kntwr_native_view::Stop(); return false;
+        }
+    } else g_slots[2]={V(kRenderRootDtorSlotVa),V(kRenderRootDtorOrigVa),destructorTarget,0,false,false};
+    const U ownerTarget=static_cast<U>(reinterpret_cast<uintptr_t>(&OwnedDisplayHook));
+    g_owner_native=V(0x76F5B0u);
+    if(g_owner_slot.owned || g_owner_slot.protection_dirty) {
+        if(g_owner_slot.address!=V(0x1340114u) || g_owner_slot.original!=g_owner_native ||
+           g_owner_slot.replacement!=ownerTarget) { (void)kntwr_native_view::Stop();return false; }
+    } else g_owner_slot={V(0x1340114u),g_owner_native,ownerTarget,0,false,false};
+    }
+    U guardBegin=0,guardEnd=0;
+    if(!ObserverGuard(guardBegin,guardEnd)) { (void)kntwr_native_view::Stop();return false; }
+    const kntwr_entry_patch::Guard guard(guardBegin,guardEnd,&g_observer_depth);
+    const ULONGLONG deadline=GetTickCount64()+15000;
+    for(;;) {
+        bool finished=false,installed=false,retained=false;
+        {
+            kntwr_entry_patch::FrozenThreads peers;
+            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers)) {
+                finished=true;
+                bool matching=true;
+                for(const auto& hook:g_birth) if(hook.address)
+                    matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),hook.stock,8);
+                if(observe_views)
+                    matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(g_birth[0].address)),
+                                                  g_birth[0].stock,g_birth[0].span);
+                if(native_join)
+                    matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(KNTWR_ROOT_JOIN_VA))),
+                                                   kntwr_root_join,sizeof(kntwr_root_join));
+                if(matching) {
+                    U currentDestructor=0;
+                    installed=true;
+                    if(observe_views) {
+                        installed=destructorWasOwned ?
+                            (ReadWordSafe(g_slots[2].address,currentDestructor) && currentDestructor==g_slots[2].replacement) :
+                            SwapArenaSlot(g_slots[2],true);
+                        if(installed) installed=SwapArenaSlot(g_owner_slot,true);
+                    }
+                    for(U i=0;i<4 && installed;++i)
+                        if(g_birth[i].address) installed=SwapBirthFrozen(g_birth[i],true);
+                    if(!installed) {
+                        for(U i=4;i;--i) if(g_birth[i-1].owned) (void)SwapBirthFrozen(g_birth[i-1],false);
+                        if(g_owner_slot.owned) (void)SwapArenaSlot(g_owner_slot,false);
+                        if(g_slots[2].owned && !destructorWasOwned) (void)SwapArenaSlot(g_slots[2],false);
+                    }
+                    retained=!destructorWasOwned && (g_slots[2].owned || g_slots[2].protection_dirty);
+                    retained=retained || g_owner_slot.owned || g_owner_slot.protection_dirty;
+                    for(const auto& hook:g_birth) retained=retained || hook.owned || hook.dirty;
+                    _InterlockedExchange(&g_observing,retained ? 1 : 0);
+                    _InterlockedExchange(&g_tracking_views,observe_views && installed ? 1 : 0);
+                }
+            }
+        }
+        // Metadata allocation/free is never performed while peers are frozen.
+        if(finished) {
+            if(!installed) (void)kntwr_native_view::Stop();
+            return installed;
+        }
+        if(GetTickCount64()>=deadline) { (void)kntwr_native_view::Stop(); return false; }
+        Sleep(1);
+    }
+}
+
+bool StopObservers() {
+    if(!ObserversInstalled()) return !kntwr_native_view::Active() || kntwr_native_view::Stop();
+    // Ordinary pass/reset slots must already be detached. Their shared
+    // destructor slot intentionally remains owned by this session observer.
+    for(U i=0;i<2;++i) if(g_slots[i].owned || g_slots[i].protection_dirty) return false;
+    U guardBegin=0,guardEnd=0;
+    if(!ObserverGuard(guardBegin,guardEnd)) return false;
+    const kntwr_entry_patch::Guard guard(guardBegin,guardEnd,&g_observer_depth);
+    const ULONGLONG deadline=GetTickCount64()+15000;
+    // First close source admission, then drain callbacks that observed the old
+    // value. Disabled birth thunks replay only the native store; in particular
+    // they do not read a manager, model or context during metadata reclamation.
+    // The destruction guards stay installed through the entire drain/Stop.
+    _InterlockedExchange(&g_tracking_views,0);
+    for(;;) {
+        bool drained=false;
+        {
+            kntwr_entry_patch::FrozenThreads peers;
+            drained=peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers);
+        }
+        // Registry locks and heap reclamation must run with peers resumed.
+        // A newly-entered destructor can make Stop refuse; retry without
+        // reopening source admission or removing its destruction guard.
+        if(drained && kntwr_native_view::Stop()) break;
+        if(GetTickCount64()>=deadline) return false;
+        Sleep(1);
+    }
+    for(;;) {
+        bool restored_this_pass=false;
+        {
+            kntwr_entry_patch::FrozenThreads peers;
+            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers)) {
+                for(const auto& hook:g_birth) if(hook.address) {
+                    const auto* expected=hook.owned ? hook.patch : hook.stock;
+                    if(memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),expected,8)) return false;
+                }
+                U slot=0;
+                if((g_slots[2].owned || g_slots[2].protection_dirty) &&
+                   (!ReadWordSafe(g_slots[2].address,slot) || slot!=
+                    (g_slots[2].owned ? g_slots[2].replacement : g_slots[2].original))) return false;
+                if((g_owner_slot.owned || g_owner_slot.protection_dirty) &&
+                   (!ReadWordSafe(g_owner_slot.address,slot) || slot!=
+                    (g_owner_slot.owned ? g_owner_slot.replacement : g_owner_slot.original))) return false;
+                bool restored=true;
+                for(U i=4;i;--i) if(g_birth[i-1].owned && !SwapBirthFrozen(g_birth[i-1],false)) restored=false;
+                if((g_owner_slot.owned || g_owner_slot.protection_dirty) && !SwapArenaSlot(g_owner_slot,false)) restored=false;
+                if((g_slots[2].owned || g_slots[2].protection_dirty) && !SwapArenaSlot(g_slots[2],false)) restored=false;
+                for(auto& hook:g_birth) {
+                    if(hook.dirty) {
+                        DWORD ignored=0;
+                        if(VirtualProtect(reinterpret_cast<void*>(static_cast<uintptr_t>(hook.address)),8,hook.protection,&ignored)) hook.dirty=false;
+                        else restored=false;
+                    }
+                }
+                if(!restored) return false;
+                _InterlockedExchange(&g_observing,0);
+                _InterlockedExchange(&g_tracking_views,0);
+                restored_this_pass=true;
+            }
+        }
+        if(restored_this_pass) return true;
+        if(GetTickCount64()>=deadline) return false;
+        Sleep(1);
+    }
+}
+
 bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t main_thread_id) {
+    if(ObserversInstalled() && g_base!=image_base) return false;
     g_base = image_base;
     g_delta = image_base - kPreferredBase;
     g_flags = va_watch_flags & (KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE);
@@ -538,7 +1037,8 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
     for (U i = 0u; i < 3u; ++i) {
         if (g_slots[i].owned) continue;
         if (!SwapArenaSlot(g_slots[i], true)) {
-            for (U j = i; j > 0u; --j) SwapArenaSlot(g_slots[j - 1u], false);
+            for (U j = i; j > 0u; --j)
+                if(j-1u!=2u || !ObserversInstalled()) (void)SwapArenaSlot(g_slots[j - 1u], false);
             _InterlockedExchange(&g_active, 0);
             return false;
         }
@@ -556,7 +1056,7 @@ bool HooksInstalled() {
 
 void Stop(StopMode mode) {
     _InterlockedExchange(&g_active, 0);
-    if (!g_flags) return;
+    if (!g_flags) return; // the independent session observer still owns its slot
     if (mode == StopMode::KeepHooks) return;
 
     if (mode == StopMode::Release && (g_flags & KNTWR_ARENA_RELEASE) && _InterlockedCompareExchange(&g_teardown_done, 0, 0) == 0) {
@@ -577,12 +1077,14 @@ void Stop(StopMode mode) {
 
     for (U i = 3u; i > 0u; --i) {
         ArenaSlot& s = g_slots[i - 1u];
+        if(i-1u==2u && ObserversInstalled()) continue;
         if (s.owned || s.protection_dirty) SwapArenaSlot(s, false);
     }
 
     if ((g_flags & KNTWR_HEAP_OPTIMIZE) && _InterlockedCompareExchange(&g_heap_opt_teardown_done, 1, 0) == 0) {
         RunHeapOptimize(false);
     }
+    g_flags=0;
 }
 
 void Sample(uint32_t* out_words) {

@@ -10,7 +10,8 @@
 //   * R+0x18 == 0: skips [[R+0x18]+0x24].vt+0x30 (0x8198AE) and .vt+0x2C (0x819F96) — dynamic, not recovered.
 //   * R+0x10 == 0: skips the support-surface reads [R+0x10]+0x5C (0x819B67) and the 0x5574A0 plane arm
 //     ([R+0x10]+0x30..+0x3C); 0x5574A0 then tails 0x64C5F0 on the heightfield [model+0x9C].
-//   * R.vt+0x84 == 0x659220 (every brain soldier table): reads own R+0x1B8, may store the constant 2*pi to R+0x104.
+//   * R.vt+0x84 == 0x659220 (every brain soldier table): thiscall receiver R, stack output R+0x104; reads own
+//     full dword R+0x1B8, may store the constant 2*pi to R+0x104.
 //   * Posture FSM R+0xF4 (0x10FC370 -> 0x10FBBD0), state = R+0xF8 (analysis/native-brain-unknowns.md §18): null
 //     returns at once. Otherwise every state is accepted when the FSM table is 0x13338C4 or 0x134758C (slots
 //     +0x0C..+0x3C: the 13 singleton getters 0x5D6F60..0x5D7080; +0x40 0x66B7E0, +0x44 0x66B990, +0x48 0x462E90,
@@ -53,6 +54,17 @@ enum Refusal : U { Closed, Attached, Surface, Heading, FsmTable, FsmState, World
 // Histogram detail for a refused 819770: FSM state / heading target VA, else kDetailBase + Refusal.
 constexpr U kDetailBase = 0xF1A10000u;
 void Bind(U imageBase);
+// Process-lifetime replacement for 819770: ECX=receiver, no stack arguments, void return.
+// Zero before the first nonzero Bind; repeated same-image binding leaves hot addresses unchanged.
+// During BattleIntentBegin/End this is the owned compact finalizer: fixed SSE2 heading
+// math, live ordered posture/turn/attachment/surface interactions, and immediate native
+// displacement publication. Brain records validated occurrences, not Hot Motion;
+// site-13 refreshed native displacement remains authoritative (no second integration).
+// A stale current-serial/receiver binding fails closed before the first finalizer store.
+// Canonical entry controls avoid redundant save/restore writes. Null/verified-rest
+// posture stays wholly owned; only the real posture helper opens NativeInteraction.
+// Both avoided envelopes count in BattleIntentScaffoldCounts::envelope_skips.
+U NativeEntry();
 // Structural closure of 819770's active arm on soldier `receiver` (caller checked ownership and B(R+18C)!=1).
 // Closed (0) or the first refusal; `detail` receives the histogram key.
 U FinalizeClosure(U receiver, U* detail);

@@ -1,6 +1,7 @@
 // Per-unit brain Stage A shadow (native_unit_brain.h). Reads native memory only; writes only this module's rows.
 #include "native_unit_brain.h"
 #include "native_region_table.h"
+#include "../worker/kntwr_pool_census.h"
 #include <windows.h>
 #include <string.h>
 #include <new>
@@ -189,6 +190,7 @@ bool Start(const Binding& binding) {
     if (!memory) return false;
     g_storage = new (memory) Storage; // zero-filled pages; Storage is trivially constructible
     g_delta = binding.image_base - 0x400000;
+    kntwr_pool_census::Name(&DecideChunk, "unitbrn");
     g_dispatch = binding.workers ? binding.dispatch : nullptr;
     g_pool = binding.pool;
     g_maxChunks = binding.workers + 1 < kMaxChunks ? binding.workers + 1 : kMaxChunks;

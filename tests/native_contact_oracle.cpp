@@ -33,6 +33,8 @@
 #include "native_image_relocation.h"
 #include "native_contact.h"
 #include "native_query_identity.h"
+#include "../src/battle/native_battle_schedule.h"
+#include "../src/battle/native_battle_shape.h"
 #pragma fenv_access(on)
 using U = uint32_t;
 using B = unsigned char;
@@ -91,6 +93,7 @@ static void __fastcall ForeignContact(void* r, void*, void* s) {
 static bool __fastcall OddStub(void*, void*) { ++oddCalls; return false; }
 
 static U imageSize;
+static B nativeCombatBytes[7], nativeRelationshipBytes[7];
 static std::vector<U> landTables;
 static void Map(const char* path) {
     FILE* f = std::fopen(path, "rb"); Require(f != nullptr, "open supported image read-only");
@@ -135,8 +138,114 @@ static void Map(const char* path) {
         }
     Require(Get<U>(At(0x1334234), 0x14) == Va(0x629140) && At(0x629140)[0] == 0xe9, "avoidance vt+0x14 = 0x629140 jmp 0x629240");
     Jump(0xff7f20, Fn(&Allocate)); Jump(0xff7ef0, Fn(&Release));
+    std::memcpy(nativeCombatBytes, At(0x664100), sizeof(nativeCombatBytes));
+    std::memcpy(nativeRelationshipBytes, At(0x62f750), sizeof(nativeRelationshipBytes));
     Jump(0x664100, Fn(&CombatDecide)); Jump(0x62f750, Fn(&Engage));
     Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "flush private seams");
+}
+
+// The mapper's supported-image SHA pins the entire unchanged builder. Also pin
+// its relocated bytes locally, before installing tripwires outside that body.
+static void PinShapeBuilder() {
+    B normalized[0x149], digest[32];
+    std::memcpy(normalized, At(0x10ddd40), sizeof(normalized));
+    Put<U>(normalized, 0x1e, Get<U>(normalized, 0x1e) - delta);
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    Require(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0, "shape SHA provider");
+    Require(BCryptHash(alg, nullptr, 0, normalized, sizeof(normalized), digest, sizeof(digest)) == 0,
+        "shape builder SHA");
+    BCryptCloseAlgorithmProvider(alg, 0);
+    char hex[65];
+    for (U i = 0; i < 32; ++i) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    Require(!std::strcmp(hex, "eafdcb127b327a753437101e764585fc58add4f02762a6038300b345b4aac9f0"),
+        "unchanged native 10DDD40 builder bytes");
+    Require(Get<U>(At(0x1402f4c), 0) == 0x3cc90fdb, "native shape angle step");
+}
+
+struct ShapeGuarded {
+    B* base = nullptr;
+    B* page = nullptr;
+    B* payload = nullptr;
+    U pageSize = 0, size = 0;
+    explicit ShapeGuarded(U n) : size(n) {
+        SYSTEM_INFO si; GetSystemInfo(&si); pageSize = si.dwPageSize;
+        Require(n + 128 < pageSize, "shape guarded payload fits");
+        base = static_cast<B*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE, PAGE_NOACCESS));
+        Require(base != nullptr, "reserve shape guard pages");
+        page = static_cast<B*>(VirtualAlloc(base + pageSize, pageSize, MEM_COMMIT, PAGE_READWRITE));
+        Require(page != nullptr, "commit shape fixture page");
+        payload = page + pageSize - n - 64;
+    }
+    void Reset() { std::memset(page, 0xcd, pageSize); }
+    bool Canaries() const {
+        for (U i = 0; i < pageSize; ++i)
+            if ((page + i < payload || page + i >= payload + size) && page[i] != 0xcd) return false;
+        return true;
+    }
+    ~ShapeGuarded() { if (base) VirtualFree(base, 0, MEM_RELEASE); }
+};
+
+static U shapeAllocationCalls, shapeReleaseCalls;
+static void* __cdecl ShapeAllocationTrap(size_t, void*) {
+    ++shapeAllocationCalls; Fail("pre-sized native shape attempted allocation"); return nullptr;
+}
+static void __cdecl ShapeReleaseTrap(void*) {
+    ++shapeReleaseCalls; Fail("pre-sized native shape attempted release");
+}
+
+static void CanonicalShapeKernel() {
+    currentCase = "canonical shape kernel vs unchanged mapped builder";
+    PinShapeBuilder();
+    B allocationBytes[7], releaseBytes[7];
+    std::memcpy(allocationBytes, At(0x444b40), sizeof(allocationBytes));
+    std::memcpy(releaseBytes, At(0xff7ef0), sizeof(releaseBytes));
+    Jump(0x444b40, Fn(&ShapeAllocationTrap)); Jump(0xff7ef0, Fn(&ShapeReleaseTrap));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "flush shape tripwires");
+    const FpEnv previous = fp;
+    fp = {0x027f, 0x1f80};
+    ShapeGuarded shape(0x1c), table(256 * 4);
+    // Same raw-bit Cartesian corpus as the independent native capture. No
+    // invented signalling NaN or negative-infinity coverage.
+    static constexpr U params[] = {
+        0x3f800000,0x3e800000,0x3ecccccd,0x40000000,
+        0x00000000,0x80000000,0xbf800000,0xbe800000,0xbecccccd,0xc0000000,
+        0x00000001,0x80000001,0x007fffff,0x00800000,0x7f7fffff,
+        0x7fc00000,0xffc12345,0x7f800000
+    };
+    shapeAllocationCalls = shapeReleaseCalls = 0;
+    U pairs = 0;
+    for (U p1 : params) for (U p2 : params) {
+        shape.Reset(); table.Reset();
+        Put<U>(shape.payload, 0, 0);
+        Put<U>(shape.payload, 4, p1); Put<U>(shape.payload, 8, p2);
+        Put<U>(shape.payload, 0x10, 256); Put<U>(shape.payload, 0x14, 0);
+        Put<U>(shape.payload, 0x18, A(table.payload));
+        InstallFp();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x10ddd40))(shape.payload);
+        Require(Get<U>(shape.payload, 0x10) == 256 && Get<U>(shape.payload, 0x14) == 256 &&
+            Get<U>(shape.payload, 0x18) == A(table.payload), "native shape completes in provided cap256/count0 table");
+        Require(Get<U>(shape.payload, 0) == 0 && Get<U>(shape.payload, 4) == p1 &&
+            Get<U>(shape.payload, 8) == p2 && Get<U>(shape.payload, 0xc) == 0xcdcdcdcd,
+            "native builder preserves shape inputs and unrelated field");
+        Require(shape.Canaries() && table.Canaries(), "native shape/table guard canaries intact");
+        kntwr_battle::BattleShapeParameters parameters;
+        Put<U>(&parameters, 0, p1); Put<U>(&parameters, 4, p2);
+        InstallFp();
+        for (U i = 0; i < 256; ++i) {
+            const float radius = kntwr_battle::BattleShapeRadius(parameters, static_cast<uint8_t>(i));
+            if (Get<U>(&radius, 0) != Get<U>(table.payload, i * 4))
+                Fail("shape p1=%08x p2=%08x index=%u: owned=%08x native=%08x "
+                    "(fixed captured basis is not an all-CPU FSIN certificate)",
+                    p1, p2, i, Get<U>(&radius, 0), Get<U>(table.payload, i * 4));
+            ++checks; ++pairs;
+        }
+    }
+    Require(!shapeAllocationCalls && !shapeReleaseCalls, "native shape executes without allocator calls");
+    std::memcpy(At(0x444b40), allocationBytes, sizeof(allocationBytes));
+    std::memcpy(At(0xff7ef0), releaseBytes, sizeof(releaseBytes));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "restore private allocator seams");
+    fp = previous; InstallFp();
+    std::printf("canonical shape: 324 cases, %u exact table entries, no allocator calls\n", pairs);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -889,9 +998,284 @@ static void HighTrackerIdentity(World& w) {
     C::EndStage(st, 0); kntwr_query_identity::SetManager(nullptr); kntwr_query_identity::Stop();
 }
 
+// The selected consumer's seam is the real contact plan/replay under the same canonical
+// owner schedule as BattleCollision::Run, not a second implementation of its angle helper.
+static void OwnedPair(World& w, bool avoidance) {
+    B* r = w.agents[0]; B* s = w.agents[1];
+    for (B* a : { r, s }) {
+        std::memset(a, 0, kAgentBytes);
+        Put<U>(a, 0, landTables[0]); Put<U>(a, 0x28, A(w.env));
+        Put<U>(a, 0x3c, 0xffffffffu); Put<U>(a, 0x44, 1);
+        Put<float>(a, 0x54, 1.0f); Put<float>(a, 0x58, 1.0f);
+        Put<B>(a, 0xec, avoidance ? 1 : 0);
+        Put<B>(a, 0x118, avoidance ? 1 : 0);
+        Put<B>(a, 0x117, avoidance ? 1 : 0);
+        Put<U>(a, 0x110, avoidance ? 1u : 0u);
+    }
+    Put<U>(r, 0x2c, 1); Put<U>(s, 0x2c, 2);
+    Put<float>(s, 0x48, 1.5f);
+    Put<B>(s, 0x117, 1); // S never blocks R; the shaped R->S decision stays observable.
+    Put<uint16_t>(r, 0x64, 0x4000); Put<uint16_t>(s, 0x64, 0xc000);
+    std::memset(w.avoidBits, 0, kBitsBytes);
+}
+static void OwnedEffects(World& w, const C::Stage& st, bool write, bool avoid) {
+    B* r = w.agents[0]; B* s = w.agents[1];
+    C::Plan plan; C::Predict(st, plan, r, s);
+    Require(plan.kind == C::KindPort, "owned shaped contact remains a native port decision");
+    Require(bool(plan.flags & C::FlagWriteR) == write && !(plan.flags & C::FlagWriteS) &&
+        bool(plan.flags & C::FlagAvoid) == avoid, "shaped contact selects actual blocking/avoidance effects");
+    Require(C::Shadow(st, plan, 0, r, s, &OriginalCallback, nullptr),
+        "owned shaped contact agrees with mapped native callback");
+    U words[C::WordCount]; C::Sample(words);
+    Require(words[C::Mismatches] == 0, "mapped contact effects agree, not only helper headings");
+    const U before = Get<U>(w.avoid, 0x14);
+    Put<B>(r, 0x13c, 0); Put<B>(s, 0x13c, 0);
+    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr), "owned shaped plan replays");
+    Require(Get<B>(r, 0x13c) == (write ? 1 : 0) && Get<B>(s, 0x13c) == 0,
+        "replay publishes the shaped blocking bytes");
+    Require(Get<U>(w.avoid, 0x14) == before + (avoid ? 1u : 0u),
+        "replay publishes exactly one ordered shaped avoidance action when accepted");
+    if (avoid) {
+        B* event = P(Get<U>(P(Get<U>(w.avoid, 0x18)), before * 4));
+        Require(Get<U>(event, 0) == A(r) && Get<U>(event, 4) == A(s) &&
+            SameBits(Get<float>(event, 8), 2.25f), "real avoidance queue retains pair order and distance");
+    }
+}
+static void OwnedOrderedEffects(World& w, const C::Stage& st, const C::Plan& plan, B* manager, bool avoid) {
+    B* r = w.agents[0]; B* s = w.agents[1];
+    const U before = Get<U>(manager, 0x14);
+    Require(OriginalCallback(nullptr, s, r), "real mapped owner contact completes");
+    kntwr_battle::EstablishBattleFp();
+    const B wr = Get<B>(r, 0x13c), ws = Get<B>(s, 0x13c);
+    Require(Get<U>(manager, 0x14) == before + (avoid ? 1u : 0u),
+        "mapped predicate changes the actual ordered avoidance queue");
+    float distance = 0;
+    if (avoid) distance = Get<float>(P(Get<U>(P(Get<U>(manager, 0x18)), before * 4)), 8);
+    Put<B>(r, 0x13c, 0); Put<B>(s, 0x13c, 0); Put<U>(manager, 0x14, before);
+    Require(C::Replay(st, plan, r, s, &OriginalCallback, nullptr), "owned continuation completes");
+    Require(Get<B>(r, 0x13c) == wr && Get<B>(s, 0x13c) == ws &&
+        Get<U>(manager, 0x14) == before + (avoid ? 1u : 0u), "owned continuation preserves real mapped contact effects");
+    if (avoid) {
+        B* event = P(Get<U>(P(Get<U>(manager, 0x18)), before * 4));
+        Require(Get<U>(event, 0) == A(r) && Get<U>(event, 4) == A(s) &&
+            SameBits(Get<float>(event, 8), distance), "owned continuation queues the real ordered pair and native distance");
+    }
+}
+static void OwnedContinuations(World& w) {
+    SetGlobals(0x8000, 0x1555);
+    B* r = w.agents[0]; B* s = w.agents[1]; C::Stage st; C::Plan plan;
+    currentCase = "owned admission does not select legacy fallback";
+    U queueTable[6]; std::memcpy(queueTable, At(0x1334234), sizeof(queueTable));
+    Put<U>(w.avoid, 0, A(queueTable));
+    C::Start(delta, C::ModeWorkers);
+    Require(!C::BeginStage(st, w.model), "legacy still refuses a different manager identity");
+    C::Start(delta, C::ModeOff); OwnedPair(w, true);
+    Require(C::BeginOwnedStage(st, w.model), "owned admission ignores legacy mode and uses the real queue virtual");
+    C::Predict(st, plan, r, s); OwnedOrderedEffects(w, st, plan, w.avoid, true); C::EndStage(st, 1);
+    Put<U>(w.avoid, 0, Va(0x1334234));
+
+    currentCase = "owned refusal is effect-free";
+    OwnedPair(w, true); const U admittedCount = Get<U>(w.avoid, 0x14);
+    Put<U>(w.model, 0xcc, 0);
+    Require(!C::BeginOwnedStage(st, w.model), "owned stage refuses missing manager before any contact work");
+    plan = {}; plan.kind = C::KindUnsupported;
+    Require(!C::Replay(st, plan, r, s, &OriginalCallback, nullptr) &&
+        Get<U>(w.avoid, 0x14) == admittedCount && !Get<B>(r, 0x13c) && !Get<B>(s, 0x13c),
+        "refused stage cannot dispatch the old body or partially publish contact effects");
+    Put<U>(w.model, 0xcc, A(w.avoid));
+
+    currentCase = "owned stale availability uses same-backend replan";
+    C::Start(delta, C::ModeWorkers); OwnedPair(w, true);
+    Require(C::BeginOwnedStage(st, w.model), "owned stale stage admitted"); C::Predict(st, plan, r, s);
+    Require(plan.kind == C::KindPort && (plan.flags & C::FlagAvoid), "pre-change plan would enqueue avoidance");
+    std::memset(w.avoidBits2, 0, kBitsBytes); Put<U>(w.avoidBits2, 0, 2);
+    Put<U>(w.avoid, 0x90, A(w.avoidBits2));
+    U before[C::WordCount], after[C::WordCount]; C::Sample(before);
+    OwnedOrderedEffects(w, st, plan, w.avoid, false); C::Sample(after);
+    Require(after[C::ReplayRevalidated] == before[C::ReplayRevalidated] + 1 &&
+        after[C::Stages] == before[C::Stages], "stale replan is observable without opening another stage");
+    C::EndStage(st, 1); Put<U>(w.avoid, 0x90, A(w.avoidBits));
+
+    currentCase = "owned model replacement preserves the live manager";
+    OwnedPair(w, true); Require(C::BeginOwnedStage(st, w.model), "owned replacement stage admitted");
+    C::Predict(st, plan, r, s); Put<U>(r, 0x28, A(w.env2));
+    std::memset(w.avoidBits2, 0, kBitsBytes);
+    const U oldCount = Get<U>(w.avoid, 0x14);
+    OwnedOrderedEffects(w, st, plan, w.avoid2, true);
+    Require(Get<U>(w.avoid, 0x14) == oldCount, "replacement does not publish to the stale manager"); C::EndStage(st, 1);
+
+    currentCase = "owned unknown node predicates retain native owner actions";
+    OwnedPair(w, true);
+    U nodeTable[9] = {}; nodeTable[8] = Va(0x64caa0); // real agent Gate method, no stand-in callback
+    for (B* a : {r, s}) { Put<U>(a, 0x1f0, A(w.owners[0])); Put<U>(a, 0x22c, A(nodeTable)); }
+    Require(C::BeginOwnedStage(st, w.model), "owned predicate stage admitted"); C::Predict(st, plan, r, s);
+    Require(plan.kind == C::KindUnsupported, "worker defers an actual non-whitelisted native predicate");
+    OwnedOrderedEffects(w, st, plan, w.avoid, true); C::EndStage(st, 1);
+
+    currentCase = "owned different-team angular boundary changes actual contact effects";
+    const uint16_t previousBias = Get<uint16_t>(At(0x14d0650), 0);
+    Put<uint16_t>(At(0x14d0650), 0, 0); SetGlobals(0x8000, 0x1555);
+    U indexTable = Va(0x555df0); // real getter: null +8 object -> returns its +C identity field
+    for (U side = 0; side < 3; ++side) {
+        OwnedPair(w, true);
+        U table = 0;
+        for (U candidate : landTables)
+            if (Get<U>(P(candidate), 0xe8) != Va(0x447880) && Get<U>(P(candidate), 0xec) != Va(0x447880)) { table = candidate; break; }
+        Require(table != 0, "mapped LAND role reaches the relationship geometry");
+        for (U i = 0; i < 2; ++i) {
+            B* unit = w.owners[i]; std::memset(unit, 0, kOwnerBytes);
+            Put<U>(unit, 0x10, A(&indexTable)); Put<U>(unit, 0xa94, A(unit + 0x200)); Put<U>(unit, 0xa98, 1);
+            Put<U>(unit, 0x200, A(unit + 0x240)); Put<U>(unit, 0x244, i ? 0 : 4);
+            B* a = w.agents[i]; Put<U>(a, 0, table); Put<U>(a, 0x1f0, A(unit));
+            using Owner = U (__thiscall*)(void*);
+            const U owner = reinterpret_cast<Owner>(Get<U>(P(table), 0x9c))(a);
+            kntwr_battle::EstablishBattleFp();
+            Require(!owner || (owner >= A(w.base) && owner + 0x674 <= A(w.base) + kArena), "real owner getter stays within fixture storage");
+            if (owner) { Put<U>(P(owner), 0x66c, 1); Put<U>(P(owner), 0x670, A(unit + 0x300)); Put<U>(unit, 0x300, A(r)); }
+        }
+        Put<U>(s, 0x44, 2); Put<B>(r, 0x117, 0);
+        Put<uint16_t>(r, 0x64, 0); Put<uint16_t>(s, 0x64, 0x8000);
+        Put<float>(r, 0x58, 0.1f); Put<float>(s, 0x48, side == 1 ? 0.02455f : 0.02445f); Put<float>(s, 0x50, 1);
+        if (side == 2) {
+            currentCase = "owned moving-neighbor direction/reach rejects contact continuation";
+            // Its slot points back toward R: positive directional dot, but S's reach
+            // exceeds R's. Native falls through to the disabled-owner fallback.
+            Put<B>(s, 0x117, 0); Put<float>(s, 0x148, 1);
+        }
+        U scales = Get<U>(w.shapes[0], 0x18);
+        for (U i = 0; i < 256; ++i) Put<float>(P(scales), i * 4, 1);
+        Put<float>(P(scales), 128 * 4, 0.25f); Put<U>(s, 0x60, A(w.shapes[0]));
+        // Real 664100 refuses on its availability bitmap; real 535AF0 and 62F750
+        // still decide whether the same-arm avoidance queue receives this pair.
+        std::memset(w.combatBits, 0, kBitsBytes); Put<U>(w.combatBits, 0, 2);
+        Require(C::BeginOwnedStage(st, w.model), "owned different-team stage admitted"); C::Predict(st, plan, r, s);
+        Require(plan.kind == C::KindDiffTeam, "worker records the ordered different-team continuation");
+        OwnedOrderedEffects(w, st, plan, w.avoid, side == 0); C::EndStage(st, 1);
+    }
+    Put<uint16_t>(At(0x14d0650), 0, previousBias);
+}
+static U __cdecl OwnedContactComplete(void* context, U) {
+    World& w = *static_cast<World*>(context);
+    std::memcpy(At(0x664100), nativeCombatBytes, sizeof(nativeCombatBytes));
+    std::memcpy(At(0x62f750), nativeRelationshipBytes, sizeof(nativeRelationshipBytes));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "activate real owned capability oracles");
+    currentCase = "owned full-turn contact headings";
+    SetGlobals(0x8000, 0x1555); OwnedPair(w, false);
+    C::Start(delta, C::ModeWorkers); C::Stage st;
+    Require(C::BeginOwnedStage(st, w.model), "owned contact stage admitted");
+    struct Direction { float x, z; uint16_t heading; };
+    const Direction directions[] = {
+        {0, 1, 0}, {1, 0, 0x4000}, {0, -1, 0x8000}, {-1, 0, 0xc000},
+        {1, 1, 0x2000}, {1, -1, 0x6000}, {-1, -1, 0xa000}, {-1, 1, 0xe000},
+        {-0.0f, 1, 0}, {1, -0.0f, 0x4000},
+        // Straddle the high-byte radius-table boundary at heading 255.5.
+        {0.02445f, 1, 255}, {0.02455f, 1, 256}
+    };
+    B* r = w.agents[0]; B* s = w.agents[1];
+    for (const Direction& d : directions) {
+        Put<float>(r, 0x160, d.x); Put<float>(r, 0x168, d.z);
+        Require(C::port::Heading(st, A(r)) == d.heading, "owned axes/quadrants/full-turn scale and index boundary");
+        Require(OHeading(r) == d.heading, "independent mapped heading confirms orientation/scale/boundary");
+    }
+    Put<float>(r, 0x160, 0); Put<float>(r, 0x168, -0.0f);
+    Put<uint16_t>(r, 0x64, 0x1234);
+    Require(C::port::Heading(st, A(r)) == 0x1234, "zero displacement retains the stored contact heading");
+
+    currentCase = "owned shaped blocking and overlap decisions";
+    for (bool avoidance : { false, true }) for (bool wide : { false, true }) {
+        OwnedPair(w, avoidance);
+        U scales = Get<U>(w.shapes[0], 0x18);
+        for (U i = 0; i < 256; ++i) Put<float>(P(scales), i * 4, 0.25f);
+        // R->S is +X. Blocking adds half a turn to S's heading; overlap uses the
+        // identical neighbour orientation. All other table entries remain narrow.
+        Put<U>(s, 0x60, A(w.shapes[0]));
+        Put<float>(P(scales), 0, wide ? 1.0f : 0.25f);
+        Put<uint16_t>(s, 0x64, 0xc000);
+        OwnedEffects(w, st, !avoidance && wide, avoidance && wide);
+        kntwr_battle::EstablishBattleFp();
+    }
+
+    currentCase = "owned wrapped shape indices and strict contact boundary";
+    C::EndStage(st, 0);
+    SetGlobals(0, 0x1555);
+    Require(C::BeginOwnedStage(st, w.model), "owned zero-bias contact stage admitted");
+    for (U side = 0; side < 2; ++side) {
+        OwnedPair(w, false);
+        Put<float>(r, 0x58, 0.1f);
+        Put<float>(s, 0x48, side ? 0.02455f : 0.02445f); Put<float>(s, 0x50, 1.0f);
+        Put<uint16_t>(s, 0x64, 0);
+        U scales = Get<U>(w.shapes[0], 0x18);
+        for (U i = 0; i < 256; ++i) Put<float>(P(scales), i * 4, 0.25f);
+        Put<float>(P(scales), 4, 1.0f); Put<U>(s, 0x60, A(w.shapes[0]));
+        OwnedEffects(w, st, side != 0, false);
+        kntwr_battle::EstablishBattleFp();
+    }
+    OwnedPair(w, false);
+    Put<float>(s, 0x48, 1.5f); Put<uint16_t>(s, 0x64, 0x4000);
+    U scales = Get<U>(w.shapes[0], 0x18);
+    Put<float>(P(scales), 0, 0.5f); Put<U>(s, 0x60, A(w.shapes[0]));
+    OwnedEffects(w, st, false, false); // shaped sum 1.5: equality is not blocking.
+    // One radius ULP is rounded away by the sum. The next representable SUM is decisive.
+    Put<float>(P(scales), 0, std::nextafter(0.5f, 1.0f));
+    OwnedEffects(w, st, false, false);
+    Put<float>(P(scales), 0, 0.50000011920928955078125f);
+    OwnedEffects(w, st, true, false);
+
+    currentCase = "owned shape threshold real consumer";
+    float unchanged = 17.0f;
+    Require(!C::OwnedShapeThreshold(0, unchanged, 0, 0, 1, 0, 1, 1, 0, 0) &&
+        SameBits(unchanged, 17.0f), "no shapes leave threshold untouched without an image/table read");
+    const Direction axes[] = { {0, 1, 0}, {1, 0, 0x4000}, {0, -1, 0x8000}, {-1, 0, 0xc000} };
+    for (const Direction& d : axes) for (U shapeMask = 0; shapeMask < 4; ++shapeMask) {
+        const U shapeR = shapeMask & 1 ? A(w.shapes[0]) : 0;
+        const U shapeS = shapeMask & 2 ? A(w.shapes[1]) : 0;
+        for (U k = 0; k < 2; ++k) {
+            U table = Get<U>(w.shapes[k], 0x18);
+            for (U i = 0; i < 256; ++i) Put<float>(P(table), i * 4, k ? 0.25f : 0.5f);
+            Put<float>(P(table), ((d.heading - (k ? 0xff00u : 0x0100u)) & 0xffffu) >> 8 << 2,
+                k ? 0.75f : 1.25f);
+        }
+        float owned = 123.0f, original = 123.0f;
+        using Radius = B (__cdecl*)(float*, U, U, float, float, float, float, U, U);
+        const bool native = reinterpret_cast<Radius>(Va(0x81a670))(&original, shapeR, shapeS,
+            d.x, d.z, 2.0f, 1.0f, 0x0100, 0xff00) != 0;
+        const bool selected = C::OwnedShapeThreshold(delta, owned, shapeR, shapeS,
+            d.x, d.z, 2.0f, 1.0f, 0x0100, 0xff00);
+        const float sum = (shapeR ? 2.5f : 2.0f) + (shapeS ? 0.75f : 1.0f);
+        Require(selected == native && SameBits(owned, original) &&
+            SameBits(owned, shapeMask ? sum * sum : 123.0f),
+            "owned shaped-radius result/empty-shape semantics match mapped leaf with wrapped headings");
+    }
+    C::EndStage(st, 0);
+    OwnedContinuations(w);
+    Jump(0x664100, Fn(&CombatDecide)); Jump(0x62f750, Fn(&Engage));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "restore legacy predicate fixtures");
+    return 0;
+}
+static void OwnedContact(World& w) {
+    const FpEnv previous = fp;
+    const FpEnv ambient[] = {
+        {0x027f, 0x1f80}, {0x067f, 0x3f80}, {0x0a7f, 0x5f80}, {0x0e7f, 0xffc0}
+    };
+    for (const FpEnv& env : ambient) {
+        Reset(w); fp = env; InstallFp();
+        const U before = _mm_getcsr(); unsigned short cwBefore; __asm { fnstcw cwBefore }
+        const kntwr_battle::BattleSchedulePhase phase{0, 0, nullptr, 0, &OwnedContactComplete, &w};
+        kntwr_battle::BattleScheduleRequest request{};
+        request.phases = &phase; request.phase_count = 1;
+        const auto result = kntwr_battle::ExecuteBattleSchedule(request);
+        unsigned short cwAfter; __asm { fnstcw cwAfter }
+        Require(result.status == kntwr_battle::BattleScheduleStatus::Completed,
+            "actual owner schedule completes shaped contact decisions under ambient FP");
+        Require(cwAfter == cwBefore && _mm_getcsr() == before, "owner boundary restores ambient FP controls/status");
+    }
+    fp = previous; InstallFp();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: native_contact_oracle <Napoleon.exe>\n"); return 2; }
     Map(argv[1]);
+    CanonicalShapeKernel();
     static World world;
     const FpEnv envs[2] = { { 0x27f, 0x1f80 }, { 0x07f, 0x9fc0 } };
     const uint16_t globals[3][2] = { { 0x4000, 0x1555 }, { 0x8000, 0x8000 }, { 0x0000, 0x2000 } };
@@ -909,6 +1293,7 @@ int main(int argc, char** argv) {
         if (seed == 1) { StalePlans(world); ThreadDeterminism(world); }
         ++worlds;
     }
+    Build(world, 101); OwnedContact(world);
     Build(world, 99); Refusals(world); DistanceEdge(world);
     HighTrackerIdentity(world);
     AvoidBitsetCapacity(world);

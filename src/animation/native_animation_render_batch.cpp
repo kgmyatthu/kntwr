@@ -7,6 +7,7 @@
 //   0x11FF470  group 3 position transform (in place, original values of px/py/pz for all three outputs)
 //   0x10F4860  group 4 accessor broadcast, ucomiss equality semantics
 #include "native_animation_render_batch.h"
+#include "../worker/kntwr_pool_census.h"
 
 #include <cstring>
 #include <xmmintrin.h>
@@ -361,6 +362,7 @@ bool workspace_init(Workspace& ws, void* memory, size_t bytes) {
     ws.jobs = reinterpret_cast<EntryJob*>(p);
     ws.chunk_begin = reinterpret_cast<uint32_t*>(p + align16(static_cast<size_t>(c) * sizeof(EntryJob)));
     ws.capacity = c;
+    kntwr_pool_census::Name(&chunk_body, "animrend");
     return true;
 }
 

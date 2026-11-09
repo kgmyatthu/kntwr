@@ -35,6 +35,7 @@
 #include "native_ballistics_collision.h"
 #include "native_ballistics_query_cache.h"
 #include "native_worker_dispatch.h"
+#include "../worker/kntwr_pool_census.h"
 #include "../clones/kntwr_clones.h"
 #include "../clones/kntwr_clone_specs.inc"
 
@@ -941,6 +942,7 @@ extern "C" uint32_t __stdcall nqc_initialize(void* config) {
     g_minParallel = c.minParallel;
     g_dispatch = c.dispatch;
     g_pool = c.pool;
+    kntwr_pool_census::Name(&nbc_chunk_body, "query");
     g_kernels.plane = c.kPlane;
     g_kernels.ring = c.kRing;
     g_kernels.box = c.kBox;

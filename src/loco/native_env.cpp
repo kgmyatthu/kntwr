@@ -15,8 +15,28 @@ namespace {
 using U = uint32_t; using B = uint8_t;
 static_assert(sizeof(void*) == 4, "environment adapter is x86");
 Binding binding{}; U words[WordCount]{}, owner_thread, depth; bool pending;
+// Separate from legacy shadow ownership: only the ordered DOD seam may authorize
+// a context. The lock spans real native interactions, so competing entry refuses
+// and lifecycle teardown cannot invalidate geometry during an executing call.
+SRWLOCK owned_lock = SRWLOCK_INIT;
+bool owned_enabled = false;
+U owned_delta = 0, owned_generation = 0, owned_thread = 0, owned_build = 0;
+uint64_t owned_lifecycle = 1, owned_sequence = 0, owned_token = 0;
+WorkerContext* owned_context = nullptr;
+const kntwr_sweep::WorkerScene* owned_scene = nullptr;
+volatile LONG owned_call_thread = 0;
+bool PreparedOwned(const WorkerContext& c) {
+ return owned_enabled && c.owner_lifecycle==owned_lifecycle && c.scene &&
+  c.scene->built && c.build==c.scene->build && c.image_delta==owned_delta &&
+  c.scene->image_delta==owned_delta && c.scene->generation==owned_generation;
+}
+void BeforeOpaqueOwnedCall(WorkerContext& c) {
+ ++c.mutation_epoch;
+}
+bool ReplayNativeEvent(const Event&,void*,WorkerContext*);
 Agent* original; AgentView saved{}; Scene scene; WorkerScratch scratch; Result predicted;
 LARGE_INTEGER frequency{}; LONGLONG capture_ticks;
+unsigned long long shadow_ticks; // Cumulative QPC ticks; Sample publishes microseconds.
 fenv_t input_fp;
 struct TargetCount { U target, count; }; std::vector<TargetCount> targets[3];
 std::mutex target_mutex;
@@ -325,12 +345,21 @@ void Capture(Agent* agent,Scratch* input,AgentView& a,Scene& s) {
  AgentView probe=a; Result ignored; Run(probe,s,scratch,ignored); s.capture_policies=false;
 }
 bool PrepareWorker(WorkerContext& c,const kntwr_sweep::WorkerScene& s) {
- c.fp=kntwr_sweep::CaptureFp();
- if(!s.built) return false;
- if(c.scene==&s && c.build==s.build) return true;
- c.image_delta=s.image_delta;
- c.scratch.Prepare(s.owners.size()); c.view={};
- c.scene=&s; c.build=s.build; return true;
+ if(InterlockedCompareExchange(&owned_call_thread,0,0)) return false;
+ AcquireSRWLockExclusive(&owned_lock);
+ __try {
+  if(owned_context==&c) return false;
+  c.owner_lifecycle=0;
+  c.fp=kntwr_sweep::CaptureFp();
+  if(!s.built) return false;
+  if(c.scene!=&s || c.build!=s.build) {
+   c.image_delta=s.image_delta;
+   c.scratch.Prepare(s.owners.size()); c.view={};
+   c.scene=&s; c.build=s.build;
+  }
+  c.owner_lifecycle=owned_enabled?owned_lifecycle:0;
+  return true;
+ } __finally { ReleaseSRWLockExclusive(&owned_lock); }
 }
 size_t HeapBytes(const WorkerContext& c) {
  return c.scratch.fifo.capacity()*sizeof(U)+c.scratch.touched.capacity()*sizeof(uint16_t)+c.scratch.fullVisited.HeapBytes();
@@ -349,17 +378,92 @@ bool WorkerEnv(WorkerContext& c,void* agent,U identity,void* scratch,Result& out
  }
  return ok;
 }
-bool ReplayEvent(const Event& e,void* liveAgent) {
+uint64_t BeginOwned(WorkerContext& c) noexcept {
+ if(InterlockedCompareExchange(&owned_call_thread,0,0)) return 0;
+ AcquireSRWLockExclusive(&owned_lock);
+ uint64_t token=0;
+ if(!owned_context && PreparedOwned(c)) {
+  if(!++owned_sequence) ++owned_sequence;
+  owned_context=&c; owned_scene=c.scene; owned_build=c.build;
+  owned_thread=GetCurrentThreadId(); owned_token=token=owned_sequence;
+ }
+ ReleaseSRWLockExclusive(&owned_lock); return token;
+}
+void EndOwned(WorkerContext& c,uint64_t token) noexcept {
+ if(InterlockedCompareExchange(&owned_call_thread,0,0)) return;
+ AcquireSRWLockExclusive(&owned_lock);
+ if(token && owned_context==&c && owned_token==token && owned_thread==GetCurrentThreadId()) {
+  owned_context=nullptr; owned_scene=nullptr; owned_build=owned_thread=0; owned_token=0;
+ }
+ ReleaseSRWLockExclusive(&owned_lock);
+}
+uint64_t OwnedMutationEpoch(const WorkerContext& c) noexcept {
+ if(static_cast<U>(InterlockedCompareExchange(&owned_call_thread,0,0))==GetCurrentThreadId())
+  return c.mutation_epoch;
+ AcquireSRWLockShared(&owned_lock);
+ const uint64_t epoch=c.mutation_epoch;
+ ReleaseSRWLockShared(&owned_lock); return epoch;
+}
+bool EnvOwned(WorkerContext& c, void* agent, const std::vector<U>& candidates, Result& out) {
+ if(InterlockedCompareExchange(&owned_call_thread,0,0)) return false;
+ AcquireSRWLockExclusive(&owned_lock);
+ __try {
+ if(owned_context!=&c || !owned_token || owned_thread!=GetCurrentThreadId() ||
+    !PreparedOwned(c) || owned_scene!=c.scene || owned_build!=c.build) return false;
+ InterlockedExchange(&owned_call_thread,static_cast<LONG>(GetCurrentThreadId()));
+ const U p=Address(agent); FillView(p,p,c.view);
+ struct NativePolicy : WorkerPolicy {
+  WorkerContext& context;
+  U Getter(U receiver,U slot) const {
+   const U target=Target(receiver,slot);
+   if(!kntwr_sweep::PureByteTarget(target,delta)) BeforeOpaqueOwnedCall(context);
+   return reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver));
+  }
+  U Eligible(U o) const { return Getter(o,0x24); }
+  U Active(U o) const { return Getter(o+0x1C,0); }
+  U Identity(const AgentView& a,U pos[3]) const {
+   if(a.identity_target-delta!=0x4470B0) BeforeOpaqueOwnedCall(context);
+   const U identity=reinterpret_cast<U(__thiscall*)(void*)>(a.identity_target)(Pointer(a.entity));
+   if(identity) for(U i=0;i<3;++i) pos[i]=Load<U>(identity,0x48+i*4);
+   return identity;
+  }
+  void Notified(const AgentView&) const {}
+  U Capable(const AgentView& a) const {
+   if(!kntwr_sweep::PureAgentTarget(a.entity,a.policy_target,delta)) BeforeOpaqueOwnedCall(context);
+   return reinterpret_cast<B(__thiscall*)(void*)>(a.policy_target)(Pointer(a.entity));
+  }
+ };
+ NativePolicy pol{{c.image_delta,p,static_cast<U>(candidates.size()),Address(candidates.data()),*c.scene},c};
+ RunCore(c.view,pol,c.scratch,out);
+ std::memcpy(static_cast<B*>(agent)+0x10,&c.view.owner,4);
+ static_cast<B*>(agent)[0xB4]=c.view.b4; static_cast<B*>(agent)[0xB5]=c.view.b5;
+ for(U i=0;i<out.event_count;++i) if(!ReplayNativeEvent(out.events[i],agent,&c)) return false;
+ return true;
+ } __finally {
+  InterlockedExchange(&owned_call_thread,0);
+  ReleaseSRWLockExclusive(&owned_lock);
+ }
+}
+namespace {
+bool ReplayNativeEvent(const Event& e,void* liveAgent,WorkerContext* context) {
  const U p=Address(liveAgent);
  const bool transition=e.kind==EventKind::Leave||e.kind==EventKind::Land||e.kind==EventKind::Secondary;
  if(!e.target || (!transition && e.kind!=EventKind::Notification) || (transition && e.receiver!=p)) return false;
  std::memcpy(static_cast<B*>(liveAgent)+0x10,&e.owner,4); static_cast<B*>(liveAgent)[0xB4]=e.b4; static_cast<B*>(liveAgent)[0xB5]=e.b5;
  if(e.kind==EventKind::Notification) {
   U packet[4]={e.args[0],e.args[1],e.args[2],e.args[3]};
+  if(context) BeforeOpaqueOwnedCall(*context);
   reinterpret_cast<void(__thiscall*)(void*,void*)>(e.target)(Pointer(e.receiver),packet);
- } else reinterpret_cast<void(__thiscall*)(void*)>(e.target)(Pointer(e.receiver));
+ } else {
+  if(context) BeforeOpaqueOwnedCall(*context);
+  reinterpret_cast<void(__thiscall*)(void*)>(e.target)(Pointer(e.receiver));
+ }
  if(e.kind==EventKind::Leave) { static_cast<B*>(liveAgent)[0xB4]=1; const U none=0; std::memcpy(static_cast<B*>(liveAgent)+0x10,&none,4); }
  return true;
+}
+}
+bool ReplayEvent(const Event& e,void* liveAgent) {
+ return ReplayNativeEvent(e,liveAgent,nullptr);
 }
 namespace {
 void Finish() {
@@ -392,6 +496,7 @@ bool Start(const Binding& b) {
  const std::lock_guard<std::mutex> lock(target_mutex);
  for(auto& t:targets) t.clear();
  binding=b; std::memset(words,0,sizeof(words));
+ shadow_ticks=0;
  // The optional live shadow has no frozen graph bound; owned workers do and
  // never allocate this legacy maximum-sized scratch.
  if(b.shadow) {
@@ -399,14 +504,32 @@ bool Start(const Binding& b) {
   catch(const std::bad_alloc&) { binding={}; return false; }
  }
  if(b.enabled) { words[Version]=1; words[Enabled]=1; words[Generation]=b.generation; }
- QueryPerformanceFrequency(&frequency); return true;
+ QueryPerformanceFrequency(&frequency);
+ AcquireSRWLockExclusive(&owned_lock);
+ owned_delta=b.image_delta; owned_generation=b.generation; owned_enabled=b.enabled;
+ ReleaseSRWLockExclusive(&owned_lock);
+ return true;
 }
 void Stop() {
+ // Teardown from another thread waits for an executing callback. Teardown from
+ // that callback cannot wait on itself or free its borrowed scene underneath it.
+ if(static_cast<U>(InterlockedCompareExchange(&owned_call_thread,0,0))==GetCurrentThreadId()) {
+  RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr); return;
+ }
+ AcquireSRWLockExclusive(&owned_lock);
+ owned_enabled=false; owned_context=nullptr; owned_scene=nullptr;
+ owned_thread=owned_build=0; owned_token=0;
+ if(!++owned_lifecycle) ++owned_lifecycle;
+ ReleaseSRWLockExclusive(&owned_lock);
  pending=false; owner_thread=depth=0; original=nullptr; binding={}; words[Enabled]=0;
  scratch=WorkerScratch{}; scene=Scene{};
 }
 void Sample(U out[WordCount],U histogram[64]) {
- if(out) std::memcpy(out,words,sizeof(words)); if(!histogram) return; std::memset(histogram,0,64*4);
+ if(out) {
+  std::memcpy(out,words,sizeof(words));
+  if(frequency.QuadPart) out[ShadowUs]=static_cast<U>(shadow_ticks*1000000ull/static_cast<unsigned long long>(frequency.QuadPart));
+ }
+ if(!histogram) return; std::memset(histogram,0,64*4);
  const std::lock_guard<std::mutex> lock(target_mutex);
  // Exact top eight from all distinct observed targets, stable ties by first observation.
  for(U kind=0;kind<3;++kind) { U selected[8]{}; U used=0;
@@ -436,7 +559,7 @@ void ShadowAfter() {
  if(pending) { __try { Finish(); } __except(EXCEPTION_EXECUTE_HANDLER) { ++words[Faults]; scratch.Clear(); } }
  fesetenv(&post_fp);
  pending=false; depth=0; QueryPerformanceCounter(&end);
- if(frequency.QuadPart) words[ShadowUs]+=static_cast<U>((capture_ticks+end.QuadPart-begin.QuadPart)*1000000/frequency.QuadPart);
+ shadow_ticks+=static_cast<unsigned long long>(capture_ticks+end.QuadPart-begin.QuadPart);
 }
 void Abandon() { if(pending || depth) ++words[Faults]; pending=false; depth=0; scratch.Clear(); }
 }

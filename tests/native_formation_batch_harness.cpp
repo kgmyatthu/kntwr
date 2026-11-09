@@ -849,7 +849,8 @@ bool SameJob(const nb::UnitJob& a, const nb::UnitJob& b) {
         return false;
     if (a.state != nb::kExecuted) return true;
     if (a.assign.entryCount != b.assign.entryCount || a.assign.refreshZero != b.assign.refreshZero ||
-        a.assign.solverIterations != b.assign.solverIterations)
+        a.assign.firstSolverEax != b.assign.firstSolverEax || a.assign.secondSolverEax != b.assign.secondSolverEax ||
+        a.assign.secondSolverRan != b.assign.secondSolverRan)
         return false;
     if (std::memcmp(a.views.entries, b.views.entries, sizeof(ns::Entry) * a.assign.entryCount) != 0) return false;
     if (std::memcmp(a.views.slotX, b.views.slotX, 4u * a.slotCount) != 0 || std::memcmp(a.views.slotZ, b.views.slotZ, 4u * a.slotCount) != 0 ||

@@ -2,7 +2,8 @@
 // Covers the pure classifier, the probe reader, the LCG step counter and the module end to end (stage/unit
 // gates around host "native" functions), including that the module never writes the observed memory; and the B0
 // qualification observers: FSM gate (step/transition per state), formation/queue/scratch reader, recorder globals and
-// tail counting, RNG member bound, own-state copy and the exclusive refusal buckets.
+// tail counting, RNG member bound, own-state copy and the exclusive refusal buckets. B0 v2 adds endpoint censuses
+// (model+5C, full member objects, pinned foreign cells), sampling limits, address stability and decommit safety.
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -389,6 +390,28 @@ static U __fastcall B0Stage(void*) {
     for (U k = 0; k < 6; ++k) Check(Unit(b.units[order[k]], 0, &B0Unit) == 0x77, "unit gate returns the clone's EAX");
     return 0;
 }
+static U __fastcall B0ComboUnit(void*) { return 0; }
+static U __fastcall B0ComboStage(void*) {
+    uint8_t* const f = b.forms[2];
+    U command[4];
+    for (U i = 0; i < 4; ++i) command[i] = Get(f, 0x420 + 8 * i);
+    // First six masks occupy all slots; mask 8 must not evict them.
+    const U masks[] = {0, 1, 3, 2, 4, ~0u, 8, 3, ~0u};
+    for (U mask : masks) {
+        U count = 0;
+        if (mask == ~0u) count = kQueueRows + 1; // bounded queue read fails
+        else {
+            for (U i = 0; i < 4; ++i) if (mask >> i & 1)
+                Put(f, 0x420 + 8 * count++, command[i]);
+            if (mask == 1) Put(f, 0x420 + 8 * count++, command[0]); // same class twice, one occurrence
+        }
+        Put(f, 0x460, count);
+        Check(Unit(b.units[2], 0, &B0ComboUnit) == 0, "combination census preserves native EAX");
+    }
+    for (U i = 0; i < 4; ++i) Put(f, 0x420 + 8 * i, command[i]);
+    Put(f, 0x460, 4);
+    return 0;
+}
 static void B0ModuleCases() {
     b = B0World{};
     b.img = MakeImage();
@@ -453,13 +476,198 @@ static void B0ModuleCases() {
     U stageA[kWords];
     Snapshot(stageA);
     Check(stageA[Occurrences] == 6, "Stage A row counts the same occurrences");
+    QueueCommand(b.forms[2], 2, b.img.delta, 0x1325470u, 0);
+    QueueCommand(b.forms[2], 3, b.img.delta, 0x1324DA0u, 0);
+    Reset();
+    const U expected[] = {0, 1, 1, 1, 3, 2, 2, 1, 4, 1, ~0u, 2};
+    for (U pass = 1; pass <= 2; ++pass) {
+        Stage(b.c, A(b.model), &B0ComboStage);
+        SnapshotB0(x);
+        bool combinations = true;
+        for (U r = 0; r < kQueueCombinations; ++r) {
+            const U offset = r * kQueueCombinationStride;
+            combinations = combinations && x[QueueCombinationRows + offset] == expected[offset] &&
+                x[QueueCombinationRows + offset + 1] == pass * expected[offset + 1];
+        }
+        Check(combinations, "six first-come mask/count pairs: empty, pure, mixed, incomplete, cumulative; no eviction");
+        Check(x[QueueClassDistinct] == 4 && x[QueueClassRows] == 0x1324B54u &&
+              x[QueueClassRows + kQueueStride] == 0x1323B64u &&
+              x[QueueClassRows + 2 * kQueueStride] == 0x1325470u &&
+              x[QueueClassRows + 3 * kQueueStride] == 0x1324DA0u,
+              "combination bits refer to first-seen qc rows, including an omitted seventh combination");
+    }
     Stop(); Reset();
     SnapshotB0(x);
     Check(x[B0Occurrences] == 0 && x[B0Version] == 0, "reset zeroes the B0 row");
+    bool combinationsZero = true;
+    for (U i = QueueCombinationRows; i < B0Reserved184; ++i) combinationsZero = combinationsZero && !x[i];
+    Check(combinationsZero, "reset clears all six combination mask/count pairs");
     VirtualFree(b.img.base, 0, MEM_RELEASE);
 }
 
+// B0 v2: one own unit, eight members, one foreign unit present twice in BOTH candidate lists. Every full
+// foreign graph has 4 aggregation + 18 neighbour cells. Native changes, not observer writes, drive the census.
+struct CensusWorld {
+    uint8_t *unit, *container, *candidates, *model, *member[8], *memberList, *foreign, *foreignList;
+    uint8_t *formation, *transform, *nextTransform, *context, *nextContext, *foreignModel, *manager;
+    U mode, nativeCalls, workerCalls;
+};
+static CensusWorld cw;
+static U __fastcall CensusWorkerUnit(void*) { ++cw.workerCalls; return 0x55; }
+static DWORD WINAPI CensusWorker(void*) { return Unit(cw.unit, 0, &CensusWorkerUnit); }
+static U __fastcall CensusUnit(void*) {
+    ++cw.nativeCalls;
+    if (cw.mode == 0) {
+        Put(cw.model, 0x5C, Get(cw.model, 0x5C) + 3);
+        cw.member[0][kMemberObjectBytes - 1] ^= 1; // last object byte: rejects partial-member hashing
+        cw.member[7][0xB8] ^= 1;                  // last sampled member
+        cw.member[4][0xB8] ^= 1;                  // NOT sampled (first four + last two of eight)
+        cw.foreign[0xD9E] ^= 1;
+        Put(cw.formation, 0x670, 7);
+        Put(cw.transform, 0xBC, 9);                // last of the 12 transform cells
+    }
+    if (cw.mode == 2) {
+        Put(cw.model, 0x5C, Get(cw.model, 0x5C) + 2);
+        cw.member[3][0] ^= 1;
+        Put(cw.foreign, 0xC00, A(cw.nextContext));  // pointer itself is one pinned aggregation cell
+        Put(cw.foreign, 0xC0, A(cw.nextTransform)); // compare same pre-captured backing, not new pointee
+        Put(cw.transform, 0x80, 11);
+    }
+    if (cw.mode == 3) {
+        VirtualFree(cw.member[1], 0x1000, MEM_DECOMMIT);
+        VirtualFree(cw.nextTransform, 0x1000, MEM_DECOMMIT);
+        VirtualFree(cw.model, 0x1000, MEM_DECOMMIT);
+    }
+    return 0x66;
+}
+static U __fastcall CensusStage(void*) {
+    // A non-owner caller must pass through without touching the observer's single-owner census.
+    HANDLE worker = CreateThread(nullptr, 0, &CensusWorker, nullptr, 0, nullptr);
+    Check(worker != nullptr, "census owner-thread fixture starts a worker");
+    if (worker) {
+        Check(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0, "census worker joins");
+        DWORD result = 0; GetExitCodeThread(worker, &result);
+        Check(result == 0x55, "non-owner Unit forwards native EAX");
+        CloseHandle(worker);
+    }
+    Check(Unit(cw.unit, 0, &CensusUnit) == 0x66, "census Unit forwards native EAX");
+    return 0x88;
+}
+static U __fastcall CensusNoop(void*) { return 0x99; }
+static void B0WriteCensusCases() {
+    cw = CensusWorld{};
+    const Image img = MakeImage();
+    cw.unit = Page(); cw.container = Page(); cw.candidates = Page(); cw.model = Page();
+    cw.memberList = Page(); cw.foreignList = Page(); cw.foreign = Page(); cw.formation = Page();
+    cw.transform = Page(); cw.nextTransform = Page(); cw.context = Page(); cw.nextContext = Page();
+    cw.foreignModel = Page(); cw.manager = Page(0x3000);
+    for (U i = 0; i < 8; ++i) { cw.member[i] = Page(); Put(cw.memberList, 4 * i, A(cw.member[i])); }
+    Put(cw.unit, 0x2CC, 8); Put(cw.unit, 0x2D0, A(cw.memberList)); Put(cw.unit, 0x1EC, A(cw.container));
+    Put(cw.foreignList, 0, A(cw.unit)); Put(cw.foreignList, 4, A(cw.foreign)); Put(cw.foreignList, 8, A(cw.foreign));
+    Put(cw.container, 0xF0, 3); Put(cw.container, 0xF4, A(cw.foreignList)); Put(cw.container, 0xD8, A(cw.candidates));
+    Put(cw.candidates, 0x44, 3); Put(cw.candidates, 0x48, A(cw.foreignList));
+    Put(cw.foreign, 0xADC, A(cw.formation)); Put(cw.foreign, 0xC0, A(cw.transform));
+    Put(cw.foreign, 0xC00, A(cw.context));
+    Put(cw.context, 8, A(cw.foreignModel)); Put(cw.nextContext, 8, A(cw.foreignModel));
+    Put(cw.foreignModel, 0xB0, A(cw.manager));
+    Put(cw.model, 0x58, 1); Put(cw.model, 0x5C, 0xFFFFFFFEu); // +3 wraps: unsigned delta must still be 3
+    Binding binding = {0x400000u + img.delta, 8, nullptr, 0};
+    Check(Start(binding), "B0 v2 census starts");
+    std::vector<uint8_t> beforeUnit(cw.unit, cw.unit + 0x1000), beforeMember6(cw.member[6], cw.member[6] + 0x1000);
+    Check(Stage(cw.container, A(cw.model), &CensusStage) == 0x88, "census Stage forwards native EAX");
+    U x[kB0Words];
+    SnapshotB0(x);
+    Check(x[B0Version] == 2 && x[B0Occurrences] == 1 && cw.nativeCalls == 1 && cw.workerCalls == 1,
+          "v2 census is owner-only; each native still runs exactly once");
+    Check(x[Model5cOccurrencesWithDelta] == 1 && x[Model5cTotalDelta] == 3 && x[Model5cMaxDeltaPerOccurrence] == 3,
+          "model+5C unsigned endpoint delta, including wraparound (621220 reach approximation)");
+    Check(x[MembersSampled] == 6 && x[MembersChanged] == 2 && x[OccurrencesWithMemberWrites] == 1,
+          "full 660-byte member hash: first four + last two, exclude middle member");
+    Check(x[ForeignCellsSampled] == 22 && x[ForeignCellsChanged] == 3 && x[OccurrencesWithForeignWrites] == 1,
+          "foreign 4/18 cells, duplicate list entries deduplicated, self excluded");
+    Check(x[Model5cUnreadableOccurrences] == 0 && x[MemberCensusUnreadable] == 0 && x[ForeignCensusUnreadable] == 0,
+          "complete endpoint pairs have no unreadable denominators");
+    Check(beforeUnit == std::vector<uint8_t>(cw.unit, cw.unit + 0x1000) &&
+          beforeMember6 == std::vector<uint8_t>(cw.member[6], cw.member[6] + 0x1000),
+          "census never writes own unit or untouched sampled members");
+    cw.mode = 1;
+    Stage(cw.container, A(cw.model), &CensusStage);
+    SnapshotB0(x);
+    Check(x[MembersSampled] == 12 && x[MembersChanged] == 2 && x[OccurrencesWithMemberWrites] == 1 &&
+          x[ForeignCellsSampled] == 44 && x[ForeignCellsChanged] == 3 && x[OccurrencesWithForeignWrites] == 1 &&
+          x[Model5cOccurrencesWithDelta] == 1, "unchanged occurrence increases only sampled denominators");
+    cw.mode = 2;
+    Stage(cw.container, A(cw.model), &CensusStage);
+    SnapshotB0(x);
+    Check(x[Model5cOccurrencesWithDelta] == 2 && x[Model5cTotalDelta] == 5 && x[Model5cMaxDeltaPerOccurrence] == 3,
+          "model delta sum/max span occurrences, not stages or branch calls");
+    Check(x[MembersSampled] == 18 && x[MembersChanged] == 3 && x[OccurrencesWithMemberWrites] == 2 &&
+          x[ForeignCellsSampled] == 66 && x[ForeignCellsChanged] == 6 && x[OccurrencesWithForeignWrites] == 2,
+          "pre-captured foreign backing survives pointer replacement in the hash comparison");
+    cw.mode = 3;
+    Stage(cw.container, A(cw.model), &CensusStage);
+    SnapshotB0(x);
+    Check(x[MembersSampled] == 23 && x[MemberCensusUnreadable] == 1 && x[MembersChanged] == 3 &&
+          x[ForeignCellsSampled] == 76 && x[ForeignCensusUnreadable] == 12 && x[ForeignCellsChanged] == 6 &&
+          x[Model5cUnreadableOccurrences] == 1 && x[Model5cTotalDelta] == 5,
+          "post-call decommit: fresh proofs exclude failed member/counter/12 transform pairs");
+    // Failed pre reads, oversize-list caps, short lists, pointer aliasing and reset/stop all use the real observer.
+    VirtualAlloc(cw.model, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    Put(cw.unit, 0x2CC, (1u << 20) + 1); Put(cw.container, 0xF0, 1025);
+    Put(cw.candidates, 0x44, 0);
+    cw.mode = 1;
+    Stage(cw.container, A(cw.model), &CensusStage);
+    SnapshotB0(x);
+    Check(x[MembersSampled] == 23 && x[MemberCensusUnreadable] == 2 && x[ForeignCensusUnreadable] == 13 &&
+          x[ForeignCellsSampled] == 76, "oversize member/foreign lists are bounded unreadable observations");
+    Put(cw.unit, 0x2CC, 3); Put(cw.memberList, 4, A(cw.member[0])); Put(cw.memberList, 8, A(cw.member[2]));
+    Put(cw.container, 0xF0, 0);
+    Stage(cw.container, A(cw.model), &CensusStage);
+    SnapshotB0(x);
+    Check(x[MembersSampled] == 25 && x[MemberCensusUnreadable] == 2,
+          "short member lists do not repeat indices; aliased member pointers count once");
+    Check(!x[B0Reserved156] && !x[157] && !x[158] && !x[159], "v2 preserves reserved-zero words 156..159");
+    Stop();
+    Check(Unit(nullptr, 0, &CensusNoop) == 0x99 && Stage(nullptr, ~0u, &CensusNoop) == 0x99,
+          "unarmed gates pass invalid probe pointers through without reads");
+    U stopped[kB0Words]; SnapshotB0(stopped);
+    Check(!memcmp(x, stopped, sizeof(x)), "unarmed gates leave census rows unchanged");
+    Reset(); SnapshotB0(x);
+    Check(x[MembersSampled] == 0 && x[ForeignCellsSampled] == 0 && x[Model5cTotalDelta] == 0 && x[B0Version] == 0,
+          "reset clears new census words");
+    for (uint8_t* p : cw.member) VirtualFree(p, 0, MEM_RELEASE);
+    for (uint8_t* p : {cw.unit, cw.container, cw.candidates, cw.model, cw.memberList, cw.foreignList, cw.foreign,
+                      cw.formation, cw.transform, cw.nextTransform, cw.context, cw.nextContext, cw.foreignModel,
+                      cw.manager, img.base}) VirtualFree(p, 0, MEM_RELEASE);
+}
+
+static void ParallelRefusalPublicationCases() {
+    U before[kB0Words], after[kB0Words];
+    SnapshotB0(before);
+    bool defaultZero = true;
+    for (U i = B0Reserved184; i < kB0Words; ++i) defaultZero = defaultZero && !before[i];
+    Check(defaultZero, "parallel diagnostics default to zero without shadow activation");
+
+    U published[8] = {0x54C717, 0x123400, 0x567800, 17, 9, 0x123404, 0x567804, 2};
+    U expected[8]; memcpy(expected, published, sizeof(expected));
+    PublishParallelRefusals(published);
+    memset(published, 0, sizeof(published));
+    SnapshotB0(after);
+    Check(!memcmp(before, after, B0Reserved184 * sizeof(U)) &&
+          !memcmp(after + B0Reserved184, expected, sizeof(expected)),
+          "parallel publication changes only spare eight words and copies caller storage");
+    Reset(); SnapshotB0(after);
+    bool shadowZero = true;
+    for (U i = 0; i < B0Reserved184; ++i) shadowZero = shadowZero && !after[i];
+    Check(shadowZero && !memcmp(after + B0Reserved184, expected, sizeof(expected)),
+          "shadow reset clears shadow row but preserves parallel diagnostics");
+    PublishParallelRefusals(published);
+    SnapshotB0(after);
+    Check(!memcmp(before, after, sizeof(before)), "explicit zero publication clears parallel diagnostics");
+}
+
 int main() {
+    ParallelRefusalPublicationCases();
     ClassifierCases();
     RngCases();
     ProbeCases();
@@ -469,6 +677,7 @@ int main() {
     B0GlobalsCases();
     B0ProbeCases();
     B0ModuleCases();
+    B0WriteCensusCases();
     printf("native_army_unit_oracle: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

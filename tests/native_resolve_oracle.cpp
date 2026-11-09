@@ -1,6 +1,6 @@
-// Bit-exact collision response oracle: mapped untouched Steam 80F290 versus
-// the owned resolve state machine. Host callbacks are candidate predicates only;
-// agent +3C/+5C/+60 point to the mapped original bodies.
+// Collision response oracle against mapped untouched Steam 80F290. Legacy and
+// authenticated compact cases retain bit-exact coverage; owned override cases
+// compare actual response operands, receiver mutations, and native action order.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -22,7 +22,7 @@ using U = uint32_t;
 using B = uint8_t;
 static_assert(sizeof(void*) == 4, "x86 oracle");
 static B* image;
-static U delta, original_entry, cases, checks;
+static U delta, original_entry, cases, owned_cases, checks;
 static const char* current_case = "map";
 static U A(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 template<class T> static U Fn(T p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
@@ -458,6 +458,308 @@ static void CheckCyclicCatalogBudget() {
     ResetFp(); r::Run(view, copied, f.box);
     CompareView(f, initial, view, returned, inout);
 }
+enum class OverrideCase { ClearInout, CachedDeep, LivePartial, LiveTangent, Ordered };
+struct ResponseEvent {
+    U kind, candidate, edge, inout, previous, dx, dz, radius, control, mxcsr;
+    r::Segment segment;
+};
+struct ResponseTape {
+    ResponseEvent events[32]{};
+    U count = 0;
+    OverrideCase behavior = OverrideCase::CachedDeep;
+    bool contaminate = false;
+};
+static ResponseTape* response_tape;
+static void RecordResponse(void* agent, r::Segment* segment, float radius,
+    void* candidate, void* edge, B* inout) {
+    ResponseTape& tape = *response_tape;
+    Require(tape.count < 32, "bounded native response tape");
+    const auto fp = kntwr_sweep::CaptureFp();
+    const U kind = candidate ? 1u : edge ? 2u : 3u;
+    const U previous = Get<U>(agent, 0x690);
+    tape.events[tape.count++] = {kind, A(candidate), A(edge), inout ? *inout : 0xFFu,
+        previous, Get<U>(agent, 0xD4), Get<U>(agent, 0xDC), Get<U>(&radius, 0),
+        fp.control, fp.mxcsr & 0xFFC0u, *segment};
+    // These are real receiver stores, not counters in a test-only callback API.
+    // Later responses must observe both the previous response and its movement.
+    Put<U>(agent, 0x690, previous * 5 + kind);
+    Put<B>(agent, 0x174, static_cast<B>(0x40 + kind));
+    Put<B>(agent, 0x199, static_cast<B>(0x50 + (previous & 7)));
+    Put<float>(agent, 0xD4, 4.0f); Put<float>(agent, 0xDC, -8.0f);
+    if (tape.behavior != OverrideCase::Ordered) Put<float>(agent, 0x58, 8.0f);
+    if (inout) *inout = tape.behavior == OverrideCase::ClearInout ||
+        tape.behavior == OverrideCase::LivePartial || tape.behavior == OverrideCase::Ordered ? 0 : 1;
+    if (tape.behavior == OverrideCase::LiveTangent) {
+        Require(candidate || edge, "candidate response has a live tangent receiver");
+        Put<r::Point>(candidate ? candidate : edge, 0x14, {.5f, 0});
+    }
+    if (tape.contaminate) {
+        // Change precision, rounding, denormal modes, and status. The next
+        // callback and response arithmetic must still run at 027F/1F80.
+        kntwr_sweep::ApplyFp({0xFFC0u, 0x0B7Fu});
+    }
+}
+static void __fastcall CandidateOverride(void* agent, void*, r::Segment* segment,
+    float radius, void* candidate, void* edge, B* inout) {
+    RecordResponse(agent, segment, radius, candidate, edge, inout);
+}
+static void __fastcall WallOverride(void* agent, void*, r::Segment* segment, float radius) {
+    RecordResponse(agent, segment, radius, nullptr, nullptr, nullptr);
+}
+// Deliberately touch only the minimum raw movement record. These callbacks must
+// work without a universal-unit tail or the stock response's transform fields.
+static void __fastcall ShortCandidateOverride(void* agent, void*, r::Segment*,
+    float, void*, void*, B* inout) {
+    Put<float>(agent, 0x58, 8.0f);
+    Put<float>(agent, 0xD4, 4.0f); Put<float>(agent, 0xDC, -8.0f);
+    *inout = 0;
+}
+static void __fastcall ShortWallOverride(void* agent, void*, r::Segment*, float) {
+    Put<float>(agent, 0x58, 8.0f);
+    Put<float>(agent, 0xD4, 4.0f); Put<float>(agent, 0xDC, -8.0f);
+}
+static void CheckOwnedOverrides() {
+    Fixture f;
+    // Authenticate an actual one-cell scene once, just like activation. The
+    // response slots are changed only AFTER the immutable catalog is prepared.
+    f.agent_vt[0xE8/4] = f.agent_vt[0xEC/4] = f.agent_vt[0xF0/4] = delta + 0x462CB0;
+    f.edge_vt[0x14/4] = delta + 0x462CB0;
+    f.sub_vt[0] = delta + 0x54E920; f.owner_vt[2] = delta + 0x462CB0;
+    B ring[0x60]{}; std::memcpy(ring, f.ring, sizeof(f.ring));
+    U active[1] = {delta + 0x54E920};
+    Put<U>(ring, 0x1C, A(active)); Put<U>(ring, 0x20, 1); Put<U>(ring, 0x2C, 1);
+    Put<float>(ring, 0x34, 1); Put<float>(ring, 0x50, 64); Put<float>(ring, 0x58, 64);
+    f.rings[0] = A(ring);
+    struct Node { U type, id, payload, owner, previous, next, head; } nodes[3]{};
+    nodes[0] = {0x40, 0, 0, A(ring), 0, A(nodes + 1), 0};
+    nodes[1] = {0x20, 0, 0, A(f.capsule[0]), 0, A(nodes + 2), 0};
+    nodes[2] = {0x800, 0, A(f.wall_data), 0, 0, 0, 0};
+    U heads[1] = {A(nodes)}, grid[10]{}, tree[20]{}, root[12]{}, model[49]{};
+    grid[0] = A(heads); Put<float>(grid, 0x24, 1);
+    Put<float>(root, 0x10, 64); Put<float>(root, 0x18, 64);
+    tree[0x4C/4] = A(root) - 0xC; model[0xA8/4] = A(grid); model[0xC0/4] = A(tree);
+    kntwr_sweep::WorkerScene scene;
+    r::WorkerCatalog catalog;
+    r::WorkerContext worker;
+    ResetFp();
+    Require(kntwr_sweep::PrepareScene(scene, A(model), delta, 140), "prepare owned response scene");
+    Require(r::PrepareCatalog(catalog, scene), "authenticate owned response geometry");
+    Require(r::PrepareWorker(worker, catalog), "prepare owned response continuation");
+    const uint64_t initialEpoch = r::OwnedMutationEpoch(worker);
+    kntwr_sweep::Work work;
+    const size_t heap = r::HeapBytes(worker);
+    auto run = [&](const char* name, OverrideCase behavior, U kind, float z, U mode, bool custom, bool shaped = false) {
+        current_case = name;
+        // kind 1=capsule, 2=edge, 3=wall, 4=capsule then wall.
+        f.Counts(kind == 2, kind == 1 || kind == 4, kind == 3 || kind == 4);
+        f.Position(0, kind == 2 ? -z : z, .75f, kind == 2 ? 1.0f : z > 1 ? -2.0f : -1.0f);
+        Put<U>(f.agent, 0x10, kind == 2 ? A(f.owner) : 0);
+        Put<float>(f.agent, 0x58, .75f); Put<U>(f.agent, 0x690, 0);
+        Put<U>(f.agent, 0x60, shaped ? A(f.shape) : 0);
+        Put<uint16_t>(f.agent, 0x64, 127); // away from shape-bin boundaries
+        for (U offset : {0xB6u, 0x13Cu, 0x174u, 0x175u, 0x176u, 0x199u, 0x1A8u}) Put<B>(f.agent, offset, 0);
+        f.agent_vt[0x5C/4] = custom ? Fn(&CandidateOverride) : delta + 0x808570;
+        f.agent_vt[0x60/4] = custom ? Fn(&WallOverride) : delta + 0x7FFE30;
+        work.output[0].clear(); work.output[1].clear(); work.output[2].clear();
+        if (kind == 2) work.output[0].push_back(A(ring));
+        if (kind == 1 || kind == 4) work.output[1].push_back(A(f.capsule[0]));
+        if (kind == 3 || kind == 4) work.output[2].push_back(A(f.wall_data));
+        B initial[sizeof(f.agent)], expected[sizeof(f.agent)];
+        B capsuleInitial[sizeof(f.capsule)], edgeInitial[sizeof(f.edges)];
+        std::memcpy(initial, f.agent, sizeof(initial));
+        std::memcpy(capsuleInitial, f.capsule, sizeof(capsuleInitial));
+        std::memcpy(edgeInitial, f.edges, sizeof(edgeInitial));
+        ResponseTape native; native.behavior = behavior; response_tape = &native;
+        B inout = 0;
+        ResetFp();
+        const B returned = Original(f.agent, f.scratch, &f.box, &inout);
+        if (returned) Put<B>(f.agent, 0xB6, 1); // native caller-owned store
+        std::memcpy(expected, f.agent, sizeof(expected));
+        r::Point capsuleTangent = Get<r::Point>(f.capsule[0], 0x14);
+        r::Point edgeTangent = Get<r::Point>(f.edges[0], 0x14);
+        std::memcpy(f.agent, initial, sizeof(initial));
+        std::memcpy(f.capsule, capsuleInitial, sizeof(capsuleInitial));
+        std::memcpy(f.edges, edgeInitial, sizeof(edgeInitial));
+        ResponseTape owned; owned.behavior = behavior; owned.contaminate = custom;
+        response_tape = &owned;
+        ResetFp(mode);
+        if (mode & 1) kntwr_sweep::ApplyFp({0xDFC0u, 0x077Fu});
+        const uint64_t beforeEpoch = r::OwnedMutationEpoch(worker);
+        const auto ambient = kntwr_sweep::CaptureFp();
+        B actual = 0xFE;
+        Require(r::ResolveOwned(worker, f.agent, A(f.agent), work, f.box, actual), "owned continuation accepts real response override");
+        const auto restored = kntwr_sweep::CaptureFp();
+        Equal(ambient.control, restored.control, "owned restores ambient x87 controls");
+        Equal(ambient.mxcsr, restored.mxcsr, "owned restores ambient MXCSR");
+        Equal(returned, actual, "owned override contact return agrees with native");
+        Equal(inout, worker.view.inout, "owned retains native live inout result");
+        Require(!std::memcmp(expected, f.agent, sizeof(expected)), "entire owned receiver agrees with actual native override effects");
+        Equal(native.count, owned.count, "native ordered response tape length");
+        Require(r::OwnedMutationEpoch(worker) == beforeEpoch + owned.count,
+            "mutation epoch witnesses actual override actions, never compact/default responses");
+        if (shaped) {
+            // Axis-aligned capsule normal is half a turn; heading 127 selects
+            // bin 127, whose real table radius is 573/1024. This makes the
+            // angle-derived slot observable in actual movement, not just a call.
+            const float radius = .5595703125f;
+            const float dx = custom ? .76171875f : .75f;
+            const float dz = custom ? -1.5234375f : -.1904296875f;
+            Equal(Get<U>(&dx, 0), Get<U>(f.agent, 0xD4), "shaped capsule selected radius changes movement dx");
+            Equal(Get<U>(&dz, 0), Get<U>(f.agent, 0xDC), "shaped capsule selected radius changes movement dz");
+            if (custom) {
+                Require(owned.count != 0, "shaped response reaches native override");
+                Equal(Get<U>(&radius, 0), owned.events[0].radius, "shared owned angle selects real shape-table radius");
+            }
+        }
+        for (U i = 0; i < native.count; ++i) {
+            const auto& n = native.events[i]; const auto& o = owned.events[i];
+            Equal(n.kind, o.kind, "response kind order");
+            Equal(n.candidate, o.candidate, "native candidate operand");
+            Equal(n.edge, o.edge, "native edge operand");
+            Equal(n.inout, o.inout, "inout visible at each response");
+            Equal(n.previous, o.previous, "later response observes ordered receiver stores");
+            Equal(n.dx, o.dx, "response sees previous movement dx");
+            Equal(n.dz, o.dz, "response sees previous movement dz");
+            Equal(n.radius, o.radius, "native binary32 radius operand");
+            Require(!std::memcmp(&n.segment, &o.segment, sizeof(n.segment)), "native offset contact segment operand");
+            Equal(0x027F, o.control, "every override enters canonical x87 boundary");
+            Equal(0x1F80, o.mxcsr, "every override enters canonical SSE control boundary");
+        }
+        Require(!std::memcmp(&capsuleTangent, f.capsule[0] + 0x14, sizeof(capsuleTangent)),
+            "live capsule tangent mutation survives owned continuation");
+        Require(!std::memcmp(&edgeTangent, f.edges[0] + 0x14, sizeof(edgeTangent)),
+            "live edge tangent mutation survives owned continuation");
+        Equal(static_cast<U>(work.output[0].size()), static_cast<U>(worker.selected.rings.size()), "real owned ring selection consumed");
+        Equal(static_cast<U>(work.output[1].size()), static_cast<U>(worker.selected.capsules.size()), "real owned capsule selection consumed");
+        Equal(static_cast<U>(work.output[2].size()), static_cast<U>(worker.selected.walls.size()), "real owned wall selection consumed");
+        Require(r::HeapBytes(worker) == heap, "owned response continuation does not grow storage");
+        if (custom) {
+            Require(owned.count != 0 && Get<U>(f.agent, 0x690) != 0, "real callback receiver effects survive");
+            Equal(0x40u + owned.events[owned.count - 1].kind, Get<B>(f.agent, 0x174),
+                "override contact flags replace hardcoded compact flags");
+            if (kind != 4 && z == .5f) {
+                const float dx = behavior == OverrideCase::ClearInout ? 0 :
+                    behavior == OverrideCase::LiveTangent ? .1875f : .75f;
+                Equal(Get<U>(&dx, 0), Get<U>(f.agent, 0xD4), "deep response uses cached incoming displacement and live tangent/inout");
+                Equal(0, Get<U>(f.agent, 0xDC), "deep contact removes normal movement");
+            }
+            if (behavior == OverrideCase::LivePartial && z == 2) {
+                const float dx = kind == 3 ? .75f : 2.5f, dz = kind == 3 ? -4.0f : -5.0f;
+                Equal(Get<U>(&dx, 0), Get<U>(f.agent, 0xD4), "partial response uses cached radius and incoming remainder");
+                Equal(Get<U>(&dz, 0), Get<U>(f.agent, 0xDC), "partial response scales callback-updated live displacement");
+            }
+            if (kind == 4) {
+                Require(owned.count >= 2, "both candidate and wall produce real ordered actions");
+                Equal(1, owned.events[0].kind, "candidate action precedes wall");
+                Equal(3, owned.events[1].kind, "wall action follows candidate");
+                Equal(1, owned.events[1].previous, "wall observes candidate receiver mutation");
+                const float dx = 2.5f, dz = -5.0f;
+                Equal(Get<U>(&dx, 0), owned.events[1].dx, "wall consumes candidate-modified tangential movement");
+                Equal(Get<U>(&dz, 0), owned.events[1].dz, "wall consumes candidate-modified normal movement");
+            }
+        }
+        std::memcpy(f.capsule, capsuleInitial, sizeof(capsuleInitial));
+        std::memcpy(f.edges, edgeInitial, sizeof(edgeInitial));
+        f.agent_vt[0x5C/4] = delta + 0x808570;
+        f.agent_vt[0x60/4] = delta + 0x7FFE30;
+        Require(r::OwnedMutationEpoch(worker) == beforeEpoch + owned.count,
+            "restoring response slots does not invent native callbacks");
+        ++owned_cases;
+    };
+    // The same authenticated compact path still agrees with the legacy oracle.
+    for (U kind = 1; kind <= 3; ++kind) run("owned authenticated default parity", OverrideCase::CachedDeep, kind, .5f, 0, false);
+    for (U mode = 0; mode < 4; ++mode) {
+        run("owned candidate override clears real inout", OverrideCase::ClearInout, 1, .5f, mode, true);
+        run("owned candidate deep response caches displacement", OverrideCase::CachedDeep, 1, .5f, mode, true);
+        run("owned candidate partial response reads live displacement", OverrideCase::LivePartial, 1, 2, mode, true);
+        run("owned capsule response reloads mutated tangent", OverrideCase::LiveTangent, 1, .5f, mode, true);
+        run("owned edge response reloads mutated tangent", OverrideCase::LiveTangent, 2, .5f, mode, true);
+        run("owned edge override clears real inout", OverrideCase::ClearInout, 2, .5f, mode, true);
+        run("owned wall deep response caches displacement", OverrideCase::CachedDeep, 3, .5f, mode, true);
+        run("owned wall partial response reads live displacement", OverrideCase::LivePartial, 3, 2, mode, true);
+        run("owned shaped capsule authenticated radius consumer", OverrideCase::CachedDeep, 1, .75f, mode, false, true);
+        run("owned shaped capsule overridden radius consumer", OverrideCase::ClearInout, 1, .75f, mode, true, true);
+        run("owned candidate and wall ordered side effects", OverrideCase::Ordered, 4, 2, mode, true);
+        // A whole-80F290 fallback cannot satisfy this case: its first override
+        // leaves FP contaminated, so the subsequent wall callback would observe
+        // noncanonical controls. The ordered tape checks that boundary directly.
+        for (float z : {std::nextafter(1.0f, 0.0f), 1.0f, std::nextafter(1.0f, 2.0f)})
+            run("owned wall FP boundary after contaminating override", OverrideCase::LivePartial, 3, z, mode, true);
+        for (float z : {std::nextafter(.75f, 0.0f), .75f, std::nextafter(.75f, 1.0f)})
+            run("owned candidate FP boundary after contaminating override", OverrideCase::ClearInout, 1, z, mode, true);
+    }
+    SYSTEM_INFO system{}; GetSystemInfo(&system);
+    auto guarded = [&](const char* name, U bytes, U kind, bool stock) {
+        current_case = name;
+        Require(system.dwPageSize > bytes, "guarded receiver fits one native page");
+        B* allocation = static_cast<B*>(VirtualAlloc(nullptr, 2 * system.dwPageSize,
+            MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+        Require(allocation != nullptr, "allocate guarded native receiver");
+        DWORD oldProtection = 0;
+        Require(VirtualProtect(allocation, system.dwPageSize, PAGE_READWRITE, &oldProtection) != FALSE,
+            "leave inaccessible page immediately beyond native record");
+        B* receiver = allocation + system.dwPageSize - bytes;
+        f.Counts(0, kind == 1, kind == 3);
+        f.Position(0, .5f, .75f, -1);
+        Put<U>(f.agent, 0x10, 0); Put<float>(f.agent, 0x58, .75f);
+        Put<U>(f.agent, 0x60, kind ? 0 : 1); // empty resolve must not follow shape+18
+        Put<U>(f.agent, 0x110, 0);
+        for (U offset : {0xB6u, 0x117u, 0x13Cu, 0x174u, 0x175u, 0x176u, 0x199u, 0x1A8u}) Put<B>(f.agent, offset, 0);
+        if (stock) Put<B>(f.agent, 0x117, 1);
+        if (bytes >= 0x174) Put<U>(f.agent, 0x170, 1); // poison parent: early return must not transform
+        const U agentTarget = f.agent_vt[0x3C/4];
+        f.agent_vt[0x3C/4] = delta + 0x462CB0;
+        f.agent_vt[0x5C/4] = kind == 1 && !stock ? Fn(&ShortCandidateOverride) : delta + 0x808570;
+        f.agent_vt[0x60/4] = kind == 3 && !stock ? Fn(&ShortWallOverride) : delta + 0x7FFE30;
+        work.output[0].clear(); work.output[1].clear(); work.output[2].clear();
+        if (kind == 1) work.output[1].push_back(A(f.capsule[0]));
+        if (kind == 3) work.output[2].push_back(A(f.wall_data));
+        B initial[0x1A9], expected[0x1A9];
+        std::memcpy(initial, f.agent, bytes);
+        std::memcpy(receiver, initial, bytes);
+        B inout = 0;
+        ResetFp();
+        const B returned = Original(receiver, f.scratch, &f.box, &inout);
+        if (returned) Put<B>(receiver, 0xB6, 1);
+        std::memcpy(expected, receiver, bytes);
+        std::memcpy(receiver, initial, bytes);
+        const uint64_t epoch = r::OwnedMutationEpoch(worker);
+        B actual = 0xFE;
+        ResetFp();
+        Require(r::ResolveOwned(worker, receiver, A(receiver), work, f.box, actual),
+            "owned resolve supports exact guarded native receiver boundary");
+        Equal(returned, actual, "guarded native contact return");
+        Equal(inout, worker.view.inout, "guarded native inout result");
+        Require(!std::memcmp(expected, receiver, bytes), "all accessible guarded native receiver effects agree");
+        Equal(kind ? 1 : 0, actual, "guarded fixture produces real contact only with geometry");
+        if (kind && !stock) {
+            const float radius = 8.0f, dx = kind == 1 ? 0.0f : .75f;
+            Equal(Get<U>(&radius, 0), Get<U>(receiver, 0x58), "minimum record retains real override mutation");
+            Equal(Get<U>(&dx, 0), Get<U>(receiver, 0xD4), "minimum record callback controls native contact movement");
+            Equal(0, Get<U>(receiver, 0xDC), "minimum record response removes normal movement");
+        }
+        if (kind == 3 && stock) Equal(1, Get<B>(receiver, 0x199),
+            "stock wall writes199 before117 early return without touching1A8");
+        Require(r::OwnedMutationEpoch(worker) == epoch + (kind && !stock ? 1 : 0),
+            "guarded callbacks alone advance mutation epoch");
+        f.agent_vt[0x3C/4] = agentTarget;
+        f.agent_vt[0x5C/4] = delta + 0x808570; f.agent_vt[0x60/4] = delta + 0x7FFE30;
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != FALSE, "release guarded native receiver");
+        ++owned_cases;
+    };
+    guarded("raw F4 empty resolve never reads unit tail or shape", 0xF4, 0, true);
+    guarded("raw F4 custom candidate contact never touches unit tail", 0xF4, 1, false);
+    guarded("raw F4 custom wall contact never touches unit tail", 0xF4, 3, false);
+    guarded("stock candidate117 early return before transform or high flags", 0x118, 1, true);
+    guarded("stock wall199 then117 early return before1A8 or transform", 0x19A, 3, true);
+    const uint64_t completedEpoch = r::OwnedMutationEpoch(worker);
+    Require(completedEpoch > initialEpoch, "real response callbacks advance mutation epoch");
+    Require(r::PrepareWorker(worker, catalog), "same-build worker preparation remains supported");
+    Require(r::OwnedMutationEpoch(worker) == completedEpoch,
+        "worker preparation preserves native mutation history without inventing callbacks");
+    response_tape = nullptr;
+    ResetFp();
+}
 static void Cases() {
     { Fixture f; Check(f, "empty", 0, 0); }
     { Fixture f; f.Counts(0, 0, 1); Check(f, "one wall deep slide", 0, 0); }
@@ -530,6 +832,7 @@ static void Cases() {
     }
     CheckWorkerBudget();
     CheckCyclicCatalogBudget();
+    CheckOwnedOverrides();
     CheckOwnerHandoff();
     ResetFp();
     CheckOverlapIsolation();
@@ -547,5 +850,5 @@ int main(int argc, char** argv) {
     if (argc != 2) { std::fprintf(stderr, "usage: native_resolve_oracle <supported Napoleon.exe>\n"); return 2; }
     Map(argv[1]); Require(r::Start({delta, 1, true}), "start resolve shadow");
     Cases(); r::Stop(); VirtualFree(image, 0, MEM_RELEASE);
-    std::printf("native_resolve_oracle: %u cases, %u checks\n", cases, checks); return 0;
+    std::printf("native_resolve_oracle: %u cases (%u owned), %u checks\n", cases + owned_cases, owned_cases, checks); return 0;
 }

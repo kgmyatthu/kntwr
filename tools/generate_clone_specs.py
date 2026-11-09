@@ -1048,8 +1048,12 @@ def root_join_pieces(image, header_path):
         fail('AVOID root: pinned historical entry bytes/relocations changed')
     if image.span_relocs(join, len(code)):
         fail('AVOID root: safety join padding contains a HIGHLOW relocation')
-    return [code[:call_field], Fix('rel', Img(destroy)), code[call_field + 4:tail_field],
-            Fix('rel', Clone('AVOID_5A8A60_BODY'))]
+    # Keep the native join and its full CPU-state restoration exactly once.
+    # The host entry owns retirement around the body and replays these six
+    # prologue bytes immediately before entering the pinned private body.
+    return [code[:call_field], Fix('rel', Img(destroy)), code[call_field + 4:0x47],
+            b'\x90' * 6, code[0x4D:tail_field],
+            Fix('rel', Bind('VIEW_SYSTEM_DESTROY'))]
 
 
 # ============================================================================================ pinned configuration
@@ -2969,6 +2973,13 @@ def avoid_configs():
              indirect_calls={0x51F3C5, 0x51F3D5, 0x51F3E5, 0x51F67D}, expect_rets={}),
         dict(clone='AVOID_593BD0', source='AVOID_593BD0',
              calls={0x506C00: (Clone('AVOID_506C00'), 1, [0x594AFA])},
+             # Preserve the pristine source pin. The original image observer
+             # cannot see this copied constructor's completed native zero-store.
+             # run_rewrites requires at least two complete instructions. Keep
+             # the following debug-display zero-store verbatim after the call.
+             run_rewrites={0x593DBC: (bytes.fromhex('c7850082020000000000c7850482020000000000'),
+                                      [b'\xe8', Fix('rel', Bind('VIEW_SYSTEM_EMPTY')), b'\x90' * 5,
+                                       bytes.fromhex('c7850482020000000000')])},
              indirect_calls={0x593c21, 0x593f78, 0x593fa0, 0x593fb2, 0x593fd7, 0x593fee, 0x594005, 0x594085, 0x5940a6, 0x5940bd,
                              0x5940d4, 0x594154, 0x594160, 0x594175, 0x594188, 0x59419e, 0x5943c5, 0x5943de, 0x5943f6, 0x5944eb,
                              0x594502, 0x594519, 0x594599, 0x5945a9, 0x5945b6, 0x5945d2, 0x5945ff, 0x594616, 0x59462d, 0x5946ad,
@@ -4103,6 +4114,450 @@ def emit_grid_metadata(metadata):
     return '\n'.join(out) + '\n'
 
 
+# W9: source-pinned instruction graph, not a shallow receiver clone. Every
+# explicit memory operand is translated by native_army_private before executing
+# the unchanged native arithmetic. Indirect targets remain fail-closed at run
+# time; retained disassembly is an address inventory, not a safety certificate.
+ARMY_WORKER_ROOTS = (0x581F30, 0x57F070, 0x582530, 0x585D50, 0x585740,
+                     0x580A30, 0x53C180, 0x53D1A0, 0x55F260, 0x10FBBD0,
+                     # 57F070 pre/post wrappers omitted from older closure inventories.
+                     0x56CBF0, 0x57B060, 0x54F170, 0x57B0E0, 0x5857A0, 0x54C6D0,
+                     0x5821B0, 0x5828A0, 0x582B60, 0x569200, 0x5692F0,
+                     0x5695D0, 0x5802A0, 0x5557E0, 0x554E40, 0x531E40,
+                     0x6C9D50, 0x701260, 0x582680, 0x585BE0, 0x564190,
+                     0x564420, 0x6011F0, 0x582540,
+                     # Unconditional 581F30 epilogue calls and its bitmask helper.
+                     0x56E410, 0x7C4860, 0x53A9E0, 0x54C1F0,
+                     # FSM singleton state selector and its read-only predicates.
+                     0x4F6A80, 0x55C770, 0x57A480, 0x57A020,
+                     0x556C50, 0x556A00, 0x556C70, 0x5567A0,
+                     # Type-0 inline layout: native +10 virtual is thiscall/ret8.
+                     0x642D00, 0x642C90,
+                     # 582540's ordinary planner update and empty-list clearing.
+                     0x584020, 0x54E4C0, 0x586430, 0x53BC70, 0x53CBD0,
+                     0x53C720, 0x53E450, 0x53BB40, 0x53B970, 0x53B7B0,
+                     0x53BC20)
+# Rank-1 MOVE command (1325470): Tier A/B only. These are explicit CFG roots,
+# including direct helper closure and constructor-grounded container virtuals.
+# Tier C remains Callback; completion and R2 flag=1 refuse only their true arms.
+ARMY_COMMAND_ROOTS = (
+    0x581AE0, 0x572B00, 0x531A70, 0x531B70, 0x53FBA0, 0x54C8B0,
+    0x55AB90, 0x7F05F0, 0x63E290, 0x8118F0, 0x47B420,
+    0x811890, 0x8118D0, 0x47BA10, 0x8118A8, 0x8118AD,
+    0x54D520, 0x552DD0, 0x57AEC0, 0x5DB820,
+    0x642D40, 0x642E70, 0x642EE0, 0x642F20, 0x642F40, 0x642E10,
+    0x642D90, 0x647050, 0x64CA30, 0x661690, 0x63C010,
+    0x576B30, 0x57AFC0, 0x555CA0, 0x5373F0, 0x532360, 0x572390,
+    0x502770, 0x5281D0, 0x57CBC0, 0x7F2D70, 0x7F2DA0,
+    0x61CA40, 0x61DE40, 0x61DEA0, 0x61DEC0, 0x61DFA0, 0x61E000,
+    0x61E050, 0x61E0A0, 0x620850, 0x621090, 0x6224E0, 0x622980,
+    0x623BD0,
+    0x624030, 0x625000, 0x625030, 0x62A150, 0x62FD60, 0x63A120,
+    0x63BF70, 0x63BF90, 0x63EC00, 0x63EC60, 0x64FA80, 0x659E70,
+    0x659F00, 0x65A130, 0x65A160, 0x65A3F0, 0x6A7DD0, 0x6B7F50,
+    0x65A410, 0x65A6D0, 0x619E60, 0x619EB0, 0x658B60, 0x629B20, 0x65D150,
+    0x7FBFC0, 0x7FF1E0, 0x80AEA0, 0x80DC90, 0x80DE00, 0x811920,
+    0x815F80, 0x816E10, 0x816E40, 0x4FFCF0, 0x521F80, 0x5299C0,
+    # Authenticated .aistbl overlay, including PIC and return-sensitive shim.
+    0x18ED03A, 0x18ED164, 0x18ED200, 0x18EF200, 0x18F0200,
+    0x18F0A00, 0x18F0D00, 0x18F1200, 0x18F12EC, 0x18F1349,
+)
+ARMY_COMMAND_WORDS = {
+    0x1325470: 0x5299C0, 0x1325474: 0x581AE0, 0x1325478: 0x444B60,
+    # Driver pointer cell U+A38+8*A60, queried at 54C717 (not command ring).
+    # Measured 1323BB0 class: ctor 51E3B0 stores its vptr at 51E3D5.
+    # The same stack dispatches active +4 at 582081 and dormant +8 at 5820A7.
+    # Active +4 is an authenticated UnknownCallee refusal at 582DD0: its
+    # notification/request closure is not qualified by the measured query.
+    # No destructor or adjacent class-family registration.
+    0x1323BB4: 0x582DD0, 0x1323BB8: 0x444B60, 0x1323BC0: 0x461180,
+    0x1323BA8: 0x54D520, 0x1323BD8: 0x461180, 0x1323BF0: 0x461180,
+    0x1323C08: 0x461180, 0x1323C20: 0x461180, 0x1323C58: 0x461180,
+    0x1323C84: 0x461180, 0x1323C9C: 0x461180,
+    0x134AEEC: 0x461180,                 # 855DF0 driver ctor, store 855E0A
+    # Node installers construct at A+2D4 (holder A+2CC), not unit id-vectors.
+    # Only their concrete +2C predicates qualify the register-JMP at 811902.
+    0x1348E88: 0x811890, 0x1348ED0: 0x811890, 0x1348F18: 0x47BA10,
+    0x1348F60: 0x811890, 0x1348FA8: 0x8118D0, 0x1348FF0: 0x811890,
+    0x1349038: 0x811890, 0x1349080: 0x811890, 0x13490C8: 0x811890,
+    0x13472D0: 0x811890, 0x134915C: 0x811890, 0x13491A4: 0x811890,
+    0x13491EC: 0x811890, 0x1349234: 0x811890, 0x13486E8: 0x811890,
+    0x134866C: 0x811890, 0x134927C: 0x811890, 0x13492C4: 0x811890,
+    0x13493E4: 0x811890, 0x134939C: 0x811890, 0x1349354: 0x811890,
+    0x1348AF4: 0x811890, 0x1348BA4: 0x811890,
+    0x8118B4: 0x8118A8, 0x8118B8: 0x8118AD,
+    # All seven 531680 factory classes: layout+10 cap queries at 5821DF.
+    0x1333AFC: 0x642D40, 0x1333BFC: 0x642E70, 0x1333C38: 0x642EE0,
+    0x1333C74: 0x642F20, 0x1333B40: 0x642F40, 0x1333BC0: 0x642E10,
+    # 63EC00 constructs these private layout pieces; slots 0/4/14/18 are used
+    # by 623BD0, 65A130 and 659E70. No blanket vtable/range registration.
+    0x1333944: 0x625000, 0x1333948: 0x63BF70,
+    0x1333958: 0x65A130, 0x133395C: 0x659F00,
+    0x133396C: 0x625030, 0x1333970: 0x63BF90,
+    0x1333980: 0x65A130, 0x1333984: 0x65A160,
+    0x1333AA0: 0x65A410, 0x1333AA4: 0x65A6D0,
+    0x1333AAC: 0x63EC60, 0x1333ACC: 0x62FD60,
+}
+# Auth-only source for the runtime-created 18ED2A0 copy. No static words at the
+# zero-filled destination, nor roots for its unused slots: dynamic auth checks
+# all 18 words, with only +24 substituted by 18ED200 for each occurrence.
+ARMY_COMMAND_COPIED_LAYOUT_WORDS = {
+    0x1333AA8: 0x6250B0, 0x1333AAC: 0x63EC60, 0x1333AB0: 0x63A850,
+    0x1333AB4: 0x63A1D0, 0x1333AB8: 0x642D00, 0x1333ABC: 0x642B50,
+    0x1333AC0: 0x642A60, 0x1333AC4: 0x64CE50, 0x1333AC8: 0x640120,
+    0x1333ACC: 0x62FD60, 0x1333AD0: 0x646B60, 0x1333AD4: 0x646CC0,
+    0x1333AD8: 0x447880, 0x1333ADC: 0x646F40, 0x1333AE0: 0x461180,
+    0x1333AE4: 0x65A490, 0x1333AE8: 0x65A740, 0x1333AEC: 0x6250B0,
+}
+ARMY_COMMAND_PINS = {
+    # Full allocator/free wrapper bodies are authenticated even though their
+    # entry rows refuse; only exact owned-arena CALL sites may intercept them.
+    0x10D3140: 'ff35fc2c4601ff742408e8d14df2ff83c408c3',
+    0x444B40: '8b44240433c9ff35fc2c460185c00f49c8c1e10251e8c633bb0083c408c3',
+    0x4FFCF0: '8b44240433c9ff35fc2c460185c00f49c88d04c9c1e00250e81382af0083c408c3',
+    0x126E016: '558becff7508e85f51e6ff595dc3',
+    # Owner-only constructor patch: pin, never make its global writes runnable.
+    0x5316FC: 'e93fbb3b01',
+    0x18ED240: ('9c6089c585ed74428b961005000085d274388b522c85d27431837a1c02752b'
+                'e8000000005f81c73c00000089fa8b7500b912000000fcf3a5e800000000'
+                '5981c183ffffff894a24895500619d898628060000e96b44c4fe'),
+    0x51E1F4: 'c706983b3201', 0x54C717: 'ff5010',
+    0x51E3D5: 'c707b03b3201',           # measured driver ctor's final vptr
+    0x582DD0: '81ec80000000',           # refuse before driver update mutation
+    0x855E0A: 'c703dcae3401',
+    # Final vptr stores after 7E3A50, for the 23 installed nav-node classes.
+    0x7E3AC0: 'c7065c8e3401', 0x7E3B00: 'c706a48e3401',
+    0x7E3B30: 'c706ec8e3401', 0x7E3BA0: 'c706348f3401',
+    0x7E3BD0: 'c7067c8f3401', 0x7E3C00: 'c706c48f3401',
+    0x7E3C50: 'c7060c903401', 0x7E3CBC: 'c70654903401',
+    0x7E3CE0: 'c7069c903401', 0x7E3D60: 'c706a4723401',
+    0x7E3E00: 'c70630913401', 0x7E3E30: 'c70678913401',
+    0x7E3E5C: 'c706c0913401', 0x7E3E80: 'c70608923401',
+    0x7E3EB0: 'c706bc863401', 0x7E3EE0: 'c70640863401',
+    0x7E3FB0: 'c70650923401', 0x7E3FDC: 'c70698923401',
+    0x7E4100: 'c706b8933401', 0x7E4050: 'c70670933401',
+    0x7E4080: 'c70628933401', 0x7E40B0: 'c706c88a3401',
+    0x7E4170: 'c706788b3401',
+    # Newly selected F must be witnessed in this unit's U+AB0/U+AB4 roster.
+    0x54C71A: '8986dc0a0000', 0x57AEC0: '8b410405a40a0000c3',
+    0x552DF4: '8b7010', 0x552DFC: '8b480c', 0x552DFF: '8b4010',
+    0x552E4C: '8b500c', 0x552E4F: '8b4810',
+    0x552E12: '837f1800', 0x552E18: '8b471c', 0x552E1B: '8b08',
+    0x552E1F: '8b80ec000000',
+    # Register tail-JMP still requires the actual receiver's +2C table word.
+    0x63E2AD: '8d89cc020000e838361d00',
+    0x8118F0: '80b98f00000001750b8b410883c1088b402cffe0b001c20400',
+    0x811902: 'ffe0',
+    0x581B8F: 'c680f100000001',          # exactly owner member+F1, one byte
+    0x581BA2: '88460c',                  # AL true => Transition before store
+    0x581B81: 'e88a320000',              # Tier C => Callback at 584E10
+    0x584E10: '81ecec000000',            # Callback before stack/local mutation
+    0x18F0A91: 'e85a69c4fe',            # native return identity 18F0A96
+    0x18F0D00: ('9c50e800000000582d7102000039442458750f8b442424'
+                '8378f8017505589dc21000589de9471ac1fe'),
+    # r2full's low-byte flag at 555CA0 arg4 branches around this Solver gate.
+    # 502770 arg3 is only its iteration cap, NOT the r2full flag.
+    0x555CA4: '8b5c2428', 0x555CAC: '84db7407',
+    0x555CB0: 'c6868c27000000',
+    0x502770: '64a12c000000', 0x502878: '8b5c245c', 0x502BEA: 'c21000',
+    0x18F12AA: 'e8c114c1fe', 0x18F0D24: 'e9471ac1fe',
+    # PIC calls push the preferred-image fallthrough, not an emitted address.
+    0x18F0209: 'e800000000', 0x18ED03A: 'e800000000580521010000c3',
+    # Register-indirect accesses to per-bank overlay flag cell 18ED160.
+    0x18ED16F: '833801', 0x18ED20C: '8910', 0x18ED22F: '8910',
+    # Q=F+20: body array+400/count+440 are canonical F+420/F+460.
+    0x580B77: '8d4e20e801130000',
+    0x581E8F: '39be40040000', 0x581E9C: '8dae00040000',
+    0x581EAC: '8b8640040000', 0x581EB9: '8b5d00',
+    0x581EC4: 'ff5204', 0x581EEA: 'ff5208',
+}
+# Only these byte-authenticated user-mode flag restores are ordinary RAW rows.
+# The emitter preserves flags and handles overlay native code-identity reads.
+ARMY_COMMAND_FLAG_STACK = {
+    0x18F0A10: '9c', 0x18F0A11: '60', 0x18F0A81: '61', 0x18F0A82: '9d',
+    0x18F0A96: '9c', 0x18F0A97: '60', 0x18F0B06: '61', 0x18F0B07: '9d',
+    0x18F0D00: '9c', 0x18F0D1E: '9d', 0x18F0D23: '9d',
+    0x18ED0CF: '9c', 0x18ED0D0: '60', 0x18ED0FC: '61', 0x18ED0FD: '9d',
+    0x18ED10B: '9c', 0x18ED10C: '60', 0x18ED14A: '61', 0x18ED14B: '9d',
+    0x18ED200: '9c', 0x18ED201: '60', 0x18ED20E: '61', 0x18ED20F: '9d',
+    0x18ED226: '9c', 0x18ED227: '60', 0x18ED231: '61', 0x18ED232: '9d',
+}
+ARMY_WORKER_GATES = {
+    0x6529A4: 3, 0x621647: 3,               # node-ID, before model+5C
+    0x55F45C: 4,                            # RNG, before the initial read
+    0x4FFD20: 5, 0x444B40: 5,              # aggregate growth
+    0x617510: 6, 0x611CF0: 6,              # flag=1 solver entries
+    0x555CB0: 6,                            # only r2full true arm; flag0 bypasses
+    0xE205A7: 7, 0xFF7F20: 7, 0xFF7EF0: 7, 0x522DE0: 7,
+    0x10D3140: 7, 0x4FFCF0: 7, 0x126E016: 7, # exact-site arena intercepts only
+    0xE2059C: 8, 0xE24EF0: 8,              # PeekMessageW boundaries
+    0x572AB8: 8, 0x569D10: 8, 0x56D910: 8, 0x56D8B0: 8,
+    0x584E10: 8,                            # MOVE periodic callback, never native
+    0x582DD0: 9,                            # measured driver's unqualified +4 update
+    0x10FBBE8: 12, 0x10FBBF3: 12,          # no delayed leave/enter
+    0x126DF40: 7, 0x126E299: 7, 0x126DEF6: 7,
+}
+ARMY_SCRATCH_REBINDS = {
+    0x14A3ED8: (0x53C352, 0x53C35E, 0x53C36A, 0x53C376),
+    0x14A3EDC: (0x53C203, 0x53C245, 0x53C296),
+    0x14A3EE0: (0x53C1FB, 0x53C254, 0x53C2A5, 0x53C2E7, 0x53C336, 0x53C382),
+    0x14A3EE4: (0x53C210, 0x53C25D, 0x53C28A, 0x53C2B6, 0x53C2ED),
+    0x14A3EE8: (0x53C1C3, 0x53C394, 0x53C3A1, 0x53C3B8),
+    0x14A3EC8: (0x53D2E4, 0x53D31C, 0x53D354),
+    0x14A3ECC: (0x53D2B9, 0x53D32B, 0x53D363, 0x53D397, 0x53D3C7, 0x53D3CE, 0x53E1A5),
+    0x14A3ED0: (0x53D306, 0x53D340, 0x53D34C, 0x53D380, 0x53D39D, 0x53D415, 0x53D732, 0x53D788),
+    0x14A3ED4: (0x53D27B, 0x53E1F1, 0x53E1FE, 0x53E215),
+    # Third, per-bank 502770 scratch vector: header+409C..40AC, epoch+40B0.
+    0x14A40B0: (0x502783, 0x502BED, 0x502BFA, 0x502C39),
+    0x14A40A4: (0x5027D9, 0x5027E5, 0x50280E, 0x502C16),
+    0x14A40AC: (0x5027F7, 0x502806, 0x502826, 0x502833, 0x50285D,
+                0x5028C0, 0x502918, 0x502A58, 0x502B9D, 0x502C2A),
+    0x14A40A8: (0x5027FE, 0x50282B, 0x50283F, 0x502854, 0x502868,
+                0x5028A7, 0x5028EE, 0x5029C8, 0x502B23, 0x502B98,
+                0x502BAA, 0x502BDC, 0x502C20),
+    0x14A409C: (0x502C0C,),
+}
+
+
+def emit_army_private_metadata(image):
+    analysis = HERE.parent.parent / 'analysis'
+    inventory, words = set(), {}
+    roots = set(ARMY_WORKER_ROOTS + ARMY_COMMAND_ROOTS)
+    for filename in ('army-formation-closure.json', 'army-fsm-step-closure.json',
+                     'army-identity-member-closure.json'):
+        report = json.loads((analysis / filename).read_text(encoding='utf-8'))
+        if report.get('image_sha256', report.get('sha256')) != APPROVED_SHA256:
+            fail(f'{filename}: army worker inventory belongs to another image')
+        for function in (*report.get('functions', {}).values(), *report.get('targets', {}).values()):
+            for line in function.get('instructions', ()):
+                match = re.match(r'^([0-9A-Fa-f]{8})\s', line)
+                if match:
+                    inventory.add(int(match.group(1), 16))
+        for address, values in report.get('table_words', {}).items():
+            for index, value in enumerate(values):
+                va = int(address, 16) + 4 * index
+                target = int(value, 16) if isinstance(value, str) else value
+                if struct.unpack('<I', image.read(va, 4))[0] != target:
+                    fail(f'{filename}: table word {va:#x} changed')
+                words[va] = target
+                roots.add(target)
+        for row in report.get('member_tables', ()):
+            for offset, key in ((0xE0, 'e0'), (0xE4, 'e4')):
+                address, target = int(row['table'], 16) + offset, int(row[key], 16)
+                if struct.unpack('<I', image.read(address, 4))[0] != target:
+                    fail(f'{filename}: member getter word {address:#x} changed')
+                words[address] = target
+                roots.add(target)
+            for slot in (0xB8, 0xDC):
+                address = int(row['table'], 16) + slot
+                target = struct.unpack('<I', image.read(address, 4))[0]
+                words[address] = target
+                roots.add(target)
+            # Assignment queries F4 -> 64FA80 -> A8; the driver selector
+            # queries EC. All are read-only constructor-grounded predicates.
+            for slot in (0xF4, 0xA8, 0xEC):
+                address = int(row['table'], 16) + slot
+                target = struct.unpack('<I', image.read(address, 4))[0]
+                words[address] = target
+                roots.add(target)
+        for table, target in report.get('member_slot_98', {}).items():
+            words[int(table, 16) + 0x98] = int(target, 16)
+            roots.add(int(target, 16))
+        identity = report.get('identity_table')
+        if identity:
+            words[int(identity['table'], 16)] = int(identity['slot0'], 16)
+            roots.add(int(identity['slot0'], 16))
+    for address, target in {**ARMY_COMMAND_WORDS, **ARMY_COMMAND_COPIED_LAYOUT_WORDS}.items():
+        if struct.unpack('<I', image.read(address, 4))[0] != target:
+            fail(f'army command table word {address:#x} changed')
+        words[address] = target
+        if address in ARMY_COMMAND_WORDS:
+            roots.add(target)
+    # 620ED0 constructs type-0 layout. 5821DF is its +10 cap query,
+    # not a command execute site (the latter are 581EC4 and 581EEA).
+    layout_slot, layout_target = 0x1333AB8, 0x642D00
+    if struct.unpack('<I', image.read(layout_slot, 4))[0] != layout_target:
+        fail('army worker type-0 layout +10 virtual changed')
+    words[layout_slot] = layout_target
+    for va, expected in {**ARMY_COMMAND_PINS, **ARMY_COMMAND_FLAG_STACK}.items():
+        if image.read(va, len(expected) // 2) != bytes.fromhex(expected):
+            fail(f'army command runtime contract {va:#x} changed')
+    # Authenticate full ABI wrappers and the owner-only copied-vtable constructor
+    # without making any of their entry or interior instructions executable.
+    abi_inventory = set()
+    for va in (0x10D3140, 0x444B40, 0x4FFCF0, 0x126E016, 0x5316FC, 0x18ED240):
+        body = bytes.fromhex(ARMY_COMMAND_PINS[va])
+        abi_inventory.update(ins.address for ins in ENGINE.disasm(body, va))
+    inventory.update(abi_inventory)
+    roots.update(abi_inventory)
+    # Explicit roots and constructor-grounded table targets, never arbitrary
+    # indirect-target discovery or native execution on a participant.
+    pending = list(ARMY_WORKER_ROOTS + ARMY_COMMAND_ROOTS) + list(ARMY_COMMAND_WORDS.values())
+    supplemental = set()
+    while pending:
+        va = pending.pop()
+        if va in supplemental or va in inventory:
+            continue
+        ins = next(ENGINE.disasm(image.read(va, 15), va, count=1), None)
+        if ins is None:
+            fail(f'army worker root decode failed at {va:#x}')
+        supplemental.add(va)
+        if len(supplemental) > 16384:
+            fail('army worker root closure exceeded its explicit inventory')
+        branch = is_rel_branch(ins)
+        if branch and branch[0] != 'call':
+            pending.append(branch_target(ins))
+        if not ins.group(capstone.CS_GRP_RET) and not (branch and branch[0] == 'jmp'):
+            pending.append(va + ins.size)
+    inventory.update(supplemental)
+    inventory.update(ARMY_WORKER_GATES)
+    roots.update(ARMY_WORKER_GATES)
+    decoded = {}
+    for va in inventory:
+        ins = next(ENGINE.disasm(image.read(va, 15), va, count=1), None)
+        if ins is None:
+            fail(f'army worker inventory decode failed at {va:#x}')
+        decoded[va] = ins
+    # Pin all 76 absolute operands even though identity-preserving address
+    # translation, rather than literal pointer substitution, implements rebase.
+    for cell, sites in ARMY_SCRATCH_REBINDS.items():
+        for site in sites:
+            ins = decoded.get(site)
+            if ins is None or not any(
+                    (op.type == x86.X86_OP_IMM and (op.imm & 0xFFFFFFFF) == cell) or
+                    (op.type == x86.X86_OP_MEM and (op.mem.disp & 0xFFFFFFFF) == cell)
+                    for op in ins.operands):
+                fail(f'army scratch rebind {site:#x} -> {cell:#x} changed')
+    if sum(map(len, ARMY_SCRATCH_REBINDS.values())) != 76:
+        fail('army scratch absolute-operand census changed')
+    warm = {0x53C1CE: bytes.fromhex('0f8fc0010000'),
+            0x53D286: bytes.fromhex('0f8f650f0000'),
+            0x502793: bytes.fromhex('0f8f54040000')}
+    for va, expected in warm.items():
+        if image.read(va, len(expected)) != expected:
+            fail(f'army scratch warm branch {va:#x} changed')
+    for site, target in ((0x53C371, 0x53D1A0), (0x580A7C, 0x53C180)):
+        if branch_target(decoded[site]) != target:
+            fail(f'army scratch internal edge {site:#x} changed')
+    if image.read(0x53C391, 3) != bytes.fromhex('c20400') or image.read(0x53E1CC, 3) != bytes.fromhex('c20400'):
+        fail('army aggregate ret 4 contract changed')
+    if image.read(0x55F45C, 16) != bytes.fromhex('694850fd43030081c1c39e2600894850'):
+        # Decode-pinned arithmetic, with a separate exact size assertion below.
+        rng = list(ENGINE.disasm(image.read(0x55F45C, 16), 0x55F45C))
+        if [(i.address, i.mnemonic, i.op_str) for i in rng] != [
+                (0x55F45C, 'imul', 'ecx, dword ptr [eax + 0x50], 0x343fd'),
+                (0x55F463, 'add', 'ecx, 0x269ec3'),
+                (0x55F469, 'mov', 'dword ptr [eax + 0x50], ecx')]:
+            fail('army RNG read/arithmetic/store span changed')
+    reachable, pending = set(), list(roots & inventory)
+    while pending:
+        va = pending.pop()
+        if va in reachable or va not in decoded:
+            continue
+        reachable.add(va)
+        if va in ARMY_WORKER_GATES:
+            continue
+        ins = decoded[va]
+        branch = is_rel_branch(ins)
+        if branch:
+            pending.append(branch_target(ins))
+        if not ins.group(capstone.CS_GRP_RET) and not (branch and branch[0] == 'jmp'):
+            pending.append(va + ins.size)
+    if len(reachable) > 98304:
+        fail('army worker instruction graph exceeds the bounded code budget')
+    regids = {'eax': 0, 'ecx': 1, 'edx': 2, 'ebx': 3, 'esp': 4, 'ebp': 5, 'esi': 6, 'edi': 7}
+    aliases = {'al': 'eax', 'ah': 'eax', 'ax': 'eax', 'cl': 'ecx', 'ch': 'ecx', 'cx': 'ecx',
+               'dl': 'edx', 'dh': 'edx', 'dx': 'edx', 'bl': 'ebx', 'bh': 'ebx', 'bx': 'ebx',
+               'sp': 'esp', 'bp': 'ebp', 'si': 'esi', 'di': 'edi'}
+    def reg(regid):
+        name = ENGINE.reg_name(regid)
+        return regids.get(aliases.get(name, name), 8)
+    rows = []
+    for va in sorted(reachable):
+        ins = decoded[va]
+        kind, target, reason, condition = 0, 0, 0, 0
+        base = index = temporary = 8
+        scale = displacement = memory_bytes = write = modrm = address_end = 0
+        branch = is_rel_branch(ins)
+        mem = [op for op in ins.operands if op.type == x86.X86_OP_MEM]
+        if va in ARMY_WORKER_GATES:
+            kind, reason = 7, ARMY_WORKER_GATES[va]
+        elif va in abi_inventory:
+            kind, reason = 7, 7             # authenticate, never execute native ABI
+        elif va in warm:
+            kind = 6
+        elif va in ARMY_COMMAND_FLAG_STACK:
+            kind = 0
+        elif ins.mnemonic in FORBIDDEN_MNEMONICS or ins.mnemonic in ('int3', 'popfd', 'popf', 'iret', 'iretd') or 0x67 in ins.prefix:
+            kind, reason = 7, 18
+        elif ins.group(capstone.CS_GRP_RET):
+            kind = 5
+        elif branch:
+            target = branch_target(ins)
+            kind = {'call': 2, 'jmp': 3, 'jcc': 4, 'loop': 7}[branch[0]]
+            condition = ins.bytes[1] & 15 if ins.bytes[0] == 0x0F else ins.bytes[0] & 15
+            if kind == 7:
+                reason = 18
+        elif ins.group(capstone.CS_GRP_CALL) or ins.group(capstone.CS_GRP_JUMP):
+            kind = 2 if ins.group(capstone.CS_GRP_CALL) else 3
+            if ins.operands[0].type == x86.X86_OP_REG:
+                condition = reg(ins.operands[0].reg) + 1
+        elif ins.mnemonic.startswith(('rep movs', 'rep stos')) or (ins.mnemonic in ('movsb', 'movsw', 'movsd') and len(mem) == 2) or ins.mnemonic in ('stosb', 'stosw', 'stosd'):
+            kind, condition = 8, (1 if 'stos' in ins.mnemonic else 0) | (2 if ins.prefix[0] in (0xF2, 0xF3) else 0)
+            memory_bytes = 1 if ins.mnemonic.endswith('b') else 2 if ins.mnemonic.endswith('w') else 4
+        elif mem and ins.mnemonic not in ('lea', 'nop'):
+            kind = 1
+        if mem and kind in (1, 2, 3):
+            op = mem[0]
+            base, index, scale, displacement = reg(op.mem.base), reg(op.mem.index), op.mem.scale, op.mem.disp & 0xFFFFFFFF
+            memory_bytes, write = op.size, 1 if op.access & capstone.CS_AC_WRITE else 0
+            modrm = ins.modrm_offset
+            address_end = ins.disp_offset + ins.disp_size if ins.disp_size else modrm + 1 + (1 if ins.modrm & 7 == 4 else 0)
+            if op.mem.segment:
+                if ENGINE.reg_name(op.mem.segment) == 'fs' and not write and kind == 1:
+                    kind = 0  # host CRT TLS reads remain readable; warm branches are removed
+                else:
+                    kind, reason = 7, 18
+            if len(mem) != 1 or ins.prefix[0] == 0xF0 or ins.mnemonic == 'pop':
+                kind, reason = 7, 18
+            if kind == 1:
+                used = {reg(r) for r in sum((list(rs) for rs in ins.regs_access()), [])}
+                used.update((base, index))
+                temporary = next((r for r in (0, 1, 2, 3, 6, 7) if r not in used), 8)
+                if temporary == 8 or not op.access or ins.mnemonic.startswith(('fnstenv', 'fstenv', 'fxsave', 'xsave')):
+                    kind, reason = 7, 18
+        # An incomplete retained CFG is an explicit occurrence refusal, never a
+        # partially emitted graph whose missing fallthrough fails initialization.
+        if kind == 4 and target not in reachable:
+            kind, reason = 7, 9
+        if kind not in (3, 5, 7) and va + ins.size not in reachable:
+            kind, reason = 7, 9
+        relocations = sum(1 << (r - va) for r in image.span_relocs(va, ins.size))
+        rows.append((va, ins.size, fnv1a64(ins.bytes), relocations, kind, target, va + ins.size,
+                     base, index, scale, displacement, memory_bytes, write,
+                     temporary, modrm, address_end, condition, reason))
+    out = ['#if defined(KNTWR_DEFINE_ARMY_PRIVATE_METADATA)',
+           '/* W9 private worker closure: ARMY_WORKER_581F30 / 57F070 / 582530 / 585D50 / 585740;',
+           '   ARMY_AGG_53C180 [53C180,53C3CA), ARMY_AGG_53D1A0 [53D1A0,53E227).',
+           '   MOVE 1325470 Tier A/B; 10 driver selectors, 23 nav predicates, 7 layout cap classes;',
+           '   76 absolute scratch pins + private 18ED160; warm NOPs at 53C1CE/53D286/502793. */',
+           'static const kntwr_army_instruction kntwr_army_instructions[] = {']
+    for row in rows:
+        out.append('    { ' + ', '.join(f'0x{n:X}ull' if k == 2 else f'0x{n:X}u' for k, n in enumerate(row)) + ' },')
+    out.extend(('};', 'static const kntwr_army_table_word kntwr_army_words[] = {'))
+    for address, value in sorted(words.items()):
+        out.append(f'    {{ 0x{address:X}u, 0x{value:X}u }},')
+    out.extend(('};',
+                'const kntwr_army_instruction* kntwr_army_private_specs(uint32_t* count) {',
+                '    if (count) *count = (uint32_t)(sizeof(kntwr_army_instructions) / sizeof(kntwr_army_instructions[0]));',
+                '    return kntwr_army_instructions;', '}',
+                'const kntwr_army_table_word* kntwr_army_private_tables(uint32_t* count) {',
+                '    if (count) *count = (uint32_t)(sizeof(kntwr_army_words) / sizeof(kntwr_army_words[0]));',
+                '    return kntwr_army_words;', '}',
+                '#endif /* KNTWR_DEFINE_ARMY_PRIVATE_METADATA */'))
+    return '\n'.join(out)
+
+
 def emit(image, registry, plans, header_bindings, header_clones, grid=None):
     out = []
     w = out.append
@@ -4146,8 +4601,13 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
         lit_names = []
         for k, (dest, data) in enumerate(plan.literals):
             if name == 'AVOID_5A8A60':
+                if k != 0 or dest != 0 or len(data) != 82 or data[0x47:0x4D] != b'\x90' * 6:
+                    fail('AVOID root: private prologue transfer differs from the pinned layout')
+                w('static const uint8_t kntwr_root_private_prologue_nops[] = {')
+                w(c_hex_bytes(data[0x47:0x4D]))
+                w('};')
                 lit_names.append('kntwr_root_join')
-                continue  # never duplicate the production ownership algorithm
+                continue  # share the authoritative algorithm; replace only the moved prologue
             w(f'static const uint8_t kntwr_literal_{name}_{k}[] = {{')
             w(c_hex_bytes(data))
             w('};')
@@ -4160,7 +4620,15 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
             elif kind == 'copy_from':
                 w(f'    {{ KNTWR_COPY, 0x{dest:X}u, 0x{b:X}u, KNTWR_SRC_{a["name"]}, 0, 0, 0 }},')
             else:
-                w(f'    {{ KNTWR_LITERAL, 0x{dest:X}u, 0x{len(a):X}u, 0, 0, 0, {lit_names[li]} }},')
+                if name == 'AVOID_5A8A60':
+                    # Data operations must have disjoint exact coverage. Keep
+                    # both shared join slices around the clone-only six NOPs;
+                    # the two rel32 fixups below are applied afterwards.
+                    w('    { KNTWR_LITERAL, 0x0u, 0x47u, 0, 0, 0, kntwr_root_join },')
+                    w('    { KNTWR_LITERAL, 0x47u, 0x6u, 0, 0, 0, kntwr_root_private_prologue_nops },')
+                    w('    { KNTWR_LITERAL, 0x4Du, 0x5u, 0, 0, 0, kntwr_root_join + 0x4D },')
+                else:
+                    w(f'    {{ KNTWR_LITERAL, 0x{dest:X}u, 0x{len(a):X}u, 0, 0, 0, {lit_names[li]} }},')
                 li += 1
         for kind, field, target in plan.fixups:
             opk = 'KNTWR_ABSOLUTE' if kind == 'abs' else 'KNTWR_RELATIVE'
@@ -4220,6 +4688,7 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
     if grid is None:
         grid = grid_metadata(plans, header_clones, HERE.parent.parent / 'analysis' / 'native-grid-reader-census.json')
     w(emit_grid_metadata(grid))
+    w(emit_army_private_metadata(image))
     return '\n'.join(out) + '\n'
 
 

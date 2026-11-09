@@ -82,9 +82,9 @@ static void __fastcall Notify(void* p,void*,const U* packet) {
 }
 struct Point { float x,z; };
 struct Fixture {
- B agent[0x140]{}, owners[3][0x48]{}, edges[3][4][0x50]{}, terrain[0x28]{}, environment[0xFF0]{};
+ B agent[0x140]{}, owners[3][0x5C]{}, edges[3][4][0x50]{}, terrain[0x28]{}, environment[0xFF0]{};
  U agent_vt[28]{}, owner_vt[10]{}, eligible_vt[1]{}, notification_vt[3]{};
- U context[3]{},model[40]{},candidates[3]{},list[5]{},scratch[1]{},adjacency[3][4][4]{};
+ U context[3]{},model[49]{},candidates[3]{},list[5]{},scratch[1]{},adjacency[3][4][4]{};
  float cells[32]{};
  Fixture() {
   agent_vt[0x14/4]=Fn(&Identity); agent_vt[0x50/4]=Fn(&Capable); agent_vt[0x64/4]=Fn(&Leave); agent_vt[0x68/4]=Fn(&Land); agent_vt[0x6C/4]=Fn(&Secondary);
@@ -211,8 +211,250 @@ static void TargetOracle() {
  for(U rank=0;rank<8;++rank) { Equal(functions[9-rank],targets[rank*2],"top target can arrive after initial eight"); Equal(10-rank,targets[rank*2+1],"top target exact count"); }
  e::Stop(); U stopped[64]; e::Sample(words,stopped); Require(!std::memcmp(stopped,targets,sizeof(targets)),"target evidence retained after stop");
 }
+// The ordered-owner oracle runs before any Capture/ShadowBefore in this process.
+// It imports the same native rings through the production sweep scene builder;
+// recording vtables retain the legacy oracle's explicit gameplay/RNG limitation.
+struct OwnedFixture : Fixture {
+ U nodes[3][7]{},heads[1]{},grid[10]{},tree[20]{},root[14]{};
+ OwnedFixture() {
+  for(U i=0;i<3;++i) {
+   nodes[i][0]=0x40; nodes[i][3]=A(owners[i]); nodes[i][5]=i+1<3?A(nodes[i+1]):0;
+   const float cx=static_cast<float>(i)*4;
+   Put<float>(owners[i],0x44,cx-2); Put<float>(owners[i],0x4C,-2);
+   Put<float>(owners[i],0x50,cx+2); Put<float>(owners[i],0x58,2);
+  }
+  heads[0]=A(nodes); grid[0]=A(heads); Put<float>(grid,0x24,1);
+  tree[0x4C/4]=A(root)-0xC; model[0xA8/4]=A(grid); model[0xC0/4]=A(tree);
+  Put<float>(root,4,-2); Put<float>(root,0xC,-2); Put<float>(root,0x10,10); Put<float>(root,0x18,2);
+ }
+};
+struct OwnedProbe {
+ e::WorkerContext* context; void* agent; const std::vector<U>* candidates; uint64_t token;
+ bool attempted=false,begin_refused=false,env_refused=false,prepare_refused=false,stop_refused=false;
+};
+static OwnedProbe* owned_probe;
+static U owned_policy_calls;
+static bool ReentrantStopRefused() {
+ bool refused=false;
+ __try { e::Stop(); }
+ __except(kntwr_sweep::RefusalFilter(GetExceptionCode())) { refused=true; }
+ return refused;
+}
+static B __fastcall OwnedPolicy(void* p,void*) {
+ ++owned_policy_calls;
+ if(owned_probe && !owned_probe->attempted) {
+  OwnedProbe& probe=*owned_probe; probe.attempted=true;
+  probe.begin_refused=e::BeginOwned(*probe.context)==0;
+  e::Result nested{};
+  probe.env_refused=!e::EnvOwned(*probe.context,probe.agent,*probe.candidates,nested);
+  probe.prepare_refused=!e::PrepareWorker(*probe.context,*probe.context->scene);
+  e::EndOwned(*probe.context,probe.token);
+  probe.stop_refused=ReentrantStopRefused();
+ }
+ return Get<B>(p,0x40);
+}
+static void RefusedOwned(e::WorkerContext& c,OwnedFixture& f,const std::vector<U>& candidates,const char* what) {
+ B before[sizeof(f.agent)]; std::memcpy(before,f.agent,sizeof(before)); const U events=observed.event_count;
+ const uint64_t epoch=e::OwnedMutationEpoch(c);
+ e::Result out{};
+ Require(!e::EnvOwned(c,f.agent,candidates,out),what);
+ Require(!std::memcmp(before,f.agent,sizeof(before)),"refused owner entry leaves receiver unchanged");
+ Equal(events,observed.event_count,"refused owner entry invokes no transition callback");
+ Require(e::OwnedMutationEpoch(c)==epoch,"refused owner admission cannot invalidate captured suffixes");
+}
+static void CompareOwned(e::WorkerContext& c,OwnedFixture& f,const std::vector<U>& candidates,const char* name) {
+ current=name; ++cases; ResetFp();
+ Require(candidates.size()<=3,"native fixture candidate list remains in bounds");
+ f.list[3]=static_cast<U>(candidates.size());
+ for(U i=0;i<f.list[3];++i) f.candidates[i]=candidates[i];
+ B before[sizeof(f)],native_after[sizeof(f)]; std::memcpy(before,&f,sizeof(f));
+ Original(f); const e::Result native_events=observed; std::memcpy(native_after,&f,sizeof(f));
+ std::memcpy(&f,before,sizeof(f)); observed={}; notification_agent=f.agent; owned_policy_calls=0;
+ e::Result result{}; ResetFp();
+ Require(e::EnvOwned(c,f.agent,candidates,result),"explicit owner executes without legacy capture initialization");
+ Require(!std::memcmp(native_after,&f,sizeof(f)),"owned receiver outputs and unchanged geometry match mapped original");
+ Equal(native_events.event_count,result.event_count,"owned result has native event count");
+ Equal(native_events.event_count,observed.event_count,"owned replay invokes every native callback");
+ for(U i=0;i<native_events.event_count;++i) {
+  const auto& expected=native_events.events[i];
+  const auto& actual=observed.events[i]; const auto& recorded=result.events[i];
+  Equal(static_cast<U>(expected.kind),static_cast<U>(actual.kind),"owned callback kind");
+  Equal(expected.receiver,actual.receiver,"owned callback receiver"); Equal(expected.target,actual.target,"owned callback target");
+  Equal(expected.owner,actual.owner,"owned callback sees native owner"); Equal(expected.b4,actual.b4,"owned callback sees native B4"); Equal(expected.b5,actual.b5,"owned callback sees native B5");
+  Equal(static_cast<U>(expected.kind),static_cast<U>(recorded.kind),"owned recorded event kind");
+  Equal(expected.receiver,recorded.receiver,"owned recorded event receiver"); Equal(expected.target,recorded.target,"owned recorded event target");
+  Equal(expected.owner,recorded.owner,"owned recorded event owner"); Equal(expected.b4,recorded.b4,"owned recorded event B4"); Equal(expected.b5,recorded.b5,"owned recorded event B5");
+  for(U j=0;j<4;++j) { Equal(expected.args[j],actual.args[j],"owned callback argument bits"); Equal(expected.args[j],recorded.args[j],"owned recorded argument bits"); }
+ }
+ Equal(0,c.scratch.count,"owned FIFO drained"); Equal(0,c.scratch.touched_count,"owned touched list drained");
+}
+enum class OwnedThreadMode { Unauthorized, Migrate, Stop };
+struct OwnedThread {
+ e::WorkerContext* context; OwnedFixture* fixture; const std::vector<U>* candidates;
+ OwnedThreadMode mode; uint64_t previous_token;
+ HANDLE ready=nullptr,go=nullptr,done=nullptr;
+ uint64_t token=0; bool entered=false; e::Result result{};
+};
+static DWORD WINAPI OwnedThreadMain(void* raw) {
+ ResetFp();
+ OwnedThread& call=*static_cast<OwnedThread*>(raw);
+ SetEvent(call.ready);
+ if(WaitForSingleObject(call.go,INFINITE)!=WAIT_OBJECT_0) return 1;
+ if(call.mode==OwnedThreadMode::Stop) e::Stop();
+ else {
+  call.token=e::BeginOwned(*call.context);
+  call.entered=e::EnvOwned(*call.context,call.fixture->agent,*call.candidates,call.result);
+  e::EndOwned(*call.context,call.mode==OwnedThreadMode::Unauthorized?call.previous_token:call.token);
+ }
+ SetEvent(call.done); return 0;
+}
+static void OnOwnedThread(OwnedThread& call) {
+ call.ready=CreateEventW(nullptr,TRUE,FALSE,nullptr); call.go=CreateEventW(nullptr,TRUE,FALSE,nullptr); call.done=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+ Require(call.ready && call.go && call.done,"create owner handoff barriers");
+ HANDLE thread=CreateThread(nullptr,0,&OwnedThreadMain,&call,0,nullptr); Require(thread!=nullptr,"create owner handoff thread");
+ Require(WaitForSingleObject(call.ready,INFINITE)==WAIT_OBJECT_0,"owner handoff reaches ready barrier");
+ Require(SetEvent(call.go)!=0,"release owner handoff barrier");
+ Require(WaitForSingleObject(call.done,INFINITE)==WAIT_OBJECT_0,"owner handoff reaches completion barrier");
+ Require(WaitForSingleObject(thread,INFINITE)==WAIT_OBJECT_0,"join owner handoff thread");
+ DWORD code=1; Require(GetExitCodeThread(thread,&code)!=0 && code==0,"owner handoff exits cleanly");
+ CloseHandle(thread); CloseHandle(call.ready); CloseHandle(call.go); CloseHandle(call.done);
+ call.ready=call.go=call.done=nullptr;
+}
+static void OwnedOracle() {
+ current="owned environment without prior shadow capture"; ++cases;
+ e::Stop(); Require(e::Start({delta,73,true,false}),"start enabled environment without shadow capture");
+ OwnedFixture f; f.list[3]=1; f.owner_vt[0x24/4]=Fn(&OwnedPolicy);
+ const std::vector<U> candidates{A(f.owners[0])};
+ kntwr_sweep::WorkerScene scene;
+ Require(kntwr_sweep::PrepareScene(scene,A(f.model),delta,73),"freeze actual native grid and polygon rings");
+ Equal(3,static_cast<U>(scene.owners.size()),"scene imports all three native owners");
+ Equal(12,static_cast<U>(scene.edges.size()),"scene imports all twelve native polygon edges");
+ e::WorkerContext c,other;
+ Require(e::PrepareWorker(c,scene) && e::PrepareWorker(other,scene),"prepare independent owner contexts");
+ observed={}; RefusedOwned(c,f,candidates,"prepared context alone cannot authorize owner entry");
+ const uint64_t token=e::BeginOwned(c); Require(token!=0,"begin owner scope without legacy initialization");
+ Require(!e::BeginOwned(c),"nested owner scope refused");
+ Require(!e::BeginOwned(other),"concurrent second context refused");
+ RefusedOwned(other,f,candidates,"owner token cannot authorize another context");
+ e::EndOwned(other,token); e::EndOwned(c,token+1);
+ CompareOwned(c,f,candidates,"unattached in-bounds owner acquisition without shadow capture");
+ Equal(A(f.owners[0]),Get<U>(f.agent,0x10),"owned path actually acquires containing polygon");
+ Equal(1,owned_policy_calls,"owned path executes the live candidate policy");
+ Equal(0,observed.event_count,"ordinary acquisition invents no native callback");
+ B before[sizeof(f.agent)]; std::memcpy(before,f.agent,sizeof(before));
+ OwnedThread unauthorized{&c,&f,&candidates,OwnedThreadMode::Unauthorized,token};
+ OnOwnedThread(unauthorized);
+ Require(!unauthorized.token && !unauthorized.entered,"nonowner thread cannot begin or execute active scope");
+ Require(!std::memcmp(before,f.agent,sizeof(before)),"nonowner thread leaves live receiver untouched");
+ Put<U>(f.agent,0x10,0);
+ OwnedProbe probe{&c,f.agent,&candidates,token};
+ notification_agent=f.agent; observed={}; owned_probe=&probe; e::Result reentrant{}; ResetFp();
+ const bool reentrant_ok=e::EnvOwned(c,f.agent,candidates,reentrant); owned_probe=nullptr;
+ Require(reentrant_ok && probe.attempted,"real owner policy reaches reentrant entry probe");
+ Require(probe.begin_refused && probe.env_refused && probe.prepare_refused && probe.stop_refused,"callback rejects nested ownership, environment, preparation and teardown");
+ Equal(A(f.owners[0]),Get<U>(f.agent,0x10),"reentrant refusal preserves outer owner acquisition");
+ Put<U>(f.agent,0x10,0);
+ CompareOwned(c,f,candidates,"scope survives foreign and reentrant End attempts");
+ e::EndOwned(c,token); RefusedOwned(c,f,candidates,"matching End revokes owner entry");
+ Put<U>(f.agent,0x10,0); f.Air(0,-1); notification_agent=f.agent; observed={}; ResetFp();
+ OwnedThread migrated{&c,&f,&candidates,OwnedThreadMode::Migrate,0};
+ OnOwnedThread(migrated);
+ Require(migrated.token && migrated.token!=token && migrated.entered,"quiescent owner scope migrates to another thread");
+ Equal(A(f.owners[0]),Get<U>(f.agent,0x10),"migrated owner attaches containing polygon");
+ Equal(0,Get<B>(f.agent,0xB4),"migrated owner lands live receiver");
+ Equal(1,observed.event_count,"migrated owner replays one native transition");
+ Equal(static_cast<U>(e::EventKind::Land),static_cast<U>(observed.events[0].kind),"migrated transition is Land");
+ Equal(Fn(&Land),observed.events[0].target,"migrated transition invokes actual receiver vtable");
+ const uint64_t returned=e::BeginOwned(c); Require(returned!=0,"quiescent ownership migrates back to original thread");
+ Put<U>(f.agent,0x10,0); f.Air(0,-3); f.Surface(-1,1);
+ const std::vector<U> empty;
+ CompareOwned(c,f,empty,"owned notification and secondary callback match mapped original");
+ Equal(1,Get<B>(f.agent,0xB5),"owned surface crossing publishes secondary state");
+ Equal(2,observed.event_count,"owned surface crossing replays notification then secondary");
+ Equal(static_cast<U>(e::EventKind::Notification),static_cast<U>(observed.events[0].kind),"owned notification precedes transition");
+ Equal(static_cast<U>(e::EventKind::Secondary),static_cast<U>(observed.events[1].kind),"owned secondary follows notification");
+ OwnedThread stopped{&c,&f,&candidates,OwnedThreadMode::Stop,0}; OnOwnedThread(stopped);
+ RefusedOwned(c,f,candidates,"Stop revokes an outstanding token on another thread");
+ Require(!e::BeginOwned(c),"stopped environment cannot open owner scope");
+ e::EndOwned(c,returned);
+ Require(e::Start({delta,73,true,false}),"restart same generation creates fresh owner lifecycle");
+ Require(!e::BeginOwned(c),"same-generation restart rejects stale prepared context");
+ RefusedOwned(c,f,candidates,"stale context cannot execute after restart");
+ Require(e::PrepareWorker(c,scene),"reprepare context in restarted lifecycle");
+ const uint64_t fresh=e::BeginOwned(c); Require(fresh && fresh!=returned,"fresh prepared context gets new owner token");
+ e::EndOwned(c,returned);
+ Put<B>(f.agent,0xB4,0); Put<B>(f.agent,0xB5,0); Put<U>(f.agent,0x10,0); f.Position(0,0,0);
+ CompareOwned(c,f,candidates,"stale token cannot end restarted owner scope");
+ e::EndOwned(c,fresh); e::Stop();
+}
+static void OwnedMutationEpochOracle() {
+ current="actual ordered policy mutation epochs"; ++cases;
+ Require(e::Start({delta,74,true,false}),"start mutation-epoch lifecycle without shadow capture");
+ OwnedFixture first,second; second.Position(4,0,0);
+ first.owner_vt[0x24/4]=delta+0x447880; first.eligible_vt[0]=delta+0x54E920;
+ kntwr_sweep::WorkerScene scene;
+ Require(kntwr_sweep::PrepareScene(scene,A(first.model),delta,74),"freeze real geometry for mutation epochs");
+ e::WorkerContext c; const uint64_t initial_epoch=e::OwnedMutationEpoch(c);
+ Require(e::PrepareWorker(c,scene),"prepare mutation-epoch context");
+ Require(e::OwnedMutationEpoch(c)==initial_epoch,"worker preparation does not report a native mutation");
+ const std::vector<U> first_candidate{A(first.owners[0])},second_candidate{A(first.owners[1])};
+ const uint64_t token=e::BeginOwned(c); Require(token!=0,"begin pure owner scope");
+ OwnedThread foreign{&c,&second,&second_candidate,OwnedThreadMode::Unauthorized,token};
+ OnOwnedThread(foreign);
+ Require(!foreign.token && !foreign.entered,"owner scope does not authorize another thread");
+ Require(e::OwnedMutationEpoch(c)==initial_epoch,"begin and foreign admission do not report native mutations");
+ CompareOwned(c,first,first_candidate,"first ordinary receiver consumes mapped pure policy");
+ Equal(A(first.owners[0]),Get<U>(first.agent,0x10),"first ordinary result attaches correct owner");
+ Require(e::OwnedMutationEpoch(c)==initial_epoch,"first closed getter acquisition preserves captured suffix epoch");
+ CompareOwned(c,second,second_candidate,"second ordinary receiver consumes mapped pure policy");
+ Equal(A(first.owners[1]),Get<U>(second.agent,0x10),"second ordinary result attaches distinct owner");
+ Require(e::OwnedMutationEpoch(c)==initial_epoch,"second closed getter acquisition preserves captured suffix epoch");
+ e::EndOwned(c,token);
+ Put<U>(first.agent,0x10,0); Put<U>(second.agent,0x10,0);
+ Require(e::PrepareWorker(c,scene),"same-build preparation remains valid");
+ Require(e::OwnedMutationEpoch(c)==initial_epoch,"End and same-build preparation preserve mutation epoch");
+ first.owner_vt[0x24/4]=Fn(&OwnedPolicy);
+ const uint64_t opaque=e::BeginOwned(c); Require(opaque!=0,"opaque policy retains real ordered owner capability");
+ const uint64_t opaque_epoch=e::OwnedMutationEpoch(c);
+ CompareOwned(c,first,first_candidate,"opaque actual Eligible override executes through ordered owner");
+ Equal(1,owned_policy_calls,"opaque override really executes and supplies owner decision");
+ Require(e::OwnedMutationEpoch(c)==opaque_epoch+1,"one actual opaque Eligible call advances captured suffix epoch once");
+ first.owner_vt[0x24/4]=delta+0x447880; first.eligible_vt[0]=Fn(&Eligible);
+ const uint64_t active_epoch=e::OwnedMutationEpoch(c);
+ CompareOwned(c,first,first_candidate,"opaque actual Active override executes on retained owner");
+ Equal(0,observed.event_count,"retained owner invokes no transition");
+ Require(e::OwnedMutationEpoch(c)==active_epoch+1,"one actual opaque Active call advances captured suffix epoch once");
+ first.eligible_vt[0]=delta+0x54E920; Put<U>(first.agent,0x10,0);
+ const uint64_t pure_epoch=e::OwnedMutationEpoch(c);
+ CompareOwned(c,first,first_candidate,"pure receiver still executes after opaque callback without rescan");
+ CompareOwned(c,second,second_candidate,"later pure receiver still executes after opaque callback without rescan");
+ Require(e::OwnedMutationEpoch(c)==pure_epoch,"pure suffix does not inherit earlier opaque callback classification");
+ e::EndOwned(c,opaque);
+ Put<U>(first.agent,0x10,0); Put<B>(first.agent,0xB4,1); Put<B>(first.agent,0xB5,1);
+ const uint64_t landing=e::BeginOwned(c); Require(landing!=0,"begin callback and short-circuit owner scope");
+ const uint64_t landing_epoch=e::OwnedMutationEpoch(c);
+ CompareOwned(c,first,first_candidate,"B4+B5 early return executes without native policy");
+ Require(e::OwnedMutationEpoch(c)==landing_epoch,"callback-free early return preserves mutation epoch");
+ Put<B>(first.agent,0xB5,0); first.Air(0,-1);
+ CompareOwned(c,first,first_candidate,"real opaque landing callback executes");
+ Equal(1,observed.event_count,"landing actually invokes native callback");
+ Require(e::OwnedMutationEpoch(c)==landing_epoch+1,"one actual native landing callback advances captured suffix epoch once");
+ Put<U>(second.agent,0x10,0);
+ CompareOwned(c,second,second_candidate,"ordinary receiver executes after native event without rescan");
+ Require(e::OwnedMutationEpoch(c)==landing_epoch+1,"later closed getter does not repeat prior native event epoch");
+ e::EndOwned(c,landing);
+ const uint64_t callback_epoch=e::OwnedMutationEpoch(c);
+ e::Stop();
+ Require(e::Start({delta,74,true,false}),"restart mutation lifecycle at identical scene generation");
+ Require(!e::BeginOwned(c),"stale prepared context cannot regain owner scope after restart");
+ RefusedOwned(c,second,second_candidate,"stale same-generation context cannot execute after callback lifecycle");
+ Require(e::PrepareWorker(c,scene),"fresh lifecycle preparation restores owner context");
+ const uint64_t fresh=e::BeginOwned(c); Require(fresh!=0,"fresh lifecycle opens owner scope");
+ Require(e::OwnedMutationEpoch(c)==callback_epoch,"Stop, restart, preparation and Begin retain the context mutation epoch");
+ e::EndOwned(c,fresh); e::Stop();
+}
 int main(int argc,char** argv) {
- Require(argc==2,"usage: native_env_oracle Napoleon.exe"); Map(argv[1]); e::Start({delta,1,true,true});
+ Require(argc==2,"usage: native_env_oracle Napoleon.exe"); Map(argv[1]); OwnedOracle(); OwnedMutationEpochOracle(); e::Start({delta,1,true,true});
  current="exact activation scratch after a larger scene";
  work.Prepare(65537);
  Equal(65537,static_cast<U>(work.fifo.capacity()),"FIFO retains the complete owner domain");

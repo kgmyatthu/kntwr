@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include <cstddef>
+#include "native_formation_solver.h"
 namespace ntw_formation {
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;   // null man / null slot pointer
@@ -65,14 +66,16 @@ enum Status : int {
     kOk = 0,
     kNoOp = 1,            // formation has no men: 0x5373F0 returns before touching the entry vector
     kBadInput = 2,        // slots < men, slot index out of range, etc.; run the original native path
+    kComputeFailed = 3,   // owned numerical refusal; caller must not publish or run the native assignment
 };
 
 struct SlotResult {
     uint32_t entryCount = 0;               // new formation+0x18 (= entry vector count)
     uint8_t modPreHook = 0;                // 0x18F0200 returned 1
     uint8_t solverRan = 0;
-    uint8_t solverDone = 0;                // return value of the last solver call
-    uint32_t solverIterations = 0;
+    uint32_t firstSolverEax = 0;           // (iterations & ~0xFF) | done, first 0x502770 call
+    uint32_t secondSolverEax = 0;          // second 0x18F1200 call, when secondSolverRan != 0
+    uint8_t secondSolverRan = 0;
     // 0x557C80 results
     uint32_t distanceCount = 0;
     float distanceSum = 0.0f;
@@ -82,6 +85,31 @@ struct SlotResult {
 // scratch must hold at least `men` uint32_t.  entries must hold at least `men` Entry.
 // On kOk the entries are in final formation+0x524 order; entries[k].man is the new formation+0x1C[k].
 int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t* scratch, SlotResult* out);
+
+// Same 0x18F0A00 entry-build, both solves, post-hook and cycle sort, using the oracle-pinned kSimd kernel. `workspace`
+// must be private to the calling thread; no native pointers, process-global solver list or game heap are accessed.
+int AssignUnitSimd(const SlotInput& in, const Constants& c, ntw_solver::Workspace& workspace, Entry* entries,
+                   uint32_t* scratch, SlotResult* out);
+
+// Owner-thread callbacks preserve each original predicate occurrence, including predicates after a solve. A false
+// return is an explicit compute failure. beforeSolve refreshes gathered geometry after preceding native callbacks.
+// The adapter must restore canonical FP state after every callback, before returning to the numerical code.
+struct OwnedAssignmentCallbacks {
+    void* context;
+    bool (*anchored)(void* context, uint32_t man, uint8_t* value);
+    bool (*beforeSolve)(void* context);
+    bool (*unitFlag)(void* context, uint8_t* value);
+};
+
+// Same complete assignment/overlay algorithm, using caller-owned fixed-SSE2 computation and its synchronous row seam
+// through either solve. Entries/scratch must each hold kMaxM records (a changing native predicate can produce more
+// entries than men); every push is checked against kMaxM and the actual slot count. Failure forbids publication/native
+// fallback. Actual slots may exceed kMaxM; only the reachable min(slots,kMaxM) slot prefix need be captured.
+// Owned assignment deliberately omits RefreshStat: the native continuation performs that operation exactly once.
+// Returns only kOk, kNoOp, or kComputeFailed (including every input/shape refusal), never legacy kBadInput.
+int AssignUnitOwned(const SlotInput& in, const Constants& c, ntw_solver::Workspace& workspace, Entry* entries,
+                    uint32_t* scratch, SlotResult* out, ntw_solver::CostRowDispatcher dispatch, void* dispatchContext,
+                    const OwnedAssignmentCallbacks* callbacks = nullptr);
 
 // Exact port of 0x5281D0 (cost) for harness comparisons.
 float PairCost(const SlotInput& in, const Constants& c, uint32_t man, uint32_t slot);

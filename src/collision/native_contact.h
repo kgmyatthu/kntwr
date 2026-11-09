@@ -72,6 +72,12 @@ struct Stage {
     U callback40, thunk44, stubFalse, stubTrue, stubOwner, leaf;
     uint16_t headingBias, angleGate;
     float two, one, angleScale, minDistance, headingFactor, half, dominance, lead;
+    // Selected battle ownership only; legacy BeginStage retains stock arithmetic.
+    bool ownedArithmetic;
+    // Internal Replay owner continuation only. Predict stages never grant virtual execution.
+    bool ownerCapabilities;
+    // Borrowed only by a synchronous Replay continuation; never set on Predict stages.
+    U* replayNativeCallbacks;
 };
 // Callback seam provided by the solver: runs the untouched original contact callback
 // (S vt+0x44 with argument R) and returns false when it faulted.
@@ -82,6 +88,14 @@ U CurrentMode();
 // Owner, before the callback pass. False: plans are not used this stage (every contact
 // then runs the original callback); also refuses a manager that fails the identity pins.
 bool BeginStage(Stage& stage, void* model);
+// Selected battle owner seam. No legacy identity/mode refusal changes its numeric backend.
+// Predict and OwnedShapeThreshold require canonical 0x027F/0x1F80 controls; Replay owns
+// narrow native capabilities and reestablishes those controls after each call.
+bool BeginOwnedStage(Stage& stage, void* model);
+// 0x81A670's shaped-radius decision with fixed owned atan/full-turn conversion. False only
+// when neither shape exists, leaving threshold untouched. Caller owns shape-table lifetime.
+bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
+    float dx, float dz, float rr, float rs, U headingR, U headingS) noexcept;
 // Owner, after the callback pass (checks the runtime words, publishes timers and the maximum).
 void EndStage(Stage& stage, U contacts);
 // Pure; any thread with the owner's MXCSR/x87 control word installed. Never faults out.
@@ -90,10 +104,15 @@ void CountPlan(const Plan& plan);   // owner-side census of one plan
 // wallUs: QPC around the plan dispatch; threadUs: per-chunk QPC occupancy (elapsed inside each
 // chunk, including preemption; not CPU time) summed over owner+workers.
 void AddPlanTime(U wallUs, U threadUs);
-// Owner, in contact order. Both return false iff the original callback/replay faulted or the
-// plan exceeds the active bitmap's serial contract; an out-of-contract original is never called.
+// Owner, in contact order. False on a fault, invalid live model/manager prerequisite or serial
+// contract violation. Selected stale/unsupported plans use the same owned arithmetic and explicit
+// ordered native capabilities; Replay uses Original only for a genuine foreign S+44/R+40 virtual.
+// No invalid stage or unsupported numeric plan selects the old whole contact body.
 bool Shadow(const Stage& stage, const Plan& plan, U index, void* r, void* s, Original original, void* context);
-bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original original, void* context);
+// Counts actual native entries (including tracker appends and high-serial allocation
+// authentication), not port effects or proven stub results. Initialized even on refusal.
+bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original original, void* context,
+    U& native_callbacks);
 void Sample(U out[WordCount]);
 // Avoidance bitset (model+0xC4, shared at combat+0x90 and avoid+0x90) enlargement hooks and counters.
 // AllocBitset/FreeBitset replace the model ctor/dtor allocator calls. AllocBitset requests 0x8014

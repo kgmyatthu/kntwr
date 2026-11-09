@@ -29,5 +29,7 @@ void Snapshot(volatile U* out);         // out[kWords]; word 2 = applied this ru
 bool Install(U imageBase);
 bool Remove();                          // restores the 8 stock bytes; false if the bytes are not ours (module must stay loaded)
 bool Installed();
+// Authenticates only our live 8-byte Detour patch at this image base; unreadable or foreign bytes fail closed.
+bool MatchesInstalled(U imageBase);
 } // namespace kntwr_drag_ladder_hook
 #endif

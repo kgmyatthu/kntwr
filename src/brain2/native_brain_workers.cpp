@@ -12,6 +12,7 @@
 #include "native_brain2.h"
 #include "native_brain_workers.h"
 #include "native_region_table.h"
+#include "../worker/kntwr_pool_census.h"
 #pragma fenv_access(on)
 
 static_assert(sizeof(void*) == 4, "BRAIN_W is the pinned Win32 x86 native closure");
@@ -1082,6 +1083,7 @@ bool Start(const Binding& b) {
     // WorkerServiceGate's fast path addresses the TEB TlsSlots entry directly (index < 64 only).
     g_gateTlsIndex = TlsAlloc();
     g_gateTls = g_gateTlsIndex < 64 ? 0xE10 + 4 * g_gateTlsIndex : 0;
+    kntwr_pool_census::Name(&Chunk, "brain");
     g_dispatch = b.dispatch; g_pool = b.pool;
     g.started = true;
     g_sticky = 0;

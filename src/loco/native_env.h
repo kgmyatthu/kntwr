@@ -45,7 +45,11 @@ void Capture(Agent*, Scratch*, AgentView&, Scene&);
 // Worker context: private scratch only; no scene tape, histogram or diagnostics.
 struct WorkerContext {
  uint32_t image_delta = 0, build = 0;
+ // PrepareWorker stamps this private authorization lifecycle, independently of
+ // the scene build and legacy shadow owner. Never set it at a worker call site.
+ uint64_t owner_lifecycle = 0;
  const kntwr_sweep::WorkerScene* scene = nullptr;
+ uint64_t mutation_epoch = 0;
  bool fp_managed = false;
  kntwr_sweep::FpState fp; WorkerScratch scratch; AgentView view{};
 };
@@ -61,6 +65,21 @@ bool WorkerEnv(WorkerContext&, void* agent, uint32_t originalIdentity, void* nat
 // recorded native callback (Leave/Land/Secondary; Notification via packet), then
 // applies Leave's post-call B4=1/owner=0. Returns false for unknown target/kind.
 bool ReplayEvent(const Event&, void* liveAgent);
+// Explicit ordered-owner seam, independent of optional legacy shadow capture.
+// Begin refuses nested/concurrent scopes and contexts not prepared in the current
+// enabled lifecycle. A nonzero token authorizes this context on the calling thread
+// until matching End (also on that thread); a later quiescent Begin may migrate.
+// Always End in a finally path. Stop revokes tokens and waits for an executing
+// EnvOwned; reentrant Stop from its native callback raises WorkerRefusal.
+uint64_t BeginOwned(WorkerContext&) noexcept;
+void EndOwned(WorkerContext&, uint64_t token) noexcept;
+// Advances only immediately before an actual opaque owned policy/event call,
+// never for preparation or owner scope changes. Lets the owner discard only a
+// not-yet-published compact suffix invalidated by a live callback.
+uint64_t OwnedMutationEpoch(const WorkerContext&) noexcept;
+// Requires the matching explicit owner scope. Uses shared immutable geometry and
+// ordered borrowed candidates; all native policies/events remain real, no clone.
+bool EnvOwned(WorkerContext&, void* agent, const std::vector<uint32_t>& candidates, Result&);
 void Run(AgentView&, Scene&, WorkerScratch&, Result&);
 float SampleTerrain(uint32_t terrain, float x, float z, bool secondary);
 bool Start(const Binding&); void Stop(); void Sample(uint32_t words[WordCount], uint32_t targets[64]);

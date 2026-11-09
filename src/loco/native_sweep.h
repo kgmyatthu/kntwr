@@ -47,6 +47,11 @@ struct Work {
 };
 // Topology/static geometry are cached per battle build; dynamic bytes are read
 // live with the owner blocked during dispatch. Verification runs owner-side only.
+// Movement lanes (--battle-dod) read these dynamic words under sealed-sweep
+// snapshot semantics: every occurrence computes against the start-of-sweep state
+// and the owner applies mutations in canonical order at commit. One-sweep-stale
+// shared geometry is a declared simulation divergence of the DOD opt-in; each
+// row's OWN mover readset is hash-authenticated at commit instead.
 struct WorkerOwner {
     U identity, firstEdge;
     float plane[4];
@@ -117,6 +122,19 @@ bool PureAgentTarget(U agent, U target, U imageDelta);
 uint8_t PureByte(U receiver, U target, U imageDelta);
 bool Capture(Scene& scene, U model, U generation);
 void Run(const Scene& scene, const AgentView& agent, const Aabb& bounds, U mode, Work& work);
+// Selected owner dispatch, distinct from legacy Run: the observer invalidates
+// unpublished caller-owned captures before each unauthenticated real predicate.
+// It must be non-null and must not invoke/replay native capabilities. Only the
+// closed PureByteTarget set is authenticated using this battle's image delta.
+// Canonical x87/SSE state is established on entry and after every real return;
+// callback results, query operands, order and multiplicity remain unchanged.
+struct SelectedPredicates {
+    U image_delta;
+    void* context;
+    void (*before_opaque)(void*);
+};
+void RunSelected(const Scene&, const AgentView&, const Aabb&, U mode, Work&,
+    const SelectedPredicates&);
 bool Start(const Binding& binding);
 void Stop();
 void Sample(U* words);

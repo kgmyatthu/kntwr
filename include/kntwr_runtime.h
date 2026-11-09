@@ -46,6 +46,14 @@ extern "C" {
 #define KNTWR_VA_FLOOR_MASK (0x1Fu << KNTWR_VA_FLOOR_SHIFT) /* bits 22..26: total free VA floor in 32 MiB units (launcher --va-floor-mib 64..1024; 0 = default 256 MiB, encoded 2..16 => 64..512 MiB, 17 = 1024 MiB) */
 #define KNTWR_VA_HOLE_SHIFT 27u
 #define KNTWR_VA_HOLE_MASK (0x1Fu << KNTWR_VA_HOLE_SHIFT) /* bits 27..31: largest free hole floor in 32 MiB units (launcher --va-hole-mib 32..512; 0 = default 128 MiB, encoded 1..16 => 32..512 MiB) */
+#define KNTWR_ARMY_SOLVER_WORKERS 0x1u /* kntwr_config::army_solver_flags bit (launcher --army-solver-workers): opt-in cross-formation batching behind the 0x57B021 command route. Independent of MEMO/SHADOW; requires --workers >= 1 and a routed tick. */
+#define KNTWR_ARMY_SOLVER_FLAGS_VALID KNTWR_ARMY_SOLVER_WORKERS
+#define KNTWR_TICK_SPIN_ASSIST 0x1u /* kntwr_config::scheduling_flags bit (launcher --tick-spin-assist): experimental bounded pool scheduling spins plus legacy tick-scoped IAT wait assistance; simulation unchanged; explicit opt-in, never implied by --features all */
+#define KNTWR_POOL_CENSUS 0x2u /* scheduling_flags: measurement-only opt-in per-dispatch and per-chunk TSC census */
+#define KNTWR_SNAPSHOT_WORKERS 0x4u /* scheduling_flags bit (launcher --snapshot-workers): experimental chunked ntw_pool execution of the 0x78BE50 render snapshot task; explicit opt-in, never implied by --features all */
+#define KNTWR_BATTLE_DOD 0x8u /* scheduling_flags: --battle-dod, default-off shared battle architecture. Simulation-divergent: every peer must match build/settings. Never implied by --features all; no post-activation stock fallback. */
+#define KNTWR_ARMY_PARALLEL 0x10u /* scheduling_flags: --army-parallel, explicit opt-in Stage B frozen-stage army compute/ordinal commit; requires --battle-dod, never implied by --features all. */
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit (launcher --army-solver-memo): bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id; exclusive with KNTWR_ARMY_SOLVER_SHADOW; compatible with KNTWR_ARMY_STORM_CENSUS. */
 #define KNTWR_ARMY_SOLVER_SHADOW 0x20u /* kntwr_config::va_watch_flags bit (launcher --army-solver-shadow): same chain, but the NATIVE 0x502770 stays authoritative; the kernel re-solves a pre-call copy and the result (entries bytes, EAX) is compared and counted; native/kernel inclusive times are recorded per solve. Same requirements as KNTWR_ARMY_SOLVER_MEMO; exclusive with it. */
@@ -71,7 +79,7 @@ enum kntwr_va_word {
     KNTWR_VA_IMAGE_MIB, KNTWR_VA_MAPPED_MIB, KNTWR_VA_MIN_PHASE, KNTWR_VA_MIN_UPTIME_S, KNTWR_VA_RING_NEXT,
     KNTWR_VA_RING_BASE /* = 16 */
 };
-#define KNTWR_ARMY_B0_WORDS 160u /* army_b0_words (KNTWR_ARMY_UNIT_SHADOW, Stage B0 qualification); layout src/army/native_army_unit.h (B0Word), labels KNTWR_ARMY_B0_LABELS */
+#define KNTWR_ARMY_B0_WORDS 192u /* army_b0_words (KNTWR_ARMY_UNIT_SHADOW, Stage B0 qualification + S0 censuses at 160..171, reserved to 191); layout src/army/native_army_unit.h (B0Word), labels KNTWR_ARMY_B0_LABELS */
 #define KNTWR_BRAIN_S0_WORDS 560u /* brain_s0_words (KNTWR_BRAIN_S0 attribution timer); layout src/brain2/native_brain_s0.h (Word/RowWord), labels KNTWR_BRAIN_S0_HEADER_LABELS / KNTWR_BRAIN_S0_ROW_LABELS / KNTWR_BRAIN_S0_ROW_WORD_LABELS */
 #define KNTWR_LOCO_CLONE 0x1u /* kntwr_config::loco_flags bit (launcher --loco-clone): execute admitted movement occurrences through the private LOCO clone family instead of the original code; requires KNTWR_LOCO. */
 #define KNTWR_LOCO_PARALLEL 0x2u /* kntwr_config::loco_flags bit (launcher --loco-parallel): closed movement workers; requires KNTWR_LOCO and KNTWR_LOCO_CLONE. Requested grid/CSR workers also run without this bit. */
@@ -112,6 +120,7 @@ enum kntwr_va_word {
 #define KNTWR_BRAIN_FIRE_SHADOW 0x8u /* Owner-only request-sequencer differential execution; implies gated census. */
 #define KNTWR_BRAIN_PARALLEL 0x10u /* Stage 2 (--brain-parallel): per-soldier brain step on pool workers over private receiver copies, owner-ordered guarded commit; requires BRAIN2 and KNTWR_BRAIN_CENSUS or KNTWR_BRAIN_QUIET. Words: brain_worker_words / brain_worker_phase_words, src/brain2/native_brain_workers.h. */
 #define KNTWR_BRAIN_FINALIZER_SHADOW 0x20u /* --brain-finalizer-shadow: owner-only private-copy rerun of proved 0x819770 calls, bit-exact compare; implies gated census. Words: brain2_unknown_site_words witness 21..23 (native_brain2.h). */
+#define KNTWR_BRAIN_KERNEL_SHADOW 0x4000000u /* --brain-kernel-shadow: qualification-only owner shadow of K0 elided brain calls (row+LCG diff must be empty); implies gated census like other shadows. */
 #define KNTWR_BRAIN_QUIET 0x40u /* --brain-quiet: the performance configuration of KNTWR_BRAIN_PARALLEL (required). Owner-run occurrences execute the ORIGINAL step (no serial gated census clone, no per-service bookkeeping, no first-unresolved histograms, no QPC per service); workers keep their classification gates and the guarded commit; guard misses are counted without block checksums. Excludes KNTWR_BRAIN_CENSUS, TIMING and every shadow flag. Phase telemetry: brain_worker_phase_words. */
 #define KNTWR_BRAIN_UNIT_SHADOW 0x80u /* --brain-unit-shadow: per-unit brain Stage A, shadow only. Before the unchanged site-6 loop, pool workers compute one UnitDecision per unit from unit-level inputs (no writes); after each soldier's native step the owner compares the fields it decided against its unit's decision. Requires BRAIN2; excludes KNTWR_BRAIN_PARALLEL/QUIET. Words: brain_unit_words, src/brain2/native_unit_brain.h. */
 #define KNTWR_BRAIN_S0 0x100u /* --brain-s0: diagnostics-only S0 attribution timer (analysis/native-unit-compromise-plan.md 5.3). Each occurrence's step runs through the BRAIN_S0 clone family whose candidate decision calls (target, drivers, node begin/step, finalizer, order, lookups, stance, path/posture/next-state, fatigue selector, timer/providers) reach counting gates; deterministic 1/64 occurrences are timed with serialized RDTSCP (gate overhead calibrated at start and subtracted). Native work runs exactly once, unchanged; no game-state write (unless combined with the unit bits 0x200..0x4000, whose applies the S0 gates then route to and time). Requires BRAIN2; excludes every other KNTWR_BRAIN_* flag except those unit bits. Words: brain_s0_words, src/brain2/native_brain_s0.h. */
@@ -126,7 +135,16 @@ enum kntwr_va_word {
 #define KNTWR_BRAIN_LOCALITY_PREFETCH 0x20000u /* --brain-locality-prefetch (sets 0x8000|0x20000): alternating 64-occurrence blocks issue PREFETCHT0 for the next worklist entity (its entity lines and chain-object lines, distance 1) from the start of each occurrence; B-A = net gain. Excludes the warm and prefetch2 bits. */
 #define KNTWR_BRAIN_LOCALITY_PREFETCH2 0x40000u /* --brain-locality-prefetch2 (sets 0x8000|0x40000): as prefetch, but entity lines of the entry two ahead and chain lines of the entry one ahead. Excludes the warm and prefetch bits. */
 #define KNTWR_BRAIN_LOCALITY_MARK 0x80000u /* --brain-locality-mark (sets 0x8000|0x80000): pure pass-through runner (no census/touch/TSC; the step is called once) whose stage begin/end emit one manifest-free ETW event each (provider GUID {6e1c4a2b-5d3f-4a7e-9b21-c8f0a3d7e514}, Id 1 begin / Id 2 end, UINT32 stage ordinal; src/brain2/native_brain_locality.h) so a WPR PMC trace can be gated to site-6 windows. Excludes the warm and prefetch bits. */
-#define KNTWR_BRAIN_FLAGS_VALID 0xfffffu
+#define KNTWR_BRAIN_HOT_FINALIZER 0x00100000u /* --brain-hot finalizer: native 0x819770 entry. */
+#define KNTWR_BRAIN_HOT_DISPATCH  0x00200000u /* --brain-hot dispatch: native 0x585D10 entry. */
+#define KNTWR_BRAIN_HOT_STEP      0x00400000u /* --brain-hot step: native 0x66CE00 entry. */
+#define KNTWR_BRAIN_HOT_MODIFIER  0x00800000u /* --brain-hot modifier: native 0x602E00 entry. */
+#define KNTWR_BRAIN_HOT_HELPER    0x01000000u /* --brain-hot helper: native 0x63C440 entry. */
+#define KNTWR_BRAIN_HOT_TERRAIN   0x02000000u /* --brain-hot terrain: native 0x64C5F0 entry. */
+#define KNTWR_BRAIN_LEGACY_FLAGS_VALID 0x000fffffu
+#define KNTWR_BRAIN_HOT_MASK 0x03f00000u
+#define KNTWR_BRAIN_FLAGS_VALID (KNTWR_BRAIN_LEGACY_FLAGS_VALID|KNTWR_BRAIN_HOT_MASK|KNTWR_BRAIN_KERNEL_SHADOW)
+#define KNTWR_BRAIN_HOT_WORDS 16u /* version, requested/installed/bound, bind/install/rollback/restore diagnostics. */
 #define KNTWR_BRAIN_UNIT_POLICY_WORDS 256u /* brain_unit_policy_words: shared header 0..31 (kntwr_unit_policy), fatigue 32..127 (KNTWR_UNIT_FATIGUE_LABELS), posture/engage 128..255 (KNTWR_UNIT_POSTURE_ENGAGE_LABELS) */
 #define KNTWR_BRAIN_UNIT_WORDS 176u
 #define KNTWR_BRAIN_WORKER_WORDS 144u
@@ -372,11 +390,55 @@ enum kntwr_memory_word {
    same mode. Normal mode refuses creation of shared entity serial 65536; large
    mode supports assigned serials through 262175, including secondary entities. */
 #define KNTWR_LARGE_BATTLE 0x4u
+/* --deferred-tick-join: explicit opt-in render/tick overlap. Never implied by --features all.
+   Skipped gates retain pending native work and stash orders for the next joined tick.
+   Every multiplayer peer must run the same setting. */
+#define KNTWR_DEFERRED_TICK_JOIN 0x8u
 #define KNTWR_WOUNDED_PCT_SHIFT 8u
 #define KNTWR_WOUNDED_PCT_MASK (0x7Fu << KNTWR_WOUNDED_PCT_SHIFT) /* percent 1..100 in bits 8..14; nonzero requires KNTWR_WOUNDED */
 #define KNTWR_WOUNDED_PCT_DEFAULT 33u
-#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK)
+#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_DEFERRED_TICK_JOIN | KNTWR_WOUNDED_PCT_MASK)
 #define KNTWR_WOUNDED_WORDS 16u /* wounded_words (kntwr_wounded_hook::Word, labels KNTWR_WOUNDED_LABELS; last_cat is a last-value word, the rest are counters; word 15 reserved zero) */
+#define KNTWR_DEFER_WORDS 16u /* defer_words: deferred tick join counters plus current FIFO depth and route state */
+#define KNTWR_DEFER_LABELS \
+    "version", "requested", "installed", "skips", "max_consecutive_skips", "stash_high_water", \
+    "records_flushed", "forced_joins", "spawn_suppressions", "current_fifo_depth", "records_stashed", \
+    "stash_refusals", "gate_resumes", "spawn_resumes", "gate_active", "spawn_active"
+/* pool_census: version 1, cumulative since Start; all zero when disabled.
+   Header (12 u32): version, row count, qpc0 lo/hi, tsc0 lo/hi, qpc1 lo/hi,
+   tsc1 lo/hi, QPC frequency lo/hi. Paired samples calibrate TSC elapsed values.
+   Each 17-word row: body VA, 8-byte label packed little-endian in two words,
+   dispatches, chunks, wall_sum lo/hi, wall_max lo/hi, chunk_sum lo/hi,
+   straggler_sum lo/hi, straggler_max lo/hi, min_chunks, max_chunks.
+   The first 24 rows are keyed by body; row 25 aggregates overflow (body=0).
+   All elapsed counters are raw TSC cycles; straggler is the largest individual
+   chunk in a dispatch, not the worker's sum. Labels may occupy all eight bytes. */
+#define KNTWR_POOL_CENSUS_VERSION 1u
+#define KNTWR_POOL_CENSUS_ROWS 25u
+#define KNTWR_POOL_CENSUS_HEADER_WORDS 12u
+#define KNTWR_POOL_CENSUS_ROW_WORDS 17u
+#define KNTWR_POOL_CENSUS_WORDS (KNTWR_POOL_CENSUS_HEADER_WORDS + KNTWR_POOL_CENSUS_ROWS * KNTWR_POOL_CENSUS_ROW_WORDS)
+#define KNTWR_TICK_SPIN_WORDS 16u /* tick_spin_words: opt-in pool scheduling counters plus legacy IAT wait diagnostics; zero when off */
+#define KNTWR_TICK_SPIN_LABELS \
+    "calls_seen", "spins_entered", "spin_hits", "spin_fallbacks", "spin_us_total", \
+    "tick_inactive_passthrough", "finite_timeout_passthrough", "install_state", "last_error", \
+    "tick_active", "budget_us", "version", "pool_barrier_spins", "pool_barrier_hits", \
+    "pool_worker_poll_hits", "pool_worker_poll_fallbacks"
+#define KNTWR_BATTLE_WORDS 28u
+#define KNTWR_BATTLE_VERSION 2u
+#define KNTWR_BATTLE_LABELS \
+    "version", "activations", "preparation_completed", "collision_completed", "brain_completed", \
+    "finalizer_records", "movement_completed", "presentation_completed", "entities_last", "occurrences_last", \
+    "rows_total_lo", "rows_total_hi", "arena_reserved_lo", "arena_reserved_hi", \
+    "arena_committed_lo", "arena_committed_hi", "external_reserved_lo", "external_reserved_hi", \
+    "external_committed_lo", "external_committed_hi", "legacy_speculation_bytes", "active", \
+    "phase_sequence_lo", "phase_sequence_hi", "formation_assignments", "formation_solver_calls", \
+    "formation_cost_rows_total", "formation_entries_total"
+#define KNTWR_SNAPSHOT_WORKERS_WORDS 16u /* v1 chunked snapshot; v2 selected owned pose publication, word15 counts prepared pose items; zero when absent */
+#define KNTWR_SNAPSHOT_WORKERS_LABELS \
+    "version", "installs", "dispatches", "items_total", "chunks", "inline_fallbacks", \
+    "original_calls", "wall_us_lo", "wall_us_hi", "wall_us_max", "chunk_items", "active", \
+    "body_va", "execute_va", "slot_va", "prepared_items"
 #define KNTWR_WOUNDED_LABELS \
     "version", "requested", "installed", "calls", "native_knockdown", "static_candidates", "eligible", "flipped", \
     "denied_roll", "untagged", "no_clip", "faults", "last_cat", "remap_fixes", "orient_tagged", "reserved15"
@@ -427,7 +489,12 @@ enum kntwr_memory_word {
 #define KNTWR_AI_SPIRAL_CAP_MIN_M 20u
 #define KNTWR_AI_SPIRAL_BITS (KNTWR_AI_SPIRAL_CENSUS | KNTWR_AI_SPIRAL_CAP_MASK)
 #define KNTWR_AI_SPIRAL_WORDS 32u /* ai_spiral_words (src/ai/kntwr_spiral.h row layout, version 1) */
-#define KNTWR_ARMY_SOLVER_WORDS 524u /* army_solver_words (src/army/native_army_solver.h row layout, version 3): 60 header + 16 x 13 tick table + 16 x 16 solve table */
+#define KNTWR_ARMY_SOLVER_WORKER_BASE 524u
+#define KNTWR_ARMY_SOLVER_WORKER_WORDS 10u
+#define KNTWR_ARMY_SOLVER_WORDS 534u /* 60 header + 16 x 13 tick + 16 x 16 solve + 10 worker-batch words at 524 */
+#define KNTWR_ARMY_SOLVER_WORKER_LABELS \
+    "worker_batches", "worker_prefetched", "worker_hits", "worker_stale_misses", \
+    "worker_inline_fallbacks", "worker_time_us_lo", "worker_time_us_hi", "worker_gather_us_lo", "worker_gather_us_hi", "worker_high_water"
 #define KNTWR_ARMY_SOLVER_LABELS \
     "version", "mode", "started", "ticks", "solves_seen", "solves_flag1", "solved_kernel", "flag0_native", "foreign_native", \
     "fb_too_large", "fb_range", "fb_list_state", "fb_guard", "fb_env", "shadow_compares", "shadow_mismatch_solves", \
@@ -532,13 +599,15 @@ typedef struct kntwr_config {
     uint32_t profile_site;   /* 0: sampler gated on the whole tick; 1..KNTWR_TIMED_SITES: gated on that timed site only */
     uint32_t collide_lod_m;  /* Low 31 bits: 0 selects 40 metres, otherwise 1..100000. High bit KNTWR_COLLIDE_CENSUS opts into costly pair timers. */
     uint32_t loco_flags;     /* Appended (config grew 36 -> 40 bytes); own field, no other field is reinterpreted. KNTWR_LOCO_* flags; nonzero requires KNTWR_LOCO. */
-    uint32_t brain_flags;    /* Appended at offset 40. KNTWR_BRAIN_* flags; nonzero requires BRAIN2. */
+    uint32_t brain_flags;    /* Offset 40: legacy bits 0..19 require BRAIN2; independent HOT bits 20..25 exclude BRAIN/BRAIN2 and legacy bits. */
     uint32_t collide_flags;  /* Appended at offset 44 (config 44 -> 48 bytes). KNTWR_COLLIDE_CONTACT_* flags; nonzero requires COLLIDE; SHADOW and WORKERS are exclusive. */
     uint32_t va_watch_flags; /* Offset 48 (config 48 -> 52 bytes; former puppet probe unit count, retired). KNTWR_VA_WATCH (launcher --va-watch), KNTWR_ARMY_STORM_CENSUS (--army-storm-census) and the storm sampler threshold in ms in bits 8..15 (KNTWR_ARMY_STORM_SAMPLE_MASK, --army-storm-sample-ms); 0: off (nothing sampled); other bits refused. */
     uint32_t ai_deferred;    /* Appended at offset 52 (config 52 -> 56 bytes). 0: off. Otherwise the KNTWR_AI_ASYNC2 deferred schedule (launcher --ai-deferred): K = bits 0..7 (KNTWR_AI_DEFERRED_K_MASK, 1..KNTWR_AI_DEFERRED_MAX_K) consumption delay in ticks, B = bits 8..23 (KNTWR_AI_DEFERRED_BUDGET_SHIFT, 1..65535) costed node units per inter-tick slice; requires KNTWR_AI_ASYNC2; other bits refused. */
     uint32_t ai_ctrl_flags;  /* Appended at offset 56 (config 56 -> 60 bytes). KNTWR_AI_CTRL_* flags (launcher --ai-ctrl-census/-histogram/-geometry/-verify) in bits 0..3, KNTWR_AI_CLAIM_ONCE / KNTWR_AI_CLAIM_ONCE_CENSUS (--ai-claim-once / --ai-claim-once-census) in bits 8 / 9, KNTWR_AI_TARGET_CULL_SHADOW / KNTWR_AI_TARGET_CULL / KNTWR_AI_RETARGET_JITTER in bits 10..12; 0: off. */
     uint32_t ai_prepass_flags; /* Appended at offset 60 (config 60 -> 64 bytes; the launcher's injection blob places the DLL path at sizeof(kntwr_config)). KNTWR_AI_PREPASS_* / KNTWR_AI_PRESIZE / KNTWR_AI_POLY* flags (launcher --ai-prepass-census, --ai-presize, --ai-poly-shadow, --ai-poly), KNTWR_AI_SPIRAL_CENSUS (--ai-spiral-census) and the spiral cap in metres in bits 16..31 (--ai-spiral-cap-m); 0: off. */
     uint32_t gameplay_flags;   /* Appended at offset 64 (config 64 -> 68 bytes). KNTWR_GAMEPLAY_* gameplay hooks that need no routed tick and no enabled_mask bit (launcher --drag-ladder, --wounded[=PCT]); 0: off (nothing patched); other bits refused. SHARED-SIMULATION change: every peer of a multiplayer game must run the same value. */
+    uint32_t army_solver_flags; /* Appended at offset 68 (config 68 -> 72 bytes). KNTWR_ARMY_SOLVER_WORKERS (--army-solver-workers); 0: off. */
+    uint32_t scheduling_flags; /* Offset 72, config remains 76 bytes / ABI 2. KNTWR_TICK_SPIN_ASSIST / KNTWR_POOL_CENSUS / KNTWR_SNAPSHOT_WORKERS / KNTWR_BATTLE_DOD; 0: off; unknown bits refused. */
 } kntwr_config;
 
 enum kntwr_phase {
@@ -1175,12 +1244,23 @@ typedef struct kntwr_status {
     uint32_t drag_ladder_words[KNTWR_DRAG_LADDER_WORDS];
     /* --wounded (appended after drag_ladder_words; owner module src/animation/kntwr_wounded_hook.*, labels KNTWR_WOUNDED_LABELS). Reset at monitor start, retained after stop; all zero without KNTWR_WOUNDED. */
     uint32_t wounded_words[KNTWR_WOUNDED_WORDS];
+    /* --deferred-tick-join (owner module src/core/kntwr_deferred_join.*, labels KNTWR_DEFER_LABELS). Reset at monitor start; all zero without the explicit flag. */
+    uint32_t defer_words[KNTWR_DEFER_WORDS];
     /* Universal capacity guards, including feature opt-outs and VA retirement. Counts are collision registry records,
        NOT men or total gameplay entities. next_serial is the next creation serial (max assigned + 1); highwater is retained,
        last is the latest observed value (zeroed on confirmed destruction). guard_active_bits: bit 0 = stage gate,
        bit 1 = all five avoidance lifecycle slots, bit 2 = full-32-bit native-chain audit (unsafe narrow-ID LOD thinning/native-query
        census bypassed; outer PROFILE timing retained), bit 3 = immutable large-battle schema. Reset at Start, retained on Stop. */
     uint32_t capacity_words[KNTWR_CAPACITY_WORDS];
+    /* --tick-spin-assist; append after capacity_words without moving any existing row.
+       KNTWR_TICK_SPIN_LABELS order; version is word 11, not a requested flag. Words 0..11 describe
+       the legacy IAT shim (installation does not imply calls); words 12..15 are actual pool counters,
+       retained before pool teardown and reset at Start. All zero when off. */
+    uint32_t tick_spin_words[KNTWR_TICK_SPIN_WORDS];
+    uint32_t pool_census[KNTWR_POOL_CENSUS_WORDS];
+    uint32_t snapshot_words[KNTWR_SNAPSHOT_WORKERS_WORDS];
+    uint32_t brain_hot_words[KNTWR_BRAIN_HOT_WORDS]; /* --brain-hot: append-only patch lifecycle diagnostics. */
+    uint32_t battle_words[KNTWR_BATTLE_WORDS]; /* --battle-dod: v2 phase/formation proof; formation cost rows include padding, not men. External storage: retained shared capacities plus measured private VA, not exclusive CRT heap reservation. */
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1479,10 +1559,11 @@ typedef struct kntwr_trace_ring {
 /* Undecorated DLL export names. Both functions use the x86 WINAPI thread-entry
    convention. Start copies config, starts one monitor, and returns promptly.
    Ordinary Stop restores owned hooks and joins the monitor; after that verified
-   Stop the caller may unload its LoadLibrary reference. Large-battle Start and
-   pre-entry bootstrap pin the DLL for process lifetime: successful Stop ends
-   monitoring but is not full detachment, because cached wide visual handles
-   still require the resident native schema and failure callback. */
+   Stop the caller may unload its LoadLibrary reference. Large-battle Start,
+   pre-entry bootstrap, tick-spin assistance and native brain-hot entries pin the
+   DLL for process lifetime. Successful Stop ends monitoring but is not full
+   detachment: cached schema handles and uncounted hot-body return addresses
+   retain resident code and immutable process-image bindings. */
 typedef uint32_t (__stdcall *kntwr_start_fn)(void *config);
 typedef uint32_t (__stdcall *kntwr_stop_fn)(void *unused);
 /* Large-battle pre-entry schema installation. The argument is the native image base, not a config pointer. */
@@ -1494,6 +1575,7 @@ typedef uint32_t (__stdcall *kntwr_variant_bootstrap_fn)(void *image_base);
    think, then the original controller) in AI_ASYNC2 generations, original 0x7C8BD0 otherwise. Site 34 is the AI_ASYNC2 dispatch gate in
    AI_ASYNC2 generations, the same-call AI gate in other AI_ASYNC generations.
    Site 13 is the host movement gate (kntwr_loco::Stage inside a LOCO tick epoch, original 0x531AF0 otherwise) exactly while a generation with KNTWR_LOCO is active, the original 0x531AF0 otherwise.
+   KNTWR_BATTLE_DOD overrides sites 2/5/6/13 with preparation/collision/brain/movement phase gates; sites 7..12 remain native writers.
    The stage gate additionally checks the current thread's feature epoch before routing a clone or applying LOD. */
 typedef uint32_t (__stdcall *kntwr_site_callee_fn)(uint32_t site);
 /* Owner-boundary diagnostic export for the mapped-image lifecycle oracle, which has no engine task scheduler.
@@ -1518,11 +1600,12 @@ typedef uint32_t (__stdcall *kntwr_ai_async2_private_entry_fn)(uint32_t clone);
 
 #ifdef __cplusplus
 }
-static_assert(sizeof(kntwr_config) == 68 && offsetof(kntwr_config, loco_flags) == 36 &&
+static_assert(sizeof(kntwr_config) == 76 && offsetof(kntwr_config, loco_flags) == 36 &&
               offsetof(kntwr_config, brain_flags) == 40 && offsetof(kntwr_config, collide_flags) == 44 &&
               offsetof(kntwr_config, va_watch_flags) == 48 && offsetof(kntwr_config, ai_deferred) == 52 &&
               offsetof(kntwr_config, ai_ctrl_flags) == 56 && offsetof(kntwr_config, ai_prepass_flags) == 60 &&
-              offsetof(kntwr_config, gameplay_flags) == 64 && KNTWR_ABI == 2u,
+              offsetof(kntwr_config, gameplay_flags) == 64 && offsetof(kntwr_config, army_solver_flags) == 68 &&
+              offsetof(kntwr_config, scheduling_flags) == 72 && KNTWR_ABI == 2u,
               "configuration ABI is append-only");
 static_assert(offsetof(kntwr_status,grid_census) == 4 * (29 + 16 + 16 + 24 + 8 + 192 + 16 + 16 + 64 + 16 + 16 + 32 + 32 + KNTWR_BRAIN_WORDS + 32 + 80 + 8 + 8 + 32 + KNTWR_ALLOCATOR_WORDS + 2 + KNTWR_BRAIN_STATE_WORDS + KNTWR_COLLISION_WORDS + KNTWR_COLLIDE_WORDS + KNTWR_BRAIN2_WORDS + KNTWR_COLLIDE_LOD_WORDS + 16 + KNTWR_AI_SLICE_BUDGET_WORDS + 8 + KNTWR_LOCO_WORDS + KNTWR_LOCO_GATE_WORDS + KNTWR_LOCO_SERVICE_WORDS + KNTWR_LOCO_GRID_WORDS + KNTWR_LOCO_PARALLEL_WORDS + KNTWR_SWEEP_WORDS + KNTWR_RESOLVE_WORDS + KNTWR_ENV_WORDS + KNTWR_ENV_TARGET_WORDS + KNTWR_RESOLVE_FRAME_WORDS + KNTWR_LOCO_OWNED_WORDS + KNTWR_LOCO_OWNED_DETAIL_WORDS + KNTWR_LOCO_OWNED_PHASE_WORDS + KNTWR_LOCO_OWNED_LOAD_WORDS + KNTWR_LOCO_GRID_V2_WORDS + KNTWR_COLLIDE_SOURCE_WORDS + KNTWR_MEMORY_WORDS + KNTWR_AI_COMPLETION_WORDS), "status ABI prefix");
 static_assert(offsetof(kntwr_status,ai_slice_budget_words) == offsetof(kntwr_status,ai_ctrl_words) + 16 * sizeof(uint32_t) &&
@@ -1594,7 +1677,8 @@ static_assert(offsetof(kntwr_status,node_words) + KNTWR_NODE_WORDS * sizeof(uint
               offsetof(kntwr_status,brain_unit_words) + KNTWR_BRAIN_UNIT_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,collide_contact_words) &&
               KNTWR_AI_ASYNC2 == 0x20000u && (KNTWR_VALID_MASK & KNTWR_AI_ASYNC2) && !(KNTWR_ALL & KNTWR_AI_ASYNC2) &&
               KNTWR_BRAIN_PARALLEL == 0x10u && KNTWR_BRAIN_FINALIZER_SHADOW == 0x20u && KNTWR_BRAIN_QUIET == 0x40u &&
-              KNTWR_BRAIN_UNIT_SHADOW == 0x80u && KNTWR_BRAIN_S0 == 0x100u && KNTWR_BRAIN_FLAGS_VALID == 0xfffffu &&
+              KNTWR_BRAIN_UNIT_SHADOW == 0x80u && KNTWR_BRAIN_S0 == 0x100u && KNTWR_BRAIN_FLAGS_VALID == 0x7ffffffu && KNTWR_BRAIN_KERNEL_SHADOW == 0x4000000u &&
+              KNTWR_BRAIN_LEGACY_FLAGS_VALID == 0xfffffu && KNTWR_BRAIN_HOT_MASK == 0x3f00000u && KNTWR_BRAIN_HOT_WORDS == 16u &&
               KNTWR_BRAIN_LOCALITY_MARK == 0x80000u &&
               KNTWR_BRAIN_LOCALITY == 0x8000u && KNTWR_BRAIN_LOCALITY_WARM == 0x10000u &&
               KNTWR_BRAIN_LOCALITY_PREFETCH == 0x20000u && KNTWR_BRAIN_LOCALITY_PREFETCH2 == 0x40000u &&
@@ -1616,10 +1700,10 @@ static_assert(offsetof(kntwr_status,va_watch_words) + KNTWR_VA_WATCH_WORDS * siz
               !(KNTWR_VALID_MASK & 0x80000u),
               "VA watch row keeps the retired puppet row's space after army_unit_words; the puppet mask bit stays refused");
 static_assert(KNTWR_CAVALRY_ORBIT == 0x100000u && (KNTWR_VALID_MASK & KNTWR_CAVALRY_ORBIT) == KNTWR_CAVALRY_ORBIT && !(KNTWR_ALL & KNTWR_CAVALRY_ORBIT) &&
-              !(KNTWR_CAVALRY_ORBIT & (KNTWR_PROFILE | 0x80000u)) && !(KNTWR_VALID_MASK & 0x80000u) && sizeof(kntwr_config) == 68,
-              "cavalry orbit is its own explicit opt-in mask bit outside KNTWR_ALL; retired 0x80000 stays refused; config ABI is 68 bytes");
+              !(KNTWR_CAVALRY_ORBIT & (KNTWR_PROFILE | 0x80000u)) && !(KNTWR_VALID_MASK & 0x80000u) && sizeof(kntwr_config) == 76,
+              "cavalry orbit is its own explicit opt-in mask bit outside KNTWR_ALL; retired 0x80000 stays refused; config ABI is 76 bytes");
 static_assert(offsetof(kntwr_status,army_b0_words) + KNTWR_ARMY_B0_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_storm_words) &&
-              KNTWR_ARMY_B0_WORDS == 160u, "army B0 row appends after va_watch_words");
+              KNTWR_ARMY_B0_WORDS == 192u, "army B0 row appends after va_watch_words");
 static_assert(offsetof(kntwr_status,army_storm_words) + KNTWR_ARMY_STORM_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,brain_s0_words) &&
               KNTWR_ARMY_STORM_WORDS == 128u && KNTWR_ARMY_STORM_CENSUS == 0x2u && KNTWR_ARMY_STORM_SAMPLE_MASK == (0xFFu << KNTWR_ARMY_STORM_SAMPLE_SHIFT) &&
               !(KNTWR_VA_WATCH_FLAGS_VALID & ~(KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)),
@@ -1655,11 +1739,21 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,anim_guard_words) + KNTWR_ANIM_GUARD_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_residual_words) &&
               offsetof(kntwr_status,army_residual_words) + KNTWR_FORMATION_RESIDUAL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,drag_ladder_words) &&
               offsetof(kntwr_status,drag_ladder_words) + KNTWR_DRAG_LADDER_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,wounded_words) &&
-              offsetof(kntwr_status,wounded_words) + KNTWR_WOUNDED_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,capacity_words) &&
-              offsetof(kntwr_status,capacity_words) + KNTWR_CAPACITY_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,wounded_words) + KNTWR_WOUNDED_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,defer_words) &&
+              offsetof(kntwr_status,defer_words) + KNTWR_DEFER_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,capacity_words) &&
+              offsetof(kntwr_status,capacity_words) + KNTWR_CAPACITY_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,tick_spin_words) &&
+              offsetof(kntwr_status,tick_spin_words) + KNTWR_TICK_SPIN_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,pool_census) &&
+              offsetof(kntwr_status,pool_census) + KNTWR_POOL_CENSUS_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,snapshot_words) &&
+              offsetof(kntwr_status,snapshot_words) + KNTWR_SNAPSHOT_WORKERS_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,brain_hot_words) &&
+              offsetof(kntwr_status,brain_hot_words) + KNTWR_BRAIN_HOT_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,battle_words) &&
+              offsetof(kntwr_status,battle_words) + KNTWR_BATTLE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
+              KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
+              KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_SCHEDULING_FLAGS_VALID == 0x1Fu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
-              KNTWR_GAMEPLAY_FLAGS_VALID == (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK) &&
+              KNTWR_DEFER_WORDS == 16u && KNTWR_DEFERRED_TICK_JOIN == 0x8u &&
+              KNTWR_GAMEPLAY_FLAGS_VALID == (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_DEFERRED_TICK_JOIN | KNTWR_WOUNDED_PCT_MASK) &&
               KNTWR_ANIM_GUARD_WORDS == 8u &&
               KNTWR_FORMATION_RESIDUAL_WORDS == 832u &&
               KNTWR_ENGAGE_CENSUS_WORDS == 6832u &&
@@ -1667,7 +1761,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_ALLOC_CENSUS_WORDS == 1056u && KNTWR_ARENA_WORDS == 32u && KNTWR_OVERLAY_WORDS == 16u && KNTWR_MOUNTED_OFFICER_WORDS == 16u &&
               KNTWR_ALLOC_CENSUS == 0x40u && KNTWR_ARENA_RELEASE == 0x80u && KNTWR_HEAP_OPTIMIZE == 0x10000u && KNTWR_ALLOC_FIX == 0x200000u &&
               KNTWR_MOUNTED_OFFICER == 0x20000u && KNTWR_MOUNTED_OFFICER_WIDEN == 0x40000u &&
-              KNTWR_ARMY_SOLVER_WORDS == 524u && KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
+              KNTWR_ARMY_SOLVER_WORDS == 534u && KNTWR_ARMY_SOLVER_WORKER_BASE == 524u && KNTWR_ARMY_SOLVER_WORKER_WORDS == 10u && KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
               KNTWR_AI_PREPASS_CENSUS_WORDS == 82u && KNTWR_AI_POLY_WORDS == 32u && KNTWR_AI_RECORD_TEST_WORDS == 28u && KNTWR_AI_PREPASS_WORDS == 60u &&
               KNTWR_AI_PREPASS_CENSUS == 0x1u && KNTWR_AI_PRESIZE == 0x2u &&
               KNTWR_AI_POLY_SHADOW == 0x4u && KNTWR_AI_POLY == 0x8u && KNTWR_AI_SPIRAL_CENSUS == 0x10u && KNTWR_AI_SPIRAL_WORDS == 32u &&

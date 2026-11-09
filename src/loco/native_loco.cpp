@@ -11,6 +11,9 @@
 #include <vector>
 #include <array>
 #include <utility>
+#include <map>
+#include <set>
+#include <unordered_map>
 #include "clones/kntwr_clones.h"
 #include "native_loco.h"
 #include "native_sweep.h"
@@ -18,6 +21,7 @@
 #include "native_env.h"
 #include "native_move_delta.h"
 #include "native_relink.h"
+#include "../worker/kntwr_pool_census.h"
 
 static_assert(sizeof(void*) == 4, "native locomotion is a Win32 x86 adapter");
 
@@ -74,7 +78,7 @@ U g_gridWords[GridWordCount], g_gridV2Words[GridV2WordCount], g_gridBuildWords[G
 LONGLONG g_gridBuildTicks[4]; // registry, capture wall, plan, build wall: owner QPC ticks summed over successful builds
 // Cross-epoch identity (the only per-record state the NEXT capture reads from the previous one). Double buffered
 // and flipped; everything else in the published view is single-buffered and rewritten in place, because a view
-// is invalid from Stage entry / CaptureGrid entry onward.
+// is invalid from Stage entry / grid or registry capture entry onward.
 struct GridIdentity {
     U count, occupied, memberships, epoch, reg; // reg: index of the registry buffer pair (record array + hash) this identity uses
     U *record, *serial, *incarnation, *active, *inserted, *hash;
@@ -374,6 +378,15 @@ struct OwnedArena {
 };
 static_assert(sizeof(OwnedSlot) == kOwnedSlotBytes, "published movement slot width");
 OwnedArena* g_owned;
+// DOD owns the same shared geometry without a speculative receiver, slot arena,
+// participant clone, or shadow copy. These lifetimes are mutually exclusive.
+struct BattleGeometry {
+    kntwr_sweep::WorkerScene scene;
+    kntwr_resolve::WorkerCatalog catalog;
+    U model = 0;
+    bool ready = false;
+};
+BattleGeometry* g_battleGeometry;
 U g_ownedWords[OwnedWordCount], g_locoBindings[KNTWR_BIND_COUNT];
 U g_ownedDetails[OwnedDetailWordCount], g_ownedPhase[OwnedPhaseWordCount];
 U g_ownedLoad[OwnedLoadWordCount];
@@ -546,6 +559,13 @@ U ComputeStorage() {
     if (g_workers) participants += sizeof(WorkerArena);
     if (g_grid) grid = g_gridStore.allocBytes + g_gridShadowStore.allocBytes;
     grid += RelinkStorageBytes();
+    if (g_battleGeometry) {
+        participants += sizeof(BattleGeometry);
+        scene += kntwr_sweep::HeapBytes(g_battleGeometry->scene);
+        catalog += kntwr_resolve::HeapBytes(g_battleGeometry->catalog);
+        kntwr_resolve::SampleCatalogStorage(g_battleGeometry->catalog, g_catalogStorage);
+        kntwr_sweep::SampleCounts(g_battleGeometry->scene, g_storageWords + StorageSceneNodes);
+    }
     if (g_owned) {
         const OwnedArena& arena = *g_owned;
         participants += sizeof(OwnedArena);
@@ -661,8 +681,10 @@ void GridCaptureRecord(GridJob& job, U i, U chunk) {
     const bool bump = B(record + 0x5C) == 1;
     const CoverRect rect = CoverRecord(s.x[i], s.z[i], s.radius[i], bump, job.geometry);
     const U left = rect.left, right = rect.right, top = rect.top, bottom = rect.bottom;
+    // Grid admission bounds area by job.cells (a U): width*height <=
+    // (maximum+1)^2 <= (maximum<<shift)+maximum+1. No 64-bit product needed.
     if (!nodes || left > right || top > bottom || b.inserted[i] > cap ||
-        static_cast<unsigned long long>(right - left + 1) * (bottom - top + 1) != b.inserted[i]) {
+        (right - left + 1) * (bottom - top + 1) != b.inserted[i]) {
         GridMismatch(job); return;
     }
     s.left[i] = left; s.right[i] = right; s.top[i] = top; s.bottom[i] = bottom;
@@ -751,8 +773,9 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     ++stat.changed;
     const CoverRect rect = CoverRecord(s.x[i], s.z[i], s.radius[i], bump, job.geometry);
     const U left = rect.left, right = rect.right, top = rect.top, bottom = rect.bottom;
+    // As in GridCaptureRecord, the admitted U cell count bounds this product.
     if (!nodes || left > right || top > bottom || inserted > cap ||
-        static_cast<unsigned long long>(right - left + 1) * (bottom - top + 1) != inserted) {
+        (right - left + 1) * (bottom - top + 1) != inserted) {
         GridMismatch(job); return;
     }
     U n = 0;
@@ -1072,7 +1095,7 @@ bool GridRegistryPass(GridStore& s, GridIdentity& next, U primaryBase, U primary
                 if (domain) continue;
                 if (next.count == s.cap.records) return false;
                 const U i = next.count++;
-                next.record[i] = 0; s.committed[i] = 0;
+                next.record[i] = 0;
                 continue;
             }
             // One probe both finds an existing identity and locates the insertion slot.
@@ -1084,10 +1107,50 @@ bool GridRegistryPass(GridStore& s, GridIdentity& next, U primaryBase, U primary
             if (duplicate) { if (!domain) return false; continue; }
             if (next.count == s.cap.records) return false;
             const U i = next.count++;
-            next.record[i] = record; s.committed[i] = 0;
+            next.record[i] = record;
             hash[h] = (product & tagMask) | (i + 1);
         }
     }
+    return true;
+}
+struct GridRegistryInput { U primary, secondary, primaryBase, secondaryBase; };
+bool GridReadRegistry(const GridStore& s, U manager, GridRegistryInput& input) {
+    input.primary = D(manager + 0x24C); input.secondary = D(manager + 0x278);
+    // Fixed capacities: refuse before collecting either registry.
+    if (input.primary > s.cap.primary || input.secondary > s.cap.records) return false;
+    input.primaryBase = D(manager + 0x250); input.secondaryBase = D(manager + 0x27C);
+    return true;
+}
+bool GridRegistryStable(const GridStore& s, const GridRegistryInput& input) {
+    const GridIdentity& old = s.id[s.current];
+    return s.regValid && input.primary == s.regPrimary && input.secondary == s.regSecondary &&
+        SameWords(P(input.primaryBase), old.record, input.primary) &&
+        SameWords(P(input.secondaryBase), s.rawSecondary, input.secondary);
+}
+bool GridCollectRegistry(GridStore& s, GridIdentity& next, const GridRegistryInput& input, bool stable) {
+    const GridIdentity& old = s.id[s.current];
+    if (stable) {
+        next.reg = old.reg; next.record = old.record; next.hash = old.hash; next.count = old.count;
+        return true;
+    }
+    // Both identities may alias the current pair after a stable full build.
+    // Always select the other registry pair explicitly, never next.record/hash.
+    next.reg = old.reg ^ 1; next.record = s.regRecord[next.reg]; next.hash = s.regHash[next.reg]; next.count = 0;
+    return GridRegistryPass(s, next, input.primaryBase, input.primary, input.secondaryBase, input.secondary);
+}
+bool CaptureRegistryImpl(U manager, RegistryView& out) {
+    GridStore& s = *g_grid;
+    const U root = D(manager), model = root ? D(root + 8) : 0;
+    if (!model || model != g_gridModel) return false;
+    GridRegistryInput input;
+    if (!GridReadRegistry(s, manager, input)) return false;
+    GridIdentity scratch = {};
+    scratch.serial = s.id[s.current ^ 1].serial;
+    if (!GridCollectRegistry(s, scratch, input, GridRegistryStable(s, input))) return false;
+    for (U i = 0; i < scratch.count; ++i)
+        scratch.serial[i] = scratch.record[i] ? D(scratch.record[i] + 0x2C) : 0;
+    // No cache, geometry, identity epoch, or accounting becomes authoritative here.
+    out = {scratch.count, scratch.record, scratch.serial};
     return true;
 }
 enum GridFallback : U { FallbackNone, FallbackFirst, FallbackRegistry, FallbackGeometry, FallbackShare };
@@ -1115,23 +1178,19 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     job.geometry = {job.scale, job.bump, job.origin, job.maximum};
     GridGeometry geometry = {job.shift, job.origin, job.maximum, job.nativeCells, model, 0, 0, job.mxcsr & 0xFFC0u, job.cw};
     memcpy(&geometry.scaleBits, &job.scale, sizeof(U)); memcpy(&geometry.bumpBits, &job.bump, sizeof(U));
-    const U primary = D(manager + 0x24C), secondary = D(manager + 0x278);
-    // Fixed capacities: an oversized registry refuses here, before any build step or game write.
-    if (primary > s.cap.primary || secondary > s.cap.records) return false;
+    GridRegistryInput registry;
+    if (!GridReadRegistry(s, manager, registry)) return false;
+    const U primary = registry.primary, secondary = registry.secondary;
+    const U primaryBase = registry.primaryBase, secondaryBase = registry.secondaryBase;
     next.count = next.memberships = next.occupied = 0; next.epoch = old.epoch + 1;
-    const U primaryBase = D(manager + 0x250), secondaryBase = D(manager + 0x27C);
-    job.stable = !shadow && s.regValid && primary == s.regPrimary && secondary == s.regSecondary &&
-        SameWords(P(primaryBase), old.record, primary) && SameWords(P(secondaryBase), s.rawSecondary, secondary);
-    if (job.stable) { // word-identical registries: identical record array and hash, every record keeps its slot
-        next.reg = old.reg; next.record = old.record; next.hash = old.hash; next.count = old.count;
-        memset(s.committed, 0, static_cast<size_t>(next.count) * sizeof(U));
-    } else {
+    job.stable = !shadow && GridRegistryStable(s, registry);
+    if (!job.stable) {
         s.regValid = false; // restored only by a completed publication
-        next.reg = old.reg ^ 1; next.record = s.regRecord[next.reg]; next.hash = s.regHash[next.reg];
         s.regPrimary = primary; s.regSecondary = secondary;
         if (secondary) memcpy(s.rawSecondary, P(secondaryBase), static_cast<size_t>(secondary) * sizeof(U));
-        if (!GridRegistryPass(s, next, primaryBase, primary, secondaryBase, secondary)) return false;
     }
+    if (!GridCollectRegistry(s, next, registry, job.stable)) return false;
+    memset(s.committed, 0, static_cast<size_t>(next.count) * sizeof(U));
     const LONGLONG registryEnd = Now();
     job.committedCount = g_stage && g_gridCommittedReady && g_owned && g_owned->count <= g_owned->slotCapacity ? g_owned->count : 0;
     job.incarnationBase = incarnationBase;
@@ -2136,7 +2195,7 @@ void DestroyOwned() {
 // Start: only the small per-participant state and its private clone pair exist. The heavy sweep/resolve/environment
 // contexts and every capacity-sized buffer are created by ActivateOwned from the actual workers+caller count.
 bool CreateOwned() {
-    if (!g_binding.use_owned_services) return true;
+    if (!g_binding.use_owned_services || g_binding.use_battle_dod) return true;
     void* const raw = _aligned_malloc(sizeof(OwnedArena), 64);
     if (!raw) return false;
     g_owned = new (raw) OwnedArena;
@@ -2833,6 +2892,26 @@ void Bind(U image_delta, U* bindings) {
     for (U i = 0; i < ServiceCount; ++i) g_serviceTargets[i] = V(targets[i]);
     memcpy(g_locoBindings, bindings, sizeof(g_locoBindings));
 }
+const kntwr_sweep::WorkerScene* ReadBattleScene() {
+    return g_battleGeometry && g_battleGeometry->ready ? &g_battleGeometry->scene : nullptr;
+}
+const kntwr_resolve::WorkerCatalog* ReadBattleCatalog() {
+    return g_battleGeometry && g_battleGeometry->ready ? &g_battleGeometry->catalog : nullptr;
+}
+uint64_t LegacySpeculationBytes() {
+    uint64_t bytes = g_workers ? sizeof(WorkerArena) : 0;
+    if (g_owned) {
+        bytes += sizeof(OwnedArena) + g_owned->movementBytes;
+        for (U i = 0; i < g_owned->participantsCount; ++i) {
+            const OwnedParticipant* p = g_owned->participants[i];
+            if (!p) continue;
+            bytes += sizeof(OwnedParticipant) + p->clones.allocation_bytes;
+            if (p->ctx) bytes += sizeof(OwnedContexts) + kntwr_sweep::HeapBytes(p->ctx->sweep) +
+                kntwr_resolve::HeapBytes(p->ctx->resolve) + kntwr_env::HeapBytes(p->ctx->env);
+        }
+    }
+    return bytes;
+}
 
 bool Start(const Binding& binding) {
     if (g_started || g_stage || g_runDepth || binding.image_delta != g_delta ||
@@ -2841,11 +2920,14 @@ bool Start(const Binding& binding) {
         !binding.selector_clone || !binding.class_wrap_clone)) return false;
     if (binding.use_parallel && !binding.use_clone) return false;
     if (binding.use_shadow && !binding.use_clone) return false;
-    if (binding.use_owned_services && !binding.use_parallel) return false;
+    if (binding.use_owned_services && !binding.use_parallel && !binding.use_battle_dod) return false;
     if (binding.use_quiet && !binding.use_owned_services) return false;
     if (binding.use_relink_shadow && binding.use_relink_workers) return false;
     if ((binding.use_cw_shadow && binding.use_cw_workers) ||
         ((binding.use_cw_shadow || binding.use_cw_workers) && !binding.use_owned_services)) return false;
+    if (binding.use_battle_dod && (!binding.use_grid || !binding.use_owned_services ||
+        binding.use_clone || binding.use_parallel || binding.use_shadow ||
+        binding.use_relink_workers || binding.use_relink_shadow)) return false;
     if ((binding.use_relink_shadow || binding.use_relink_workers) &&
         (!binding.use_owned_services || !(binding.use_grid || binding.verify_grid))) return false;
     g_grid = nullptr; g_gridModel = 0; g_storageBytes = 0;
@@ -2894,6 +2976,10 @@ bool Start(const Binding& binding) {
     g_relinkMode = binding.use_relink_workers ? 2u : binding.use_relink_shadow ? 1u : 0u;
     g_relinkWords[RelinkVersion] = 1; g_relinkWords[RelinkMode] = g_relinkMode;
     g_relinkDispatcher = {binding.dispatch, binding.pool, binding.workers};
+    kntwr_pool_census::Name(&GridChunk, "locogrid");
+    kntwr_pool_census::Name(&ParallelChunk, "locopar");
+    kntwr_pool_census::Name(&OwnedChunk, "locoown");
+    RegisterRelinkPoolBody();
     g_relinkWindow = g_relinkLogging = false; g_relinkSeq = 0; g_relinkMinCells = kRelinkParallelMinCells;
     g_relinkNative[0] = V(0x811ED0); g_relinkNative[1] = V(0x7EFA80);
     memset(g_words, 0, sizeof(g_words));
@@ -2923,7 +3009,10 @@ bool Start(const Binding& binding) {
     g_parallelInFlight = 0; g_stagingActive = false;
     g_shadowEnabled = binding.use_shadow && !g_quiet;
     const bool portsEnabled = g_shadowEnabled || binding.use_owned_services;
-    if (!kntwr_sweep::Start({g_delta, g_generation, portsEnabled}) ||
+    // Compact battle services use their explicit contexts, never the sweep
+    // shadow's legacy Work allocation. PrepareScene/PrepareWorker are independent
+    // of that optional shadow binding.
+    if (!kntwr_sweep::Start({g_delta, g_generation, portsEnabled && !binding.use_battle_dod}) ||
         !kntwr_resolve::Start({g_delta, g_generation, portsEnabled}) ||
         !kntwr_env::Start({g_delta, g_generation, portsEnabled, g_shadowEnabled}) || !CreateOwned()) {
         kntwr_sweep::Stop(); kntwr_resolve::Stop(); kntwr_env::Stop();
@@ -2932,6 +3021,7 @@ bool Start(const Binding& binding) {
         ReleaseRelink();
         if (g_workers) VirtualFree(g_workers, 0, MEM_RELEASE);
         g_workers = nullptr;
+        delete g_battleGeometry; g_battleGeometry = nullptr;
         g_shadowEnabled = false; return false;
     }
     if (g_relinkMode) { // the grid link services go through the op-log stubs; CommitOwned and the gates use g_relinkNative for the real ones
@@ -2966,6 +3056,29 @@ bool ActivateOwned(void* model, const kntwr_workload::Capacity& capacity) {
     if (g_relinkMode && !AllocateRelink(g_gridStore.cap)) {
         g_ownedLoad[OwnedLoadFailureReason] = ActivationGridAllocation;
         g_storageBytes = ComputeStorage(); return false;
+    }
+    if (g_binding.use_battle_dod) {
+        // Deferred until the selected caller has admitted the complete source
+        // census + BattleStorage plan. Start and the census allocate nothing.
+        if (!g_battleGeometry) {
+            g_battleGeometry = new (std::nothrow) BattleGeometry;
+            if (!g_battleGeometry) {
+                g_ownedLoad[OwnedLoadFailureReason] = ActivationSceneCapture;
+                g_storageBytes = ComputeStorage(); return false;
+            }
+        }
+        BattleGeometry& geometry = *g_battleGeometry;
+        if (geometry.ready) return geometry.model == Address(model);
+        bool ready = false;
+        __try {
+            ready = kntwr_sweep::PrepareScene(geometry.scene, Address(model), g_delta, g_generation) &&
+                kntwr_resolve::PrepareCatalog(geometry.catalog, geometry.scene);
+            if (ready) kntwr_sweep::ReleaseBuildVerification(geometry.scene);
+        } __except(ActivationException(GetExceptionInformation())) { ready = false; }
+        geometry.model = Address(model); geometry.ready = ready;
+        g_ownedLoad[OwnedLoadFailureReason] = ready ? ActivationOk : ActivationSceneCapture;
+        g_storageBytes = ComputeStorage();
+        return ready;
     }
     if (!g_owned) { g_storageBytes = ComputeStorage(); return true; } // grid-only mode does not prepare sweep/environment scenes
     OwnedArena& arena = *g_owned;
@@ -3028,6 +3141,7 @@ void Stop() {
     FreeScratch(g_scratchThird, false);
     kntwr_sweep::Stop(); kntwr_resolve::Stop(); kntwr_env::Stop(); g_shadowEnabled = false;
     DestroyOwned();
+    delete g_battleGeometry; g_battleGeometry = nullptr;
     g_gridValid = false; g_gridModel = 0;
     ReleaseGrid();
     ReleaseRelink();
@@ -3202,6 +3316,448 @@ void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, s
 U StorageBytes() { return g_storageBytes; }
 void SampleStorage(U words[StorageWordCount]) { memcpy(words, g_storageWords, sizeof(g_storageWords)); }
 void SampleCatalogStorage(U words[CatalogStorageWordCount]) { memcpy(words, g_catalogStorage, sizeof(g_catalogStorage)); }
+namespace {
+// TEMP real-replay provenance. The census object and every admission bound stay
+// unchanged; deliberate refusal operands travel only in the exception payload.
+bool AdmissionFailure(BattleActivationFailure& failure,U reason,U actual,U detail) {
+    failure={(reason<<20)|0x00020008u,actual,detail};
+    return false;
+}
+int AdmissionException(EXCEPTION_POINTERS* info,BattleActivationFailure& failure) {
+    const EXCEPTION_RECORD& record=*info->ExceptionRecord;
+    if(record.ExceptionCode==kntwr_sweep::WorkerRefusal && record.NumberParameters==3 &&
+       ((record.ExceptionInformation[0]>=0x201u && record.ExceptionInformation[0]<=0x21Bu) ||
+        (record.ExceptionInformation[0]>=0x301u && record.ExceptionInformation[0]<=0x30Cu) ||
+        (record.ExceptionInformation[0]>=0x321u && record.ExceptionInformation[0]<=0x32Cu))) {
+        AdmissionFailure(failure,static_cast<U>(record.ExceptionInformation[0]),
+            static_cast<U>(record.ExceptionInformation[1]),static_cast<U>(record.ExceptionInformation[2]));
+    } else {
+        AdmissionFailure(failure,0x1FFu,record.ExceptionCode,Address(record.ExceptionAddress));
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+// This is a bounded census, not a second captured geometry. Only owner addresses
+// needed to terminate the adjacency closure survive a visit, on this call's stack.
+// Raw Scene/candidate work retains occurrence multiplicity. Capsule roots are
+// counted first, then canonicalized in caller-owned arena scratch.
+// Aggregate geometry occurrences are not owned-grid memberships. Keep their
+// arithmetic wide; x86 payload/request checks below bound every charged domain.
+constexpr U kCensusOwners = 8192, kCensusOwnerHash = 2 * kCensusOwners, kCensusDepth = 128;
+struct ActivationCensus {
+    U ownerHash[kCensusOwnerHash]{}, owners[kCensusOwners]{}, path[kCensusDepth]{};
+    U ownerCount = 0, nonemptyCells = 0, maxChain = 0, cells = 0;
+    uint64_t nodes = 0, trees = 0, gridRings = 0, gridCapsules = 0, treeRings = 0;
+    uint64_t walls = 0, capsules = 0, edges = 0, neighbors = 0, polygonPoints = 0;
+
+    [[noreturn]] static void Refuse(U predicate,U actual,U limit) {
+        const ULONG_PTR operands[3]={predicate,actual,limit};
+        RaiseException(kntwr_sweep::WorkerRefusal,0,3,operands);
+        __assume(0);
+    }
+    static void Require(bool condition,U predicate,U actual,U limit) {
+        if(!condition) Refuse(predicate,actual,limit);
+    }
+    // Probe complete source spans, including the words copied rather than loaded
+    // individually by the real capture. No wrapped address can pass this check.
+    static void Span(U address,uint64_t bytes,bool writable=false) {
+        Require(address && !(address & 3) && bytes <= 0xFFFFFFFFull - address,
+            !address ? 0x201u : (address&3) ? 0x202u : 0x203u,
+            (!address || (address&3)) ? address : static_cast<U>(bytes),
+            !address ? 1u : (address&3) ? 4u : 0xFFFFFFFFu-address);
+        uint64_t cursor = address, end = cursor + bytes;
+        while (cursor < end) {
+            MEMORY_BASIC_INFORMATION memory{};
+            const SIZE_T queried=VirtualQuery(P(static_cast<U>(cursor)), &memory, sizeof(memory));
+            Require(queried==sizeof(memory),0x204u,static_cast<U>(queried),sizeof(memory));
+            const DWORD protection = memory.Protect & 0xFF;
+            Require(memory.State == MEM_COMMIT && !(memory.Protect & PAGE_GUARD) &&
+                (protection == PAGE_READONLY || protection == PAGE_READWRITE ||
+                 protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ ||
+                 protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY) &&
+                (!writable || protection==PAGE_READWRITE || protection==PAGE_WRITECOPY ||
+                 protection==PAGE_EXECUTE_READWRITE || protection==PAGE_EXECUTE_WRITECOPY),
+                memory.State!=MEM_COMMIT ? 0x205u : (memory.Protect&PAGE_GUARD) ? 0x206u : 0x207u,
+                memory.State!=MEM_COMMIT ? memory.State : memory.Protect,
+                memory.State!=MEM_COMMIT ? MEM_COMMIT : (memory.Protect&PAGE_GUARD) ? 0u : 0xEEu);
+            const uint64_t next = reinterpret_cast<uintptr_t>(memory.BaseAddress) + uint64_t(memory.RegionSize);
+            Require(next > cursor,0x208u,static_cast<U>(next),static_cast<U>(cursor));
+            cursor = (std::min)(next, end);
+        }
+    }
+    static U Read(U base, U offset = 0) {
+        Require(base && base <= 0xFFFFFFFBu && offset <= 0xFFFFFFFBu - base,
+            (!base || base>0xFFFFFFFBu) ? 0x209u : 0x20Au,
+            (!base || base>0xFFFFFFFBu) ? base : offset,
+            (!base || base>0xFFFFFFFBu) ? 0xFFFFFFFBu : 0xFFFFFFFBu-base);
+        const U address = base + offset;
+        Span(address, sizeof(U)); return D(address);
+    }
+    static U AddAddress(U base, U offset) {
+        Require(base && offset <= 0xFFFFFFFFu - base,0x20Bu,
+            base ? offset : base,base ? 0xFFFFFFFFu-base : 1u);
+        const U result = base + offset; Span(result, 4); return result;
+    }
+    static void Add(uint64_t& count, U caller, U amount = 1) {
+        // Every aggregate is charged with positive-width x86 payloads. A count
+        // beyond U32 cannot fit even one such payload; stricter byte/request
+        // guards remain in ActivationCharge. Native amount is already a U32.
+        constexpr uint64_t maximum = 0xFFFFFFFFull;
+        Require(count <= maximum - amount,0x300u+caller,
+            static_cast<U>(count),static_cast<U>(maximum-amount));
+        count += amount;
+    }
+    static void AddChain(U& count) {
+        // This is one native traversal's safety ceiling, not an aggregate bound.
+        Require(count <= kMaxMembers-1,0x303u,count,kMaxMembers-1);
+        ++count;
+    }
+    void Owner(U owner) {
+        if (!owner) return; // addOwner in BuildScene has the same null rule.
+        Span(owner, 0x5C);
+        U slot = (owner * 2654435761u) & (kCensusOwnerHash - 1);
+        while (ownerHash[slot] && ownerHash[slot] != owner) slot = (slot + 1) & (kCensusOwnerHash - 1);
+        if (ownerHash[slot]) return;
+        Require(ownerCount < kCensusOwners,0x20Eu,ownerCount,kCensusOwners);
+        ownerHash[slot] = owner; owners[ownerCount++] = owner;
+    }
+    // The real builders require a +8 cycle returning to its FIRST node. Floyd
+    // detects a malformed tail-to-cycle without an allocation or an unbounded walk.
+    template<class Visit> void Cycle(U first, Visit visit) {
+        Require(first != 0,0x20Fu,first,1);
+        U node = first, slow = first, fast = first, count = 0;
+        do {
+            ++count;
+            Require(count <= kMaxMembers,0x210u,count,kMaxMembers);
+            visit(node);
+            node = Read(node, 8);
+            slow = Read(slow, 8); fast = Read(Read(fast, 8), 8);
+            Require(node == first || slow != fast,0x211u,slow,fast);
+        } while (node != first);
+    }
+    void CapsuleHeader(U native) {
+        Span(native, 0x48);
+        const U owner = Read(native, 0x3C);
+        Span(owner, 0x10); Span(Read(AddAddress(owner, 0xC)), 4); Span(Read(owner), 12);
+        for (U offset : {0x40u, 0x44u}) Span(Read(native, offset), 0x2C);
+    }
+    U Chain(U node, bool grid,U* roots,U rootCapacity,bool collect,uint64_t& touched) {
+        U slow = node, fast = node, count = 0;
+        while (node) {
+            Span(node, 0x18); Add(nodes,grid ? 1u : 2u); AddChain(count);
+            const U type = Read(node), owner = Read(node, 0xC);
+            if (type == 0x40 || type == 0x80) Owner(owner);
+            if (type == 0x20) {
+                if(collect) {
+                    Require(capsules<rootCapacity,0x21Bu,static_cast<U>(capsules),rootCapacity);
+                    roots[static_cast<U>(capsules)]=owner;
+                    touched=(capsules+1)*sizeof(U);
+                }
+                Add(capsules,4u);
+                if(grid) Add(gridCapsules,6u);
+            }
+            if (type == 0x800) {
+                const U wall = Read(node, 8); Span(wall, 4); Span(Read(wall), sizeof(kntwr_resolve::Segment)); Add(walls,7u);
+            }
+            if (grid && type == 0x40) Add(gridRings,8u);
+            if (!grid && type == 0x80) Add(treeRings,9u);
+            node = Read(node, 0x14);
+            slow = slow ? Read(slow, 0x14) : 0;
+            fast = fast ? Read(fast, 0x14) : 0; fast = fast ? Read(fast, 0x14) : 0;
+            Require(!node || !fast || slow != fast,0x212u,slow,fast);
+        }
+        maxChain = (std::max)(maxChain, count); return count;
+    }
+    void Tree(U node,U depth,U* roots,U rootCapacity,bool collect,uint64_t& touched) {
+        Require(depth < kCensusDepth,0x213u,depth,kCensusDepth);
+        for (U i = 0; i < depth; ++i) Require(path[i] != node,0x214u,node,path[i]);
+        path[depth] = node; Span(node, 0x30); Add(trees,10u);
+        Chain(Read(node,0x1C),false,roots,rootCapacity,collect,touched);
+        if(Read(node,0x20)) for(U i=0;i<4;++i)
+            Tree(Read(node,0x20+4*i),depth+1,roots,rootCapacity,collect,touched);
+    }
+    void Capture(U model,U* roots,U rootCapacity,bool collect,uint64_t& touched) {
+        Span(model, 0xC4);
+        const U grid = Read(model, 0xA8); Span(grid, 0x28);
+        const U shift = Read(grid, 8), upper = Read(grid, 0x14);
+        Require(shift < 31 && upper < (1u << shift),shift>=31 ? 0x215u : 0x216u,
+            shift>=31 ? shift : upper,shift>=31 ? 31u : (1u<<shift));
+        const uint64_t count = (uint64_t(upper) << shift) + upper + 1;
+        // 0x217 retains upper/shift so even an overflowing 64-bit cell domain
+        // can be reconstructed exactly; its unchanged bound is kMaxCells.
+        Require(count <= kMaxCells,0x217u,upper,shift); cells = static_cast<U>(count);
+        const U heads = Read(grid); Span(heads, count * sizeof(U));
+        for(U i=0;i<cells;++i)
+            if(Chain(Read(heads,4*i),true,roots,rootCapacity,collect,touched)) ++nonemptyCells;
+        Tree(AddAddress(Read(Read(model,0xC0),0x4C),0xC),0,roots,rootCapacity,collect,touched);
+        for (U i = 0; i < ownerCount; ++i) {
+            Cycle(Read(owners[i], 8), [&](U edge) {
+                Span(edge, 0x64); Span(Read(edge), 0x18);
+                Span(Read(edge, 8), 0x14);
+                Add(edges,11u);
+                const U count = Read(edge, 0x44), data = Read(edge, 0x48);
+                Add(neighbors,12u,count);
+                if (count) Span(data, uint64_t(count) * 8);
+                for (U j = 0; j < count; ++j) Owner(Read(data, 8 * j));
+            });
+        }
+    }
+    U CanonicalCapsules(U* roots,uint64_t& touched) {
+        const U raw=static_cast<U>(capsules);
+        if(!raw) return 0;
+        std::sort(roots,roots+raw);
+        const U count=static_cast<U>(std::unique(roots,roots+raw)-roots);
+        auto* visited=reinterpret_cast<unsigned char*>(roots+raw);
+        const U visitedBytes=static_cast<U>((count+uint64_t(7))/8);
+        touched=uint64_t(raw)*sizeof(U)+visitedBytes;
+        memset(visited,0,visitedBytes);
+        for(U i=0;i<count;++i) {
+            // CaptureCapsule validates EACH distinct root's own metadata even
+            // when CycleBuilder reuses a rotated range in an existing cycle.
+            CapsuleHeader(roots[i]);
+            if(visited[i>>3]&(1u<<(i&7))) continue;
+            Cycle(roots[i],[&](U node) {
+                Span(node,0x2C);
+                Add(polygonPoints,5u);
+                const auto found=std::lower_bound(roots,roots+count,node);
+                if(found!=roots+count && *found==node) {
+                    const U index=static_cast<U>(found-roots);
+                    visited[index>>3]|=static_cast<unsigned char>(1u<<(index&7));
+                }
+            });
+        }
+        return count;
+    }
+};
+static_assert(sizeof(ActivationCensus)==98912,"Activation census stack layout changed");
+static_assert(sizeof(ActivationCensus)+65536==164448,"Activation census reserved stack headroom changed");
+
+struct ActivationCharge {
+    uint64_t bytes = 0, allocations = 0;
+    void Add(uint64_t count, uint64_t width, uint64_t requests) {
+        ActivationCensus::Require(!count || width <= 0xFFFFFFFFull / count,
+            0x218u,static_cast<U>(width),count ? static_cast<U>(0xFFFFFFFFull/count) : 0xFFFFFFFFu);
+        const uint64_t charge = count * width;
+        ActivationCensus::Require(charge <= 0xFFFFFFFFull - bytes && requests <= 0xFFFFFFFFull - allocations,
+            charge>0xFFFFFFFFull-bytes ? 0x219u : 0x21Au,
+            static_cast<U>(charge>0xFFFFFFFFull-bytes ? charge : requests),
+            static_cast<U>(charge>0xFFFFFFFFull-bytes ? 0xFFFFFFFFull-bytes : 0xFFFFFFFFull-allocations));
+        bytes += charge; allocations += requests;
+    }
+    // MSVC vector growth is max(requested, old+old/2). Four times the
+    // source-count bounds both backings during growth AND exact compaction,
+    // including integer rounding at the first elements. At most two live requests.
+    void Vector(uint64_t count, uint64_t width) { if (count) Add(count, 4 * width, 2); }
+    void Exact(uint64_t count, uint64_t width) { if (count) Add(count, width, 1); }
+    void Visited(uint64_t count) {
+        uint64_t slots = 1;
+        while (slots < 2 * count) slots <<= 1;
+        Exact(slots, sizeof(U)); Exact(slots, sizeof(uint8_t)); Exact(count, sizeof(U));
+    }
+};
+
+__declspec(noinline) bool CensusBattleWorkspace(U model,BattleActivationWorkspace& workspace) {
+    ActivationCensus census{};
+    uint64_t touched=0;
+    census.Capture(model,nullptr,0,false,touched);
+    const uint64_t bytes=census.capsules*sizeof(U)+(census.capsules+7)/8;
+    if(bytes>SIZE_MAX) return false;
+    workspace={census.capsules,bytes};
+    return true;
+}
+__declspec(noinline) bool CensusBattleActivation(U model,U participants,const BattleActivationWorkspace& workspace,
+    void* scratch,uint64_t& touched,BattleActivationEstimate& estimate,BattleActivationFailure& failure) {
+#if defined(_MSC_VER) && defined(_MSVC_STL_VERSION) && _ITERATOR_DEBUG_LEVEL == 0 && \
+    (_MSVC_STL_VERSION == 143 || (_MSVC_STL_VERSION == 145 && _MSVC_STL_UPDATE == 202604L))
+    // Audited STL growth: vector old+old/2; xhash eight minimum buckets,
+    // small-map x8 growth, power-of-two rounding, two unchecked iterators/bucket.
+    // STL 145/202604 retains these rules; assert every allocator payload layout
+    // used below rather than accepting a new toolchain by version alone.
+    static_assert(sizeof(void*) == 4 && sizeof(std::vector<U>) == 12,
+        "Activation census requires the audited release x86 vector ABI");
+    ActivationCensus census{};
+    auto* roots=static_cast<U*>(scratch);
+    census.Capture(model,roots,static_cast<U>(workspace.capsuleReferences),true,touched);
+    const U canonicalCapsules=census.CanonicalCapsules(roots,touched);
+    ActivationCharge charge;
+    if (!g_battleGeometry) charge.Exact(1, sizeof(BattleGeometry));
+    const uint64_t nodes = census.nodes, trees = census.trees, owners = census.ownerCount;
+    const uint64_t edges = census.edges, capsules = canonicalCapsules, walls = census.walls;
+    // Source-derived upper bounds of the interning/run-compressed Scene.
+    charge.Vector(census.nonemptyCells, sizeof(kntwr_sweep::CellRun));
+    for (U i = 0; i < 5; ++i) charge.Vector(nodes, sizeof(U));
+    for (U i = 0; i < 6; ++i) charge.Vector(trees, sizeof(U));
+    charge.Vector(trees, sizeof(kntwr_sweep::Aabb));
+    charge.Vector(owners, sizeof(kntwr_sweep::WorkerOwner));
+    charge.Vector(edges, sizeof(kntwr_sweep::WorkerEdge));
+    charge.Add(census.neighbors, 2 * sizeof(U), 2 * edges); // two reserve(count) buffers per edge
+    // Scene tapes retain EVERY raw occurrence; catalog capsule/point tapes are
+    // generated by distinct CaptureCapsule / CycleBuilder native-node union.
+    const uint64_t verification[] = {
+        census.cells + 4 * nodes + 9 * trees, 9 * owners,
+        7 * edges + 2 * census.neighbors,
+        5 * owners + 10 * edges + 18 * capsules + 5 * census.polygonPoints + 5 * walls
+    };
+    for (uint64_t count : verification) charge.Vector(count, sizeof(kntwr_sweep::VerificationWord));
+    charge.Vector(owners, sizeof(kntwr_resolve::Ring));
+    charge.Vector(capsules, sizeof(kntwr_resolve::Capsule));
+    charge.Vector(walls, sizeof(kntwr_resolve::Wall));
+    charge.Vector(edges, sizeof(kntwr_resolve::Edge));
+    charge.Vector(census.polygonPoints, sizeof(kntwr_resolve::PolygonPoint));
+    // CaptureImpl's temporary intern tables and chain; BuildScene's pending
+    // owner worklist; PrepareCatalog's three identity lists. sizeof uses the
+    // supported STL's ACTUAL allocator node type, not a nominal bytes/node.
+    using Records = std::map<std::array<U, 3>, U>;
+    using Links = std::map<std::pair<U, U>, U>;
+    using Set = std::set<U>;
+    static_assert(sizeof(std::_Tree_node<Records::value_type, void*>) == 32 &&
+        sizeof(std::_Tree_node<Links::value_type, void*>) == 28 &&
+        sizeof(std::_Tree_node<Set::value_type, void*>) == 20,
+        "Activation census tree allocator node layout changed");
+    charge.Add(nodes + 1, sizeof(std::_Tree_node<Records::value_type, void*>), nodes + 1);
+    charge.Add(nodes + 1, sizeof(std::_Tree_node<Links::value_type, void*>), nodes + 1);
+    charge.Add(uint64_t(census.gridRings) + census.gridCapsules + 2,
+        sizeof(std::_Tree_node<Set::value_type, void*>), uint64_t(census.gridRings) + census.gridCapsules + 2);
+    charge.Vector(census.maxChain, sizeof(U)); charge.Vector(owners, sizeof(U));
+    charge.Vector(owners, sizeof(U)); charge.Vector(capsules, sizeof(U)); charge.Vector(walls, sizeof(U));
+    // CycleBuilder has two simultaneous unordered_maps and cycle vectors.
+    // MSVC's load factor is 1, minimum 8 buckets; its largest growth is x8
+    // (small maps), otherwise x2. 16*max(8,n) buckets bounds old+new bucket
+    // vectors, including their geometric growth; each bucket has TWO iterators.
+    using Locations = std::unordered_map<U, std::pair<U, U>>;
+    static_assert(sizeof(std::_List_node<Locations::value_type, void*>) == 20 &&
+        sizeof(Locations::_Unchecked_iterator) == 4 &&
+        Locations::_Min_buckets == 8 && Locations::_Bucket_size == 1,
+        "Activation census hash allocator or bucket layout changed");
+    for (uint64_t count : {edges, uint64_t(census.polygonPoints)}) {
+        charge.Add(count + 1, sizeof(std::_List_node<Locations::value_type, void*>), count + 1);
+        charge.Add(16 * (std::max)(uint64_t(8), count), 2 * sizeof(Locations::_Unchecked_iterator), 2);
+        charge.Vector(count, sizeof(kntwr_resolve::CycleRange));
+    }
+    // CandidateCapacities' distinct address domains are bounded by native
+    // occurrences; the tree and wall domains deliberately preserve multiplicity.
+    const uint64_t gridOwners = census.gridRings, capsuleOwners = census.gridCapsules;
+    const uint64_t candidates[] = {gridOwners + census.treeRings + owners, capsuleOwners, walls};
+    for (U participant = 0; participant < participants; ++participant) {
+        charge.Exact(1, sizeof(OwnedContexts));
+        charge.Exact(trees, sizeof(U)); // hits <= tree entries
+        for (uint64_t domain : {gridOwners, capsuleOwners, owners}) {
+            charge.Exact((std::min)(domain, uint64_t(65536)), sizeof(uint16_t));
+            charge.Visited(domain);
+        }
+        charge.Exact(owners, sizeof(U)); // sweep queue
+        for (uint64_t count : candidates) {
+            charge.Exact(count, sizeof(U)); // sweep outputs
+            charge.Exact(count, sizeof(void*)); // resolve selected pointers
+        }
+        charge.Exact(owners, sizeof(U)); // environment FIFO
+        charge.Exact((std::min)(owners, uint64_t(65536)), sizeof(uint16_t));
+        charge.Visited(owners);
+    }
+    estimate.allocatorCapacityBytes = charge.bytes;
+    estimate.allocatorAllocationCount = charge.allocations;
+    return true;
+#else
+    (void)model; (void)participants; (void)workspace; (void)scratch; (void)touched; (void)estimate;
+#if !defined(_MSC_VER)
+    return AdmissionFailure(failure,0x140u,0,1);
+#elif !defined(_MSVC_STL_VERSION)
+    return AdmissionFailure(failure,0x141u,0,1);
+#elif _ITERATOR_DEBUG_LEVEL != 0
+    return AdmissionFailure(failure,0x142u,_ITERATOR_DEBUG_LEVEL,0);
+#elif _MSVC_STL_VERSION != 143 && _MSVC_STL_VERSION != 145
+    return AdmissionFailure(failure,0x143u,_MSVC_STL_VERSION,145);
+#else
+    U update=0;
+#ifdef _MSVC_STL_UPDATE
+    update=_MSVC_STL_UPDATE;
+#endif
+    return AdmissionFailure(failure,0x144u,update,202604u);
+#endif
+#endif // audited census implementation
+}
+} // namespace
+
+static bool ValidateBattleAdmission(void* model,const kntwr_workload::Capacity& capacity,
+    U participants,BattleActivationFailure& failure) {
+    if (!g_started || !g_binding.use_battle_dod ||
+        (g_battleGeometry && g_battleGeometry->ready) || g_stage || g_runDepth || !model ||
+        !ValidCapacity(capacity) || !participants || participants > kParallelChunks) {
+        if(!g_started) return AdmissionFailure(failure,0x100u,g_started,1);
+        if(!g_binding.use_battle_dod) return AdmissionFailure(failure,0x101u,g_binding.use_battle_dod,1);
+        if(g_battleGeometry && g_battleGeometry->ready) return AdmissionFailure(failure,0x102u,1,0);
+        if(g_stage) return AdmissionFailure(failure,0x103u,g_stage,0);
+        if(g_runDepth) return AdmissionFailure(failure,0x104u,g_runDepth,0);
+        if(!model) return AdmissionFailure(failure,0x105u,0,1);
+        if(!ValidCapacity(capacity)) {
+            if(!capacity.primary) return AdmissionFailure(failure,0x10Au,capacity.primary,1);
+            if(capacity.primary>kMaxPrimary) return AdmissionFailure(failure,0x10Bu,capacity.primary,kMaxPrimary);
+            if(capacity.records<capacity.primary) return AdmissionFailure(failure,0x10Cu,capacity.records,capacity.primary);
+            if(!capacity.cells) return AdmissionFailure(failure,0x10Du,capacity.cells,1);
+            if(!capacity.memberships) return AdmissionFailure(failure,0x10Eu,capacity.memberships,1);
+            if(capacity.records>kMaxRecords) return AdmissionFailure(failure,0x10Fu,capacity.records,kMaxRecords);
+            if(capacity.cells>kMaxCells) return AdmissionFailure(failure,0x110u,capacity.cells,kMaxCells);
+            return AdmissionFailure(failure,0x111u,capacity.memberships,kMaxMembers);
+        }
+        if(!participants) return AdmissionFailure(failure,0x112u,participants,1);
+        return AdmissionFailure(failure,0x113u,participants,kParallelChunks);
+    }
+    // RESERVED headroom, not committed extent; the caller keeps the 64-KiB
+    // margin in addition to the complete fixed stack census.
+    U marker=0;
+    MEMORY_BASIC_INFORMATION stack{};
+    const SIZE_T queried=VirtualQuery(&marker,&stack,sizeof(stack));
+    const uintptr_t here=reinterpret_cast<uintptr_t>(&marker);
+    const uintptr_t base=reinterpret_cast<uintptr_t>(stack.AllocationBase);
+    if(!queried || here<base || here-base<sizeof(ActivationCensus)+65536) {
+        if(!queried) return AdmissionFailure(failure,0x120u,static_cast<U>(queried),sizeof(stack));
+        if(here<base) return AdmissionFailure(failure,0x121u,static_cast<U>(here),static_cast<U>(base));
+        return AdmissionFailure(failure,0x122u,static_cast<U>(here-base),sizeof(ActivationCensus)+65536);
+    }
+    return true;
+}
+
+bool PlanBattleActivation(void* model,const kntwr_workload::Capacity& capacity,U participants,
+    BattleActivationWorkspace& workspace,BattleActivationFailure& failure) {
+    workspace={};
+    failure={};
+    if(!ValidateBattleAdmission(model,capacity,participants,failure)) return false;
+    bool ready=false;
+    __try {
+        ready=CensusBattleWorkspace(Address(model),workspace);
+        if(!ready) AdmissionFailure(failure,0x150u,0,0xFFFFFFFFu);
+    } __except(AdmissionException(GetExceptionInformation(),failure)) { ready=false; }
+    return ready;
+}
+
+bool EstimateBattleActivation(void* model,const kntwr_workload::Capacity& capacity,U participants,
+    const BattleActivationWorkspace& workspace,void* scratch,uint64_t scratchBytes,
+    BattleActivationEstimate& estimate,BattleActivationFailure& failure) {
+    estimate={};
+    failure={};
+    if(!ValidateBattleAdmission(model,capacity,participants,failure)) return false;
+    if(workspace.capsuleReferences>UINT32_MAX ||
+        workspace.bytes!=workspace.capsuleReferences*sizeof(U)+(workspace.capsuleReferences+7)/8 ||
+        workspace.bytes>SIZE_MAX || scratchBytes<workspace.bytes ||
+        (workspace.bytes && (!scratch || (reinterpret_cast<uintptr_t>(scratch)&3))))
+        return AdmissionFailure(failure,0x151u,static_cast<U>(scratchBytes),static_cast<U>(workspace.bytes));
+    BattleActivationEstimate result{};
+    uint64_t touched=0;
+    bool ready=false;
+    __try {
+        __try {
+            if(workspace.bytes) ActivationCensus::Span(Address(scratch),workspace.bytes,true);
+            const U fixed=EstimateActivationBytes(capacity);
+            if(fixed!=0xFFFFFFFFu) {
+                result.virtualAllocationBytes=fixed;
+                ready=CensusBattleActivation(Address(model),participants,workspace,scratch,touched,result,failure);
+            } else AdmissionFailure(failure,0x130u,fixed,0xFFFFFFFFu);
+        } __except(AdmissionException(GetExceptionInformation(),failure)) { ready=false; }
+    } __finally {
+        if(touched) memset(scratch,0,static_cast<size_t>(touched));
+    }
+    if(ready) estimate=result;
+    return ready;
+}
 U EstimateActivationBytes(const kntwr_workload::Capacity& capacity) {
     if (!g_started || !ValidCapacity(capacity)) return 0xFFFFFFFFu;
     unsigned long long total = 0;
@@ -3232,6 +3788,16 @@ bool CaptureGrid(void* manager) {
     __except(EXCEPTION_EXECUTE_HANDLER) { ++g_gridWords[GridFaults]; ++g_gridV2Words[GridV2Faults]; }
     if (!captured) { ++g_gridWords[GridRefusals]; ++g_gridV2Words[GridV2Refusals]; }
     g_gridValid = captured;
+    return captured;
+}
+bool CaptureRegistry(void* manager, RegistryView& out) {
+    out = {};
+    g_gridValid = false;
+    g_gridView = {};
+    if (!g_started || !g_binding.use_grid) return false;
+    bool captured = false;
+    __try { captured = g_grid && CaptureRegistryImpl(Address(manager), out); }
+    __except(EXCEPTION_EXECUTE_HANDLER) {}
     return captured;
 }
 const GridView* ReadGrid() { return g_started && g_gridValid ? &g_gridView : nullptr; }

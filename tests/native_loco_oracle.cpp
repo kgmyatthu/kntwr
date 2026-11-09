@@ -8,8 +8,8 @@
 // The fixture is real engine data: genuine candidate vtables 0x1333714 and 0x132BA04, real soft-grid cells + 0x7EFA80 nodes, a
 // real (populated) obstacle grid, real terrain sampler 0x64C5F0 / 0x679C50 table, real owner/pending list helpers, and the
 // real native allocator FF7F20/FF7EF0 reached through its tag object (data seam). Only data slots (vtable copies, plane,
-// owner, ring, pending, height, event and allocator tag objects) are host functions; they record calls and return fixed
-// data, they never replace mover execution. No instruction of the image is patched.
+// owner, ring, pending, height, event and allocator tag objects) are host functions. The K0 cold-getter case alone
+// temporarily replaces three loader dependencies; the E31490 entry and its cold/loaded control flow stay native.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -35,6 +35,14 @@
 #include "native_resolve.h"
 #include "native_env.h"
 #include "collision/native_collision_solver.h"
+#include "battle/native_battle_adapter.h"
+#include "battle/native_battle_movement.h"
+#include "battle/native_battle_units.h"
+#include "battle/native_battle_identity.h"
+#include "brain2/native_brain_hot_step.h"
+extern "C" ntw_u32 __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
+extern "C" ntw_u32 __stdcall ntw_pool_shutdown(ntw_pool*);
+extern "C" ntw_u32 __stdcall ntw_pool_worker_start(void*);
 #pragma fenv_access(on)
 using U = uint32_t;
 using B = unsigned char;
@@ -190,9 +198,10 @@ static void CallStop() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Fixture description
 // ---------------------------------------------------------------------------------------------------------------------
-enum Vt : U { VtGenuine, VtRec, VtStage, VtClass };
+enum Vt : U { VtGenuine, VtRec, VtStage, VtClass, VtExtent };
 enum Rec : U { RecAgent64 = 1, RecAgent70, RecPendAlive, RecNull14, RecSegment, RecHeight, RecStageCb, RecOwnerGet, RecPlane24,
-               RecSub, RecAgent68, RecAgent6C, RecEvent, RecRing, RecStaging, RecClampHolder, RecClassHeading, RecClassMutate };
+               RecSub, RecAgent68, RecAgent6C, RecEvent, RecRing, RecStaging, RecClampHolder, RecClassHeading, RecClassMutate,
+               RecExtent, RecSweepPredicate };
 struct VRec { U id, recv, a, b; };
 struct Spec {
     const char* name = "";
@@ -201,6 +210,7 @@ struct Spec {
     float push[4] = {0.25f, -0.125f, 0.5f, 0.25f}; // +70/+74/+78/+7C
     float v80 = 0.5f, v84 = -0.25f, c0 = 0.3f, c4 = 0.2f, mass = 2.0f, acc6c = 1.0f, radius = 0.75f, a4 = 1.0f;
     float v8c = 0.125f, v90 = 0.0625f, v94 = -0.25f, e4 = 0, e8 = 0, f12c = 0, f20 = 0.5f, target[3] = {0, 0, 0};
+    float feedback[2] = {9.0f, 10.0f}; // +C8/+CC owner feedback; defaults preserve the existing mover oracles
     U cd = 0, flags34 = 0x407, flags110 = 0, pending = 0, x1f0 = 0; // pending: 0 none, 1 alive, 2 dead (+EC==0)
     B a1 = 1, a3 = 1, b4 = 0, b5 = 0, d0 = 1, f0 = 0, ec = 1, active = 1, b116 = 0, b13d = 0, b18c = 0, f1 = 0, f2 = 0, f3 = 0;
     B owner = 0;   // 0 none; 1 plane P is the initial owner; 2 plane P is found in the obstacle grid and becomes owner
@@ -226,6 +236,9 @@ struct Scenario {
     float mn[2] = {-10000, -10000}, mx[2] = {10000, 10000}, cmn[2] = {-10000, -10000}, cmx[2] = {10000, 10000};
     float height = 12.5f, seg[6] = {1, 2, 3, 4, 6, 8}, h1 = 3.0f, h2 = 3.0f;
     bool plane = false; // the obstacle grid holds the owner plane
+    bool capsule = false; // the obstacle grid holds a real four-node capsule cycle ordinary movers query and resolve
+    float capsuleZ = 20.0f;
+    bool opaqueSweep = false; // real other-owner eligibility domain, outside capsule/edge resolver policy closure
 };
 static Scenario Move(const Spec& subject) {
     Scenario s; s.agents.push_back(subject); s.plane = subject.owner == 2;
@@ -247,6 +260,9 @@ static float g_height = 12.5f;
 static B g_plane24 = 1, g_ringRet = 0;
 static U g_vtRec[128], g_vtStage[128], g_hvt[4], g_pvt[4], g_qvt[32], g_svt[32], g_planeVt[64], g_subVt[4], g_evvt[4], g_ringVt[32];
 static U g_clampHolderVt[18];
+static U g_capOwnerVt[4], g_capSubVt[2], g_vtExtent[128];
+static float __fastcall ExtentMutate(void* self, void*);
+static B __fastcall SweepPredicateMutate(void* self, void*);
 static U __fastcall ClampHolder(void* self, void*);
 static U g_classChildVt[55];
 static void* __fastcall ClassChildHeading(void* self, void*, void* out);
@@ -284,6 +300,8 @@ struct World {
     Blob root{0x40}, model{0x100}, soft{0x40}, softCells{4096}, obs{0x40}, obsCells{4096}, terr{0x40}, terrTable{1100 * 8},
          hobj{0x20}, pend{0x40}, qo{0x20}, ro{0x20}, so{0x20}, mgr{0x300},
          plane{0x200}, ring{0x50}, o2{0x100}, grp{0x200}, group{0x20}, ev{0x1100}, node{0x20}, kd{0x80}, tree{0x40};
+    Blob capNode{0x20}, capOwner{0x20}, capNodes{4 * 0x50};
+    Blob predicateNode{0x20}, predicateOwner{0x20};
     std::vector<std::unique_ptr<Blob>> units, xforms;
     std::vector<std::unique_ptr<Agent>> agents;
     std::vector<U> list = std::vector<U>(kFixtureSlots);
@@ -310,6 +328,7 @@ static void InitAgent(World& w, Agent& a, const Spec& s, U id) {
     B* p = a.b.p();
     U vt = A(At(0x1333714));
     if (s.vt == VtRec) vt = A(g_vtRec); else if (s.vt == VtStage) vt = A(g_vtStage); else if (s.vt == VtClass) vt = A(At(0x132ba04));
+    else if (s.vt == VtExtent) vt = A(g_vtExtent);
     Put(p, 0, vt); Put(p, 0x10, s.owner == 1 ? A(w.plane.p()) : U(0)); Put(p, 0x18, s.pending ? A(w.pend.p()) : U(0));
     Put(p, 0x20, s.f20); Put(p, 0x28, A(w.root.p())); Put(p, 0x2c, id); Put(p, 0x30, s.active);
     Put(p, 0x34, s.flags34); Put(p, 0x38, U(0xdeadbeef)); Put(p, 0x40, B(1)); Put(p, 0x44, s.group ? A(w.group.p()) : U(0));
@@ -321,7 +340,8 @@ static void InitAgent(World& w, Agent& a, const Spec& s, U id) {
     Put(p, 0xa1, s.a1); Put(p, 0xa3, s.a3); Put(p, 0xa4, s.a4);
     Put(p, 0xa8, A(a.nodes.p())); Put(p, 0xac, U(0)); Put(p, 0xb0, U(256));
     Put(p, 0xb4, s.b4); Put(p, 0xb5, s.b5); Put(p, 0xb6, B(0));
-    Put(p, 0xb8, 7.0f); Put(p, 0xbc, 8.0f); Put(p, 0xc0, s.c0); Put(p, 0xc4, s.c4); Put(p, 0xc8, 9.0f); Put(p, 0xcc, 10.0f);
+    Put(p, 0xb8, 7.0f); Put(p, 0xbc, 8.0f); Put(p, 0xc0, s.c0); Put(p, 0xc4, s.c4);
+    Put(p, 0xc8, s.feedback[0]); Put(p, 0xcc, s.feedback[1]);
     Put(p, 0xd0, s.d0); Put(p, 0xd4, s.disp[0]); Put(p, 0xd8, s.disp[1]); Put(p, 0xdc, s.disp[2]); Put(p, 0xe0, s.e0);
     Put(p, 0xe4, s.e4); Put(p, 0xe8, s.e8); Put(p, 0xec, s.pending == 2 ? B(0) : s.ec); Put(p, 0xf0, s.f0);
     Put(p, 0xf1, s.f1); Put(p, 0xf2, s.f2); Put(p, 0xf3, s.f3);
@@ -384,6 +404,37 @@ World::World(const Scenario& s) : sc(s) {
     Put(group.p(), 0x10, U(3));
     Put(node.p(), 0, U(0x40)); Put(node.p(), 4, U(1)); Put(node.p(), 0xc, A(pl));
     if (sc.plane) for (U i = 0; i < 1024; ++i) Put(obsCells.p(), 4 * i, A(node.p()));
+    if (sc.capsule) {
+        // Same native capsule/owner layout the resolver captures and the real 80F290 consumes: four-node polygon
+        // cycle (+8), point/tangent/normal/endpoint normal at +C/+14/+1C/+24, owner +3C, endpoints +40/+44, and an
+        // owner whose embedded eligibility sub-object is +C. Only data slots are host functions.
+        Put(capOwner.p(), 0, A(g_capOwnerVt)); Put(capOwner.p(), 0xc, A(g_capSubVt)); Put(capOwner.p(), 0x10, B(1));
+        const float pt[4][2] = {{0, sc.capsuleZ}, {60, sc.capsuleZ}, {60, sc.capsuleZ + 8}, {0, sc.capsuleZ + 8}};
+        const float tg[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}}, nm[4][2] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
+        const float co[4][2] = {{-1, 0}, {1, 0}, {1, 1}, {-1, 1}};
+        for (U i = 0; i < 4; ++i) {
+            B* c = capNodes.p() + 0x50 * i; B* next = capNodes.p() + 0x50 * ((i + 1) % 4);
+            Put(c, 8, A(next));
+            for (U k = 0; k < 2; ++k) {
+                Put(c, 0xc + 4 * k, pt[i][k]); Put(c, 0x14 + 4 * k, tg[i][k]);
+                Put(c, 0x1c + 4 * k, nm[i][k]); Put(c, 0x24 + 4 * k, co[i][k]);
+            }
+            Put(c, 0x3c, A(capOwner.p())); Put(c, 0x40, A(c)); Put(c, 0x44, A(next));
+            Put(c, 0x34, U(7 + i)); // sweep Mark keys on this id (distinct low-16 values)
+        }
+        Put(capNode.p(), 0, U(0x20)); Put(capNode.p(), 4, U(1)); Put(capNode.p(), 0xc, A(capNodes.p()));
+        for (U i = 0; i < 1024; ++i) Put(obsCells.p(), 4 * i, A(capNode.p()));
+        Reg(capNode.p(), capNode.size()); Reg(capOwner.p(), capOwner.size()); Reg(capNodes.p(), capNodes.size());
+    }
+    if (sc.opaqueSweep) {
+        Put(predicateNode.p(), 0, U(0x10)); Put(predicateNode.p(), 4, U(1));
+        Put(predicateNode.p(), 0xc, A(predicateOwner.p()));
+        Put(predicateNode.p(), 0x14, sc.capsule ? A(capNode.p()) : U(0));
+        Put(predicateOwner.p(), 0xc, A(predicateOwner.p() + 0x14)); Put(predicateOwner.p(), 0x10, B(1));
+        Put(predicateOwner.p(), 0x14, Fn(&SweepPredicateMutate));
+        for (U i = 0; i < 1024; ++i) Put(obsCells.p(), 4 * i, A(predicateNode.p()));
+        Reg(predicateNode.p(), predicateNode.size()); Reg(predicateOwner.p(), predicateOwner.size());
+    }
     for (U i = 0; i < sc.agents.size(); ++i) {
         agents.push_back(std::make_unique<Agent>());
         InitAgent(*this, *agents[i], sc.agents[i], i);
@@ -456,6 +507,8 @@ static void InstallHostSlots() {
     for (U* t : {g_vtRec, g_vtStage}) {
         t[0x64 / 4] = Fn(&Agent64); t[0x68 / 4] = Fn(&Agent68); t[0x6c / 4] = Fn(&Agent6C); t[0x70 / 4] = Fn(&Agent70);
     }
+    // Genuine vtable except for the unknown extent virtual (+74): a data-slot callback that rewrites receiver operands.
+    std::memcpy(g_vtExtent, At(0x1333714), sizeof(g_vtExtent)); g_vtExtent[0x74 / 4] = Fn(&ExtentMutate);
     g_vtStage[0x10 / 4] = Fn(&StageCb);
     g_hvt[2] = Fn(&HeightV); g_pvt[0] = Fn(&PendAlive); g_qvt[0x14 / 4] = Fn(&Null14); g_svt[0x2c / 4] = Fn(&Segment);
     g_ringVt[0x14 / 4] = Fn(&RingVirt);
@@ -463,6 +516,8 @@ static void InstallHostSlots() {
     for (U off : {0xcu, 0x14u, 0x24u, 0x28u}) g_clampHolderVt[off / 4] = A(At(0x461180));
     g_clampHolderVt[0x44 / 4] = Fn(&ClampHolder);
     g_classChildVt[0xd8 / 4] = Fn(&ClassChildHeading); g_classChildVt[1] = Fn(&ClassChildPose);
+    // The worker policy accepts only these image byte-predicates (0x54E920 eligible, 0x462CB0 secondary false).
+    g_capOwnerVt[2] = delta + 0x462CB0; g_capSubVt[0] = delta + 0x54E920;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1637,6 +1692,62 @@ static void GridLifecycleCases() {
     r.Set({}, {}); CaptureChecked(r);
     EqU("empty native registries publish an empty view", loco::ReadGrid()->count, 0);
     CallStop(); Require(loco::ReadGrid() == nullptr, "Stop invalidates borrowed view");
+    // A registry-only attempt invalidates the public geometry borrow, but must not poison
+    // the stored full-build identity/cache when registry words change A -> B -> A.
+    Require(loco::Start(binding) &&
+            loco::ActivateOwned(w.model.p(), FixtureCapacity(w, kFixtureSlots)), "registry-only fixture activates");
+    r.Set({0, UINT32_MAX, 1}, {2, 1, 2});
+    CaptureChecked(r); CaptureChecked(r); // Stable geometry may alias its previous registry storage.
+    const auto* held = loco::ReadGrid();
+    U epoch = held->epoch;
+    const U incarnation = held->incarnation[0];
+    loco::RegistryView registry{};
+    auto CaptureRegistryChecked = [&]() {
+        const auto native = Canon(w);
+        Require(loco::CaptureRegistry(w.mgr.p(), registry), "registry-only capture accepts real native records");
+        Require(loco::ReadGrid() == nullptr && held->epoch == 0 && held->record == nullptr,
+                "registry capture revokes and clears a previously borrowed geometry view");
+        EqU("registry preserves primary holes and deduplicates secondary aliases", registry.count, U(r.records.size()));
+        for (U row = 0; row < registry.count; ++row) {
+            EqU("registry preserves native order", registry.record[row], r.records[row]);
+            EqU("registry reads fresh full serials", registry.serial[row],
+                r.records[row] ? Get<U>(reinterpret_cast<void*>(uintptr_t(r.records[row])), 0x2c) : 0);
+        }
+        Require(Canon(w) == native, "registry capture never mutates native records or memberships");
+    };
+    auto RestoreGeometry = [&]() {
+        CaptureChecked(r);
+        Require(loco::ReadGrid()->epoch > epoch, "next full geometry capture publishes a strictly newer epoch");
+        epoch = loco::ReadGrid()->epoch; held = loco::ReadGrid();
+    };
+    CaptureRegistryChecked();
+    r.Set({3, UINT32_MAX, 1}, {4, 1, 4}); CaptureRegistryChecked();
+    r.Set({0, UINT32_MAX, 1}, {2, 1, 2}); RestoreGeometry();
+    EqU("registry-only ABA does not consume full-build incarnations", held->incarnation[0], incarnation);
+    r.Set({0, UINT32_MAX, 1}, {4, 1, 4}); CaptureRegistryChecked(); RestoreGeometry();
+    EqU("subsequent full capture sees secondary-only change", held->record[3], A(w.agents[4]->b.p()));
+    r.Set({0, UINT32_MAX, 1}, {2, 1, 2}); RestoreGeometry();
+    EqU("subsequent full capture restores original raw secondary order", held->record[3], A(w.agents[2]->b.p()));
+    r.Serial(0, 0x90010001u); CaptureRegistryChecked(); RestoreGeometry();
+    Require(held->incarnation[0] != incarnation, "same registry words with new serial become a fresh full-build identity");
+    auto RefusedRegistry = [&]() {
+        registry = {123, r.primary.data(), r.secondary.data()};
+        Require(!loco::CaptureRegistry(w.mgr.p(), registry), "invalid registry refuses without publishing geometry");
+        Require(!registry.count && !registry.record && !registry.serial &&
+                !loco::ReadGrid() && !held->epoch && !held->record,
+                "registry refusal clears output and revokes the previous spatial epoch");
+    };
+    r.primary[1] = r.primary[0]; RefusedRegistry();
+    r.primary[1] = 0; RestoreGeometry();
+    Put(w.mgr.p(), 0x24c, U(kFixtureSlots + 1)); RefusedRegistry();
+    Put(w.mgr.p(), 0x24c, U(3)); RestoreGeometry();
+    Put(w.mgr.p(), 0x250, U(1)); RefusedRegistry(); // Real inaccessible native registry, not an OS success stub.
+    Put(w.mgr.p(), 0x250, A(r.primary.data())); RestoreGeometry();
+    const U soft = Get<U>(w.model.p(), 0xa4);
+    Put(w.model.p(), 0xa4, U(0)); CaptureRegistryChecked();
+    Require(!loco::CaptureGrid(w.mgr.p()), "full geometry still refuses malformed geometry not consumed by registry mode");
+    Put(w.model.p(), 0xa4, soft); RestoreGeometry();
+    CallStop();
     ++cases;
 }
 static void GridNumericCases() {
@@ -2035,6 +2146,36 @@ static void* __fastcall ClassChildHeading(void* self, void*, void* out) {
     Put(out, 0, uint16_t(0));
     vlog->push_back({RecClassHeading, A(self), 0, 0});
     return out;
+}
+// Unknown vf+74 extent callback: runs once per mover visit on the owner and rewrites operands the mover consumes after it.
+// Mode 0 rewrites its own row's displacement and contact sum; mode 1 rewrites a later row.
+static U extentMode, extentTarget, extentCalls;
+static float __fastcall ExtentMutate(void* self, void*) {
+    if (GetCurrentThreadId() != stagingOwner) Fail("extent callback reached worker");
+    ++extentCalls; vlog->push_back({RecExtent, A(self), 0, 0});
+    B* target = extentMode == 0 ? static_cast<B*>(self) : cur->agents[extentTarget]->b.p();
+    Put(target, 0xd4, Bits(1.5f)); Put(target, 0x70, Bits(2.0f));
+    return 1.0f;
+}
+static U sweepTarget = 0xffffffffu, sweepTruncate = 0xffffffffu, sweepCalls, sweepPreTeams;
+static B sweepResult = 1;
+static ntw_pool* sweepPool;
+static bool sweepPoisonFp;
+static B __fastcall SweepPredicateMutate(void* self, void*) {
+    if (GetCurrentThreadId() != stagingOwner) Fail("sweep predicate reached worker");
+    ++sweepCalls; vlog->push_back({RecSweepPredicate, A(self), sweepTarget, sweepTruncate});
+    sweepPreTeams = sweepPool ? sweepPool->st_team : 0;
+    if (sweepTarget != 0xffffffffu) Put(cur->agents[sweepTarget]->b.p(), 0xd4, Bits(4.0f));
+    if (sweepTruncate != 0xffffffffu) Put(cur->mgr.p(), 0x260, sweepTruncate);
+    // The actual callback makes its own native eligibility sub-object a stable mapped byte getter. Repeated grid
+    // cells and later mover visits still execute real eligibility, but cannot repeat this committed mutation.
+    Put(self, 4, sweepResult); Put(self, 8, A(At(0x54e920)));
+    if (sweepPoisonFp) {
+        const unsigned short cw = 0x067f;
+        __asm fldcw word ptr [cw]
+        _mm_setcsr(0x3f80);
+    }
+    return sweepResult;
 }
 // The genuine class-wrapper child rewrites this dword of a LATER entity (default: the +D4 displacement the mover reads).
 static U classMutateOffset = 0xd4, classMutateBits = 0x40800000u;
@@ -3454,6 +3595,214 @@ static void OwnedCombinedRestartCase() {
         ++cases;
     }
 }
+static void InitGeometryPolygon(Blob& polygon, Blob& owner, U points) {
+    Put(owner.p(), 0, A(g_capOwnerVt)); Put(owner.p(), 0xC, A(g_capSubVt));
+    Put(owner.p(), 0x10, B(1));
+    for (U i = 0; i < points; ++i) {
+        B* p = polygon.p() + i * 0x50;
+        B* next = polygon.p() + ((i + 1) % points) * 0x50;
+        const double angle = 6.2831853071795864769 * i / points;
+        const float x = static_cast<float>(std::cos(angle)), z = static_cast<float>(std::sin(angle));
+        Put(p, 8, A(next)); Put(p, 0xC, 64.0f + 16.0f * x); Put(p, 0x10, 64.0f + 16.0f * z);
+        Put(p, 0x14, -z); Put(p, 0x18, x); Put(p, 0x1C, -x); Put(p, 0x20, -z);
+        Put(p, 0x24, -x); Put(p, 0x28, -z); Put(p, 0x34, U(7 + i));
+        Put(p, 0x3C, A(owner.p())); Put(p, 0x40, A(p)); Put(p, 0x44, A(next));
+    }
+}
+
+// A small canonical polygon may occur in every native grid chain. Admission must
+// cover raw verification/candidate multiplicity without treating those visits as
+// independently retained polygon geometry.
+static void GeometryAdmissionCase() {
+    currentCase = "repeated native geometry admission and capture";
+    constexpr U side = 128, cells = side * side, points = 129, rawNodes = 2 * cells, participants = 3;
+    static_assert(uint64_t(cells) * points > (1u << 21), "cross the former occurrence-count admission limit");
+    World w(Scenario{});
+    Blob heads(cells * 4), chains(rawNodes * 0x18), polygon(points * 0x50);
+    Blob wall(4), segment(sizeof(kntwr_resolve::Segment));
+    Put(w.obs.p(), 0, A(heads.p())); Put(w.obs.p(), 8, U(7));
+    Put(w.obs.p(), 0x10, U(0)); Put(w.obs.p(), 0x14, side - 1); Put(w.obs.p(), 0x24, 1.0f);
+    InitGeometryPolygon(polygon, w.capOwner, points);
+    const kntwr_resolve::Segment wallSegment{{8.0f, 8.0f}, {120.0f, 8.0f}};
+    Put(segment.p(), 0, wallSegment); Put(wall.p(), 0, A(segment.p()));
+    for (U i = 0; i < cells; ++i) {
+        B* capsuleNode = chains.p() + 2 * i * 0x18;
+        B* wallNode = capsuleNode + 0x18;
+        Put(heads.p(), 4 * i, A(capsuleNode));
+        Put(capsuleNode, 0, U(0x20)); Put(capsuleNode, 8, i + 1);
+        Put(capsuleNode, 0xC, A(polygon.p())); Put(capsuleNode, 0x14, A(wallNode));
+        Put(wallNode, 0, U(0x800)); Put(wallNode, 8, A(wall.p())); Put(wallNode, 0xC, i + 1);
+        // Capsule +8 and wall +C differ in every raw node but do not distinguish
+        // canonical records. They must nevertheless remain in build verification.
+    }
+    loco::Binding binding{};
+    binding.image_delta = delta; binding.use_grid = binding.use_owned_services = binding.use_battle_dod = true;
+    Require(loco::Start(binding), "geometry admission selected mode starts");
+    kntwr_sweep::WorkerScene scene;
+    Require(kntwr_sweep::PrepareScene(scene, A(w.model.p()), delta, 1), "real repeated native scene captures");
+    const auto& topology = scene.topology;
+    EqU("geometry source cell count", topology.cellCount, cells);
+    EqU("all raw capsule and wall nodes counted", topology.nativeNodes, rawNodes);
+    EqU("equal native records interned", U(topology.type.size()), 2);
+    EqU("equal native chain suffixes interned", U(topology.linkNode.size()), 2);
+    EqU("equal adjacent cell heads form one run", U(topology.cells.size()), 1);
+    EqU("one run starts at first cell", topology.cells[0].first, 0);
+    EqU("one run covers last cell", topology.cells[0].last, cells - 1);
+    const uint64_t tapeWords = uint64_t(cells) + 4 * uint64_t(rawNodes) + 9;
+    Require(scene.verification[0].size() >= tapeWords, "build verification retains raw heads, nodes and tree");
+    const U tailCapsulePayload = A(chains.p() + (rawNodes - 2) * 0x18 + 8);
+    const U tailWallOwner = A(chains.p() + (rawNodes - 1) * 0x18 + 0xC);
+    for (U address : {tailCapsulePayload, tailWallOwner})
+        Require(std::any_of(scene.verification[0].begin(), scene.verification[0].end(),
+            [=](const kntwr_sweep::VerificationWord& v) { return v.address == address && v.value == cells; }),
+            "canonical interning preserves ignored raw-node words in verification");
+    const uint64_t sceneWithTape = kntwr_sweep::HeapBytes(scene);
+    kntwr_resolve::WorkerCatalog catalog;
+    Require(kntwr_resolve::PrepareCatalog(catalog, scene), "real repeated native catalog captures and verifies");
+    const auto& geometry = catalog.geometry;
+    EqU("catalog retains one shared capsule", U(geometry.capsules.size()), 1);
+    EqU("catalog retains one shared wall", U(geometry.walls.size()), 1);
+    EqU("catalog retains one polygon cycle", geometry.polygon_cycles, 1);
+    EqU("catalog retains only canonical polygon points", U(geometry.polygon_points.size()), points);
+    const auto& capsule = geometry.capsules[0];
+    EqU("captured capsule native identity", capsule.native, A(polygon.p()));
+    EqU("captured capsule polygon length", capsule.polygon.count, points);
+    for (U i = 0; i < points; ++i) {
+        const auto& point = geometry.polygon_points[capsule.polygon.Index(i)];
+        const B* native = polygon.p() + i * 0x50;
+        EqU("canonical polygon x in native cycle order", Bits(point.point.x), Get<U>(native, 0xC));
+        EqU("canonical polygon z in native cycle order", Bits(point.point.z), Get<U>(native, 0x10));
+        EqU("canonical polygon normal x", Bits(point.normal.x), Get<U>(native, 0x24));
+        EqU("canonical polygon normal z", Bits(point.normal.z), Get<U>(native, 0x28));
+    }
+    EqU("shared capsule candidate capacity", U(catalog.reserve[1]), 1);
+    EqU("wall candidate capacity preserves all occurrences", U(catalog.reserve[2]), cells);
+    auto sweep = std::make_unique<kntwr_sweep::WorkerContext>();
+    auto resolve = std::make_unique<kntwr_resolve::WorkerContext>();
+    Require(kntwr_sweep::PrepareWorker(*sweep, scene), "real sweep scratch prepares");
+    Require(kntwr_resolve::PrepareWorker(*resolve, catalog), "real resolve scratch prepares");
+    const kntwr_sweep::AgentView query{0, 0, 64.0f, 0.0f, 64.0f, 1.0f};
+    // Coordinate(0)=0 and Coordinate(127)=127 for scale=1/bias=0. Grid
+    // expands the inclusive maximum and visits every cell, even in one CellRun.
+    const kntwr_sweep::Aabb bounds{0.0f, 0.0f, 127.0f, 127.0f};
+    kntwr_sweep::Run(topology, query, bounds, 0x14, sweep->work);
+    EqU("real query emits the capsule once", U(sweep->work.output[1].size()), 1);
+    EqU("real query emits the shared capsule identity", sweep->work.output[1][0], A(polygon.p()));
+    EqU("real query preserves every wall occurrence", U(sweep->work.output[2].size()), cells);
+    for (U identity : sweep->work.output[2]) EqU("real query preserves wall identity", identity, A(wall.p()));
+    const auto capacity = FixtureCapacity(w, 1);
+    loco::BattleActivationEstimate estimate{};
+    loco::BattleActivationFailure failure{};
+    loco::BattleActivationWorkspace workspace{};
+    Require(loco::PlanBattleActivation(w.model.p(), capacity, participants, workspace, failure),
+        "real repeated native geometry plans caller workspace");
+    Require(workspace.capsuleReferences == cells, "workspace plan counts raw capsule references");
+    Require(workspace.bytes <= UINT32_MAX - (sizeof(U) - 1), "planned workspace fits aligned x86 caller storage");
+    std::vector<U> scratch((static_cast<size_t>(workspace.bytes) + sizeof(U) - 1) / sizeof(U));
+    Require(loco::EstimateBattleActivation(w.model.p(), capacity, participants, workspace,
+        scratch.empty() ? nullptr : scratch.data(), uint64_t(scratch.size()) * sizeof(U), estimate, failure),
+        "supported repeated native geometry passes real battle preadmission");
+    const uint64_t catalogBytes = kntwr_resolve::HeapBytes(catalog);
+    const uint64_t participantBytes = sizeof(*sweep) + sizeof(*resolve) +
+        kntwr_sweep::HeapBytes(*sweep) + kntwr_resolve::HeapBytes(*resolve);
+    Require(estimate.allocatorCapacityBytes >= sceneWithTape + catalogBytes,
+        "admission covers raw build verification as well as canonical geometry");
+    Require(estimate.allocatorCapacityBytes >= kntwr_sweep::HeapBytes(scene) + catalogBytes +
+        participants * participantBytes, "admission covers multiplicity-sized scratch for every participant");
+    Require(estimate.virtualAllocationBytes == loco::EstimateActivationBytes(capacity),
+        "selected admission retains the actual grid allocation charge");
+    Require(loco::ActivateOwned(w.model.p(), capacity), "admitted native geometry activates through selected production path");
+    const auto* activeScene = loco::ReadBattleScene();
+    const auto* activeCatalog = loco::ReadBattleCatalog();
+    Require(activeScene && activeCatalog, "selected activation publishes real geometry");
+    EqU("selected scene preserves raw membership count", activeScene->topology.nativeNodes, rawNodes);
+    EqU("selected catalog retains one capsule", U(activeCatalog->geometry.capsules.size()), 1);
+    EqU("selected catalog retains canonical points", U(activeCatalog->geometry.polygon_points.size()), points);
+    EqU("selected scratch retains wall multiplicity", U(activeCatalog->reserve[2]), cells);
+    CallStop();
+    Require(!loco::ReadBattleScene() && !loco::ReadBattleCatalog(), "stop releases selected geometry publication");
+    ++cases;
+}
+
+// Different candidate identities can start at different nodes of the SAME native
+// +8 cycle. Keep their capsule metadata and rotated traversal views distinct,
+// while retaining the native-node union only once.
+static void RotatedGeometryAdmissionCase() {
+    currentCase = "distinct capsule roots share canonical native polygon";
+    constexpr U points = 129, roots[] = {0, 43, 86}, rootCount = U(sizeof(roots) / sizeof(roots[0]));
+    World w(Scenario{});
+    Blob heads(4), chains(rootCount * 0x18), polygon(points * 0x50);
+    InitGeometryPolygon(polygon, w.capOwner, points);
+    Put(heads.p(), 0, A(chains.p()));
+    Put(w.obs.p(), 0, A(heads.p())); Put(w.obs.p(), 8, U(0));
+    Put(w.obs.p(), 0x10, U(0)); Put(w.obs.p(), 0x14, U(0)); Put(w.obs.p(), 0x24, 1.0f);
+    for (U i = 0; i < rootCount; ++i) {
+        B* node = chains.p() + i * 0x18;
+        Put(node, 0, U(0x20)); Put(node, 0xC, A(polygon.p() + roots[i] * 0x50));
+        Put(node, 0x14, i + 1 < rootCount ? A(node + 0x18) : U(0));
+    }
+    loco::Binding binding{};
+    binding.image_delta = delta; binding.use_grid = binding.use_owned_services = binding.use_battle_dod = true;
+    Require(loco::Start(binding), "rotated geometry selected mode starts");
+    const auto capacity = FixtureCapacity(w, 1);
+    loco::BattleActivationEstimate estimate{};
+    loco::BattleActivationFailure failure{};
+    loco::BattleActivationWorkspace workspace{};
+    Require(loco::PlanBattleActivation(w.model.p(), capacity, 1, workspace, failure),
+        "distinct rotated native roots plan caller workspace");
+    Require(workspace.capsuleReferences == rootCount, "workspace plan retains distinct rotated roots");
+    Require(workspace.bytes <= UINT32_MAX - (sizeof(U) - 1), "rotated workspace fits aligned x86 caller storage");
+    std::vector<U> scratch((static_cast<size_t>(workspace.bytes) + sizeof(U) - 1) / sizeof(U));
+    Require(loco::EstimateBattleActivation(w.model.p(), capacity, 1, workspace,
+        scratch.empty() ? nullptr : scratch.data(), uint64_t(scratch.size()) * sizeof(U), estimate, failure),
+        "distinct rotated native roots pass real battle preadmission");
+    Require(loco::ActivateOwned(w.model.p(), capacity), "rotated native roots activate through selected production path");
+    const auto* scene = loco::ReadBattleScene();
+    const auto* catalog = loco::ReadBattleCatalog();
+    Require(scene && catalog, "selected activation publishes rotated native geometry");
+    EqU("rotated source retains every raw capsule node", scene->topology.nativeNodes, rootCount);
+    EqU("distinct root records are not interned together", U(scene->topology.type.size()), rootCount);
+    EqU("catalog retains distinct capsule metadata", U(catalog->geometry.capsules.size()), rootCount);
+    EqU("rotated roots share one closed polygon cycle", catalog->geometry.polygon_cycles, 1);
+    EqU("rotated roots retain native-node union once", U(catalog->geometry.polygon_points.size()), points);
+    for (U i = 0; i < rootCount; ++i) {
+        const auto& capsule = catalog->geometry.capsules[i];
+        U native = A(polygon.p() + roots[i] * 0x50);
+        EqU("rotated capsule preserves native root identity", capsule.native, native);
+        EqU("rotated capsule preserves its own point x", Bits(capsule.point.x), Get<U>(reinterpret_cast<void*>(native), 0xC));
+        EqU("rotated capsule preserves its own point z", Bits(capsule.point.z), Get<U>(reinterpret_cast<void*>(native), 0x10));
+        EqU("rotated capsule preserves endpoint identity", capsule.endpoint_a, native);
+        EqU("rotated capsule view spans the complete native cycle", capsule.polygon.count, points);
+        for (U j = 0; j < points; ++j) {
+            const auto& point = catalog->geometry.polygon_points[capsule.polygon.Index(j)];
+            const B* p = reinterpret_cast<const B*>(native);
+            EqU("rotated polygon x preserves native order", Bits(point.point.x), Get<U>(p, 0xC));
+            EqU("rotated polygon z preserves native order", Bits(point.point.z), Get<U>(p, 0x10));
+            EqU("rotated polygon normal x preserves native order", Bits(point.normal.x), Get<U>(p, 0x24));
+            EqU("rotated polygon normal z preserves native order", Bits(point.normal.z), Get<U>(p, 0x28));
+            native = Get<U>(p, 8);
+        }
+        EqU("rotated polygon closes at its own native root", native, capsule.native);
+    }
+    EqU("rotated scratch covers every distinct capsule", U(catalog->reserve[1]), rootCount);
+    auto sweep = std::make_unique<kntwr_sweep::WorkerContext>();
+    auto resolve = std::make_unique<kntwr_resolve::WorkerContext>();
+    Require(kntwr_sweep::PrepareWorker(*sweep, *scene), "rotated sweep scratch prepares");
+    Require(kntwr_resolve::PrepareWorker(*resolve, *catalog), "rotated resolve scratch prepares");
+    const kntwr_sweep::AgentView query{0, 0, 64.0f, 0.0f, 64.0f, 1.0f};
+    const kntwr_sweep::Aabb bounds{0.0f, 0.0f, 127.0f, 127.0f};
+    kntwr_sweep::Run(scene->topology, query, bounds, 4, sweep->work);
+    EqU("real query emits all distinct rotated capsules", U(sweep->work.output[1].size()), rootCount);
+    for (U i = 0; i < rootCount; ++i)
+        EqU("real query preserves rotated capsule order", sweep->work.output[1][i], A(polygon.p() + roots[i] * 0x50));
+    Require(estimate.allocatorCapacityBytes >= kntwr_sweep::HeapBytes(*scene) + kntwr_resolve::HeapBytes(*catalog) +
+        sizeof(*sweep) + sizeof(*resolve) + kntwr_sweep::HeapBytes(*sweep) + kntwr_resolve::HeapBytes(*resolve),
+        "rotated admission covers actual canonical geometry and distinct candidate scratch");
+    CallStop();
+    Require(!loco::ReadBattleScene() && !loco::ReadBattleCatalog(), "stop releases rotated geometry publication");
+    ++cases;
+}
+
 // Movement slots follow capacity.primary exactly (448+5 bytes each, independent of records); participant storage is
 // linear in the ACTUAL workers+caller count (no embedded worst-case participant array); every activation-sized
 // allocation exists only after ActivateOwned.
@@ -3966,9 +4315,998 @@ static void GridBench(U lanes, U stages) {
             dbg[0] * 1e6 / f.QuadPart / (stages + 8), dbg[1] * 1e6 / f.QuadPart / (stages + 8), dbg[2] * 1e6 / f.QuadPart / (stages + 8), dbg[3] * 1e6 / f.QuadPart / (stages + 8));
     }
 }
+// Selected DOD entry qualification: these cases execute the real movement planner,
+// adapter and native continuations, not a manually replayed callback transcript.
+namespace battlecap {
+using namespace kntwr_battle;
+struct Arena {
+    BattleStorageLease lease{};
+    explicit Arena(BattleStorageRequirement need) {
+        Require(need.valid, "DOD oracle storage requirement is valid");
+        lease.bytes = std::max<std::size_t>(need.bytes, 64);
+        lease.data = static_cast<std::byte*>(VirtualAlloc(nullptr, lease.bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(lease.data != nullptr, "DOD oracle arena allocation");
+        Require((reinterpret_cast<uintptr_t>(lease.data) & (need.alignment - 1)) == 0, "DOD arena alignment");
+    }
+    ~Arena() { if (lease.data) VirtualFree(lease.data, 0, MEM_RELEASE); }
+};
+struct Pool {
+    __declspec(align(64)) ntw_pool value{};
+    explicit Pool(bool census = false) {
+        ntw_pool_config config{};
+        config.abi = NTW_POOL_ABI; config.workers = 3; config.census_enabled = census ? 1u : 0u;
+        config.api = {Fn(&CreateEventW), Fn(&CloseHandle), Fn(&SetEvent), Fn(&WaitForSingleObject),
+                      Fn(&CreateThread), Fn(&ntw_pool_worker_start)};
+        Require(ntw_pool_init(&value, &config) == NTW_POOL_OK, "DOD oracle starts real numerical workers");
+    }
+    ~Pool() { Require(ntw_pool_shutdown(&value) == NTW_POOL_OK, "DOD oracle joins real numerical workers"); }
+};
+static void Register(GridRegistry& registry, const World& world) {
+    std::vector<U> ids;
+    for (U i = 0; i < world.agents.size(); ++i) ids.push_back(i);
+    registry.Set(ids, {});
+}
+static U selectorCalls;
+struct MovementPoolCall {
+    BattleState& state;
+    BattleMovement& movement;
+    ntw_pool& pool;
+    U partitions, manager;
+    bool enteredBusy = false, ran = false;
+};
+static void __fastcall RunMovementBusy(void* opaque, ntw_u32) {
+    auto& call = *static_cast<MovementPoolCall*>(opaque);
+    call.enteredBusy = call.pool.state == NTW_POOL_S_BUSY;
+    call.ran = call.movement.Run(call.state, &call.pool, call.partitions, call.manager);
+}
+#if defined(KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+struct PrefixPoolCall {
+    BattleState& state;
+    ntw_pool* pool;
+    bool enteredBusy = false, captured = false;
+};
+static void __fastcall RunPrefixBusy(void* opaque, ntw_u32) {
+    auto& call = *static_cast<PrefixPoolCall*>(opaque);
+    call.enteredBusy = call.pool && call.pool->state == NTW_POOL_S_BUSY;
+    call.captured = QualifyBattleCapturePrefix(call.state, kBattleFieldPose | kBattleFieldLifecycle);
+}
+#endif
+static U Run(World& world, ntw_pool* pool, U deferredBirth = kNoBattleIndex,
+             BattleCaptureSource source = BattleCaptureSource::Registry, U partitions = 32, bool busy = false,
+             bool mirrorDelta = false) {
+    const U entities = U(world.agents.size()) + 4;
+    const BattleStateCapacity capacity{entities, kFixtureSlots, entities * 5, entities, entities};
+    Arena stateArena(BattleState::StorageRequirement(capacity));
+    Arena adapterArena(BattleAdapterStorageRequirement(capacity));
+    Arena movementArena(BattleMovement::StorageRequirement(capacity));
+    BattleState state; BattleMovement movement;
+    cur = &world; vlog = &world.log; ResetFp();
+    Require(StartBattleAdapter(A(image)), "DOD oracle starts actual mapped adapter");
+    Require(ActivateBattleAdapter(A(world.mgr.p()), FixtureCapacity(world, kFixtureSlots), pool, partitions), "DOD oracle activates native world");
+    Require(ResetBattleAdapter(adapterArena.lease, capacity) && state.Reset(stateArena.lease, capacity) &&
+            movement.Reset(movementArena.lease, capacity), "DOD oracle resets production storage");
+    // Preparation captures and commits, then Movement captures before the live-cursor Run.
+    // No formation-command consumer runs here, so no per-row unit preparation is required.
+    Require(state.BeginPhase(BattlePhase::Preparation, 1) &&
+            CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll, source) &&
+            state.SealPhaseInputs() &&
+            state.CommitPhase(BattlePhase::Preparation) &&
+            state.BeginPhase(BattlePhase::Movement, 1) &&
+            CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll & state.CaptureFields(), source),
+            "DOD oracle captures actual native Movement inputs through the production sequence");
+    const BattleTableCounts beforeBirth = state.TableCounts();
+    U nextIncarnation = 1, birthSerial = 0;
+    if (deferredBirth != kNoBattleIndex) {
+        birthSerial = Get<U>(world.agents[deferredBirth]->b.p(), 0x2c);
+        EqU("future callback-appended receiver is not a Preparation identity",
+            BattleIdentityFindCurrent(state, birthSerial), kNoBattleIndex);
+        for (U row = 0; row < beforeBirth.entities; ++row)
+            nextIncarnation = std::max(nextIncarnation, state.Hot().ids[row].incarnation + 1);
+    }
+    const U teams = pool ? pool->st_team : 0;
+    bool ran;
+    if (busy) {
+        Require(pool != nullptr, "busy Movement variant supplies a live pool");
+        MovementPoolCall call{state, movement, *pool, partitions, A(world.mgr.p())};
+        Require(ntw_pool_try_dispatch(A(pool), Fn(&RunMovementBusy), 1, &call) == NTW_POOL_OK,
+                "outer Movement dispatch acquires and joins the live pool");
+        Require(call.enteredBusy, "Movement differential actually enters a busy live pool");
+        ran = call.ran;
+    } else ran = movement.Run(state, pool, partitions, A(world.mgr.p()));
+    const bool completed = movement.Completed();
+    Require(ran && completed, "actual DOD Movement completes live ordered worklist");
+    Require(state.CommitPhase(BattlePhase::Movement), "DOD oracle commits completed Movement once");
+    FpOk();
+    const U dispatched = pool ? pool->st_team - teams : 0;
+    if (deferredBirth != kNoBattleIndex) {
+        const BattleTableCounts after = state.TableCounts();
+        EqU("truncated future receiver never acquires an identity", BattleIdentityFindCurrent(state, birthSerial), kNoBattleIndex);
+        EqU("unpublished future birth leaks no persistent row", after.entities, beforeBirth.entities);
+        EqU("unpublished future birth leaks no structural reference", after.structural_references, beforeBirth.structural_references);
+        EqU("unpublished future birth leaks no unit", after.units, beforeBirth.units);
+        EqU("unpublished future birth leaks no formation", after.formations, beforeBirth.formations);
+        Require(Get<float>(world.agents[deferredBirth]->b.p(), 0x48) == world.sc.agents[deferredBirth].pos[0],
+                "the callback-removed unborn receiver was never moved");
+        // Keep the real State/adapter/movement storage. The same native vf10 action appends the receiver again on
+        // the next actual tick; the first sweep callback has made its own predicate pure, so this visit is retained.
+        Require(state.BeginPhase(BattlePhase::Preparation, 2) &&
+                CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll, source) &&
+                state.SealPhaseInputs() &&
+                state.CommitPhase(BattlePhase::Preparation) &&
+                state.BeginPhase(BattlePhase::Movement, 2) &&
+                CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll & state.CaptureFields(), source) &&
+                movement.Run(state, pool, partitions, A(world.mgr.p())) && movement.Completed() &&
+                state.CommitPhase(BattlePhase::Movement),
+                "next real tick retains and visits the callback-appended receiver");
+        const BattleIndex row = BattleIdentityFindCurrent(state, birthSerial);
+        Require(row != kNoBattleIndex, "next actual visit creates the future receiver");
+        EqU("discarded speculation consumes no incarnation before the first real visit",
+            state.Hot().ids[row].incarnation, nextIncarnation);
+        Require(state.Bindings()[row].record == world.agents[deferredBirth]->b.p(),
+                "new actual identity binds the visited native receiver");
+        EqU("only the legitimate birth allocates a persistent row", state.TableCounts().entities, beforeBirth.entities + 1);
+        EqU("only the legitimate birth allocates its foreign-frame reference", state.TableCounts().structural_references,
+            beforeBirth.structural_references + 1);
+        Require(state.Cold().foreign_frame[row] != InvalidBattleStructuralId() &&
+                state.Bindings()[row].foreign_frame == world.xforms[0]->p() &&
+                (state.Hot().capabilities[row] & kBattleCapabilityForeignFrame) != 0,
+                "the actual late receiver publishes fresh foreign-frame association and capability");
+        Require(Get<float>(world.agents[deferredBirth]->b.p(), 0x48) != world.sc.agents[deferredBirth].pos[0],
+                "the same receiver now really moves at its first legitimate visit");
+        EqU("the first legitimate native mover consumes its displacement", Get<U>(world.agents[deferredBirth]->b.p(), 0xd4), 0);
+        FpOk();
+    }
+#if defined(KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+    const auto fresh = QualifyBattleMovementFreshCounts();
+    Require(!fresh.oracle_fresh_but_changed && !fresh.oracle_word_stale,
+            "freshness word/source oracles stay zero for every native movement scenario and pool/partition variant");
+    if (mirrorDelta) {
+        Require(deferredBirth == kNoBattleIndex && world.agents.size() >= 2,
+                "real mirror delta fixture has two ordinary live native receivers");
+        Require(state.BeginPhase(BattlePhase::Preparation, 2) &&
+                state.CommitPhase(BattlePhase::Preparation) &&
+                state.BeginPhase(BattlePhase::Collision, 2),
+                "real Movement mirror survives into next tick Collision with cleared ownership");
+        for (U index : {0u, U(world.agents.size() - 1)}) {
+            auto* record = world.agents[index]->b.p();
+            Put<float>(record, 0x48, Get<float>(record, 0x48) + float(100 + index));
+        }
+        const auto before = QualifyBattleCaptureDeltaCounts();
+        PrefixPoolCall call{state, pool};
+        if (busy) {
+            Require(ntw_pool_try_dispatch(A(pool), Fn(&RunPrefixBusy), 1, &call) == NTW_POOL_OK &&
+                    call.enteredBusy, "real mirror comparison joins a genuinely busy pool fallback");
+        } else RunPrefixBusy(&call, 0);
+        const auto after = QualifyBattleCaptureDeltaCounts();
+        Require(call.captured && after.patch_mismatch_rows - before.patch_mismatch_rows == 2 &&
+                after.patch_full_rows == before.patch_full_rows,
+                "production FinishMovement stamps authorize exactly two post-mirror Collision patches, not full recapture");
+        const std::vector<std::byte> optimized(stateArena.lease.data, stateArena.lease.data + stateArena.lease.bytes);
+        QualifyBattleCaptureForceFull(true);
+        const bool full = QualifyBattleCapturePrefix(state, kBattleFieldPose | kBattleFieldLifecycle);
+        QualifyBattleCaptureForceFull(false);
+        Require(full && !std::memcmp(optimized.data(), stateArena.lease.data, stateArena.lease.bytes),
+                "real Movement compare-and-patch matches forced-full capture byte-for-byte for the complete State arena");
+        Require(!state.InputsSealed(), "prefix comparison and full shadow do not seal Collision inputs");
+        FpOk();
+    }
+    #else
+    (void)mirrorDelta;
+#endif
+    StopBattleAdapter();
+    return dispatched;
+}
+static void ExpectActions(const World& world, const std::vector<U>& visited) {
+    std::vector<U> actual;
+    for (const auto& event : world.log) {
+        Require(event.id == RecStageCb, "action-only receiver never reaches unrelated mover capabilities");
+        actual.push_back(event.recv);
+    }
+    std::vector<U> expected;
+    for (U row : visited) expected.push_back(Get<U>(world.agents[row]->b.p(), 0x2c));
+    Require(actual == expected, "native actions preserve live absolute-cursor visits and duplicates");
+}
+static void Actions(Pool& pool) {
+    struct ActionCase { const char* name; std::vector<Spec> agents; std::vector<U> list, visited; };
+    const ActionCase scenarios[] = {
+        {"DOD native action appends a live occurrence", {Callback(0, 1, 2), Callback(1, 0, 0), Callback(2, 0, 0)}, {0, 1}, {0, 1, 2}},
+        {"DOD erase behind absolute cursor skips shifted entry", {Callback(0, 0, 0), Callback(1, 3, 0), Callback(2, 0, 0), Callback(3, 0, 0)}, {0, 1, 2, 3}, {0, 1, 3}},
+        {"DOD truncation never walks the stale end", {Callback(0, 2, 1), Callback(1, 0, 0), Callback(2, 0, 0)}, {0, 1, 2}, {0}},
+        {"DOD rebase retains absolute cursor", {Callback(0, 5, 0), Callback(1, 0, 0), Callback(2, 0, 0)}, {0, 1, 2}, {0, 1, 2}},
+        {"DOD native action activity is read at visit", {Callback(0, 4, 2), Callback(1, 0, 0), Callback(2, 0, 0)}, {0, 1, 2}, {0, 1}},
+        {"DOD duplicate native action executes each occurrence", {Callback(0, 0, 0), Callback(1, 0, 0)}, {0, 0, 1}, {0, 0, 1}},
+    };
+    for (const auto& test : scenarios) for (bool threaded : {false, true}) {
+        currentCase = test.name;
+        Scenario scenario; scenario.agents = test.agents; scenario.list = test.list;
+        World native(scenario), selected(scenario);
+        GridRegistry nativeRegistry(native), selectedRegistry(selected);
+        Register(nativeRegistry, native); Register(selectedRegistry, selected);
+        const auto before = Canon(selected);
+        cur = &native; vlog = &native.log; ResetFp();
+        CallStageOriginal(native.mgr.p()); FpOk();
+        ExpectActions(native, test.visited);
+        Run(selected, threaded ? &pool.value : nullptr);
+        ExpectActions(selected, test.visited);
+        SameLog(native, selected, "DOD actual native action order/count/base matches untouched loop");
+        // No selected mover arithmetic runs in these worlds. Full graph equality
+        // catches even a stray displacement reset/store on a native-action receiver.
+        Same(native, selected, "DOD action-only receiver preserves every unrelated native byte");
+        if (test.list == std::vector<U>{0, 0, 1})
+            Require(Canon(selected) == before, "duplicate action-only visits perform no mover stores");
+        ++cases;
+    }
+}
+static void ClassMutation(Pool& pool) {
+    StageGatherPatch gather;
+    for (U offset : {0xd4u, 0x688u}) for (bool threaded : {false, true}) {
+        currentCase = offset == 0xd4 ? "DOD ordered class child refreshes later displacement" :
+                                      "DOD ordered class child refreshes later class counter";
+        Scenario scenario = OwnedScenario(8, false);
+        constexpr U later = 5;
+        scenario.agents[0].vt = VtClass; scenario.agents[0].classMutate = true;
+        scenario.agents[0].arg = later;
+        scenario.agents[0].unit = scenario.agents[later].unit = 1;
+        if (offset == 0x688) scenario.agents[later].vt = VtClass;
+        classMutateOffset = offset; classMutateBits = offset == 0xd4 ? Bits(4.0f) : 2u;
+        World late(scenario), alreadyFresh(scenario), native(scenario);
+        GridRegistry lateRegistry(late), freshRegistry(alreadyFresh), nativeRegistry(native);
+        Register(lateRegistry, late); Register(freshRegistry, alreadyFresh); Register(nativeRegistry, native);
+        Put(alreadyFresh.agents[later]->b.p(), offset, classMutateBits);
+        PrepareStagingFixture(); cur = &native; vlog = &native.log; ResetFp();
+        CallStageOriginal(native.mgr.p()); FpOk();
+        PrepareStagingFixture(); Run(late, threaded ? &pool.value : nullptr);
+        PrepareStagingFixture(); Run(alreadyFresh, threaded ? &pool.value : nullptr);
+        // Both execute the real child callback. Only its timing relative to initial
+        // capture differs; a stale numerical frontier cannot match this control.
+        Same(late, alreadyFresh, "later actual consumer sees class-child writes before its capture");
+        SameLog(late, alreadyFresh, "class child capability order survives refresh boundary");
+        U mutations = 0;
+        for (const auto& event : late.log) if (event.id == RecClassMutate) {
+            ++mutations; EqU("genuine class callback names the later receiver", event.a, later);
+        }
+        EqU("actual class child mutation executes once", mutations, 1);
+        if (offset == 0xd4) {
+            Require(Get<float>(late.agents[later]->b.p(), 0x48) - scenario.agents[later].pos[0] > 1.0f,
+                    "later mover actually consumes changed displacement rather than merely retaining the write");
+        } else {
+            EqU("later class counter consumer matches untouched native result", Get<U>(late.agents[later]->b.p(), 0x688),
+                Get<U>(native.agents[later]->b.p(), 0x688));
+        }
+        ++cases;
+    }
+    classMutateOffset = 0xd4; classMutateBits = Bits(4.0f);
+}
+static void PureFrontier() {
+    currentCase = "DOD independent ordinary rows retain real parallel numerical frontier";
+    Pool census(true);
+    Scenario scenario = OwnedScenario(24, false);
+    World serial(scenario), parallel(scenario);
+    GridRegistry serialRegistry(serial), parallelRegistry(parallel);
+    Register(serialRegistry, serial); Register(parallelRegistry, parallel);
+    Run(serial, nullptr, kNoBattleIndex, BattleCaptureSource::Geometry);
+    const U teams = Run(parallel, &census.value);
+    Require(teams != 0, "ordinary multirow Compute actually dispatches on the real pool");
+    Same(serial, parallel, "geometry-captured serial and registry-captured multiworker consumers publish identical owned results");
+    SameLog(serial, parallel, "ordinary multirow owner capability sequence is deterministic");
+    for (U row = 0; row < scenario.agents.size(); ++row) {
+        const B* p = parallel.agents[row]->b.p();
+        Require(std::isfinite(Get<float>(p, 0x48)) && std::isfinite(Get<float>(p, 0x50)) &&
+                Get<float>(p, 0x48) != scenario.agents[row].pos[0],
+                "every independent real numerical row publishes its moved finite pose");
+        EqU("published mover consumes displacement", Get<U>(p, 0xd4), 0);
+    }
+    ++cases;
+}
+static void MixedActions(Pool& pool) {
+    for (bool threaded : {false, true}) {
+        {   // An appended ordinary mover is visited by the live cursor and consumes its displacement.
+            currentCase = "DOD native action appends an ordinary mover that really moves";
+            Scenario scenario; scenario.h1 = scenario.h2 = 3.0f;
+            scenario.agents = {Callback(0, 1, 2), OwnedActive(1, false), OwnedActive(2, false)};
+            scenario.list = {0, 1};
+            World world(scenario); GridRegistry registry(world); Register(registry, world);
+            Run(world, threaded ? &pool.value : nullptr);
+            for (U row : {1u, 2u}) {
+                const B* p = world.agents[row]->b.p();
+                Require(Get<float>(p, 0x48) != scenario.agents[row].pos[0] && std::isfinite(Get<float>(p, 0x48)),
+                        "listed and appended movers both publish moved poses");
+                EqU("listed and appended movers consume displacement", Get<U>(p, 0xd4), 0);
+            }
+            ++cases;
+        }
+        {   // A callback that deactivates a later mover must leave every native byte of that receiver untouched.
+            currentCase = "DOD native action deactivates a later ordinary mover before its visit";
+            Scenario scenario; scenario.h1 = scenario.h2 = 3.0f;
+            scenario.agents = {Callback(0, 4, 2), OwnedActive(1, false), OwnedActive(2, false)};
+            scenario.list = {0, 1, 2};
+            World native(scenario), selected(scenario);
+            GridRegistry nativeRegistry(native), selectedRegistry(selected);
+            Register(nativeRegistry, native); Register(selectedRegistry, selected);
+            cur = &native; vlog = &native.log; ResetFp();
+            CallStageOriginal(native.mgr.p()); FpOk();
+            Run(selected, threaded ? &pool.value : nullptr);
+            for (U offset : {0x30u, 0x48u, 0x4cu, 0x50u, 0x64u, 0xd4u, 0xd8u, 0xdcu})
+                EqU("skipped later mover keeps the untouched native word", Get<U>(selected.agents[2]->b.p(), offset),
+                    Get<U>(native.agents[2]->b.p(), offset));
+            const B* inactive = selected.agents[2]->b.p();
+            EqU("deactivated later mover is skipped by the selected path", Get<U>(inactive, 0x30), 0);
+            Require(Get<float>(inactive, 0x48) == scenario.agents[2].pos[0], "deactivated mover pose is untouched");
+            EqU("deactivated mover displacement is untouched", Get<U>(inactive, 0xd4), Bits(scenario.agents[2].disp[0]));
+            Require(Get<float>(selected.agents[1]->b.p(), 0x48) != scenario.agents[1].pos[0], "unrelated earlier mover still moves");
+            ++cases;
+        }
+    }
+}
+static U selectorTarget = 0xffffffffu, selectorOffset = 0xd4, selectorBits, selectorTruncate = 0xffffffffu;
+static void __fastcall MutatingStageGather(void* self, void*, void* staging, U mode) {
+    StageGather(self, nullptr, staging, mode);
+    ++selectorCalls;
+    if (selectorTarget != 0xffffffffu) Put(cur->agents[selectorTarget]->b.p(), selectorOffset, selectorBits);
+    if (selectorTruncate != 0xffffffffu) Put(cur->mgr.p(), 0x260, selectorTruncate);
+}
+struct MutatingSelectorPatch {
+    const U savedGather = Get<U>(At(0x1333714), 0xb0), savedGuard = Get<U>(At(0x14dcba0), 0);
+    MutatingSelectorPatch() { Put(At(0x1333714), 0xb0, Fn(&MutatingStageGather)); stagingOwner = GetCurrentThreadId(); }
+    ~MutatingSelectorPatch() {
+        Put(At(0x1333714), 0xb0, savedGather); Put(At(0x14dcba0), 0, savedGuard);
+        selectorTarget = selectorTruncate = 0xffffffffu; selectorOffset = 0xd4;
+    }
+};
+static Scenario GeometryScenario(bool capsule);
+// The actual opaque StageSelector staging callback runs after its row is published and rewrites rows the optimistic
+// pure frontier had ALREADY captured (displacement of a later row, or the live worklist end). The callback must run
+// exactly once on the owner, and the discarded/recaptured suffix must observe the mutation like the untouched loop.
+static void SelectorEpoch(Pool& pool) {
+    MutatingSelectorPatch patch;
+    Pool census(true); // dispatcher census for the selected runs only
+    constexpr U culprit = 2, later = 5;
+    for (U kind : {0u, 1u}) for (bool threaded : {false, true}) {
+        currentCase = kind == 0 ? "DOD actual selector callback rewrites captured suffix displacement"
+                                : "DOD actual selector callback truncates captured suffix worklist";
+        Scenario scenario = GeometryScenario(true);
+        // Initially pure and in bounds. The native capsule's raw tangent (2,0) expands this .1 x-step; only the
+        // actual ordered geometry response crosses the .15 radius-adjusted margin and opens the selector.
+        scenario.mx[0] = 58.9f;
+        scenario.agents[culprit].pos[0] = 58.0f; scenario.agents[culprit].disp[0] = .1f;
+        scenario.agents[culprit].pos[2] = scenario.capsuleZ + .6f; // radius .75: deep slide gives the real 4x tangent response
+        for (float& component : scenario.agents[culprit].push) component = 0;
+        selectorTarget = kind == 0 ? later : 0xffffffffu; selectorOffset = 0xd4; selectorBits = Bits(4.0f);
+        selectorTruncate = kind == 1 ? later : 0xffffffffu;
+        World native(scenario), control(scenario), selected(scenario);
+        GridRegistry nativeRegistry(native), controlRegistry(control), selectedRegistry(selected);
+        Register(nativeRegistry, native); Register(controlRegistry, control); Register(selectedRegistry, selected);
+        for (World* world : {&native, &control, &selected}) {
+            Put(world->capNodes.p(), 0x14, 2.0f);
+            Put(world->agents[culprit]->b.p(), 0xc8, 0.0f); Put(world->agents[culprit]->b.p(), 0xcc, 0.0f);
+        }
+        Scenario open = scenario; open.capsule = false;
+        World unconstrained(open); GridRegistry openRegistry(unconstrained); Register(openRegistry, unconstrained);
+        Put(unconstrained.agents[culprit]->b.p(), 0xc8, 0.0f); Put(unconstrained.agents[culprit]->b.p(), 0xcc, 0.0f);
+        selectorCalls = 0; PrepareStagingFixture(); Run(unconstrained, nullptr);
+        EqU("the same initial pure step without geometry never invokes the selector", selectorCalls, 0);
+        EqU("the open-world culprit remains inside native bounds", Get<B>(unconstrained.agents[culprit]->b.p(), 0xa3), 1);
+        // The control applies the callback's mutation before any capture; it still runs the real callback once.
+        if (kind == 0) Put(control.agents[later]->b.p(), 0xd4, Bits(4.0f)); else Put(control.mgr.p(), 0x260, later);
+        selectorCalls = 0; PrepareStagingFixture(); cur = &native; vlog = &native.log; ResetFp();
+        CallStageOriginal(native.mgr.p()); FpOk();
+        EqU("untouched native loop runs the staging callback once", selectorCalls, 1);
+        selectorCalls = 0; PrepareStagingFixture(); Run(control, threaded ? &pool.value : nullptr);
+        EqU("pre-mutated control runs the staging callback once", selectorCalls, 1);
+        selectorCalls = 0; PrepareStagingFixture();
+        const U teams = Run(selected, threaded ? &census.value : nullptr);
+        if (threaded) {
+            // Prefix rows and the recaptured post-selector suffix both stay coarse pool work on the real swept
+            // obstacle grid; a fix that serializes everything after the first opaque callback dispatches fewer
+            // times or with single-chunk frontiers.
+            Require(teams >= 2, "pure prefix and recaptured suffix around the selector boundary are both pool-dispatched");
+            U narrowest = 0xffffffffu;
+            for (U i = 0; i < census.value.census_row_count && i < NTW_POOL_CENSUS_ROWS; ++i)
+                if (census.value.census_rows[i].dispatches) narrowest = std::min<U>(narrowest, census.value.census_rows[i].min_chunks);
+            Require(narrowest != 0xffffffffu && narrowest >= 2, "ordinary rows around the selector keep multi-row pool frontiers");
+        }
+        EqU("selected path runs the actual staging callback exactly once despite suffix discard", selectorCalls, 1);
+        EqU("actual geometry invalidates the initially in-bounds selector latch", Get<B>(selected.agents[culprit]->b.p(), 0xa3), 0);
+        Require(Get<float>(selected.agents[culprit]->b.p(), 0x48) >
+                Get<float>(unconstrained.agents[culprit]->b.p(), 0x48) + .1f,
+                "actual raw-tangent geometry expands motion enough to cross the selector boundary");
+        U staging = 0;
+        for (const auto& event : selected.log) staging += event.id == RecStaging;
+        EqU("callback is not repeated by the recaptured suffix", staging, 1);
+        if (kind == 0) {
+            Same(selected, control, "recaptured suffix consumes the callback-written displacement");
+            SameLog(selected, control, "callback order is unchanged by suffix recapture");
+            Require(Get<float>(selected.agents[later]->b.p(), 0x48) - scenario.agents[later].pos[0] > 1.0f,
+                    "recaptured later mover consumed the changed displacement");
+        } else {
+            EqU("worklist end is the callback's truncation", Get<U>(selected.mgr.p(), 0x260), Get<U>(native.mgr.p(), 0x260));
+            for (U row = 0; row < scenario.agents.size(); ++row) for (U offset : {0x30u, 0xd4u}) {
+                EqU("rows match the premutated-worklist control", Get<U>(selected.agents[row]->b.p(), offset),
+                    Get<U>(control.agents[row]->b.p(), offset));
+                EqU("rows match the untouched native visit set", Get<U>(selected.agents[row]->b.p(), offset),
+                    Get<U>(native.agents[row]->b.p(), offset));
+            }
+            for (U row = later; row < scenario.agents.size(); ++row) {
+                Require(Get<float>(selected.agents[row]->b.p(), 0x48) == scenario.agents[row].pos[0],
+                        "truncated suffix rows are never walked or moved");
+                EqU("truncated suffix rows keep their displacement", Get<U>(selected.agents[row]->b.p(), 0xd4),
+                    Bits(scenario.agents[row].disp[0]));
+            }
+            for (U row : {0u, 1u, 3u, 4u})
+                Require(Get<float>(selected.agents[row]->b.p(), 0x48) != scenario.agents[row].pos[0], "visited prefix rows still move");
+        }
+        ++cases;
+    }
+}
+static Scenario GeometryScenario(bool capsule) {
+    Scenario scenario = OwnedScenario(24, false);
+    scenario.capsule = capsule;
+    for (U row = 0; row < scenario.agents.size(); ++row) {
+        Spec& s = scenario.agents[row];
+        // Inside the real capsule polygon, 1.2 above its flat edge (normal +Z), moving 0.6 toward it with radius .75:
+        // the response engages and partially stops the step (deep-slide rows of the resolver oracle).
+        s.pos[0] = 4.0f + 2.0f * float(row); s.pos[2] = scenario.capsuleZ + 1.2f;
+        s.disp[0] = 0.0625f; s.disp[2] = -0.6f;
+        for (float& component : s.push) component = 0;
+        s.feedback[0] = s.feedback[1] = 0;
+    }
+    return scenario;
+}
+// Ordinary rows whose motion is actually changed by native obstacle geometry stay coarse pool work. Geometry can
+// expand or shorten a step, so this is not an empty-catalog proof: every row queries and resolves the real capsule
+// cycle, the pooled result equals the serial owned result, and the response moves each row measurably less than the
+// same rows in an open world without letting it cross the capsule.
+static void GeometryFrontier() {
+    currentCase = "DOD ordinary rows resolve real capsule geometry on a coarse parallel frontier";
+    Pool census(true);
+    const Scenario geometry = GeometryScenario(true), open = GeometryScenario(false);
+    World serial(geometry), parallel(geometry), free(open);
+    GridRegistry serialRegistry(serial), parallelRegistry(parallel), freeRegistry(free);
+    Register(serialRegistry, serial); Register(parallelRegistry, parallel); Register(freeRegistry, free);
+    Run(serial, nullptr);
+    const U teams = Run(parallel, &census.value);
+    Run(free, nullptr);
+    Require(teams != 0, "ordinary geometry rows dispatch on the real pool");
+    Same(serial, parallel, "serial and pooled owned results agree against real capsule geometry");
+    SameLog(serial, parallel, "geometry rows keep one native capability sequence");
+    for (U row = 0; row < geometry.agents.size(); ++row) {
+        const float start = geometry.agents[row].pos[2];
+        const float resolved = Get<float>(parallel.agents[row]->b.p(), 0x50);
+        const float unconstrained = Get<float>(free.agents[row]->b.p(), 0x50);
+        Require(std::isfinite(resolved) && std::isfinite(unconstrained), "geometry rows publish finite poses");
+        Require(unconstrained < start - 0.5f, "the same row really advances toward the capsule in an open world");
+        Require(resolved > unconstrained + 0.05f && resolved <= start && resolved >= geometry.capsuleZ,
+                "real capsule response measurably shortens the step without crossing the capsule");
+        EqU("geometry row consumes displacement", Get<U>(parallel.agents[row]->b.p(), 0xd4), 0);
+    }
+    ++cases;
+}
+// An unknown vf+74 callback changes operands the optimistic capture already read: its own row's displacement and contact
+// sum (which the mover consumes after the callback), or a later row's. It must run exactly once and the consumers must
+// observe the mutation like the pre-applied control and the untouched native loop.
+static void ExtentCallbacks(Pool& pool) {
+    StageGatherPatch gather;
+    constexpr U own = 2, later = 5;
+    for (U mode : {0u, 1u}) for (bool threaded : {false, true}) {
+        currentCase = mode == 0 ? "DOD unknown extent callback rewrites its own row operands"
+                                : "DOD earlier unknown extent callback rewrites a later row";
+        Scenario scenario = OwnedScenario(8, false);
+        scenario.agents[own].vt = VtExtent;
+        extentMode = mode; extentTarget = later;
+        const U mutated = mode == 0 ? own : later;
+        World native(scenario), control(scenario), selected(scenario);
+        GridRegistry nativeRegistry(native), controlRegistry(control), selectedRegistry(selected);
+        Register(nativeRegistry, native); Register(controlRegistry, control); Register(selectedRegistry, selected);
+        Put(control.agents[mutated]->b.p(), 0xd4, Bits(1.5f)); Put(control.agents[mutated]->b.p(), 0x70, Bits(2.0f));
+        extentCalls = 0; PrepareStagingFixture(); cur = &native; vlog = &native.log; ResetFp();
+        CallStageOriginal(native.mgr.p()); FpOk();
+        EqU("untouched native loop calls the extent virtual once", extentCalls, 1);
+        extentCalls = 0; PrepareStagingFixture(); Run(control, threaded ? &pool.value : nullptr);
+        EqU("pre-applied control calls the extent virtual once", extentCalls, 1);
+        extentCalls = 0; PrepareStagingFixture(); Run(selected, threaded ? &pool.value : nullptr);
+        EqU("selected path calls the unknown extent virtual exactly once", extentCalls, 1);
+        Same(selected, control, "mutated operands are consumed exactly as when applied before capture");
+        SameLog(selected, control, "extent callback order is preserved");
+        const float start = scenario.agents[mutated].pos[0];
+        Require(Get<float>(selected.agents[mutated]->b.p(), 0x48) - start > 1.2f,
+                "the mutated row really consumes the callback-written displacement and contact sum");
+        Require(Get<float>(native.agents[mutated]->b.p(), 0x48) - start > 1.2f,
+                "untouched native loop consumes the same mutation (fixture sanity)");
+        ++cases;
+    }
+}
+// Other-owner (+C) eligibility is a real sweep callback domain not authenticated by the capsule/edge resolver.
+// Its first actual invocation therefore happens after a numerical frontier already captured the later rows.
+static void SweepCallbacks(Pool& pool) {
+    StageGatherPatch gather;
+    constexpr U later = 5;
+    for (U kind : {0u, 1u}) for (bool threaded : {false, true}) {
+        currentCase = kind == 0 ? "DOD actual sweep predicate changes already-captured later displacement"
+                                : "DOD actual sweep truncation preserves a deferred birth until its next real visit";
+        Scenario scenario = GeometryScenario(true); scenario.opaqueSweep = true;
+        const U birth = kind == 1 ? U(scenario.agents.size()) : kNoBattleIndex;
+        if (kind == 1) {
+            Spec appended = OwnedActive(birth, false); appended.xform = 1;
+            scenario.agents.push_back(appended); // absent from the initial registry and native worklist
+            scenario.agents[0] = Callback(0, 1, birth); // actual native action appends it before the opaque truncation
+        }
+        World control(scenario), selected(scenario), native(scenario);
+        GridRegistry controlRegistry(control), selectedRegistry(selected), nativeRegistry(native);
+        if (kind == 1) {
+            std::vector<U> initial;
+            for (U row = 0; row < birth; ++row) initial.push_back(row);
+            controlRegistry.Set(initial, {}); selectedRegistry.Set(initial, {}); nativeRegistry.Set(initial, {});
+        } else {
+            Register(controlRegistry, control); Register(selectedRegistry, selected); Register(nativeRegistry, native);
+        }
+        sweepTarget = kind == 0 ? later : 0xffffffffu; sweepTruncate = kind == 1 ? later : 0xffffffffu;
+        sweepResult = 1;
+        sweepPoisonFp = false; // the untouched reference has no selected owner restoration contract
+        if (kind == 0) Put(control.agents[later]->b.p(), 0xd4, Bits(4.0f));
+        sweepCalls = 0; sweepPool = nullptr; PrepareStagingFixture(); cur = &native; vlog = &native.log; ResetFp();
+        CallStageOriginal(native.mgr.p()); FpOk();
+        EqU("untouched native loop executes the mutating sweep predicate once", sweepCalls, 1);
+        sweepPoisonFp = true;
+        sweepCalls = 0; PrepareStagingFixture(); Run(control, kind == 1 ? nullptr : (threaded ? &pool.value : nullptr), birth);
+        EqU("reference selected run executes the real sweep predicate once", sweepCalls, 1);
+        sweepCalls = 0; sweepPool = threaded ? &pool.value : nullptr;
+        const U beforeTeams = sweepPool ? sweepPool->st_team : 0;
+        PrepareStagingFixture(); const U teams = Run(selected, sweepPool, birth);
+        EqU("selected path executes the actual opaque sweep predicate exactly once", sweepCalls, 1);
+        if (threaded) Require(sweepPreTeams > beforeTeams,
+                "the real pool computed a multirow frontier before the first actual sweep callback");
+        if (threaded) Require(teams >= 2, "ordinary geometry suffix resumes coarse numerical pool work after the sweep callback");
+        Same(selected, control, "actual sweep mutation and deferred birth preserve the reference native world");
+        SameLog(selected, control, "actual sweep capability order survives unpublished suffix discard");
+        if (kind == 0) {
+            Require(Get<float>(selected.agents[later]->b.p(), 0x48) - scenario.agents[later].pos[0] > 1.0f,
+                    "later mover really consumes the sweep callback's displacement");
+        } else {
+            EqU("next actual action appends the previously truncated birth", Get<U>(selected.mgr.p(), 0x260), later + 1);
+            for (U row = later; row < birth; ++row) {
+                EqU("sweep-truncated row keeps its native displacement", Get<U>(selected.agents[row]->b.p(), 0xd4),
+                    Get<U>(native.agents[row]->b.p(), 0xd4));
+                Require(Get<float>(selected.agents[row]->b.p(), 0x48) == scenario.agents[row].pos[0],
+                        "sweep-truncated row is never published");
+            }
+        }
+        ++cases;
+    }
+    // Independently prove that the actual opaque eligibility byte is preserved and changes the sweep's downstream
+    // physical response. Its real owner callback also poisons both FP controls; selected continuation must restore them.
+    for (bool threaded : {false, true}) {
+        float z[2]{};
+        for (B gate : {B(0), B(1)}) {
+            currentCase = gate ? "DOD actual sweep eligibility includes real capsule response"
+                               : "DOD actual sweep eligibility excludes real capsule response";
+            const Scenario scenario = GeometryScenario(true);
+            World selected(scenario), control(scenario);
+            GridRegistry selectedRegistry(selected), controlRegistry(control);
+            Register(selectedRegistry, selected); Register(controlRegistry, control);
+            for (World* world : {&selected, &control}) {
+                Put(world->capOwner.p(), 0xc, A(world->capOwner.p() + 0x14));
+                Put(world->capOwner.p(), 0x10, gate);
+                Put(world->capOwner.p(), 0x14, A(At(0x54e920)));
+            }
+            Put(selected.capOwner.p(), 0x14, Fn(&SweepPredicateMutate));
+            sweepTarget = sweepTruncate = 0xffffffffu; sweepResult = gate; sweepCalls = 0; sweepPool = nullptr;
+            sweepPoisonFp = true;
+            PrepareStagingFixture(); const U teams = Run(selected, threaded ? &pool.value : nullptr);
+            if (threaded) Require(teams >= 2, "return-dependent sweep callback preserves coarse recaptured geometry work");
+            EqU("actual capsule eligibility callback executes exactly once", sweepCalls, 1);
+            PrepareStagingFixture(); Run(control, threaded ? &pool.value : nullptr);
+            Same(selected, control, "opaque eligibility byte has the same actual consumer result as the mapped getter");
+            z[gate] = Get<float>(selected.agents[0]->b.p(), 0x50);
+            Require(std::isfinite(z[gate]) && Get<float>(selected.agents[0]->b.p(), 0x48) != scenario.agents[0].pos[0],
+                    "return-dependent sweep case really publishes finite movement");
+            ++cases;
+        }
+        Require(z[1] > z[0] + .05f, "actual sweep callback return controls measurable real capsule response");
+    }
+    sweepPool = nullptr; sweepTarget = sweepTruncate = 0xffffffffu;
+    sweepPoisonFp = false;
+}
+static std::uint64_t NativeDigest(const World& world) {
+    std::uint64_t digest = 14695981039346656037ull;
+    // Explicit little-endian native words; Canon/CanonLog normalize every graph pointer.
+    for (const auto& words : {Canon(world), CanonLog(world)}) {
+        for (U word : words) for (U byte = 0; byte != 4; ++byte) {
+            digest ^= (word >> (8 * byte)) & 0xffu;
+            digest *= 1099511628211ull;
+        }
+    }
+    return digest;
+}
+static void PartitionPublication(Pool& pool) {
+    for (U shape = 0; shape != 3; ++shape) {
+        currentCase = shape == 0 ? "DOD lane publication partition differential, ordinary rows" :
+                      shape == 1 ? "DOD lane publication partition differential, capsule relinks" :
+                                   "DOD lane publication partition differential, owner action and live append";
+        Scenario scenario = shape == 1 ? GeometryScenario(true) : OwnedScenario(24, false);
+        if (shape == 2) {
+            scenario.h1 = scenario.h2 = 3.0f;
+            scenario.agents = {Callback(0, 1, 2), OwnedActive(1, false), OwnedActive(2, false)};
+            scenario.list = {0, 1};
+        }
+        World serial(scenario);
+        GridRegistry serialRegistry(serial); Register(serialRegistry, serial);
+        Run(serial, nullptr, kNoBattleIndex, BattleCaptureSource::Registry, 1);
+        const std::uint64_t expected = NativeDigest(serial);
+        for (U partitions : {1u, 3u, 8u, 9u, 32u}) for (U mode : {0u, 1u, 2u}) {
+            World actual(scenario);
+            GridRegistry registry(actual); Register(registry, actual);
+            Run(actual, mode ? &pool.value : nullptr, kNoBattleIndex,
+                BattleCaptureSource::Registry, partitions, mode == 2);
+            Require(NativeDigest(actual) == expected,
+                    "native pose/heading/displacement/relink/callback digest is bit-identical across partitions and null/pooled/busy execution");
+            Same(serial, actual, "lane publication canonical native graph");
+            SameLog(serial, actual, "owner commit canonical callback order");
+            ++cases;
+        }
+    }
+#if defined(KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+    currentCase = "DOD real Movement mirror, next-tick Collision patch/full shadow";
+    std::uint64_t mirrorDigest = 0;
+    for (U partitions : {1u, 8u, 32u}) for (U mode : {0u, 1u, 2u}) {
+        World actual(OwnedScenario(8, false));
+        GridRegistry registry(actual); Register(registry, actual);
+        Run(actual, mode ? &pool.value : nullptr, kNoBattleIndex,
+            BattleCaptureSource::Registry, partitions, mode == 2, true);
+        const auto actualDigest = NativeDigest(actual);
+        if (!mirrorDigest) mirrorDigest = actualDigest;
+        Require(actualDigest == mirrorDigest,
+                "real mirror patch/full shadow has bit-identical native digests for null/live/busy pools and 1/8/32 partitions");
+        ++cases;
+    }
+#endif
+}
+#if defined(KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+struct FreshnessCommit {
+    World& world;
+    BattleState& state;
+    BattleMovementResult* results;
+    BattleMovementRoleStorage roles;
+    U kind, gun;
+    bool inject;
+    U completed = 0;
+};
+static U __cdecl CommitFreshness(void* opaque) {
+    auto& work = *static_cast<FreshnessCommit*>(opaque);
+    BattleMovementAdapter adapter;
+    for (;;) {
+        // The first row is already committed: a crew-list reference to it must
+        // not dirty it. The remaining rows still have speculative publications.
+        if (work.inject && work.completed == 1) {
+            const auto epoch = adapter.MovementMutationEpoch();
+            bool bounded;
+            if (work.kind == 1) bounded = QualifyBattleMovementVirtual(work.state, work.gun);
+            else {
+                void* child = work.world.agents[5]->b.p();
+                if (work.kind == 2) Put(child, 0x18, U(1));
+                bounded = QualifyBattleMovementChildren(work.state, A(child));
+                if (work.kind == 2) Put(child, 0x18, U(0));
+            }
+            Require(bounded == (work.kind != 2), "only authenticated Children/gun writes use bounded freshness");
+            Require(adapter.MovementMutationEpoch() == epoch + (work.kind == 2),
+                    "unauthenticated bump alone changes the global epoch");
+            for (U source = 0; source != work.world.agents.size(); ++source) {
+                const auto row = BattleIdentityFindCurrent(work.state, Get<U>(work.world.agents[source]->b.p(), 0x2c));
+                const bool expected = work.kind != 2 && (source == 5 || (work.kind == 1 && source == 7));
+                Require(QualifyBattleMovementRowDirty(row) == expected,
+                        "authenticated bump marks exactly uncommitted child/crew rows, not other or committed rows");
+            }
+            Put(work.world.agents[5]->b.p(), 0x3c, U(0x12345));
+            if (work.kind == 1) Put(work.world.agents[7]->b.p(), 0x3c, U(0x23456));
+        }
+        bool finished = false, ordered = false; BattleIndex existing = kNoBattleIndex;
+        if (!adapter.PeekMovement(work.state, finished, ordered, existing)) return 1;
+        if (finished) break;
+        const U occurrence = work.completed;
+        if (!adapter.CaptureMovementOccurrence(work.state, occurrence, existing, ordered)) return 2;
+        const auto row = work.state.OccurrenceToSlot()[occurrence];
+        if (!AppendBattleMovementRole(work.roles, occurrence, row, work.state.Hot().associations[row].parent,
+                                      work.state.OccurrenceParents()[occurrence], work.state.Hot().capabilities[row]) ||
+            !adapter.CommitMovementPublication(work.state, work.results, occurrence, false)) return 3;
+        ++work.completed; adapter.AdvanceMovement();
+    }
+    return 0;
+}
+struct FreshnessSweep {
+    FreshnessCommit& work;
+    ntw_pool* pool;
+    bool entered_busy = false, completed = false;
+};
+static void __fastcall RunFreshnessBusy(void* opaque, ntw_u32) {
+    auto& call = *static_cast<FreshnessSweep*>(opaque);
+    call.entered_busy = call.pool && call.pool->state == NTW_POOL_S_BUSY;
+    call.completed = BattleMovementAdapter{}.ExecuteMovementSweep(
+        call.work.state, call.pool, call.work.results, &CommitFreshness, &call.work);
+}
+static std::uint64_t FreshnessRun(U kind, ntw_pool* pool, U partitions, bool busy, bool inject) {
+    constexpr U count = 12;
+    Scenario scenario = OwnedScenario(count, false);
+    World world(scenario); GridRegistry registry(world); Register(registry, world);
+    U child_table[64]{};
+    std::memcpy(child_table, At(0x1333714), sizeof(child_table));
+    child_table[1] = delta + 0x80BAC0; child_table[0xd8 / 4] = delta + 0x5E4C60;
+    world.Reg(child_table, sizeof(child_table));
+    Put(world.agents[5]->b.p(), 0, A(child_table));
+    if (!inject) {
+        Put(world.agents[5]->b.p(), 0x3c, U(0x12345));
+        if (kind == 1) Put(world.agents[7]->b.p(), 0x3c, U(0x23456));
+    }
+    Blob gun(0x700); U gun_table[5]{};
+    gun_table[4] = delta + 0x6A1920; Put(gun.p(), 0, A(gun_table));
+    U first_crew[]{A(world.agents[0]->b.p()), A(world.agents[5]->b.p())};
+    U second_crew[]{A(world.agents[7]->b.p()), A(world.agents[5]->b.p())};
+    Put(gun.p(), 0x690, U(2)); Put(gun.p(), 0x694, A(first_crew));
+    Put(gun.p(), 0x6a4, U(2)); Put(gun.p(), 0x6a8, A(second_crew));
+    const BattleStateCapacity capacity{count + 4, kFixtureSlots, (count + 4) * 5, count + 4, count + 4};
+    Arena state_arena(BattleState::StorageRequirement(capacity));
+    Arena adapter_arena(BattleAdapterStorageRequirement(capacity));
+    BattleState state;
+    std::vector<BattleMovementResult> results(kFixtureSlots);
+    std::vector<BattleMovementRole> roles(kFixtureSlots);
+    cur = &world; vlog = &world.log; PrepareStagingFixture(); ResetFp();
+    Require(StartBattleAdapter(A(image)) &&
+            ActivateBattleAdapter(A(world.mgr.p()), FixtureCapacity(world, kFixtureSlots), pool, partitions) &&
+            ResetBattleAdapter(adapter_arena.lease, capacity) && state.Reset(state_arena.lease, capacity),
+            "freshness fixture activates real movement graph");
+    Require(state.BeginPhase(BattlePhase::Preparation, 1) &&
+            CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll, BattleCaptureSource::Registry) &&
+            state.SealPhaseInputs() && state.CommitPhase(BattlePhase::Preparation) &&
+            state.BeginPhase(BattlePhase::Movement, 1) &&
+            CaptureBattleState(state, A(world.mgr.p()), kBattleFieldAll & state.CaptureFields(), BattleCaptureSource::Registry),
+            "freshness fixture captures persistent row identities before gather");
+    BattleMovementAdapter adapter;
+    Require(adapter.BeginMovement(state, A(world.mgr.p())), "freshness fixture opens actual live cursor");
+    FreshnessCommit work{world, state, results.data(),
+        {roles.data(), state.LatestOccurrence(), nullptr, nullptr, nullptr, capacity.persistent_entities, kFixtureSlots},
+        kind, A(gun.p()), inject};
+    const auto before = QualifyBattleMovementFreshCounts();
+    if (busy) {
+        FreshnessSweep call{work, pool};
+        Require(pool && ntw_pool_try_dispatch(A(pool), Fn(&RunFreshnessBusy), 1, &call) == NTW_POOL_OK &&
+                call.entered_busy && call.completed, "freshness sweep really enters busy-pool fallback");
+    } else Require(adapter.ExecuteMovementSweep(state, pool, results.data(), &CommitFreshness, &work),
+                   "freshness sweep joins numerical lanes before bounded invalidation and ordered commit");
+    const auto after = QualifyBattleMovementFreshCounts();
+    const auto committed = adapter.MovementCommitCounts();
+    const U changed = kind == 1 ? 2 : 1;
+    if (inject) {
+        EqU("exact redo is counted only for changed child/crew inputs", U(committed.owner_exact), changed);
+        EqU("all other rows retain lane publications", U(committed.lane_committed), count - changed);
+        EqU("fresh skips retain all untouched rows unless the bump is unauthenticated",
+            U(after.fresh_skips - before.fresh_skips), kind == 2 ? 1 : count - changed);
+        EqU("only bounded dirty rows enter dirty rehash", U(after.dirty_rehash - before.dirty_rehash), kind == 2 ? 0 : changed);
+        EqU("changed bounded rows refuse stale publication", U(after.dirty_rehash_refused - before.dirty_rehash_refused),
+            kind == 2 ? 0 : changed);
+        EqU("unauthenticated bump is visibly global", U(after.unbounded_bumps - before.unbounded_bumps), kind == 2 ? 1 : 0);
+    }
+    EqU("fresh fast path never hides changed authenticated words", U(after.oracle_fresh_but_changed - before.oracle_fresh_but_changed), 0);
+    EqU("cached movement words never conceal stale capture inputs", U(after.oracle_word_stale - before.oracle_word_stale), 0);
+    Require(work.completed == count && state.SealPhaseInputs() && adapter.FinishMovement(state) &&
+            state.PublishPhaseOutputs() && state.CommitPhase(BattlePhase::Movement),
+            "freshness fixture completes final native pose/lifecycle mirror");
+    FpOk();
+    const auto digest = NativeDigest(world);
+    StopBattleAdapter();
+    return digest;
+}
+static void RowFreshness(Pool& pool) {
+    for (U kind : {0u, 1u, 2u}) {
+        currentCase = kind == 0 ? "DOD authenticated Children dirties exactly one row" :
+                      kind == 1 ? "DOD authenticated gun dirties exactly crew rows" :
+                                  "DOD unauthenticated bump globally invalidates freshness";
+        const auto expected = FreshnessRun(kind, nullptr, 1, false, false);
+        for (U partitions : {1u, 8u, 32u}) for (U mode : {0u, 1u, 2u}) {
+            Require(FreshnessRun(kind, mode ? &pool.value : nullptr, partitions, mode == 2, true) == expected,
+                    "bounded/exact/global fallback native digests match already-fresh control across partition/pool matrix");
+            ++cases;
+        }
+    }
+}
+#endif
+
+static void Cases() {
+    Pool pool;
+    Actions(pool); MixedActions(pool); ClassMutation(pool); SelectorEpoch(pool); ExtentCallbacks(pool);
+    SweepCallbacks(pool); PureFrontier(); GeometryFrontier(); PartitionPublication(pool);
+#if defined(KNTWR_BATTLE_QUALIFICATION_LIBRARY)
+    RowFreshness(pool);
+#endif
+}
+} // namespace battlecap
+
+namespace braink0 {
+namespace hot = kntwr_brain_hot_step;
+static U boundaryCalls, boundaryBad;
+static B __fastcall NativeBoundary(void*, void*) {
+    unsigned short cw, sw;
+    __asm fnstcw word ptr [cw]
+    __asm fnstsw word ptr [sw]
+    ++boundaryCalls;
+    boundaryBad += cw != 0x027f || _mm_getcsr() != 0x1f80 || (sw & 0x3fu) != 0;
+    return 7;
+}
+static B __fastcall DirtyBoundary(void*, void*) {
+    unsigned short cw = 0x0e7f;
+    __asm fldcw word ptr [cw]
+    _mm_setcsr(0x7fa1);
+    return 9;
+}
+static BOOL WINAPI EmptyMessage(LPMSG, HWND, UINT, UINT, UINT) { return FALSE; }
+// Allocation failure is a real E31490 cold branch. Keep the getter itself
+// untouched and bound the unrelated logging/message/allocation dependencies.
+struct ColdDependencies {
+    const U targets[3]{0x4c4b60, 0x10d3140, 0x1095dc0};
+    B saved[3][3]{};
+    U message = Get<U>(At(0x13073c8), 0);
+    ColdDependencies() {
+        for (U i = 0; i != 3; ++i) {
+            std::memcpy(saved[i], At(targets[i]), 3);
+            const B fail[]{0x33, 0xc0, 0xc3};
+            std::memcpy(At(targets[i]), fail, 3);
+        }
+        Put(At(0x13073c8), 0, Fn(&EmptyMessage));
+        Require(FlushInstructionCache(GetCurrentProcess(), nullptr, 0) != 0, "flush cold-getter dependencies");
+    }
+    ~ColdDependencies() {
+        for (U i = 0; i != 3; ++i) std::memcpy(At(targets[i]), saved[i], 3);
+        Put(At(0x13073c8), 0, message);
+        FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+    }
+};
+static void Predicate(U va, U offset, U value, B expected) {
+    B native[0x700]{}, owned[0x700]{};
+    std::fill(std::begin(native), std::end(native), B(0xa5));
+    Put(native, offset, value);
+    Put(native, 0x518, 0u); // No attached timer in this private receiver snapshot.
+    std::memcpy(owned, native, sizeof(native));
+    ResetFp();
+    const B reference = reinterpret_cast<B(__thiscall*)(void*)>(At(va))(native);
+    ResetFp();
+    const auto before = hot::ReadKernelDiagnostics();
+    B result;
+    {
+        hot::OrderedScope scope;
+        result = hot::CapturePredicate(A(At(va)), A(owned));
+        const auto after = hot::ReadKernelDiagnostics();
+        Require(after.elided == before.elided + 1 && after.native_calls == before.native_calls &&
+                !after.fp_dirty, "authenticated predicate elides exactly one native entry without FP debt");
+        FpOk();
+        Require(_mm_getcsr() == 0x1f80, "integer elision leaves canonical MXCSR including status");
+    }
+    Require(result == reference && result == expected && !std::memcmp(native, owned, sizeof(native)),
+            "K0 predicate return byte and complete receiver bytes equal mapped native execution");
+    ++cases;
+}
+static void Getter(bool loaded) {
+    B native[0x700]{}, owned[0x700]{};
+    Put(native, 0x2c0, loaded ? 0x12345678u : 0u);
+    std::memcpy(owned, native, sizeof(native));
+    ResetFp();
+    const U reference = reinterpret_cast<U(__thiscall*)(void*)>(At(0xe31490))(native);
+    ResetFp();
+    const auto before = hot::ReadKernelDiagnostics();
+    U result;
+    {
+        hot::OrderedScope scope;
+        result = hot::CaptureGetter(A(At(0xe31490)), A(owned));
+        const auto after = hot::ReadKernelDiagnostics();
+        Require(after.elided == before.elided + (loaded ? 1 : 0) &&
+                after.native_calls == before.native_calls + (loaded ? 0 : 1),
+                "loaded E31490 elides; unloaded E31490 executes the native allocation-failure path");
+        FpOk();
+    }
+    Require(result == reference && result == (loaded ? 0x12345678u : 0u) &&
+            !std::memcmp(native, owned, sizeof(native)),
+            "loaded/unloaded getter result and all database bytes equal mapped native execution");
+    ++cases;
+}
+static void AuthenticationMismatch() {
+    // One changed immediate preserves a valid native stub but changes its
+    // result. Rebind is an activation boundary, never a per-call text rescan.
+    B* immediate = At(0x447880) + 1;
+    const B saved = *immediate;
+    *immediate = 2;
+    FlushInstructionCache(GetCurrentProcess(), At(0x447880), 3);
+    hot::ResetAuthentication(); hot::Bind(A(image));
+    B native[0x60]{}, owned[0x60]{};
+    ResetFp();
+    const B reference = reinterpret_cast<B(__thiscall*)(void*)>(At(0x447880))(native);
+    const auto before = hot::ReadKernelDiagnostics();
+    B result;
+    {
+        hot::OrderedScope scope;
+        result = hot::CapturePredicate(A(At(0x447880)), A(owned));
+    }
+    const auto after = hot::ReadKernelDiagnostics();
+    *immediate = saved;
+    FlushInstructionCache(GetCurrentProcess(), At(0x447880), 3);
+    hot::ResetAuthentication(); hot::Bind(A(image));
+    Require(reference == 2 && result == reference && !std::memcmp(native, owned, sizeof(native)) &&
+            after.elided == before.elided && after.native_calls == before.native_calls + 1,
+            "one mismatched authenticated byte takes the native path and preserves its changed result");
+    ++cases;
+}
+static void FpDebt() {
+    ResetFp(); boundaryCalls = boundaryBad = 0;
+    // Shadow executes an oracle native call deliberately; debt invariants must
+    // measure the shipping non-shadow elision path, not that extra observer.
+    hot::SetKernelShadow(false);
+    {
+        hot::OrderedScope scope;
+        // An exact pure-SSE region neither changes controls nor creates native
+        // debt; the following authenticated integer leaf must not invent it.
+        volatile float input = 3.0f;
+        const __m128 product = _mm_mul_ss(_mm_set_ss(input), _mm_set_ss(2.0f));
+        volatile float output = _mm_cvtss_f32(product);
+        Require(output == 6.0f, "pure-SSE region is executed");
+        Require(hot::CapturePredicate(A(At(0x447880)), 0) == 1 &&
+                !hot::ReadKernelDiagnostics().fp_dirty,
+                "pure-SSE plus K0 elision does not manufacture deferred native debt");
+        Require(hot::CapturePredicate(Fn(&NativeBoundary), 0) == 7 && !boundaryBad,
+                "native entry following debt-free SSE/elision still sees the frozen FP image");
+        Require(hot::CapturePredicate(Fn(&DirtyBoundary), 0) == 9, "dirty native boundary executes");
+        const auto dirty = hot::ReadKernelDiagnostics();
+        Require(dirty.fp_dirty, "actual native return retains deferred FP debt");
+        Require(hot::CapturePredicate(A(At(0x447880)), 0) == 1 &&
+                hot::ReadKernelDiagnostics().fp_dirty && _mm_getcsr() == 0x7fa1,
+                "elided region does not prematurely materialize existing native debt");
+        Require(hot::CapturePredicate(Fn(&NativeBoundary), 0) == 7 &&
+                boundaryCalls == 2 && !boundaryBad,
+                "next genuine native entry materializes frozen controls and clears status");
+    }
+    FpOk(); Require(_mm_getcsr() == 0x1f80, "scope drains the final native FP debt");
+    ++cases;
+    hot::SetKernelShadow(true);
+}
+static void Cases() {
+    currentCase = "K0 mapped native leaf/getter equivalence and FP debt";
+    hot::ResetAuthentication(); hot::Bind(A(image)); hot::SetKernelShadow(true);
+    B soldier[0x700]{}, root[0x100]{}, clock[0x100]{};
+    Put(soldier, 0x28, A(root)); Put(root, 8, A(clock)); Put(clock, 0x50, 0x12345678u);
+    hot::SetCensusReceiver(A(soldier));
+    const auto before = hot::ReadKernelDiagnostics();
+    for (U va : {0x462cb0u, 0x461180u, 0x447880u})
+        Predicate(va, 0x50, 5, va == 0x447880 ? B(1) : B(0));
+    for (U mode : {1u, 2u, 3u, 4u, 5u, 6u})
+        Predicate(0x55ac60, 0x14, mode, mode >= 2 && mode <= 5 ? B(1) : B(0));
+    for (U kind : {4u, 5u, 6u}) Predicate(0x6e9da0, 0x50, kind, kind == 5 ? B(1) : B(0));
+    Getter(true);
+    { ColdDependencies dependencies; Getter(false); }
+    AuthenticationMismatch(); FpDebt();
+    const auto diagnostics = hot::ReadKernelDiagnostics();
+    Require(diagnostics.shadow_checks == before.shadow_checks + 13 &&
+            diagnostics.elided == before.elided + 13 && diagnostics.native_calls == before.native_calls + 2 &&
+            !diagnostics.shadow_mismatches,
+            "qualification shadows all thirteen elisions; cold/mismatched getters remain two counted native calls");
+    Require(Get<U>(clock, 0x50) == 0x12345678u, "K0 native references and elision shadows preserve the attached LCG state");
+    hot::SetKernelShadow(false);
+    hot::SetCensusReceiver(0);
+}
+} // namespace braink0
+
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--owned-restart | --movement-cases | --grid-bench [lanes [stages [moving%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
+    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
     Map(argv[1]); InstallHostSlots();
+    if (argc == 3 && !std::strcmp(argv[2], "--brain-k0-cases")) {
+        braink0::Cases();
+        std::printf("PASS brain K0 cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && !std::strcmp(argv[2], "--geometry-admission-case")) {
+        GeometryAdmissionCase();
+        RotatedGeometryAdmissionCase();
+        std::printf("PASS geometry admission cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && !std::strcmp(argv[2], "--battle-movement-cases")) {
+        battlecap::Cases();
+        std::printf("PASS battle movement cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
     if (argc >= 3 && !std::strcmp(argv[2], "--relink-bench")) {
         const U lanes = argc >= 4 ? static_cast<U>(std::atoi(argv[3])) : 9u, movers = argc >= 5 ? static_cast<U>(std::atoi(argv[4])) : 32768u;
         for (const bool clustered : {true, false}) for (const U perBatch : {4096u, 32768u}) for (const U minCells : {2048u, 1u << 30})
@@ -3985,9 +5323,12 @@ int main(int argc, char** argv) {
         GridBench(argc >= 4 ? static_cast<U>(std::atoi(argv[3])) : 9u, argc >= 5 ? static_cast<U>(std::atoi(argv[4])) : 200u);
         return 0;
     }
-    if (argc == 3 && !std::strcmp(argv[2], "--movement-cases")) { // slices B/C only (relink apply, class-wrapper admission) plus the owned admission/validation suites they extend
+    if (argc == 3 && !std::strcmp(argv[2], "--movement-cases")) { // legacy movement plus the actual selected DOD capability frontier
         relinkcase::RelinkCases(); relinkcase::RelinkStubAbiCase(); relinkcase::OwnedRelinkCases();
         classwrap::ClassWrapperCases(); OwnedServiceCases(); OwnedAdmissionCases(); OwnedValidationCases(); OwnedParticipantOverflowCases(); OwnedFaultCases(); OwnedActivationCases();
+        GeometryAdmissionCase();
+        RotatedGeometryAdmissionCase();
+        battlecap::Cases();
         std::printf("PASS movement cases=%u checks=%u\n", cases, checks);
         return 0;
     }
@@ -4010,6 +5351,7 @@ int main(int argc, char** argv) {
         if (i != loco::GateEnforcedMask) EqU("Start clears gate counters and reserved words", initialGates[i], 0);
     EqU("private scratch header constructed", PrivateWord(KNTWR_BIND_LOCO_SCRATCH_14543B4, 0), A(At(0x1312358)));
     EqU("private scratch capacity empty", PrivateWord(KNTWR_BIND_LOCO_SCRATCH_14543B4, 4), 0);
+    braink0::Cases();
     CanonicalScalarCase(); ClassifyCases(); MoveCases(); StageCases(); GateStageCases(); OwnerHandoffCases();
     ScratchLifecycle();
     ObserveOnlyServices();
@@ -4017,10 +5359,13 @@ int main(int argc, char** argv) {
     GridLifecycleCases(); GridNumericCases(); GridV2Cases(); GridSpreadCases(); GridCapacityCases(); ParallelStageCases(); ParallelFaultCases();
     OwnedServiceCases(); OwnedAdmissionCases(); OwnedValidationCases(); OwnedParticipantOverflowCases(); OwnedFaultCases(); OwnedActivationCases();
     OwnedCapacityStorageCases(); OwnedFootprintLayoutCases(); OwnedFootprintMutationCases();
+    GeometryAdmissionCase();
+    RotatedGeometryAdmissionCase();
     OwnedCombinedRestartCase();
     relinkcase::RelinkCases(); relinkcase::RelinkStubAbiCase(); relinkcase::OwnedRelinkCases();
     GridMergedCapacityCases(); bulk::GridSequenceCases(); bulk::GridRealisticEquality();
     classwrap::ClassWrapperCases();
+    battlecap::Cases();
     std::printf("PASS native loco oracle cases=%u checks=%u allocations=%zu frees=%zu\n", cases, checks, g_allocs.size(), g_frees.size());
     return 0;
 }

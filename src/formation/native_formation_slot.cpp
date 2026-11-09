@@ -1,5 +1,6 @@
 // See native_formation_slot.h.  Every block cites the native VA it ports.
 #include "native_formation_slot.h"
+#include "native_formation_solver.h"
 #include <cmath>
 #include <cstring>
 
@@ -89,21 +90,31 @@ bool PreHook(const SlotInput& in, const Constants& c, ModCtx& ctx) {
     return ctx.left != ctx.right;
 }
 
-void SwapMarker(const SlotInput& in, const ModCtx& ctx, Entry* data, uint32_t n, uint32_t man, uint32_t slot) { // 0x18F12EC
-    if (man == kNone) return;
+bool Anchored(const SlotInput& in, const OwnedAssignmentCallbacks* callbacks, uint32_t man, uint8_t* value) {
+    if (callbacks && callbacks->anchored) return callbacks->anchored(callbacks->context, man, value);
+    *value = in.manAnchored[man];
+    return true;
+}
+
+bool SwapMarker(const SlotInput& in, const ModCtx& ctx, Entry* data, uint32_t n, uint32_t man, uint32_t slot,
+                const OwnedAssignmentCallbacks* callbacks) { // 0x18F12EC
+    if (man == kNone) return true;
     Entry* em = nullptr;
     Entry* es = nullptr;
     for (uint32_t i = 0; i < n; ++i) {            // last match wins, as in the native loop
         if (data[i].man == man) em = &data[i];
         if (data[i].slot == slot) es = &data[i];
     }
-    if (!em || !es) return;
+    if (!em || !es) return true;
     const uint32_t m = es->man;
-    if (m == ctx.a || m == ctx.b || !in.manAnchored[m]) {
+    uint8_t anchored = 0;
+    if (m != ctx.a && m != ctx.b && !Anchored(in, callbacks, m, &anchored)) return false;
+    if (m == ctx.a || m == ctx.b || !anchored) {
         const uint32_t t = em->man;
         em->man = es->man;
         es->man = t;
     }
+    return true;
 }
 
 }  // namespace
@@ -225,6 +236,39 @@ uint8_t Solver(const SlotInput& in, const Constants& c, float def, float nos, En
     return done;
 }
 
+// 0x502770 call with the gathered kSimd kernel. Entries are converted in place to null/index+1 ids, then restored to
+// ntw_formation::kNone/index form before the surrounding 0x5373F0/0x18F1200 logic continues.
+bool SolveAssign(const SlotInput& in, const Constants& c, Entry* begin, Entry* end, uint32_t limit, float thr,
+                 uint32_t* list, ntw_solver::Workspace* workspace, uint32_t* eax, bool owned,
+                 ntw_solver::CostRowDispatcher dispatch, void* dispatchContext,
+                 const OwnedAssignmentCallbacks* callbacks) {
+    if (callbacks && callbacks->beforeSolve && !callbacks->beforeSolve(callbacks->context)) return false;
+    if (!workspace) {
+        uint32_t iterations = 0;
+        const uint8_t done = Solver(in, c, c.defaultCost, c.noSlotCost, begin, end, limit, thr, list, &iterations);
+        *eax = (iterations & ~0xFFu) | done;
+        return true;
+    }
+    auto* b = reinterpret_cast<ntw_solver::Entry12*>(begin);
+    auto* e = reinterpret_cast<ntw_solver::Entry12*>(end);
+    for (auto* p = b; p != e; ++p) {
+        p->man = p->man == kNone ? 0u : p->man + 1u;
+        p->slot = p->slot == kNone ? 0u : p->slot + 1u;
+    }
+    const ntw_solver::Snapshot snapshot{in.manX, in.manZ, in.manAngle, in.slotX, in.slotZ, in.angleTable,
+                                       c.zero, c.one, c.pairWeight};
+    const float context[2] = {c.defaultCost, c.noSlotCost};
+    const ntw_solver::Outcome outcome = owned
+        ? ntw_solver::SolveGatheredOwned(*workspace, snapshot, in.men, in.slots, context, b, e, limit, thr, eax,
+                                         dispatch, dispatchContext, nullptr)
+        : ntw_solver::SolveGathered(*workspace, snapshot, context, b, e, limit, thr, eax, nullptr);
+    for (auto* p = b; p != e; ++p) {
+        p->man = p->man ? p->man - 1u : kNone;
+        p->slot = p->slot ? p->slot - 1u : kNone;
+    }
+    return outcome == ntw_solver::kSolved;
+}
+
 void RefreshStat(const SlotInput& in, const Constants& c, const Entry* order, uint32_t count, SlotResult* out) {  // 0x557C80
     float sum = 0.0f;
     uint32_t used = 0;
@@ -246,7 +290,10 @@ void RefreshStat(const SlotInput& in, const Constants& c, const Entry* order, ui
     }
 }
 
-int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t* scratch, SlotResult* out) {
+int AssignUnitImpl(const SlotInput& in, const Constants& c, ntw_solver::Workspace* workspace, Entry* entries,
+                   uint32_t* scratch, SlotResult* out, bool owned = false,
+                   ntw_solver::CostRowDispatcher dispatch = nullptr, void* dispatchContext = nullptr,
+                   const OwnedAssignmentCallbacks* callbacks = nullptr) {
     SlotResult local;
     SlotResult& r = out ? *out : local;
     r = SlotResult();
@@ -259,30 +306,52 @@ int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t
     r.modPreHook = preFlag ? 1 : 0;
 
     uint32_t cnt = 0, pushes = 0;
-    const bool unitFlag = in.unitFlag != 0;
-    auto push = [&](uint32_t man) { entries[cnt] = Entry{man, cnt, 0.0f}; ++cnt; };
+    uint8_t unitFlagValue = in.unitFlag;
+    if (callbacks && callbacks->unitFlag && !callbacks->unitFlag(callbacks->context, &unitFlagValue))
+        return kComputeFailed;
+    const bool unitFlag = unitFlagValue != 0;
+    auto push = [&](uint32_t man) {
+        if (owned && (cnt >= ntw_solver::kMaxM || cnt >= in.slots)) return false;
+        entries[cnt] = Entry{man, cnt, 0.0f};
+        ++cnt;
+        return true;
+    };
     if (!unitFlag) {                                        // 0x53743B
-        for (uint32_t i = 0; i < in.men; ++i)
-            if (in.manAnchored[i]) { push(i); ++pushes; }
+        for (uint32_t i = 0; i < in.men; ++i) {
+            uint8_t anchored = 0;
+            if (!Anchored(in, callbacks, i, &anchored)) return kComputeFailed;
+            if (anchored) { if (!push(i)) return kComputeFailed; ++pushes; }
+        }
     }
     if (in.layoutIndex >= 0 && static_cast<uint32_t>(in.layoutIndex) < in.slots) {  // 0x537499
         const uint32_t i = static_cast<uint32_t>(in.layoutIndex);
-        if (!in.manAnchored[i]) { push(i); ++pushes; }
+        uint8_t anchored = 0;
+        if (!Anchored(in, callbacks, i, &anchored)) return kComputeFailed;
+        if (!anchored) { if (!push(i)) return kComputeFailed; ++pushes; }
     }
-    for (uint32_t i = 0; i < in.men; ++i)                   // 0x537500
-        if (!in.manAnchored[i] && static_cast<int32_t>(i) != in.layoutIndex) push(i);
+    for (uint32_t i = 0; i < in.men; ++i) {                 // 0x537500: predicate is evaluated before layout exclusion
+        uint8_t anchored = 0;
+        if (!Anchored(in, callbacks, i, &anchored)) return kComputeFailed;
+        if (!anchored && static_cast<int32_t>(i) != in.layoutIndex)
+            if (!push(i)) return kComputeFailed;
+    }
 
     if (in.men > pushes) {                                  // 0x537613
         const float thr = in.flagParam ? c.thresholdFlag1 : c.thresholdFlag0;
         const uint32_t limit = static_cast<uint32_t>(in.flagParam) ^ 1u;
         if (!preFlag) {                                     // 0x18F0D00 shim passes through to 0x502770
-            r.solverDone = Solver(in, c, c.defaultCost, c.noSlotCost, entries + pushes, entries + cnt, limit, thr, scratch,
-                                  &r.solverIterations);
+            if (!SolveAssign(in, c, entries + pushes, entries + cnt, limit, thr, scratch, workspace, &r.firstSolverEax,
+                             owned, dispatch, dispatchContext, callbacks))
+                return owned ? kComputeFailed : kBadInput;
             r.solverRan = 1;
         }
         if (unitFlag) {                                     // 0x53766A
-            for (uint32_t i = 0; i < in.men; ++i)
-                if (in.manAnchored[i] && static_cast<int32_t>(i) != in.layoutIndex) push(i);
+            for (uint32_t i = 0; i < in.men; ++i) {
+                uint8_t anchored = 0;
+                if (!Anchored(in, callbacks, i, &anchored)) return kComputeFailed;
+                if (anchored && static_cast<int32_t>(i) != in.layoutIndex)
+                    if (!push(i)) return kComputeFailed;
+            }
         }
     }
 
@@ -290,21 +359,25 @@ int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t
         const uint32_t n = cnt;
         if (n != 0) {
             if (n == ctx.slots) {
-                SwapMarker(in, ctx, entries, n, ctx.a, ctx.left);
-                SwapMarker(in, ctx, entries, n, ctx.b, ctx.right);
+                if (!SwapMarker(in, ctx, entries, n, ctx.a, ctx.left, callbacks) ||
+                    !SwapMarker(in, ctx, entries, n, ctx.b, ctx.right, callbacks)) return kComputeFailed;
             }
             Entry* esi = entries;
             Entry* edi = entries;
             Entry* end = entries + n;
             do {
-                if (in.manAnchored[esi->man]) { Swap3(*esi, *edi); ++edi; }
+                uint8_t anchored = 0;
+                if (!Anchored(in, callbacks, esi->man, &anchored)) return kComputeFailed;
+                if (anchored) { Swap3(*esi, *edi); ++edi; }
                 ++esi;
             } while (esi < end);
             if (edi < end) {
                 const float thr = in.flagParam ? c.thresholdFlag1 : c.thresholdFlag0;
-                r.solverDone = Solver(in, c, c.defaultCost, c.noSlotCost, edi, end, static_cast<uint32_t>(in.flagParam) ^ 1u,
-                                      thr, scratch, &r.solverIterations);
+                if (!SolveAssign(in, c, edi, end, static_cast<uint32_t>(in.flagParam) ^ 1u, thr, scratch, workspace,
+                                 &r.secondSolverEax, owned, dispatch, dispatchContext, callbacks))
+                    return owned ? kComputeFailed : kBadInput;
                 r.solverRan = 1;
+                r.secondSolverRan = 1;
             }
             for (uint32_t i = 0; i < n; ++i)                // slot indices must form a permutation of [0,n)
                 if (entries[i].slot >= n) return kBadInput;
@@ -322,8 +395,32 @@ int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t
     }
 
     r.entryCount = cnt;
-    RefreshStat(in, c, entries, cnt, &r);
+    if (!owned) RefreshStat(in, c, entries, cnt, &r);
     return kOk;
+}
+
+int AssignUnit(const SlotInput& in, const Constants& c, Entry* entries, uint32_t* scratch, SlotResult* out) {
+    return AssignUnitImpl(in, c, nullptr, entries, scratch, out);
+}
+
+int AssignUnitSimd(const SlotInput& in, const Constants& c, ntw_solver::Workspace& workspace, Entry* entries,
+                   uint32_t* scratch, SlotResult* out) {
+    return AssignUnitImpl(in, c, &workspace, entries, scratch, out);
+}
+
+int AssignUnitOwned(const SlotInput& in, const Constants& c, ntw_solver::Workspace& workspace, Entry* entries,
+                    uint32_t* scratch, SlotResult* out, ntw_solver::CostRowDispatcher dispatch, void* dispatchContext,
+                    const OwnedAssignmentCallbacks* callbacks) {
+    if (in.men == 0) return kNoOp;
+    if (in.men > ntw_solver::kMaxM || !entries || !scratch || !in.manX || !in.manZ || !in.manAngle ||
+        !in.slotX || !in.slotZ || !in.angleTable || (!in.manAnchored && !(callbacks && callbacks->anchored)) ||
+        (in.modEligible && (!in.manMarker || !in.slotAngle))) return kComputeFailed;
+    SlotResult result;
+    const int status = AssignUnitImpl(in, c, &workspace, entries, scratch, &result, true,
+                                      dispatch, dispatchContext, callbacks);
+    if (status != kOk && status != kNoOp) return kComputeFailed;
+    if (status == kOk && out) *out = result;
+    return status;
 }
 
 namespace {

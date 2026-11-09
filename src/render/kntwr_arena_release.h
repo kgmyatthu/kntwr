@@ -3,8 +3,29 @@
 #pragma once
 #include <stdint.h>
 #include "kntwr_runtime.h"
+#include "native_view_lifetime.h"
 
 namespace kntwr_arena_release {
+// Observe common SYSTEM destruction in every runtime mode; view birth,
+// native owner and scalar-factory observation are enabled only for DOD.
+// Installed after pristine clone validation; arena flags stay independent.
+using SystemDestroyCall = void (__fastcall *)(void*, void*);
+// Sole caller is the runtime's original SYSTEM CPU-envelope entry. This gate
+// tail-enters original_system with untouched CPU state and transfers one
+// observer-depth claim. The callback must release it exactly once from its
+// finally, on both normal and exceptional exit; private SYSTEM calls own none.
+bool StartObservers(uint32_t image_base, kntwr_native_view::Failure failure,
+                    SystemDestroyCall original_system, bool observe_views);
+bool StopObservers();
+bool ObserversInstalled();
+
+// Required private-constructor binding, called with native EBP=system and no
+// arguments. Preserves registers/flags/FP and performs the zero-store once;
+// without active observers it performs only the original native store.
+uint32_t EmptySystemCallAddress();
+// Approved original entry form: stock body, or its already-installed native join.
+uint32_t OriginalSystemBodyCallAddress();
+void EndOriginalSystemObservation();
 
 enum Word : uint32_t {
     kWFlagsActive           = 0,
