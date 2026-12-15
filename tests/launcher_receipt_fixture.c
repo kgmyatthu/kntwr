@@ -5,16 +5,30 @@
 
 int wmain(int argc, wchar_t **argv)
 {
-    wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore",
+    static kntwr_trace_storage copy;
+    wchar_t log_path[MAXP];
+    wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore", L"--tick-log", log_path,
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
-                       L"--brain-stage-census"};
+                       L"--brain-stage-census", L"--soldier-work-trace"};
     if (argc != 4 && argc != 6) return 1;
     g_run.have_status = TRUE;
     g_run.cfg.ai_prepass_flags = 72;
     for (int i = 1; i <= 2; ++i) {
         ZeroMemory(&g_run.opt, sizeof(g_run.opt));
-        if (parse_args((int)_countof(args) - 2 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+        if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
+            parse_args((int)_countof(args) - 3 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
             !!g_run.opt.brain_stage_census != (i == 2)) return 1;
+        /* Two new slots straddle the end of the ring. Work must stay paired with the correct tick. */
+        copy.trace.entries = KNTWR_TRACE_ENTRIES;
+        copy.trace.head = 1;
+        copy.trace.written = KNTWR_TRACE_ENTRIES + 1;
+        copy.trace.ring[KNTWR_TRACE_ENTRIES - 1].tick = 88;
+        copy.trace.ring[0].tick = 89;
+        copy.work[KNTWR_TRACE_ENTRIES - 1].searches = 23;
+        copy.work[0].searches = 42;
+        g_run.tick_log.written = KNTWR_TRACE_ENTRIES - 1;
+        append_tick_log(&g_run, &copy);
+        if (!write_tick_log(&g_run)) return 1;
         g_run.cfg.ai_ctrl_flags = g_run.opt.ai_ctrl_flags | KNTWR_AI_TARGET_CULL;
         if (wcscpy_s(g_run.opt.receipt, _countof(g_run.opt.receipt), argv[i])) return 1;
         if (i == 2 && argc == 6) {
@@ -49,6 +63,9 @@ int wmain(int argc, wchar_t **argv)
             row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;
         }
         if (!write_receipt(&g_run, 0)) return 1;
+        HeapFree(GetProcessHeap(), 0, g_run.tick_log.entries);
+        g_run.tick_log.entries = NULL;
+        g_run.tick_log.count = g_run.tick_log.capacity = 0;
     }
     g_run.last.brain_stage_words[KNTWR_STAGE_version] = 1;
     if (wcscpy_s(g_run.opt.receipt, _countof(g_run.opt.receipt), argv[3])) return 1;

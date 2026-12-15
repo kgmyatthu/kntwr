@@ -113,7 +113,7 @@ using Tick = U (__fastcall *)(void*, void*, U, U); // original 57DF40: ECX=model
 
 extern "C" {
 __declspec(dllexport) volatile kntwr_status kntwr_state = {0, KNTWR_ABI, sizeof(kntwr_status)};
-__declspec(dllexport) kntwr_trace_ring kntwr_trace = {KNTWR_TRACE_ABI, sizeof(kntwr_trace_ring), KNTWR_TRACE_ENTRIES};
+__declspec(dllexport) kntwr_trace_storage kntwr_trace = {{KNTWR_TRACE_ABI, sizeof(kntwr_trace_ring), KNTWR_TRACE_ENTRIES}};
 U __stdcall kntwr_start(void*);
 U __stdcall kntwr_stop(void*);
 U __stdcall kntwr_variant_bootstrap(void* imageBase);
@@ -1941,14 +1941,16 @@ void TraceTick(kntwr_trace_entry& e, U tick, U tid, U duration, U interval, bool
         kntwr_army_solver::TickEnd(e.tick); // same tick id for legacy and rank accounting
     if (routed) kntwr_army_solver_workers::TickEnd(); // non-routed contention paths may run while the tick owner still has a live batch
 }
-void PublishTrace(kntwr_trace_entry& e, LONGLONG end) {
-    e.qpc_end_lo=static_cast<U>(end); e.qpc_end_hi=static_cast<U>(static_cast<uint64_t>(end)>>32);
-    kntwr_trace.qpc_freq_lo=static_cast<U>(qpcFreq);
-    kntwr_trace.qpc_freq_hi=static_cast<U>(static_cast<uint64_t>(qpcFreq)>>32);
-    // Publish only after the tick body and final hold cleanup have completed.
-    kntwr_trace.ring[kntwr_trace.head]=e;
-    kntwr_trace.head=(kntwr_trace.head+1)%KNTWR_TRACE_ENTRIES;
-    ++kntwr_trace.written;
+void PublishTrace(kntwr_tick_log_entry_v9& row, LONGLONG end) {
+    auto& trace=kntwr_trace.trace;
+    row.tick.qpc_end_lo=static_cast<U>(end); row.tick.qpc_end_hi=static_cast<U>(static_cast<uint64_t>(end)>>32);
+    trace.qpc_freq_lo=static_cast<U>(qpcFreq);
+    trace.qpc_freq_hi=static_cast<U>(static_cast<uint64_t>(qpcFreq)>>32);
+    // Publish both parts at the same index before advancing the shared head.
+    if (config.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) kntwr_trace.work[trace.head]=row.work;
+    trace.ring[trace.head]=row.tick;
+    trace.head=(trace.head+1)%KNTWR_TRACE_ENTRIES;
+    ++trace.written;
 }
 extern "C" __declspec(noinline) void __cdecl kntwr_publish_timers_impl(uint64_t invocation,U tid,LONGLONG start,LONGLONG end,U bodyUs,bool bodyCompleted,bool incomplete,bool unassignedBypass) {
     (void)bodyUs;
@@ -4049,7 +4051,8 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     }
     const U tid=GetCurrentThreadId();
     LARGE_INTEGER start, end;
-    kntwr_trace_entry trace{};
+    kntwr_tick_log_entry_v9 row{};
+    auto& trace=row.tick;
     QueryPerformanceCounter(&start);
     uint64_t timerInvocation=0;
     bool rejectedTimerObservation=false;
@@ -4071,7 +4074,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
         _InterlockedDecrement(&gateDepth);
         QueryPerformanceCounter(&end);
-        PublishTrace(trace,end.QuadPart);
+        PublishTrace(row,end.QuadPart);
         if(rejectedTimerObservation)
             PublishTimers(0,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,false,false);
         return r;
@@ -4097,7 +4100,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         _InterlockedDecrement(&gateDepth);
         QueryPerformanceCounter(&end);
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
-        PublishTrace(trace,end.QuadPart);
+        PublishTrace(row,end.QuadPart);
         if(timerInvocation || kntwr_timer_stream::Armed())
             PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,true,true);
         tickInProgress=0;
@@ -4127,6 +4130,8 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     bool traced=false, ai2Published=false;
     if (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) kntwr_form_residual::TickBegin(); // owner + model guards passed: scope of this one invocation (closed by TraceTick's TickEnd or aborted below)
     kntwr_army_solver_workers::TickBegin();
+    const bool soldierWork=(config.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE)!=0;
+    if (soldierWork) kntwr_target_cull::BeginTick(row.work);
     __try {
         if(BattleDod() && !kntwr_battle::BeginTick()) BattleFail(0xD0D0000Bu);
         Ai2TickStart(); // one effect seam: service a posted worker call; join only an already-complete batch
@@ -4163,6 +4168,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         }
     } __finally {
         coreCensus.active=false;
+        if (soldierWork) row.work.search_us=Micro(0,kntwr_target_cull::EndTick());
         if (placed) SetThreadAffinityMask(GetCurrentThread(),priorAffinity);
         if (!ai2Published) Ai2TickAbort();
         AiBarrier();
@@ -4182,7 +4188,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         QueryPerformanceCounter(&end);
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
         kntwr_grid_census_site=0;
-        if (traced) PublishTrace(trace,end.QuadPart);
+        if (traced) PublishTrace(row,end.QuadPart);
         if(timerInvocation || kntwr_timer_stream::Armed())
             PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,traced ? trace.duration_us : 0u,traced,!traced,!traced);
         tickInProgress=0;
@@ -7517,6 +7523,8 @@ static U StartImpl(void* raw) {
         (next.gameplay_flags&~KNTWR_GAMEPLAY_FLAGS_VALID) || // --drag-ladder / --wounded: stand alone (no manager route needed: their seams are installed at monitor start)
         (next.army_solver_flags&~KNTWR_ARMY_SOLVER_FLAGS_VALID) ||
         (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
+        ((next.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) &&
+         !(next.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW))) ||
         ((next.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) &&
          (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || (next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2)) ||
           next.brain_flags || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||

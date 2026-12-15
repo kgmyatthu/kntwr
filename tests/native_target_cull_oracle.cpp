@@ -77,7 +77,7 @@ static __declspec(align(16)) B cand[kPool+1][0x520];       // [kPool] = the agen
 static __declspec(align(16)) B man[kUnits][kMen][0x80];
 static __declspec(align(16)) B unitMem[kUnits][0x300];
 static U manPtr[kUnits][kMen];
-static B listEntries[kUnits*16];
+static B listEntries[10*16];
 static B listHeader[0x20];
 static U manVtable[64], idVtable[4], ownerVtable[16];
 static B ownerMem[0x80], settingsMem[0x300], flagBlob[0x100], ownerBlock[0x40];
@@ -232,13 +232,76 @@ static void SearchCase(tc::Mode mode,bool big=false) {
     const U nativeResult=reinterpret_cast<NativeSearch>(At(tc::kSearch))(A(listHeader),0,Cn(kPool),A(unitMem[0]));
     const U nativeAlive=aliveCalls; Require(Get(At(tc::kScratch),0xC)==0,"native search leaves the scratch list empty");
     ResetScratch(); SetGuard(guard); ResetCounters(); tc::Configure(mode,targets); tc::ResetRow();
+    kntwr_soldier_work work{};
+    tc::BeginTick(work);
     const U r=tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
+    const int64_t elapsed=tc::EndTick();
     Require(r==nativeResult,"search result");
+    U eligible=0, distinct=0;
+    float ranges[kUnits];
+    for(U e=0;e<entries;++e) {
+        const U kind=Get(listEntries,16*e+4);
+        if(kind==0 || kind==4) continue;
+        ++eligible;
+        const bool unlimited=Get(unitMem[1+e%(kUnits-1)],0x14)==targetId;
+        const float range=unlimited ? std::numeric_limits<float>::max() : reinterpret_cast<float(__cdecl*)(U)>(At(tc::kKindDist))(kind);
+        if(std::find(ranges,ranges+distinct,range)==ranges+distinct) ranges[distinct++]=range;
+        if(unlimited && mode==tc::ModeLive) break;
+    }
+    Require(work.searches==1 && work.eligible_entries==eligible && work.distinct_ranges==distinct,"per-search eligible entries and unique native ranges");
+    Require(W(tc::WCalls)==(big || mode==tc::ModeShadow ? eligible : distinct),"only live cached searches deduplicate");
+    Require(work.cache_overflows==(big && eligible!=0) && work.cached_visits==(big ? 0 : W(tc::WCandidates)),"overflow fallback excluded from cached visits");
+    Require(work.predicates==W(tc::WPredicates) && (mode==tc::ModeShadow || work.predicates==aliveCalls),"mirror predicate count includes overflow");
+    if(big && eligible) Require(elapsed>0,"overflow search included in elapsed QPC");
     if(mode==tc::ModeShadow) {
         Require(((W(tc::WPacked))&0x00FFFFFFu)==0,"shadow publishes no mismatch");
         Require(W(tc::WCalls)<=kUnits,"shadow compares one loop per eligible entry");
     } else Require(aliveCalls<=nativeAlive,"live search evaluates no more predicates than native");
     totalCandidates+=W(tc::WCandidates);
+}
+
+static void RepeatedRangesCase(bool widerWins) {
+    BuildPool(false);
+    BuildUnit(0,7,1,0);
+    BuildUnit(1,8,0,0);
+    Put(cand[kPool],0x504,0);
+    for(U i=0;i<=kPool;++i) for(U axis : {0x48u,0x4Cu,0x50u}) PutF(cand[i],axis,0.f);
+    Put(man[0][0],0x20,4);
+    for(U i=0;i<4;++i) {
+        Put(man[0][0],0x24+4*i,Cn(i));
+        PutF(cand[i],0x48,i==3 ? 4.f : i==2 ? 2.25f : 2.75f);
+        Put(cand[i],0x474,i==3 && widerWins ? 0 : 1);
+        Put(cand[i],0x440,1); Put(cand[i],0x444,1);
+    }
+    // Two different zero-range kinds; exact ties and a lower score in the same truncated bin.
+    // The fifth entry matches the target ID. Shadow still scans both repeats after that stop.
+    constexpr U kinds[]={5,6,3,3,1,2,3,2,1};
+    Put(listHeader,0xC,_countof(kinds)); Put(listHeader,0x10,A(listEntries));
+    for(U e=0;e<_countof(kinds);++e) {
+        Put(listEntries,16*e,A(unitMem[e==4 ? 0 : 1]));
+        Put(listEntries,16*e+4,kinds[e]);
+    }
+    pushSwap=0;
+    ResetScratch(); SetGuard(0); ResetCounters();
+    const U native=reinterpret_cast<NativeSearch>(At(tc::kSearch))(A(listHeader),0,Cn(kPool),A(unitMem[0]));
+    Require(native==Cn(widerWins ? 3 : 0),"native first tie and unlimited-range winner");
+    const U scratchCount=Get(At(tc::kScratch),0xC),scratchData=Get(At(tc::kScratch),0x10);
+    Require(pushCount==_countof(kinds) && scratchCount==0,"native visits every eligible entry");
+    for(auto mode : {tc::ModeLive,tc::ModeShadow}) {
+        ResetScratch(); SetGuard(0); ResetCounters(); tc::Configure(mode,targets); tc::ResetRow();
+        kntwr_soldier_work work{};
+        tc::BeginTick(work);
+        const U result=tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
+        tc::EndTick();
+        Require(result==native && !(W(tc::WPacked)&0xFFFFFFu),"repeated-range winner and shadow score bits match native");
+        Require(Get(At(tc::kScratch),0xC)==scratchCount && Get(At(tc::kScratch),0x10)==scratchData,"repeated ranges preserve scratch");
+        const bool live=mode==tc::ModeLive;
+        Require(work.eligible_entries==(live ? 5u : 9u) && work.distinct_ranges==(live ? 3u : 5u) &&
+                work.cached_visits==(live ? 12u : 36u),"deduplicate zero and positive ranges only in live, stop at matching ID");
+    }
+    tc::Configure(tc::ModeLive,targets); tc::ResetRow();
+    Require(tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]))==native && W(tc::WCalls)==3,
+            "untraced live search uses the same three ranges and winner");
 }
 
 static LONG WINAPI CrashReport(EXCEPTION_POINTERS* e) {
@@ -275,6 +338,17 @@ int main(int argc,char** argv) {
     gPhase=2;
     for(U i=0;i<kSearchCases;++i) { gCase=i; SearchCase(i&1 ? tc::ModeLive : tc::ModeShadow); }
     for(U i=0;i<400;++i) { gCase=i; SearchCase(i&1 ? tc::ModeLive : tc::ModeShadow,true); }
+    RepeatedRangesCase(false);
+    RepeatedRangesCase(true);
+    // Two empty searches share one tick; an untraced search must not write to the closing tick.
+    tc::Configure(tc::ModeLive,targets);
+    Put(listHeader,0xC,0);
+    kntwr_soldier_work work{};
+    tc::BeginTick(work);
+    for(U i=0;i<2;++i) tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
+    tc::EndTick();
+    tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
+    Require(work.searches==2 && !work.eligible_entries && !work.cached_visits,"empty search totals detach at tick end");
     // mode off forwards to the original and publishes nothing new
     tc::Configure(tc::ModeOff,targets); tc::ResetRow(); BuildPool(false); BuildUnit(0,1,3,3); std::memset(listHeader,0,sizeof(listHeader));
     ResetScratch(); SetGuard(0);

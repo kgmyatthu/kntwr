@@ -1,4 +1,4 @@
-"""Synthetic ABI-8 fixtures only: these are tests, not benchmark evidence."""
+"""Synthetic ABI 8/9 fixtures only: these are tests, not benchmark evidence."""
 import json
 from pathlib import Path
 import struct
@@ -93,6 +93,23 @@ class AnalyzeTickLogTests(unittest.TestCase):
         self.assertEqual(len(report["full_updates"]["site_us"]), 110)
         self.assertIn("inclusive", report["semantics"]["site_us"])
         self.assertNotIn("fps", result.stdout.lower())
+
+    def test_soldier_work_is_per_tick_and_windowed(self):
+        rows = [entry(10, calls6=1) + struct.pack("<7I", 2, 5, 3, 400, 23, 1, 42),
+                entry(11, calls6=1) + struct.pack("<7I", 3, 2, 2, 77, 5, 0, 20)]
+        meta = receipt(rows)
+        meta["tick_log"]["abi"] = 9
+        raw = struct.pack("<8sIII", b"NTW2TLOG", 9, 972, 2) + b"".join(rows)
+        result = self.run_tool(rows, meta, raw, ("--window", "10", "10"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        work = json.loads(result.stdout)["full_updates"]["soldier_work"]
+        self.assertEqual({key: value["mean"] for key, value in work.items()}, {
+            "searches": 2, "eligible_entries": 5, "distinct_ranges": 3, "cached_visits": 400,
+            "predicates": 23, "cache_overflows": 1, "search_us": 42})
+        for bad in (raw[:-4] + struct.pack("<I", 101), raw[:12] + struct.pack("<I", 944) + raw[16:]):
+            self.assertEqual(self.run_tool(rows, meta, bad, ("--window", "10", "10")).returncode, 2)
+        meta["tick_log"]["abi"] = 8
+        self.assertEqual(self.run_tool(rows, meta, raw).returncode, 2)
 
     def test_binary_envelope_is_exact_and_versioned(self):
         good = struct.pack("<8sIII", b"NTW2TLOG", 8, 944, 1) + entry()

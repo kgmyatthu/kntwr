@@ -64,7 +64,8 @@ extern "C" {
 #define KNTWR_RECORD_ARENA_SHIFT_MASK 0x0FFF0000u /* --arena-shift=N, N*64 bytes, N 0..4095; requires --arena. */
 #define KNTWR_RENDER_DIAGNOSTICS 0x100u /* Explicit --render-diagnostics only; no frame or image capture. */
 #define KNTWR_BRAIN_STAGE_CENSUS 0x200u /* --brain-stage-census: sample actual serial site 6 occurrences; never implied by all. */
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_RECORD_ARENA_SHIFT_MASK)
+#define KNTWR_SOLDIER_WORK_TRACE 0x400u /* --soldier-work-trace: target-cull work and inclusive QPC timing in the optional ABI 9 tick log. */
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_SOLDIER_WORK_TRACE | KNTWR_RECORD_ARENA_SHIFT_MASK)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit (launcher --army-solver-memo): bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id; exclusive with KNTWR_ARMY_SOLVER_SHADOW; compatible with KNTWR_ARMY_STORM_CENSUS. */
 #define KNTWR_ARMY_SOLVER_SHADOW 0x20u /* kntwr_config::va_watch_flags bit (launcher --army-solver-shadow): same chain, but the NATIVE 0x502770 stays authoritative; the kernel re-solves a pre-call copy and the result (entries bytes, EAX) is compared and counted; native/kernel inclusive times are recorded per solve. Same requirements as KNTWR_ARMY_SOLVER_MEMO; exclusive with it. */
@@ -1613,7 +1614,8 @@ typedef struct kntwr_profile_status {
    98: 0x575720 at 0x580423   99: 0x57FFE0 at 0x580458  100: 0x57FD20 at 0x580488
   101: 0x581F30 at 0x5804C2  102: 0x55AB80 at 0x5804F4  103: 0x581F30 at 0x5804FF
   104: 0x579AD0 at 0x58054E  105: 0x579AD0 at 0x580598
-  106..111: reserved, zero. The two indirect calls at 0x580556/0x5805A0 remain original.
+  106..109: collision census (0x81A790, 0x56EE80, 0x81A670, virtual +0x44); 110..111: storm census below.
+   The two indirect calls at 0x580556/0x5805A0 remain original.
    Each invocation contributes its QPC enter-to-return duration and one call.
    Skipped sites are zero; loop calls accumulate. Site 2 INCLUDES sites 16..39 (AIPASS 0x5832C0 is a
    clone called twice by ARMIES; sites 21..24 are its four calls and nest inside site 2).
@@ -1675,6 +1677,31 @@ typedef struct kntwr_trace_ring {
     uint32_t abi, size, entries, head, written, qpc_freq_lo, qpc_freq_hi, reserved;
     kntwr_trace_entry ring[KNTWR_TRACE_ENTRIES];
 } kntwr_trace_ring;
+
+/* --tick-log FILE: "NTW2TLOG", then little-endian u32 ABI, entry bytes, count, then chronological records.
+   Default ABI 8: unmodified 944-byte kntwr_trace_entry. --soldier-work-trace selects ABI 9 (972 bytes):
+   identical prefix, then these seven u32 words for the tick-owner site 6 target search. Counts wrap at 2^32.
+   Live stops at the first unlimited entry; shadow counts all eligible entries and only the mirror's visits
+   and predicates, but times both searches. The exported ABI 8 ring and <receipt>.ticks.bin stay unchanged:
+   the launcher joins the same-index work array after the ring before advancing its chronological log. */
+#define KNTWR_SOLDIER_LOG_ABI 9u
+typedef struct kntwr_soldier_work {
+    uint32_t searches;          /* byte 944: searches started, including empty lists */
+    uint32_t eligible_entries;  /* 948: visited contacts excluding kinds 0 and 4 */
+    uint32_t distinct_ranges;   /* 952: sum of per-search distinct maxDist values, including zero and FLT_MAX */
+    uint32_t cached_visits;     /* 956: candidates scanned from cache, excluding gather and overflow fallback */
+    uint32_t predicates;        /* 960: actual mirror alive/reach predicate evaluations, including fallback */
+    uint32_t cache_overflows;   /* 964: searches exceeding the 4096-candidate cache */
+    uint32_t search_us;         /* 968: inclusive search wall time, summed in QPC ticks before conversion */
+} kntwr_soldier_work;
+typedef struct kntwr_trace_storage {
+    kntwr_trace_ring trace;
+    kntwr_soldier_work work[KNTWR_TRACE_ENTRIES];
+} kntwr_trace_storage;
+typedef struct kntwr_tick_log_entry_v9 {
+    kntwr_trace_entry tick;
+    kntwr_soldier_work work;
+} kntwr_tick_log_entry_v9;
 
 /* Undecorated DLL export names. Both functions use the x86 WINAPI thread-entry
    convention. Start copies config, starts one monitor, and returns promptly.
@@ -1878,7 +1905,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
               KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_TIMER_STREAM == 0x40u && KNTWR_SAMPLE_STREAM == 0x80u &&
-              KNTWR_RENDER_DIAGNOSTICS == 0x100u && KNTWR_BRAIN_STAGE_CENSUS == 0x200u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF03FFu &&
+              KNTWR_RENDER_DIAGNOSTICS == 0x100u && KNTWR_BRAIN_STAGE_CENSUS == 0x200u && KNTWR_SOLDIER_WORK_TRACE == 0x400u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF07FFu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
               KNTWR_DEFER_WORDS == 16u && KNTWR_DEFERRED_TICK_JOIN == 0x8u &&
@@ -1967,5 +1994,7 @@ static_assert(offsetof(kntwr_trace_entry, site_us) == 32 &&
               offsetof(kntwr_trace_entry, site_calls) == 480 &&
               offsetof(kntwr_trace_entry, qpc_start_lo) == 928, "trace QPC is append-only");
 static_assert(sizeof(kntwr_trace_entry) == 944 && sizeof(kntwr_trace_ring) == 32 + 944 * KNTWR_TRACE_ENTRIES, "trace ABI");
+static_assert(offsetof(kntwr_trace_storage, work) == sizeof(kntwr_trace_ring) &&
+              offsetof(kntwr_tick_log_entry_v9, work) == 944 && sizeof(kntwr_tick_log_entry_v9) == 972, "soldier work append-only ABI");
 #endif
 #endif

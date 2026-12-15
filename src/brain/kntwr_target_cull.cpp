@@ -7,6 +7,7 @@
 #include <intrin.h>
 #include <xmmintrin.h>
 #include "kntwr_target_cull.h"
+#include "kntwr_runtime.h"
 
 namespace kntwr_target_cull {
 using U = uint32_t;
@@ -37,6 +38,8 @@ Kind kindDist;
 // Per-run census accumulators; published by Publish() once per Search so the hot loop touches only locals.
 struct Census { U calls, candidates, predicates, flagCalls, mmResult, mmScore, mmScratch; };
 Census census;
+kntwr_soldier_work* tick;
+int64_t searchQpc;
 inline U Bits(float f) { return *reinterpret_cast<U*>(&f); }
 inline U Rd(U address) { return *reinterpret_cast<const U*>(static_cast<uintptr_t>(address)); }
 inline void Wr(U address, U value) { *reinterpret_cast<U*>(static_cast<uintptr_t>(address)) = value; }
@@ -108,7 +111,7 @@ U LoopImpl(U agent, U unit, float maxDist, float* outScore, bool flag, Local& lo
 }
 
 // Per-search candidate cache.  0x553420 hands 0x553590 the SAME unit for every list entry (only maxDist differs), the scratch push, the distance, the
-// score and the pure predicates depend on nothing entry-specific, so one search gathers the candidates once and every entry scans the cached array.
+// score and the pure predicates depend on nothing entry-specific, so one search gathers once and live scans once per distinct range.
 struct Cached { U c; float d, s; U8 flagOk, state; };  // state: 1 score known, 2 predicate evaluated, 4 predicate passed
 constexpr U kCacheMax = 4096;
 Cached cache[kCacheMax];
@@ -171,19 +174,20 @@ namespace {
 // One entry's search: live runs the mirror, shadow runs native then mirror and compares (the answer is native's).  cached >= 0: the search's candidate cache.
 inline U Entry(U agent, U targetUnit, float maxDist, float* outScore, bool flag, int cached) {
     Local local = {0, 0};
-    if (mode == ModeLive) {
-        const U r = cached >= 0 ? ScanCached(agent, static_cast<U>(cached), maxDist, outScore, local) : LoopImpl(agent, targetUnit, maxDist, outScore, flag, local);
-        census.candidates = Sat(census.candidates, local.candidates);
-        census.predicates = Sat(census.predicates, local.predicates);
-        ++census.calls;
-        return r;
-    }
     float nativeScore = F(0x7F7FFFFFu), mirrorScore = F(0x7F7FFFFFu);
-    const U nativeResult = nativeLoop(agent, targetUnit, maxDist, &nativeScore, flag ? 1u : 0u);
+    const U nativeResult = mode == ModeShadow ? nativeLoop(agent, targetUnit, maxDist, &nativeScore, flag ? 1u : 0u) : 0;
     const U mirrorResult = cached >= 0 ? ScanCached(agent, static_cast<U>(cached), maxDist, &mirrorScore, local) : LoopImpl(agent, targetUnit, maxDist, &mirrorScore, flag, local);
     census.candidates = Sat(census.candidates, local.candidates);
     census.predicates = Sat(census.predicates, local.predicates);
     ++census.calls;
+    if (tick) {
+        if (cached >= 0) tick->cached_visits += local.candidates;
+        tick->predicates += local.predicates;
+    }
+    if (mode == ModeLive) {
+        *outScore = mirrorScore;
+        return mirrorResult;
+    }
     if (nativeResult != mirrorResult) ++census.mmResult;
     if (Bits(nativeScore) != Bits(mirrorScore)) ++census.mmScore;
     if (Rd(t.scratch + 0xC) != 0) ++census.mmScratch;
@@ -194,6 +198,9 @@ inline U Entry(U agent, U targetUnit, float maxDist, float* outScore, bool flag,
 
 U __fastcall Search(U list, U, U agent, U targetUnit) {
     if (mode == ModeOff) return reinterpret_cast<NativeSearch>(static_cast<uintptr_t>(t.search))(list, 0, agent, targetUnit);
+    LARGE_INTEGER start{};
+    if (tick) { QueryPerformanceCounter(&start); ++tick->searches; }
+    U ranges = 0;
     // 0x553423..0x553487: flag = settings.+0x231 && !(*(owner+0x40)+0xBC) for the agent's 0x659480 owner (the +0xC pointer).
     U bestCandidate = 0, bestInt = 0xFFFFFFFFu;
     bool flag = false;
@@ -210,16 +217,23 @@ U __fastcall Search(U list, U, U agent, U targetUnit) {
         }
     }
     if (flag) ++census.flagCalls;
-    U entry = Rd(list + 0x10);
-    if (entry == Rd(list + 0xC) * 16u + entry) { Publish(); return 0; }
     int cached = -2;       // -2 not gathered yet, -1 overflow (per-entry loops), >= 0 candidate count
     bool unlimitedSeen = false;
-    do {
+    for (U entry = Rd(list + 0x10); entry != Rd(list + 0xC) * 16u + Rd(list + 0x10); entry += 16) {
         const U kind = Rd(entry + 4);
         if (kind != 0 && kind != 4) {
             const U entryUnit = Rd(entry);
             const U targetId = reinterpret_cast<Getter>(static_cast<uintptr_t>(Rd(Rd(targetUnit + 0x10))))(targetUnit + 0x10, 0);
             const U entryId = reinterpret_cast<Getter>(static_cast<uintptr_t>(Rd(Rd(entryUnit + 0x10))))(entryUnit + 0x10, 0);
+            // 0x5359E0: kinds 1..3 give 100/15/3, all others zero. Matching IDs override the kind.
+            const U bit = entryId == targetId ? 16u : kind <= 3 ? 1u << kind : 1u;
+            if (tick) {
+                ++tick->eligible_entries;
+                if (!(ranges & bit)) ++tick->distinct_ranges;
+            }
+            // The same ordered cache yields the same integer score; the outer strict best can only decrease.
+            if (mode == ModeLive && cached >= 0 && (ranges & bit)) continue;
+            ranges |= bit;
             const float maxDist = entryId == targetId ? F(Rd(t.maxFloat)) : kindDist(kind);
             if (cached == -2) { U n = 0; cached = Gather(agent, targetUnit, flag, n) ? static_cast<int>(n) : -1; }
             float entryScore = F(0x7F7FFFFFu);
@@ -235,10 +249,24 @@ U __fastcall Search(U list, U, U agent, U targetUnit) {
             if (maxDist == F(Rd(t.maxFloat))) unlimitedSeen = true;
             if (unlimitedSeen && mode == ModeLive) break;
         }
-        entry += 16;
-    } while (entry != Rd(list + 0xC) * 16u + Rd(list + 0x10));
+    }
     Publish();
+    if (tick) {
+        LARGE_INTEGER end;
+        QueryPerformanceCounter(&end);
+        searchQpc += end.QuadPart - start.QuadPart;
+        if (cached == -1) ++tick->cache_overflows;
+    }
     return bestCandidate;
+}
+
+void BeginTick(kntwr_soldier_work& work) {
+    tick = &work;
+    searchQpc = 0;
+}
+int64_t EndTick() {
+    tick = nullptr;
+    return searchQpc;
 }
 
 void ResetRow() {

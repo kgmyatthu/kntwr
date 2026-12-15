@@ -7,7 +7,9 @@ import struct
 
 
 HEADER = struct.Struct("<8sIII")
-ENTRY = struct.Struct("<232IQQ")
+ENTRIES = {8: struct.Struct("<232IQQ"), 9: struct.Struct("<232IQQ7I")}
+SOLDIER_WORK = ("searches", "eligible_entries", "distinct_ranges", "cached_visits",
+                "predicates", "cache_overflows", "search_us")
 MAX_ENTRIES = 200_000
 TIMED_SITES = 110  # ABI 8 slots 110 and 111 are census words.
 METRICS = ("duration_us", "interval_us", "manager_us", "ballistics_us", "path_us")
@@ -25,19 +27,22 @@ def metrics(values):
             "min": values[0], "max": values[-1]}
 
 
-def read_entries(ticks):
+def read_entries(ticks, expected_abi=None):
     with ticks.open("rb") as stream:
         header = stream.read(HEADER.size)
         if len(header) != HEADER.size:
             raise ValueError("truncated tick log header")
         magic, abi, size, count = HEADER.unpack(header)
-        if (magic, abi, size) != (b"NTW2TLOG", 8, ENTRY.size):
-            raise ValueError("expected NTW2TLOG ABI 8 with 944-byte entries")
-        if count > MAX_ENTRIES or stream.seek(0, 2) != HEADER.size + count * ENTRY.size:
+        entry = ENTRIES.get(abi)
+        if magic != b"NTW2TLOG" or entry is None or size != entry.size:
+            raise ValueError("expected NTW2TLOG ABI 8 (944 bytes) or ABI 9 (972 bytes)")
+        if expected_abi is not None and abi != expected_abi:
+            raise ValueError("tick_log.abi does not match binary header")
+        if count > MAX_ENTRIES or stream.seek(0, 2) != HEADER.size + count * size:
             raise ValueError(f"tick log count {count} out of bounds or inconsistent with length")
         stream.seek(HEADER.size)
         for i in range(count):
-            row = ENTRY.unpack(stream.read(ENTRY.size))
+            row = entry.unpack(stream.read(size))
             flags, start, end = row[7], row[232], row[233]
             if not row[6] or not 0 < start <= end < 1 << 63 or (start == end and row[1]):
                 raise ValueError(f"entry {i}: invalid thread or QPC interval")
@@ -48,6 +53,12 @@ def read_entries(ticks):
                 raise ValueError(f"entry {i}: inconsistent trace flags or counters")
             if any(row[8 + j] and not calls[j] for j in range(TIMED_SITES)):
                 raise ValueError(f"entry {i}: timed site without a call")
+            if abi == 9:
+                searches, eligible, distinct, visits, predicates, overflows, elapsed = row[234:]
+                if ((not calls[6] and any(row[234:])) or (not searches and any(row[235:]))
+                        or distinct > min(eligible, 5 * searches) or overflows > min(searches, eligible)
+                        or (not eligible and (visits or predicates)) or elapsed > row[1]):
+                    raise ValueError(f"entry {i}: inconsistent soldier work")
             yield row
 
 
@@ -144,11 +155,12 @@ def analyze(ticks, receipt, window=None):
     issues = _capture_issues(meta, count, lost, frequency)
     full = []
     last_start = last_end = 0
-    for i, (row, summary) in enumerate(zip(read_entries(ticks), summaries, strict=True)):
+    rows = read_entries(ticks, _uint(log, "abi") if "abi" in log else None)
+    for i, (row, summary) in enumerate(zip(rows, summaries, strict=True)):
         if not isinstance(summary, dict) or any(type(summary.get(k)) is not int or summary[k] != row[j]
                                                 for k, j in SUMMARY_FIELDS.items()):
             raise ValueError(f"entry {i}: tick_log_summary mismatch")
-        start, end = row[232:]
+        start, end = row[232:234]
         if start <= last_start or start < last_end:
             raise ValueError(f"entry {i}: overlapping or out-of-order tick gates")
         last_start, last_end = start, end
@@ -156,7 +168,7 @@ def analyze(ticks, receipt, window=None):
             raise ValueError(f"entry {i}: duration exceeds the QPC gate")
         if not (row[125] or row[126]) or (window and not window[0] <= row[0] <= window[1]):
             continue
-        full.append(row[:6] + row[8:8 + TIMED_SITES])
+        full.append(row[:6] + row[8:8 + TIMED_SITES] + row[234:])
     if window and (len(full) != window[1] - window[0] + 1
                    or any(row[0] != window[0] + i for i, row in enumerate(full))):
         issues.append("window requires exactly one full update per model tick in order")
@@ -166,6 +178,9 @@ def analyze(ticks, receipt, window=None):
     else:
         summary = {key: metrics(row[j] for row in full) for j, key in enumerate(METRICS, 1)}
         summary["site_us"] = {str(i): metrics(row[6 + i] for row in full) for i in range(TIMED_SITES)}
+        if len(full[0]) > 6 + TIMED_SITES:
+            summary["soldier_work"] = {key: metrics(row[j] for row in full)
+                                       for j, key in enumerate(SOLDIER_WORK, 6 + TIMED_SITES)}
     census = [key for key, value in meta.items() if "census" in key and value is True]
     if isinstance(meta.get("army_storm"), dict):
         census.append("army_storm")

@@ -1,6 +1,7 @@
 #ifndef KNTWR_TARGET_CULL_H
 #define KNTWR_TARGET_CULL_H
 #include <stdint.h>
+struct kntwr_soldier_work;
 
 // --brain-target-cull[-shadow] (kntwr_config::ai_ctrl_flags bits 11 / 10): bit-exact reorder of the melee target search's candidate loop
 // 0x553590 (analysis/native-brain-target-cull.md).  NO gameplay change: same candidate, same score bits, same first-index tie-break.
@@ -30,8 +31,9 @@
 // A candidate that cannot beat the running best (or lies beyond maxDist) never reaches the alive/reachability/FPATAN predicate; a candidate that
 // would have failed the predicate was never accepted natively either, so the accepted sequence, best, bestInt and *outScore are identical.
 // Search additionally exploits that 0x553420 passes the SAME unit to every entry (see above): the candidates are gathered ONCE per search (guard, vt+0xB4
-// push, scratch reset; distance and flag test cached per candidate, score and predicate memoised lazily), every entry scans the cached array with its own
-// maxDist and running best (more than 4096 candidates fall back to the per-entry loop), and once an entry with maxDist = FLT_MAX (entry unit id == target
+// push, scratch reset; distance and flag test cached per candidate, score and predicate memoised lazily). Live scans the first occurrence of each maxDist
+// in order: repeating the same ordered cache from an empty best reproduces the same pointer and truncated score, which cannot strictly improve the outer
+// best again. Cached scans never touch scratch. Overflow (>4096) and shadow still scan per entry. Once maxDist = FLT_MAX (entry unit id == target
 // unit id) has been processed the remaining entries are skipped: their candidates are a subset with identical per-candidate scores, so their best score is >=
 // that entry's and `score < float(u32 trunc(best))` can never hold for them (also for the cvttss2si overflow value 0x80000000 and for the retained best of an
 // earlier entry: either the unlimited entry replaced it with trunc(s*) <= s*, or s* >= float(trunc(s1)) and s' >= s*).  Shadow runs those entries natively and
@@ -41,7 +43,7 @@
 // on the tick owner thread, so it needs no thread gate.
 namespace kntwr_target_cull {
 // ai_ctrl_reuse_words[16..19] (KNTWR_AI_CTRL_REUSE_LABELS "tc_*"):
-//  0 calls       entry scans run (one per processed list entry; shadow: compares; live skips the entries after an unlimited one)
+//  0 calls       scans run (shadow: one per eligible contact; live: distinct cached ranges or per-entry fallback, stopping at unlimited)
 //  1 candidates  candidates visited (scratch entries; saturating)
 //  2 predicates  candidates that reached 0x679750 (live/shadow mirror; saturating).  culled = candidates - predicates - flag skips
 //  3 packed      bits 0..7 result-pointer mismatches, 8..15 score-bit mismatches, 16..23 scratch-residue mismatches (all saturating),
@@ -77,6 +79,9 @@ constexpr uint32_t kSearch = 0x553420u, kLoop = 0x553590u, kFlagState = 0x659480
 
 void Configure(Mode mode, const Targets& targets);
 void ResetRow();                       // runtime start: zero the row
+// Optional tick-owner scope. EndTick detaches the output even on an aborted tick.
+void BeginTick(kntwr_soldier_work& work);
+int64_t EndTick();                     // total search QPC ticks, converted once by the caller
 void Snapshot(volatile uint32_t* out); // out[kWords]
 
 // Mirror of 0x553420 (thiscall ECX = list, ret 8). Mode off forwards to the original; shadow answers natively.

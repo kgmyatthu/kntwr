@@ -1,6 +1,7 @@
 """Check actual launcher receipts with the tick-log analyzer's duplicate-key policy."""
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,17 @@ def main():
         assert old['last_status']['brain_stage_words'][0] == 1
         for path, flags in zip(paths, (0, 1)):
             receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+            raw = Path(str(path) + '.bin').read_bytes()
+            stride = 972 if flags else 944
+            assert struct.unpack_from('<8sIII', raw) == (b'NTW2TLOG', 9 if flags else 8, stride, 2)
+            assert len(raw) == 20 + 2 * stride
+            assert [struct.unpack_from('<I', raw, 20 + i * stride)[0] for i in range(2)] == [88, 89]
+            assert [row['tick'] for row in receipt['tick_log_summary']] == [88, 89]
+            if flags:
+                assert receipt['tick_log']['abi'] == 9
+                assert [struct.unpack_from('<I', raw, 20 + i * stride + 944)[0] for i in range(2)] == [23, 42]
+            else:
+                assert 'abi' not in receipt['tick_log']
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
             regroup = receipt['army_regroup']

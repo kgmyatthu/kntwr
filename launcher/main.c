@@ -16,7 +16,7 @@
  *   kntwr_stop   (_kntwr_stop@4)   WINAPI thread entry; returns 0 on success.
  *   kntwr_variant_bootstrap (_kntwr_variant_bootstrap@4) WINAPI thread entry, param = native image base; returns 0 on success.
  *   kntwr_state  (DATA export)    a kntwr_status object (128 bytes, sequence-locked); read with ReadProcessMemory.
- *   kntwr_trace  (DATA export)    966688-byte little-endian tick ring (ABI 8, 112 sites + raw gate QPC); live snapshots are observational.
+ *   kntwr_trace  (DATA export)    966688-byte ABI 8 tick ring followed by optional soldier work; live snapshots are observational.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -274,6 +274,7 @@ typedef struct Options {
     wchar_t replay[MAXP];
     wchar_t receipt[MAXP];
     wchar_t tick_log[MAXP];
+    BOOL soldier_work_trace; /* --soldier-work-trace: opt-in ABI 9 --tick-log tail */
     wchar_t timer_stream[MAXP];
     wchar_t sample_stream[MAXP];
     uint32_t mask;
@@ -423,7 +424,7 @@ typedef struct DllInfo {
 
 typedef struct TickTrace {
     /* Two slots in one allocation: a partial remote read must not destroy the last complete copy. */
-    kntwr_trace_ring copies[2];
+    kntwr_trace_storage copies[2];
     uint32_t current;
     BOOL have, finalized, analyzed;
     uint32_t count, first_tick, last_tick, duration[4], interval[4], over100, over150;
@@ -437,7 +438,7 @@ typedef struct TickTrace {
 
 #define TICK_LOG_MAX_ENTRIES 200000u
 typedef struct TickLog {
-    kntwr_trace_entry *entries;
+    uint8_t *entries; /* packed at the selected log stride */
     uint32_t count, capacity, written;
     uint64_t lost;
     BOOL failed;
@@ -779,7 +780,7 @@ static const IMAGE_SECTION_HEADER *section_of(const LocalCtx *x, uint32_t rva)
     return NULL;
 }
 
-static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
+static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out, BOOL soldier_work)
 {
     const IMAGE_NT_HEADERS32 *nt;
     const wchar_t *why;
@@ -829,8 +830,9 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
         return L"kntwr_trace is not in a readable data section";
     {
         uint32_t ext = s->Misc.VirtualSize > s->SizeOfRawData ? s->Misc.VirtualSize : s->SizeOfRawData;
-        if ((uint64_t)rvas[4] + sizeof(kntwr_trace_ring) > (uint64_t)s->VirtualAddress + ext ||
-            (uint64_t)rvas[4] + sizeof(kntwr_trace_ring) > nt->OptionalHeader.SizeOfImage)
+        size_t bytes = soldier_work ? sizeof(kntwr_trace_storage) : sizeof(kntwr_trace_ring);
+        if ((uint64_t)rvas[4] + bytes > (uint64_t)s->VirtualAddress + ext ||
+            (uint64_t)rvas[4] + bytes > nt->OptionalHeader.SizeOfImage)
             return L"kntwr_trace is smaller than the trace ABI";
     }
     {
@@ -898,11 +900,11 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     return NULL;
 }
 
-static const wchar_t *parse_dll_guarded(const uint8_t *v, size_t n, DllInfo *out)
+static const wchar_t *parse_dll_guarded(const uint8_t *v, size_t n, DllInfo *out, BOOL soldier_work)
 {
     const wchar_t *why;
     __try {
-        why = parse_dll_view(v, n, out);
+        why = parse_dll_view(v, n, out, soldier_work);
     } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         why = L"I/O error while reading the file mapping";
     }
@@ -1099,7 +1101,7 @@ static BOOL validate_runtime(Run *r)
     if (!map) { win_fail(L"mapping the runtime DLL", GetLastError()); return FALSE; }
     view = (const uint8_t *)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
     if (!view) { win_fail(L"mapping a view of the runtime DLL", GetLastError()); CloseHandle(map); return FALSE; }
-    why = parse_dll_guarded(view, (size_t)sz.QuadPart, &r->dll);
+    why = parse_dll_guarded(view, (size_t)sz.QuadPart, &r->dll, r->opt.soldier_work_trace);
     UnmapViewOfFile(view);
     CloseHandle(map);
     if (why) {
@@ -3283,10 +3285,17 @@ static uint64_t trace_qpc(uint32_t lo, uint32_t hi)
     return (uint64_t)lo | ((uint64_t)hi << 32);
 }
 
+static uint32_t tick_log_stride(const Run *r)
+{
+    return r->opt.soldier_work_trace ? sizeof(kntwr_tick_log_entry_v9) : sizeof(kntwr_trace_entry);
+}
+
 /* The producer's written count is cumulative across battle/model tick resets.
    Unsigned subtraction also handles its uint32_t rollover. */
-static void append_tick_log(Run *r, const kntwr_trace_ring *p)
+static void append_tick_log(Run *r, const kntwr_trace_storage *copy)
 {
+    const kntwr_trace_ring *p = &copy->trace;
+    const uint32_t stride = tick_log_stride(r);
     TickLog *log = &r->tick_log;
     uint32_t added = p->written - log->written, start, i, needed;
     if (!r->opt.tick_log[0] || log->failed || !added) return;
@@ -3298,12 +3307,12 @@ static void append_tick_log(Run *r, const kntwr_trace_ring *p)
     if (needed > TICK_LOG_MAX_ENTRIES) needed = TICK_LOG_MAX_ENTRIES;
     if (needed > log->capacity) {
         uint32_t capacity = log->capacity ? log->capacity * 2u : KNTWR_TRACE_ENTRIES;
-        kntwr_trace_entry *entries;
+        uint8_t *entries;
         if (capacity < needed) capacity = needed;
         if (capacity > TICK_LOG_MAX_ENTRIES) capacity = TICK_LOG_MAX_ENTRIES;
         entries = log->entries
-            ? (kntwr_trace_entry *)HeapReAlloc(GetProcessHeap(), 0, log->entries, (size_t)capacity * sizeof *entries)
-            : (kntwr_trace_entry *)HeapAlloc(GetProcessHeap(), 0, (size_t)capacity * sizeof *entries);
+            ? (uint8_t *)HeapReAlloc(GetProcessHeap(), 0, log->entries, (size_t)capacity * stride)
+            : (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)capacity * stride);
         if (!entries) {
             log->failed = TRUE;
             errsay(L"unable to grow the tick log capture buffer.\n");
@@ -3314,16 +3323,21 @@ static void append_tick_log(Run *r, const kntwr_trace_ring *p)
     }
     start = (p->head + p->entries - added) % p->entries;
     for (i = 0; i < added; ++i) {
-        const kntwr_trace_entry *e = &p->ring[(start + i) % p->entries];
+        const uint32_t slot = (start + i) % p->entries;
+        const kntwr_trace_entry *e = &p->ring[slot];
         /* Chronological written deltas exclude old slots; guard the boundary
            identity as well, without scanning the entire accumulated run. */
         if (log->count) {
-            const kntwr_trace_entry *last = &log->entries[log->count - 1u];
+            const kntwr_trace_entry *last = (const kntwr_trace_entry *)(log->entries + (log->count - 1u) * stride);
             if (e->tick == last->tick && e->qpc_start_lo == last->qpc_start_lo &&
                 e->qpc_start_hi == last->qpc_start_hi) continue;
         }
         if (log->count == TICK_LOG_MAX_ENTRIES) ++log->lost;
-        else log->entries[log->count++] = *e;
+        else {
+            uint8_t *row = log->entries + log->count++ * stride;
+            memcpy(row, e, sizeof *e);
+            if (r->opt.soldier_work_trace) memcpy(row + sizeof *e, &copy->work[slot], sizeof copy->work[slot]);
+        }
     }
     log->written = p->written;
 }
@@ -3336,9 +3350,10 @@ static BOOL read_trace(Run *r)
     if (!r->active_generations) return TRUE;
     if (!t) return FALSE;
     next = t->current ^ 1u;
-    p = &t->copies[next];
-    /* One full-ring read. No allocation or full-ring local copy per poll. */
-    if (!remote_read(r->proc, r->dll_base + r->dll.trace_rva, p, sizeof *p) ||
+    p = &t->copies[next].trace;
+    /* One read for the ring and, only when requested, its same-index work array. */
+    if (!remote_read(r->proc, r->dll_base + r->dll.trace_rva, &t->copies[next],
+                     r->opt.soldier_work_trace ? sizeof t->copies[next] : sizeof *p) ||
         p->abi != KNTWR_TRACE_ABI || p->size != sizeof *p ||
         p->entries != KNTWR_TRACE_ENTRIES || p->head >= p->entries)
         return FALSE;
@@ -3349,7 +3364,7 @@ static BOOL read_trace(Run *r)
         if (p->head != p->written % p->entries ||
             !remote_read(r->proc, r->dll_base + r->dll.trace_rva, header, sizeof header) ||
             memcmp(header, p, sizeof header) != 0) return FALSE;
-        append_tick_log(r, p);
+        append_tick_log(r, &t->copies[next]);
     }
     t->current = next;
     t->have = TRUE;
@@ -3383,7 +3398,7 @@ static void trace_percentiles(uint32_t *values, uint32_t count, uint32_t out[4])
 
 static void analyze_trace(TickTrace *t)
 {
-    const kntwr_trace_ring *p = &t->copies[t->current];
+    const kntwr_trace_ring *p = &t->copies[t->current].trace;
     uint32_t i, start, rank, j;
     if (t->analyzed) return;
     t->count = p->written < p->entries ? p->written : p->entries;
@@ -3446,7 +3461,7 @@ static BOOL write_trace(Run *r)
         return FALSE;
     }
     analyze_trace(t);
-    p = &t->copies[t->current];
+    p = &t->copies[t->current].trace;
     share_scale = t->duration_sum ? 100.0 / (double)t->duration_sum : 0.0;
     say(L"Tick trace: %lu retained of %lu written; chronological first/last tick=%lu/%lu (live observational copy).\n",
         (unsigned long)t->count, (unsigned long)p->written, (unsigned long)t->first_tick, (unsigned long)t->last_tick);
@@ -3539,13 +3554,14 @@ static BOOL write_tick_log(Run *r)
     struct {
         char magic[8];
         uint32_t abi, entry_size, count;
-    } header = {{'N', 'T', 'W', '2', 'T', 'L', 'O', 'G'}, KNTWR_TRACE_ABI, sizeof(kntwr_trace_entry), 0};
+    } header = {{'N', 'T', 'W', '2', 'T', 'L', 'O', 'G'},
+                r->opt.soldier_work_trace ? KNTWR_SOLDIER_LOG_ABI : KNTWR_TRACE_ABI, tick_log_stride(r), 0};
     wchar_t tmp[MAXP + 8];
     HANDLE file;
     DWORD wrote, error = 0, bytes;
     if (!r->opt.tick_log[0]) return TRUE;
     header.count = log->count;
-    bytes = (DWORD)((size_t)log->count * sizeof *log->entries);
+    bytes = log->count * header.entry_size;
     _snwprintf_s(tmp, MAXP + 8, _TRUNCATE, L"%ls.tmp", r->opt.tick_log);
     file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
@@ -4227,10 +4243,11 @@ static void sb_tick_log(Sb *b, const Run *r)
     if (!r->opt.tick_log[0]) return;
     sb_fmt(b, "  \"tick_log\": {\"file\":");
     sb_wstr(b, r->opt.tick_log);
+    if (r->opt.soldier_work_trace) sb_fmt(b, ",\"abi\":%u", KNTWR_SOLDIER_LOG_ABI);
     sb_fmt(b, ",\"count\":%lu,\"lost\":%I64u},\n  \"tick_log_summary\": [",
            (unsigned long)log->count, (unsigned long long)log->lost);
     for (i = 0; i < log->count; ++i) {
-        const kntwr_trace_entry *e = &log->entries[i];
+        const kntwr_trace_entry *e = (const kntwr_trace_entry *)(log->entries + i * tick_log_stride(r));
         sb_fmt(b, "%s{\"tick\":%lu,\"qpc_start\":%I64u,\"qpc_end\":%I64u,"
                "\"duration_us\":%lu,\"interval_us\":%lu,\"site5_us\":%lu,\"site6_us\":%lu,"
                "\"site13_us\":%lu,\"site18_us\":%lu,\"site33_us\":%lu,\"site34_us\":%lu}",
@@ -4287,7 +4304,7 @@ static void sb_trace(Sb *b, const TickTrace *t)
         sb_fmt(b, "  \"tick_trace\": null,\n");
         return;
     }
-    p = &t->copies[t->current];
+    p = &t->copies[t->current].trace;
     start = (p->head + p->entries - t->count) % p->entries;
     share_scale = t->duration_sum ? 1.0 / (double)t->duration_sum : 0.0;
     sb_fmt(b, "  \"tick_trace\": {\n    \"count\": %lu, \"written\": %lu, \"first_tick\": %lu, \"last_tick\": %lu,\n"
@@ -6004,8 +6021,8 @@ static void sb_brain_states(Sb *b, const Run *r)
  * reconstruct chronology. Two alternating slots retain the last complete copy.
  * --tick-log FILE additionally drains new written entries on every monitor poll
  * (10 ms wait instead of 200 ms), retaining at most 200000 chronological entries.
- * FILE has an 8-byte ASCII KNTWRTLOG magic, then uint32 LE abi, entry_size, count,
- * followed by count unmodified kntwr_trace_entry records (20-byte header).
+ * FILE has an 8-byte ASCII NTW2TLOG magic, then uint32 LE abi, entry_size, count,
+ * followed by count ABI 8 records or ABI 9 with --soldier-work-trace (20-byte header).
  * tick_log: {file,count,lost}; lost counts overwritten and capacity-dropped entries.
  * tick_log_summary contains every retained entry's tick, raw QPC start/end,
  * duration_us, interval_us and site5/6/13/18/33/34_us (zero-based ABI sites).
@@ -7484,6 +7501,7 @@ static int install_runtime(Run *r)
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
                               (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
+                              (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
@@ -8534,7 +8552,8 @@ static void usage(void)
         L"  --receipt FILE        JSON status every second and final outcome (atomic replace)\n"
         L"                        profile, grid_census or ai_census also writes FILE.profile.bin at observation end (before exit/stop)\n"
         L"  --tick-log FILE       retain every observed tick (10 ms launcher polls, maximum 200000 entries)\n"
-        L"                        write KNTWRTLOG binary at observation end; receipt includes summary and loss count\n"
+        L"                        write NTW2TLOG binary at observation end; receipt includes summary and loss count\n"
+        L"  --soldier-work-trace  Append site 6 target-search counts and timing to --tick-log (ABI 9); needs live or shadow target cull\n"
         L"  --timer-stream PATH   observation-only ABI9 timer stream; PATH must end in timers.ntt9 and requires profile\n"
         L"  --sample-ring PATH    sampled IP + validated scan candidates (not unwinds); samples.nts1 basename, explicit profile\n"
         L"  --no-activate         launch the game without installing the runtime\n"
@@ -8698,6 +8717,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--loco-owned-services")) o->loco_owned = TRUE;
         else if (!wcscmp(name, L"--brain-census")) o->brain_census = TRUE;
         else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
+        else if (!wcscmp(name, L"--soldier-work-trace")) o->soldier_work_trace = TRUE;
         else if (!wcscmp(name, L"--brain-timing")) o->brain_timing = TRUE;
         else if (!wcscmp(name, L"--brain-node-shadow")) o->brain_node_shadow = TRUE;
         else if (!wcscmp(name, L"--brain-fire-shadow")) o->brain_fire_shadow = TRUE;
@@ -9124,6 +9144,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
                L"and exclude the ai_ctrl feature and --ai-deferred.\n");
         return -1;
     }
+    if (o->soldier_work_trace && (!o->tick_log[0] || !(o->brain_target_cull || o->brain_target_cull_shadow))) {
+        errsay(L"--soldier-work-trace needs --tick-log FILE and --brain-target-cull (implied by all) or --brain-target-cull-shadow.\n");
+        return -1;
+    }
     if ((o->brain_target_cull || o->brain_target_cull_shadow || o->brain_retarget_jitter) &&
         ((o->brain_target_cull && o->brain_target_cull_shadow) || (o->mask & KNTWR_AI_CTRL) ||
          !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT)))) {
@@ -9494,6 +9518,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
                               (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
+                              (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
