@@ -2,7 +2,11 @@
 #include "kntwr_ai_ctrl_geometry.h"
 #include "kntwr_ai_ctrl_batch.h"
 #include "clones/kntwr_clones.h"
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <intrin.h>
+#include <xmmintrin.h>
 
 namespace kntwr_ai_ctrl_geometry {
 namespace {
@@ -15,6 +19,20 @@ struct Entry {          // one slot per list index; valid only for the V it was 
     U distStamp, dist;  // 0x76DCD0(R, pose) bits, valid when distStamp == g_dgen
 };
 struct Pair { U r, u, stamp; };
+struct ById {
+    U id, distance;
+    bool operator<(const ById& b) const {
+        return id < b.id || (id == b.id && distance < b.distance);
+    }
+};
+struct Rank {
+    U list, count, cw, mxControl, sticky, gathered, expected;
+    bool ready, rejected, scanning, checking, bypass;
+};
+constexpr U kScan = ~0u;
+Rank g_rank;
+U g_sorted[kCapacity];
+ById g_byId[kCapacity];
 
 constexpr U kPairSlots = 4096;
 constexpr U kPairProbe = 16;
@@ -24,10 +42,10 @@ Entry g_e[kCapacity];
 Pair g_pairs[kPairSlots];
 Status g_st;
 U g_mode, g_off;
-U g_epoch = ~0u;
-U g_gen = 1, g_dgen = 1;      // g_gen: batch validity (identity/pose/candidate/pairs); g_dgen: g_gen AND current R
+U g_epoch = ~0u, g_revision;
+U g_gen = 1, g_dgen = 1, g_pairGen = 1; // geometry inputs, geometry + R, and batch-wide census respectively
 U g_rValid, g_r, g_rx, g_rz;  // the R the distance stamps belong to (pointer + its center words)
-U g_candGen, g_candThis, g_candId, g_candGate;
+U g_candGen, g_candThis, g_candId;
 U g_imageBase, g_getter, g_f53fbe0, g_f80e9d0, g_f76dcd0;
 
 inline U Rd(U address) { return *reinterpret_cast<const U*>(address); }
@@ -38,9 +56,10 @@ using PoseFn = U(__thiscall*)(U, float*);
 using DistFn = float(__thiscall*)(U, const float*);
 
 void Bump() {
-    if (++g_gen == 0) { std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs); g_gen = 1; }
+    if (++g_gen == 0) { std::memset(g_e, 0, sizeof g_e); g_gen = 1; }
     if (++g_dgen == 0) { std::memset(g_e, 0, sizeof g_e); g_dgen = 1; }
     g_rValid = 0; g_candGen = 0;
+    g_rank = {};
 }
 void Retire(uint32_t) { g_epoch = ~0u; Bump(); }
 
@@ -48,13 +67,19 @@ void Retire(uint32_t) { g_epoch = ~0u; Bump(); }
 inline bool Ensure() {
     const AiCtrlBatch* b = ai_ctrl_batch_current();
     if (!b->open) return false;
-    if (b->epoch != g_epoch) { g_epoch = b->epoch; Bump(); }
+    if (b->epoch != g_epoch || b->listRevision != g_revision) {
+        if (b->epoch != g_epoch && ++g_pairGen == 0) { std::memset(g_pairs, 0, sizeof g_pairs); g_pairGen = 1; }
+        g_epoch = b->epoch; g_revision = b->listRevision; Bump();
+    }
     return true;
 }
 
 // ---- native references (same order and instructions the clone's original span executes) ----
 inline U NativeId(U object) {   // call [[object]] with ecx = object
-    return reinterpret_cast<SlotFn>(Rd(Rd(object)))(object);
+    const U target = Rd(Rd(object));
+    // An arbitrary getter can write planner inputs, even with only histogram reuse enabled.
+    if (target != g_getter) ai_ctrl_batch_end(AI_CTRL_END_CALLBACK);
+    return reinterpret_cast<SlotFn>(target)(object);
 }
 // 0x7B1497..0x7B14B3: F=[V+ADC]; Q=53FBE0(F+62C); 80E9D0(Q,out) -> pointer to out; X=out[0], Z=out[2].
 inline void NativePose(U v, U& px, U& pz) {
@@ -72,7 +97,10 @@ inline U NativeDistanceBits(U v, U r) {
 
 inline Entry* Slot(U i, U v) {
     Entry* e = &g_e[i];
-    if (e->v != v) { std::memset(e, 0, sizeof *e); e->v = v; }
+    if (e->v != v) {
+        if (e->idStamp == g_gen || e->distStamp == g_dgen) g_rank.rejected = true;
+        std::memset(e, 0, sizeof *e); e->v = v;
+    }
     return e;
 }
 inline void Mismatch() { ++g_st.dist_mismatch; g_off = 1; }
@@ -82,11 +110,109 @@ void NotePair(U r, U u) {
     const U h = ((r >> 4) * 2654435761u) ^ ((u >> 4) * 40503u);
     for (U k = 0; k < kPairProbe; ++k) {
         Pair& p = g_pairs[(h + k) & (kPairSlots - 1)];
-        if (p.stamp != g_gen) { p.r = r; p.u = u; p.stamp = g_gen; return; }
+        if (p.stamp != g_pairGen) { p.r = r; p.u = u; p.stamp = g_pairGen; return; }
         if (p.r == r && p.u == u) { ++g_st.boundary_repeat; return; }
     }
 }
+
+void Region(U r) {
+    const U rx = Rd(r + 8), rz = Rd(r + 0xC);
+    if (g_rValid && g_r == r && g_rx == rx && g_rz == rz) return;
+    g_r = r; g_rx = rx; g_rz = rz; g_rValid = 1;
+    if (++g_dgen == 0) { std::memset(g_e, 0, sizeof g_e); g_dgen = 1; }
+    g_rank.gathered = 0; g_rank.ready = g_rank.rejected = false;
+}
+
+// Positive normal binary32 has unsigned bit order; both zero encodings have the same rank.
+inline bool Ordered(U bits) {
+    return !(bits & 0x7fffffffu) || (bits >= 0x00800000u && bits < 0x7f800000u);
+}
+bool BuildRank() {
+    for (U i = 0; i < g_rank.count; ++i) {
+        const Entry& e = g_e[i];
+        if (e.idStamp != g_gen || e.distStamp != g_dgen || e.v != Rd(g_rank.list + 4 * i) || !Ordered(e.dist))
+            return false;
+        g_sorted[i] = e.dist & 0x7fffffffu;
+        g_byId[i] = {e.id, g_sorted[i]};
+    }
+    std::sort(g_sorted, g_sorted + g_rank.count);
+    std::sort(g_byId, g_byId + g_rank.count);
+    return true;
+}
+
+inline U Sticky(U sw, U mx) { return ((sw & 0x3fu) << 6) | (mx & 0x3fu); }
+struct alignas(16) Fx {
+    unsigned short cw, sw;
+    unsigned char tags, reserved[19];
+    U mx;
+    unsigned char rest[484];
+};
+static_assert(sizeof(Fx) == 512 && offsetof(Fx, mx) == 24, "FXSAVE layout");
+
+U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
+    const U count = c && c == reinterpret_cast<U>(ai_ctrl_batch_current()->C) ? Rd(c + 0xC) : 0;
+    // Native 0x76DCD0 and its consumer use a balanced fld/fstp, exact for admitted
+    // distances. Only skip with empty x87, C1 already clear and all exceptions masked.
+    if (!count || count > kCapacity ||
+        fx.tags || (fx.sw & 0x3a40u) || (fx.cw & 0x3fu) != 0x3fu || (fx.mx & 0x1f80u) != 0x1f80u) {
+        Bump(); g_rank.bypass = true;
+        return kScan;
+    }
+    const U list = Rd(c + 0x10), mxControl = fx.mx & ~0x3fu;
+    // Pose transforms also depend on MXCSR. If any gathered sticky bit was cleared,
+    // recompute the actual operands instead of replaying flags from a different candidate.
+    if (g_rank.count != count || g_rank.list != list || g_rank.cw != fx.cw ||
+        g_rank.mxControl != mxControl || (g_rank.sticky & ~Sticky(fx.sw, fx.mx)) || g_rank.scanning) {
+        Bump();
+        g_rank.count = count; g_rank.list = list; g_rank.cw = fx.cw; g_rank.mxControl = mxControl;
+    }
+    Region(r);
+    g_rank.bypass = false;
+    if (!Ordered(t) || g_rank.rejected || Rd(Rd(uThis)) != g_getter) {
+        g_rank.bypass = true;
+        return kScan;
+    }
+    g_rank.scanning = true;
+    if (g_rank.gathered != count) return kScan;
+    if (!g_rank.ready) {
+        if (!BuildRank()) { g_rank.rejected = true; g_rank.bypass = true; return kScan; }
+        g_rank.ready = true;
+    }
+    t &= 0x7fffffffu;
+    const U id = Rd(uThis - 0xC);
+    const U closer = static_cast<U>(std::lower_bound(g_sorted, g_sorted + count, t) - g_sorted);
+    ById* begin = std::lower_bound(g_byId, g_byId + count, ById{id, 0});
+    ById* end = std::lower_bound(begin, g_byId + count, ById{id, t});
+    const U result = count - closer + static_cast<U>(end - begin);
+    if (g_mode & kModeVerify) {
+        g_rank.expected = result; g_rank.checking = true;
+        return kScan;
+    }
+    g_rank.scanning = false;
+    NotePair(r, uThis - 0x10);
+    ai_ctrl_batch_set_region(reinterpret_cast<void*>(r));
+    return result;
+}
 }  // namespace
+
+uint32_t __fastcall RankStep(uint32_t c, uint32_t uThis, uint32_t r, uint32_t thresholdBits) {
+    if (!(g_mode & kModeLive) || g_off) return kScan;
+    Fx fx;
+    _fxsave(reinterpret_cast<unsigned char*>(&fx));
+    const U result = Ensure() ? RankFor(c, uThis, r, thresholdBits, fx) : kScan;
+    _fxrstor(reinterpret_cast<unsigned char*>(&fx));
+    return result;
+}
+
+void __fastcall RankEndStep(uint32_t actual) {
+    g_rank.bypass = false;
+    if (!g_rank.scanning || g_off || !Ensure()) return;
+    unsigned short sw;
+    __asm { fnstsw sw }
+    g_rank.sticky |= Sticky(sw, _mm_getcsr());
+    if (g_rank.checking && actual != g_rank.expected) Mismatch();
+    g_rank.scanning = g_rank.checking = false;
+}
 
 uint32_t PointDistanceBits(uint32_t rx, uint32_t rz, uint32_t px, uint32_t pz) {
     uint32_t result;
@@ -108,52 +234,39 @@ uint32_t __fastcall IdentityStep(uint32_t v, uint32_t uThis, uint32_t i, uint32_
     ++g_st.id_calls;
     const bool open = Ensure();
     if (open && i == 0) { NotePair(r, uThis - 0x10); ai_ctrl_batch_set_region(reinterpret_cast<void*>(r)); }
-    if (!(g_mode & kModeLive) || !open || i >= kCapacity) { *idU = NativeId(uThis); return NativeId(v + 0x10); }
-
-    bool served = true;
-    // Candidate identity: hoisted per candidate within the batch (gate = vtable slot 0 is the 0x57E910 getter).
-    if (g_candGen == g_gen && g_candThis == uThis) {
-        if (g_candGate) *idU = g_candId; else { *idU = NativeId(uThis); served = false; }
-    } else {
-        g_candGen = g_gen; g_candThis = uThis;
-        g_candGate = Rd(Rd(uThis)) == g_getter;
-        if (g_candGate) { g_candId = Rd(uThis - 0xC); *idU = g_candId; } else { *idU = NativeId(uThis); served = false; }
+    if (!(g_mode & kModeLive) || !open || g_rank.bypass || i >= kCapacity || Rd(Rd(uThis)) != g_getter) {
+        *idU = NativeId(uThis);
+        return NativeId(v + 0x10);
     }
-    if ((g_mode & kModeVerify) && g_candGate) {
+    if (g_candGen != g_gen || g_candThis != uThis) {
+        g_candGen = g_gen; g_candThis = uThis; g_candId = Rd(uThis - 0xC);
+    }
+    *idU = g_candId;
+    if (g_mode & kModeVerify) {
         const U nat = NativeId(uThis);
-        if (nat != *idU) { Mismatch(); *idU = nat; served = false; }
+        if (nat != *idU) { Mismatch(); *idU = nat; return NativeId(v + 0x10); }
     }
-    // List identity: gathered once per V (first use), then served by index.
     const U vThis = v + 0x10;
+    if (Rd(Rd(vThis)) != g_getter) return NativeId(vThis);
     Entry* e = Slot(i, v);
-    U idV;
-    if (e->idStamp == g_gen) {
-        idV = e->id;
-        if (g_mode & kModeVerify) {
-            const U nat = NativeId(vThis);
-            if (nat != idV) { Mismatch(); idV = nat; served = false; }
-        }
-    } else if (Rd(Rd(vThis)) == g_getter) {
-        idV = Rd(vThis - 0xC);
-        e->id = idV; e->idStamp = g_gen;
-        served = false;   // first use of this V: the gather itself is the native-equivalent work
-    } else {
-        idV = NativeId(vThis); served = false;
+    if (e->idStamp != g_gen) {
+        e->id = Rd(vThis - 0xC); e->idStamp = g_gen;
+        return e->id;
     }
-    if (served && !g_off) ++g_st.id_served;
-    return idV;
+    if (g_mode & kModeVerify) {
+        const U nat = NativeId(vThis);
+        if (nat != e->id) { Mismatch(); return nat; }
+    }
+    ++g_st.id_served;
+    return e->id;
 }
 
 uint32_t __fastcall DistanceStep(uint32_t v, uint32_t r, uint32_t i) {
     if (!g_mode || g_off) return NativeDistanceBits(v, r);
     ++g_st.dist_calls;
     const bool open = Ensure();
-    if (!open || i >= kCapacity) return NativeDistanceBits(v, r);
-    const U rx = Rd(r + 8), rz = Rd(r + 0xC);
-    if (!g_rValid || g_r != r || g_rx != rx || g_rz != rz) {
-        g_r = r; g_rx = rx; g_rz = rz; g_rValid = 1;
-        if (++g_dgen == 0) { std::memset(g_e, 0, sizeof g_e); g_dgen = 1; }
-    }
+    if (!open || g_rank.bypass || i >= kCapacity) return NativeDistanceBits(v, r);
+    Region(r);
     Entry* e = Slot(i, v);
     if (!(g_mode & kModeLive)) {                      // census: native executes, keys are only counted
         const U bits = NativeDistanceBits(v, r);
@@ -168,8 +281,9 @@ uint32_t __fastcall DistanceStep(uint32_t v, uint32_t r, uint32_t i) {
         U px, pz;
         if (e->poseStamp == g_gen) { px = e->px; pz = e->pz; ++g_st.pose_served; }
         else { NativePose(v, px, pz); e->px = px; e->pz = pz; e->poseStamp = g_gen; }
-        bits = PointDistanceBits(rx, rz, px, pz);
+        bits = PointDistanceBits(g_rx, g_rz, px, pz);
         e->dist = bits; e->distStamp = g_dgen;
+        if (g_rank.scanning && i < g_rank.count && e->idStamp == g_gen) ++g_rank.gathered;
         ++g_st.distinct_rv;
     }
     if (g_mode & kModeVerify) {
@@ -179,6 +293,38 @@ uint32_t __fastcall DistanceStep(uint32_t v, uint32_t r, uint32_t i) {
     return bits;
 }
 
+// The clone chooses the native scan (~0u) or reconstructs its live-out state from EAX.
+__declspec(naked) static void RankBinding() {
+    __asm {
+        pushfd
+        push edx
+        push ecx
+        mov edx, [ebp + 8]
+        add edx, 0x10
+        push dword ptr [esp + 0x2C]  // T
+        push dword ptr [esp + 0x2C]  // R
+        call RankStep
+        pop ecx
+        pop edx
+        popfd
+        ret
+    }
+}
+__declspec(naked) static void RankEndBinding() {
+    __asm {
+        pushfd
+        push eax
+        push ecx
+        push edx
+        mov ecx, eax
+        call RankEndStep
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        ret
+    }
+}
 // In EAX=V, EDX=ECX=U+0x10, EBX=i, caller [ESP+0x18]=R (at entry [ESP+0x1C]).  Out EDI=V+0x10, ESI=id(U), EAX=id(V).
 __declspec(naked) static void IdentityBinding() {
     __asm {
@@ -208,6 +354,8 @@ __declspec(naked) static void DistanceBinding() {
         ret
     }
 }
+void* RankBindingAddress() { return reinterpret_cast<void*>(&RankBinding); }
+void* RankEndBindingAddress() { return reinterpret_cast<void*>(&RankEndBinding); }
 void* IdentityBindingAddress() { return reinterpret_cast<void*>(&IdentityBinding); }
 void* DistanceBindingAddress() { return reinterpret_cast<void*>(&DistanceBinding); }
 
@@ -216,6 +364,8 @@ bool Bind(uint32_t imageBase, uint32_t* bindings) {
     g_imageBase = imageBase;
     const U d = imageBase - 0x400000u;
     g_getter = 0x57E910u + d; g_f53fbe0 = 0x53FBE0u + d; g_f80e9d0 = 0x80E9D0u + d; g_f76dcd0 = 0x76DCD0u + d;
+    bindings[KNTWR_BIND_AI_CTRL_RANK_PRE] = reinterpret_cast<U>(&RankBinding);
+    bindings[KNTWR_BIND_AI_CTRL_RANK_POST] = reinterpret_cast<U>(&RankEndBinding);
     bindings[KNTWR_BIND_AI_CTRL_IDENTITY] = reinterpret_cast<U>(&IdentityBinding);
     bindings[KNTWR_BIND_AI_CTRL_POINT_DISTANCE] = reinterpret_cast<U>(&DistanceBinding);
     return true;
@@ -229,11 +379,12 @@ void Configure(bool census, bool live, bool verify) {
 void Reset() {
     std::memset(&g_st, 0, sizeof g_st); std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs);
     g_off = 0; g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
+    g_rank = {};
 }
 void FillStatus(uint32_t words[kStatusWords]) { std::memcpy(words, &g_st, sizeof g_st); }
 bool Latched() { return g_off != 0; }
 bool CachedPose(uint32_t i, uint32_t v, uint32_t* px, uint32_t* pz) {
-    if (i >= kCapacity || g_e[i].v != v || g_e[i].poseStamp != g_gen) return false;
+    if (!Ensure() || i >= kCapacity || g_e[i].v != v || g_e[i].poseStamp != g_gen) return false;
     *px = g_e[i].px; *pz = g_e[i].pz; return true;
 }
 

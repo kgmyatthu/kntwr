@@ -1,0 +1,104 @@
+"""Check actual launcher receipts with the tick-log analyzer's duplicate-key policy."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from analyze_tick_log import _unique_fields
+
+
+def check_render(receipt, requested):
+    status = receipt['last_status']
+    if not requested:
+        assert 'render_diagnostics' not in receipt and 'render_diagnostic_words' not in status
+        return
+    render = receipt['render_diagnostics']
+    raw = status['render_diagnostic_words']
+    assert len(raw) == 213 and raw[:3] == [1, 1, 0]
+    assert render['have_status'] is True and [render[k] for k in ('version', 'installed', 'refused_va')] == raw[:3]
+    uploads = ('weighted_upload_sequence weighted_upload_source weighted_upload_hresult weighted_success_sequence '
+               'weighted_success_source weighted_upload_failures weighted_failure_sequence weighted_failure_source '
+               'weighted_failure_hresult other_effect_calls other_effect_failures other_effect_last_failure_hresult').split()
+    assert [render[k] for k in uploads] == raw[9:21] == list(range(1009, 1021))
+    row_fields = ('consumed_groups consumed_instances max_group buffer_calls buffer_failures buffer_last_failed_instances '
+                  'bind_calls bind_failures bind_last_failed_instances draw_calls draw_instances draw_failures '
+                  'draw_last_failure_hresult draw_last_failed_instances draw_last_failed_vertices draw_last_failed_primitives').split()
+    for c, renderer in enumerate(('weighted', 'rigid', 'unknown')):
+        assert render[f'{renderer}_submitted_at_12519d0'] == raw[3 + c] == 1003 + c
+        assert render[f'{renderer}_tagged_at_12519d0'] == raw[6 + c] == 1006 + c
+        for m, mode in enumerate(('stream', 'replicated', 'other', 'single')):
+            start = 21 + 16 * (4 * c + m)
+            assert render[renderer][mode] == dict(zip(row_fields, raw[start:start + 16])), (renderer, mode)
+    assert render['weighted']['single']['draw_last_failure_hresult'] == 0x88760827
+    assert render['unknown']['single']['draw_last_failed_primitives'] == 1212
+
+
+def check_brain_stage(receipt, requested, mapped):
+    if not requested:
+        assert 'brain_stage_census' not in receipt and 'brain_stage_words' not in receipt['last_status']
+        return
+    stage = receipt['brain_stage_census']
+    raw = receipt['last_status']['brain_stage_words']
+    assert stage['have_status'] and stage['supported'] and len(raw) == 71 and stage['version'] == 2 and stage['cadence'] == 64
+    fields = ('version generation calls attempts completed partial last_complete_tick last_complete_model saturated '
+              'occurrences skipped direct_entry move_node route4 route5').split()
+    fields.extend('reason_' + reason for reason in (
+        'local_quiet unreadable foreign_entry foreign_slot unknown_kind type6 inactive agent_active effects_active '
+        'foreign_attachment missing_unit wrong_node wrong_route phase driver watcher order changed_order labels_changed '
+        'reset terrain_unknown terrain_blocked gather unlink controller singleton cold_stats cold_classes bonus_row '
+        'timer_due unresolved_command unresolved_queue').split())
+    fields.extend(f'quiet_{driver}_{commit}' for driver in ('zero_direct', 'zero_watcher', 'nonzero_phase')
+                  for commit in ('no_commit', 'commit'))
+    fields.extend(('quiet_timer_present runs_1 runs_2_3 runs_4_7 runs_8_15 runs_16_63 runs_64_plus actor_barriers '
+                   'timer_barriers capacity_barriers quiet_callback_qpc_lo quiet_callback_qpc_hi other_callback_qpc_lo '
+                   'other_callback_qpc_hi guard_qpc_lo guard_qpc_hi list_changes stale').split())
+    assert [stage[k] for k in fields] == raw
+    assert stage['qpc_frequency'] > 0
+    for i, key in enumerate(('quiet_callback', 'other_callback', 'guard')):
+        assert stage[key + '_qpc_ticks'] == raw[63 + 2*i] | (raw[64 + 2*i] << 32)
+    if not mapped:
+        assert stage['quiet_callback_qpc_ticks'] == (5 << 32) + 123 and stage['guard_qpc_ticks'] == 17
+        assert stage['quiet_zero_watcher_commit'] == stage['quiet_timer_present'] == 1
+        return
+    assert raw[2:7] == [129, 3, 2, 1, 770] and stage['stale'] == 1
+    assert raw[9:12] == [6, 3, 0] and stage['reason_foreign_entry'] == 3 and stage['list_changes'] == 1
+    assert stage['quiet_callback_qpc_ticks'] == 0 and stage['other_callback_qpc_ticks'] > 0 and stage['guard_qpc_ticks'] > 0
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        paths = [Path(directory) / name for name in ('inactive.json', 'active.json', 'unsupported.json')]
+        status = []
+        if len(sys.argv) > 2:
+            status = [Path(directory) / name for name in ('status.bin', 'stage.bin')]
+            for option, output in zip(('--ai-ctrl-status', '--brain-stage-census'), status):
+                subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
+        subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
+        old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
+        assert old['last_status']['brain_stage_words'][0] == 1
+        for path, flags in zip(paths, (0, 1)):
+            receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+            check_render(receipt, bool(flags))
+            check_brain_stage(receipt, bool(flags), bool(status))
+            regroup = receipt['army_regroup']
+            assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
+                                   native_components=7 * flags, saturated=bool(flags)), regroup
+            assert regroup['saturated'] is bool(flags)
+            census = receipt['ai_prepass_census']
+            assert (census['requested_flags'], census['flags']) == (72, flags), census
+            geometry = receipt['ai_ctrl_geometry']
+            if not flags or not status:
+                assert geometry is None, geometry
+                continue
+            ctrl, cull = receipt['ai_ctrl'], receipt['brain_target_cull']
+            assert ctrl['batches'] == ctrl['end_exit'] == 1 and 'id_calls' not in ctrl, ctrl
+            assert (cull['mode'], cull['calls'], cull['candidates']) == ('live', 1, 0), cull
+            assert geometry == dict(id_calls=2, id_served=1, pose_served=0, dist_calls=0, dist_served=0,
+                                    distinct_RV=0, dist_mismatch=0, boundary_repeat=1), geometry
+
+
+if __name__ == '__main__':
+    main()

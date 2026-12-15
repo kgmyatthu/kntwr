@@ -130,11 +130,24 @@ uint16_t OwnedAtanHeading(float x, float z) {
 uint16_t AtanHeading(float deltaX, float deltaZ) {
     float angle, scaled;
     int32_t raw;
-    __asm {
-        fld dword ptr [deltaX]
-        fld dword ptr [deltaZ]
-        fpatan
-        fstp dword ptr [angle]
+    U xBits, zBits;
+    memcpy(&xBits, &deltaX, sizeof(xBits));
+    memcpy(&zBits, &deltaZ, sizeof(zBits));
+    // Only atan2(+/-0, +0) is exactly deltaX. Keep the signed-zero x87
+    // load/store and the common scale/FISTP tail before any native callback.
+    // Negative-zero Z and every nonzero operand retain the original FPATAN.
+    if ((xBits & 0x7fffffffu) == 0 && zBits == 0) {
+        __asm {
+            fld dword ptr [deltaX]
+            fstp dword ptr [angle]
+        }
+    } else {
+        __asm {
+            fld dword ptr [deltaX]
+            fld dword ptr [deltaZ]
+            fpatan
+            fstp dword ptr [angle]
+        }
     }
     scaled = angle * F(H(0x1325DAC));
     __asm {

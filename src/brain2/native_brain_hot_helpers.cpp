@@ -25,10 +25,6 @@ template<class T> void Store(U address, U offset, T value) {
     std::memcpy(reinterpret_cast<B*>(static_cast<uintptr_t>(address)) + offset, &value, sizeof(value));
 }
 __forceinline float Mul(float a, float b) { return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))); }
-__forceinline float UnsignedFloat(U value) {
-    const __m128d n = _mm_cvtepi32_pd(_mm_cvtsi32_si128(static_cast<int>(value)));
-    return _mm_cvtss_f32(_mm_cvtpd_ps(_mm_add_sd(n, _mm_set_sd(value >> 31 ? 4294967296.0 : 0.0))));
-}
 
 // The signed-dword conversion followed by this exact double bias is stock's
 // uint32-to-float sequence, including its ambient MXCSR rounding behavior.
@@ -111,7 +107,7 @@ __declspec(naked) void ModifierStep() {
 void __fastcall AgentHelperStep(U agent) {
     if (Load<B>(agent, 0xEC) != 1) return;
     const U root = Load<U>(agent, 0x28), model = Load<U>(root, 8);
-    const float now = Mul(UnsignedFloat(Load<U>(model, 0x58)), tick_dt);
+    const float now = Mul(guard::UnsignedFloat(Load<U>(model, 0x58)), tick_dt);
     if (!guard::AgentActive(agent, now, angle_table)) return;
     const U receiver = Load<U>(agent, 0x4E8);
 

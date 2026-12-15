@@ -2,6 +2,7 @@
 #include "native_query_identity.h"
 #include "../battle/native_battle_intent.h"
 #include "../battle/native_battle_schedule.h"
+#include <atomic>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
@@ -17,7 +18,11 @@ namespace kntwr_contact {
 namespace {
 using B = unsigned char;
 U delta, mode;
-volatile LONG words[WordCount];
+// Single writer: activation, then the routed tick owner, then drained teardown.
+// Sample may poll concurrently; each word is independent, not a coherent snapshot.
+static_assert(std::atomic<U>::is_always_lock_free && sizeof(std::atomic<U>) == sizeof(U),
+    "contact metrics require lock-free word loads and stores");
+std::atomic<U> words[WordCount]{};
 ULONGLONG portTicks, ownerTicks;
 LARGE_INTEGER frequency;
 U stageNumber;
@@ -46,6 +51,24 @@ bool ForgetEnlargedBlock(U block) {
 
 template<class T> __forceinline T L(U address, U offset) { return *reinterpret_cast<const volatile T*>(address + offset); }
 __forceinline U Va(U preferred) { return preferred + delta; }
+// Never reuse a published address, even after a failed constructor or a registry reset.
+U residentBits[kEnlargedSlots][kAvoidBitsetBytes / sizeof(U)];
+std::atomic<U> residentModel[kEnlargedSlots]{}, reservedSlots{};
+__forceinline U ResidentOffset(U bits) {
+    return bits - static_cast<U>(reinterpret_cast<uintptr_t>(residentBits));
+}
+__forceinline bool ResidentAddress(U bits) { return ResidentOffset(bits) < sizeof(residentBits); }
+// Caller checked the range. An interior address must neither authenticate nor reach native free.
+std::atomic<U>* ResidentOwner(U bits) {
+    const U offset = ResidentOffset(bits);
+    return offset % kAvoidBitsetBytes ? nullptr : &residentModel[offset / kAvoidBitsetBytes];
+}
+bool ResidentBinding(U bits, U model, U avoid, U combat) {
+    const auto* owner = ResidentOwner(bits);
+    return owner && model && owner->load(std::memory_order_acquire) == model && avoid && combat &&
+        L<U>(model, 0xc4) == bits && L<U>(model, 0xcc) == avoid && L<U>(model, 0xc8) == combat &&
+        L<U>(avoid, 0x90) == bits && L<U>(combat, 0x90) == bits;
+}
 void ObserveAvoidSerials(U model) {
     __try {
         U manager = L<U>(model, 0xb0);
@@ -110,6 +133,11 @@ void RefreshAvoidActiveBytes() {
     for (U i = 0; i < kEnlargedSlots; ++i) {
         U block = static_cast<U>(_InterlockedCompareExchange(&enlargedBlocks[i], 0, 0));
         if (block && HasValidAvoidTrailer(block,nullptr)) { bytes = kAvoidBitsetBytes; break; }
+    }
+    if (!bytes) {
+        const U count = reservedSlots.load(std::memory_order_relaxed);
+        for (U i = 0; i < count; ++i)
+            if (residentModel[i].load(std::memory_order_acquire)) { bytes = kAvoidBitsetBytes; break; }
     }
     _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(bytes));
 }
@@ -178,7 +206,9 @@ float AbsX87(float value) {
     __asm { fstp value }
     return value;
 }
-void Bump(U word, U amount = 1) { _InterlockedExchangeAdd(&words[word], static_cast<LONG>(amount)); }
+void Bump(U word, U amount = 1) {
+    words[word].store(words[word].load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
 ULONGLONG Clock() { LARGE_INTEGER v; QueryPerformanceCounter(&v); return static_cast<ULONGLONG>(v.QuadPart); }
 U Micros(ULONGLONG ticks) { return frequency.QuadPart ? static_cast<U>(ticks * 1000000 / frequency.QuadPart) : 0; }
 
@@ -211,8 +241,20 @@ U StubResult(const Stage& st, U slot, U self, bool& supported) {
 U ManagerBit(U bits, U serial, U serialCap = kStockAvoidSerialCap) {
     return serial < serialCap ? ((L<U>(bits, (serial >> 5) * 4) >> (serial & 31)) & 1) : 0;
 }
-bool ContactSerialsFit(const Stage& st, U r, U s, U* native_callbacks = nullptr) {
+bool ContactSerialsFit(const Stage& st, U r, U s, const Plan* plan, U* native_callbacks = nullptr) {
     __try {
+        const bool foreign = plan && (plan->kind == KindForeign || plan->kind == KindFault);
+        if (ResidentAddress(st.avoidBits)) {
+            if (!ResidentBinding(st.avoidBits, st.model, st.avoid, st.combat)) return false;
+            if (foreign) return true; // Neither foreign nor faulted plans authorize LAND reads.
+            const U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
+            const U manager = L<U>(st.model, 0xb0);
+            return st.avoidSerialCap == kAvoidSerialCap && sr < kAvoidSerialCap && ss < kAvoidSerialCap &&
+                (!plan || (sr == plan->keyR && ss == plan->keyS)) &&
+                L<U>(L<U>(r, 0x28), 8) == st.model && L<U>(L<U>(s, 0x28), 8) == st.model &&
+                (!manager || L<U>(manager, 0x1f0) <= kAvoidSerialCap);
+        }
+        if (foreign) return true;
         U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
         U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
         if (sr >= cap || ss >= cap) return false;
@@ -420,13 +462,15 @@ void PredictDecisions(const Stage& st, Plan& p, U r, U s, uint16_t flags) {
     }
     p.flags = flags; p.kind = supported ? KindPort : KindUnsupported;
 }
-void PredictBody(const Stage& st, Plan& p, U r, U s) {
+void PredictBody(const Stage& st, Plan& p, U r, U s, bool deferFrames) {
     using namespace port;
     // Class identity first: a foreign receiver/argument may be a smaller object, so no LAND
     // field is read (no first-chance fault) unless both tables are the LAND pair.
     if (L<U>(L<U>(s, 0), 0x44) != st.thunk44 || L<U>(L<U>(r, 0), 0x40) != st.callback40) {
         p.kind = KindForeign; return;
     }
+    // SlotPosition reads frame+80/+88, which can be another record's velocity and label.
+    if (deferFrames && (L<U>(r, 0x170) || L<U>(s, 0x170))) { p.kind = KindDeferred; return; }
     U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
     // Different-team native predicates read this same full-serial bitmap.
     if (sr >= cap || ss >= cap) { p.kind = KindSerialOutOfBounds; return; }
@@ -463,12 +507,12 @@ bool Track(U tracker, U serial,U& native_callbacks) {
 }
 void Mismatch(U index, U kind, U r, U s) {
     Bump(Mismatches);
-    if (!words[FirstMismatchKind]) {
-        words[FirstMismatchStage] = static_cast<LONG>(stageNumber);
-        words[FirstMismatchContact] = static_cast<LONG>(index);
-        words[FirstMismatchR] = static_cast<LONG>(r - delta);
-        words[FirstMismatchS] = static_cast<LONG>(s - delta);
-        words[FirstMismatchKind] = static_cast<LONG>(kind);
+    if (!words[FirstMismatchKind].load(std::memory_order_relaxed)) {
+        words[FirstMismatchStage].store(stageNumber, std::memory_order_relaxed);
+        words[FirstMismatchContact].store(index, std::memory_order_relaxed);
+        words[FirstMismatchR].store(r - delta, std::memory_order_relaxed);
+        words[FirstMismatchS].store(s - delta, std::memory_order_relaxed);
+        words[FirstMismatchKind].store(kind, std::memory_order_relaxed);
     }
 }
 enum MismatchBit : U { MissWriteR = 1, MissWriteS = 2, MissAvoid = 4, MissTracker = 8, MissPair = 0x10 };
@@ -517,8 +561,16 @@ void __cdecl CheckAvoidWrite(U group, U agent) {
     bool fits = false;
     __try {
         U manager = L<U>(group, 8), bits = L<U>(manager, 0x90), serial = L<U>(agent, 0x2c);
-        fits = bits && serial < kAvoidSerialCap &&
-            (serial < kStockAvoidSerialCap || IsEnlargedBitset(bits));
+        if (ResidentAddress(bits)) {
+            const U model = L<U>(L<U>(agent, 0x28), 8);
+            const U avoid = L<U>(model, 0xcc), combat = L<U>(model, 0xc8);
+            const U army = L<U>(model, 0xb0);
+            fits = serial < kAvoidSerialCap && (manager == avoid || manager == combat) &&
+                ResidentBinding(bits, model, avoid, combat) && (!army || L<U>(army, 0x1f0) <= kAvoidSerialCap);
+        } else {
+            fits = bits && serial < kAvoidSerialCap &&
+                (serial < kStockAvoidSerialCap || EnlargedBitset(bits, nullptr));
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (!fits) FailAvoidCapacity(0xca150003u);
 }
@@ -534,7 +586,21 @@ void ClearAvoidRegistry() {
     avoidModel = avoidModelBits = 0;
 }
 bool IsEnlargedBitset(U bits) {
-    return EnlargedBitset(bits,nullptr);
+    if (!ResidentAddress(bits)) return EnlargedBitset(bits,nullptr);
+    const auto* owner = ResidentOwner(bits);
+    return owner && owner->load(std::memory_order_acquire) != 0;
+}
+void* TryIssueAvoidBitset(U model) {
+    if (!model) return nullptr;
+    U slot = reservedSlots.load(std::memory_order_relaxed);
+    do {
+        if (slot == kEnlargedSlots) return nullptr;
+    } while (!reservedSlots.compare_exchange_weak(slot, slot + 1, std::memory_order_relaxed));
+    // First and only publication of this zero-initialized BSS row.
+    residentModel[slot].store(model, std::memory_order_release);
+    _InterlockedIncrement(&avoidAllocs);
+    _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(kAvoidBitsetBytes));
+    return residentBits[slot];
 }
 void* __cdecl AllocBitset(U) {
     using AllocFn = void* (__cdecl*)(U);
@@ -548,8 +614,27 @@ void* __cdecl AllocBitset(U) {
     }
     return p;
 }
-void __cdecl FreeBitset(void* block, U) {
+void __cdecl FreeBitset(void* block, U, U stopped_native_free) {
+    using FreeFn = void (__cdecl*)(void*, U);
     U addr = static_cast<U>(reinterpret_cast<uintptr_t>(block));
+    if (ResidentAddress(addr)) {
+        auto* owner = ResidentOwner(addr);
+        if (!owner) {
+            if (stopped_native_free) __fastfail(7); // no generation or failure callback is live
+            FailAvoidCapacity(0xca150005u);
+        }
+        const U model = owner->exchange(0, std::memory_order_acq_rel);
+        if (!model || stopped_native_free) return;
+        ObserveAvoidSerials(model);
+        _InterlockedIncrement(&avoidFrees);
+        RefreshAvoidActiveBytes();
+        return;
+    }
+    if (stopped_native_free) {
+        // Exactly the unhooked destructor contract; native 126E016 ignores the size.
+        reinterpret_cast<FreeFn>(stopped_native_free)(block, kStockAvoidBitsetBytes);
+        return;
+    }
     if (addr && addr == avoidModelBits) {
         // The model's bitmap is freed at 0x51F40E BEFORE G's destructor at 0x51F497.
         ObserveAvoidSerials(avoidModel);
@@ -560,7 +645,6 @@ void __cdecl FreeBitset(void* block, U) {
     if (validTrailer) ScrubAvoidTrailer(addr);
     // Neither a registry address nor the clone's passed size proves the current allocation.
     U bytes = validTrailer ? kAvoidAllocBytes : kStockAvoidBitsetBytes;
-    using FreeFn = void (__cdecl*)(void*, U);
     reinterpret_cast<FreeFn>(Va(0x126e016))(block, bytes);
     if (block) _InterlockedIncrement(&avoidFrees);
     RefreshAvoidActiveBytes();
@@ -575,7 +659,8 @@ bool AdoptModelBitset(U model) {
         if (!c4) return false;
         U c8 = L<U>(model, 0xc8), cc = L<U>(model, 0xcc);
         if (!cc || L<U>(cc, 0x90) != c4 || (c8 && L<U>(c8, 0x90) != c4)) return false;
-        if (IsEnlargedBitset(c4)) {
+        if (ResidentAddress(c4)) return ResidentBinding(c4, model, cc, c8);
+        if (EnlargedBitset(c4, nullptr)) {
             _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(kAvoidBitsetBytes));
             if (_InterlockedCompareExchange(&avoidAllocs, 0, 0) == 0) _InterlockedIncrement(&avoidAllocs);
             avoidModel = model; avoidModelBits = c4; ObserveAvoidSerials(model);
@@ -619,8 +704,9 @@ void SampleAvoidWords(U& allocs, U& frees, U& serialRefusals, U& activeBytes) {
 U AvoidSerialHighWater() { return static_cast<U>(_InterlockedCompareExchange(&avoidSerialHighWater, 0, 0)); }
 void Start(U image_delta, U requested) {
     delta = image_delta; mode = requested;
-    for (U i = 0; i < WordCount; ++i) words[i] = 0;
-    words[Version] = kVersion; words[ModeWord] = static_cast<LONG>(requested);
+    for (auto& word : words) word.store(0, std::memory_order_relaxed);
+    words[Version].store(kVersion, std::memory_order_relaxed);
+    words[ModeWord].store(requested, std::memory_order_relaxed);
     portTicks = ownerTicks = 0; stageNumber = 0;
     QueryPerformanceFrequency(&frequency);
 }
@@ -640,14 +726,16 @@ static bool BeginStageCore(Stage& st, void* modelPointer, bool owned) {
         if (!st.avoid) return false;
         st.avoidBits = L<U>(st.avoid, 0x90);
         if (owned && !st.avoidBits) return false;
-        bool enlarged = IsEnlargedBitset(st.avoidBits);
+        const bool resident = ResidentAddress(st.avoidBits);
+        if (resident && !ResidentBinding(st.avoidBits, st.model, st.avoid, st.combat)) return false;
+        bool enlarged = resident || EnlargedBitset(st.avoidBits, nullptr);
         st.avoidSerialCap = enlarged ? kAvoidSerialCap : kStockAvoidSerialCap;
         _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(enlarged ? kAvoidBitsetBytes : (st.avoidBits ? kStockAvoidBitsetBytes : 0u)));
         U table = L<U>(st.avoid, 0);
         if (owned && (!table || !L<U>(table, 0x14))) return false;
-        words[AvoidVtable] = static_cast<LONG>(table - delta);
-        words[AvoidSlot14] = static_cast<LONG>(L<U>(table, 0x14) - delta);
-        words[CombatVtable] = static_cast<LONG>(st.combat ? L<U>(st.combat, 0) - delta : 0);
+        words[AvoidVtable].store(table - delta, std::memory_order_relaxed);
+        words[AvoidSlot14].store(L<U>(table, 0x14) - delta, std::memory_order_relaxed);
+        words[CombatVtable].store(st.combat ? L<U>(st.combat, 0) - delta : 0, std::memory_order_relaxed);
         // Legacy shadow pins the observable queue implementation. The selected owner invokes
         // the actual manager virtual as a capability; a different virtual never changes math.
         if (!owned && (table != Va(0x1334234) || L<U>(table, 0x14) != Va(0x629140))) { Bump(IdentityRefusals); return false; }
@@ -675,13 +763,14 @@ bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
 }
 void EndStage(Stage& st, U contacts) {
     if (L<uint16_t>(Va(0x150fbc4), 0) != st.headingBias || L<uint16_t>(Va(0x14d0844), 0) != st.angleGate) Bump(GlobalsChanged);
-    if (contacts > static_cast<U>(words[MaxContacts])) words[MaxContacts] = static_cast<LONG>(contacts);
-    words[PortCallbackUs] = static_cast<LONG>(Micros(portTicks));
-    words[OwnerCallbackUs] = static_cast<LONG>(Micros(ownerTicks));
+    if (contacts > words[MaxContacts].load(std::memory_order_relaxed))
+        words[MaxContacts].store(contacts, std::memory_order_relaxed);
+    words[PortCallbackUs].store(Micros(portTicks), std::memory_order_relaxed);
+    words[OwnerCallbackUs].store(Micros(ownerTicks), std::memory_order_relaxed);
 }
-void Predict(const Stage& st, Plan& p, void* r, void* s) {
+void Predict(const Stage& st, Plan& p, void* r, void* s, bool deferFrames) {
     p = {};
-    __try { PredictBody(st, p, static_cast<U>(reinterpret_cast<uintptr_t>(r)), static_cast<U>(reinterpret_cast<uintptr_t>(s))); }
+    __try { PredictBody(st, p, static_cast<U>(reinterpret_cast<uintptr_t>(r)), static_cast<U>(reinterpret_cast<uintptr_t>(s)), deferFrames); }
     __except (EXCEPTION_EXECUTE_HANDLER) { p.flags = 0; p.kind = KindFault; }
 }
 void CountPlan(const Plan& p) {
@@ -705,7 +794,7 @@ void AddPlanTime(U wallUs, U threadUs) { Bump(PlanUs, wallUs); Bump(PlanThreadUs
 bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Original original, void* context) {
     if (p.kind == KindSerialOutOfBounds) return false;
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
-    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s)) return false;
+    if (!ContactSerialsFit(st, r, s, &p)) return false;
     Side sides[2];
     B before13R = 0, before13S = 0;
     U avoidQueued = 0, combatQueued = 0;
@@ -933,7 +1022,8 @@ bool RebindOwnedStage(Stage& live, U model) {
     if (!live.avoid) return false;
     live.avoidBits = L<U>(live.avoid, 0x90);
     if (!live.avoidBits || !L<U>(live.avoid, 0) || !L<U>(L<U>(live.avoid, 0), 0x14)) return false;
-    live.avoidSerialCap = EnlargedBitset(live.avoidBits,live.replayNativeCallbacks) ? kAvoidSerialCap : kStockAvoidSerialCap;
+    live.avoidSerialCap = ResidentAddress(live.avoidBits) || EnlargedBitset(live.avoidBits,live.replayNativeCallbacks)
+        ? kAvoidSerialCap : kStockAvoidSerialCap;
     const U manager = L<U>(model, 0xb0);
     return !manager || L<U>(manager, 0x1f0) <= kAvoidSerialCap;
 }
@@ -942,6 +1032,8 @@ bool RebindOwnedStage(Stage& live, U model) {
 bool ReplayOwnedContinuation(const Stage& entry, U r, U s, Original original, void* context,U& native_callbacks) {
     __try {
         if (L<U>(L<U>(s, 0), 0x44) != entry.thunk44 || L<U>(L<U>(r, 0), 0x40) != entry.callback40) {
+            if (ResidentAddress(entry.avoidBits) &&
+                !ResidentBinding(entry.avoidBits, entry.model, entry.avoid, entry.combat)) return false;
             Bump(OwnerCallbacks);
             ++native_callbacks;
             const bool ok = original(context, reinterpret_cast<void*>(s), reinterpret_cast<void*>(r));
@@ -950,7 +1042,12 @@ bool ReplayOwnedContinuation(const Stage& entry, U r, U s, Original original, vo
         }
         Stage live = entry;
         live.replayNativeCallbacks = &native_callbacks;
-        if (!RebindOwnedStage(live, L<U>(L<U>(r, 0x28), 8)) || !ContactSerialsFit(live, r, s,&native_callbacks)) return false;
+        if (ResidentAddress(entry.avoidBits)) {
+            // A continuation may replan against changed bits, never against a new slot or model.
+            if (!ContactSerialsFit(live, r, s, nullptr, &native_callbacks) ||
+                !L<U>(live.avoid, 0) || !L<U>(L<U>(live.avoid, 0), 0x14)) return false;
+        } else if (!RebindOwnedStage(live, L<U>(L<U>(r, 0x28), 8)) ||
+            !ContactSerialsFit(live, r, s, nullptr, &native_callbacks)) return false;
         live.ownerCapabilities = true;
         const bool different = L<U>(r, 0x44) != L<U>(s, 0x44);
         if (different && !live.combat) return false;
@@ -999,11 +1096,11 @@ bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original origina
     if (st.ownedArithmetic && (st.callback40 != Va(0x64cad0) || st.thunk44 != Va(0x64cc70))) return false;
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
     if (st.ownedArithmetic && p.kind != KindPort) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
-    if (st.ownedArithmetic && (L<U>(L<U>(r, 0x28), 8) != st.model ||
+    if (st.ownedArithmetic && !ResidentAddress(st.avoidBits) && (L<U>(L<U>(r, 0x28), 8) != st.model ||
         L<U>(st.model, 0xcc) != st.avoid || L<U>(st.model, 0xc8) != st.combat))
         return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
     if (p.kind == KindSerialOutOfBounds) return false;
-    if (p.kind != KindForeign && p.kind != KindFault && !ContactSerialsFit(st, r, s,&native_callbacks)) return false;
+    if (!ContactSerialsFit(st, r, s, &p, &native_callbacks)) return false;
     if (p.kind != KindPort) { Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp); }
     // Only the unselected legacy path may reuse the old body for a stale plan.
     // Selected replay rebinds/replans before effects; no out-of-contract native write is permitted.
@@ -1020,6 +1117,8 @@ bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original origina
     }
     return PublishPlan(st, p, rp, sp, true,native_callbacks);
 }
-void Sample(U out[WordCount]) { for (U i = 0; i < WordCount; ++i) out[i] = static_cast<U>(words[i]); }
+void Sample(U out[WordCount]) {
+    for (U i = 0; i < WordCount; ++i) out[i] = words[i].load(std::memory_order_relaxed);
+}
 }
 #pragma float_control(pop)

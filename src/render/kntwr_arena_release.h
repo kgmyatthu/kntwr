@@ -6,7 +6,7 @@
 #include "native_view_lifetime.h"
 
 namespace kntwr_arena_release {
-// Observe common SYSTEM destruction in every runtime mode; view birth,
+// Repair pose scratch allocation and observe common SYSTEM destruction in every runtime mode; view birth,
 // native owner and scalar-factory observation are enabled only for DOD.
 // Installed after pristine clone validation; arena flags stay independent.
 using SystemDestroyCall = void (__fastcall *)(void*, void*);
@@ -86,6 +86,8 @@ bool HooksInstalled();
 
 // Copy current counters into kntwr_state.arena_words[0..31].
 void Sample(uint32_t* out_words);
+// Session counters, independent of optional arena trim and visual sharding.
+void SamplePose(volatile uint32_t* visual_words);
 
 // Called from VaWatchSample() with current ullAvailVirtual in MiB; triggers Lever 7
 // when avail_mib < 640 MiB (rate-limited to at most once per 60 s).

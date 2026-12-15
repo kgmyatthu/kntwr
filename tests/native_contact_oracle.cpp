@@ -22,6 +22,7 @@
 #include <xmmintrin.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cmath>
 #include <cstdint>
@@ -72,10 +73,13 @@ static void InstallFp() {
     __asm { fldcw cw }
     _mm_setcsr(fp.mxcsr);
 }
+struct MappedHeapCost { U allocations, releases, bytes; };
+static MappedHeapCost mappedHeap;
 static void* __cdecl Allocate(size_t n, void*) {
+    ++mappedHeap.allocations; mappedHeap.bytes += static_cast<U>(n);
     void* p = std::malloc(n ? n : 1); Require(p != nullptr, "private native heap allocation"); return p;
 }
-static void __cdecl Release(void* p) { std::free(p); }
+static void __cdecl Release(void* p) { ++mappedHeap.releases; std::free(p); }
 static void Jump(U va, U target) { B* p = At(va); p[0] = 0xb8; Put(p, 1, target); p[5] = 0xff; p[6] = 0xe0; }
 
 // Deterministic stand-ins for the owner-original different-team predicates (see header).
@@ -259,12 +263,12 @@ struct Rng {
     bool Chance(U percent) { return Below(100) < percent; }
     float Uniform(float lo, float hi) { return lo + (hi - lo) * float(Next() >> 8) / float(1u << 24); }
 };
-constexpr U kAgents = 48, kOwners = 12, kAgentBytes = 0x1000, kOwnerBytes = 0x2800, kArena = 4u << 20;
+constexpr U kOwners = 12, kAgentBytes = 0x1000, kOwnerBytes = 0x2800, kArena = 4u << 20;
 constexpr U kTracker = 0x74c, kBitsBytes = 0x2000;
 struct HeapSeed { U field; std::vector<B> bytes; };
 struct World {
     B* base = nullptr; U used = 0;
-    std::array<B*, kAgents> agents{};
+    std::vector<B*> agents;
     std::array<B*, kOwners> owners{};
     B *env = nullptr, *env2 = nullptr, *model = nullptr, *model2 = nullptr;
     B *avoid = nullptr, *avoid2 = nullptr, *combat = nullptr, *combat2 = nullptr;
@@ -292,13 +296,14 @@ static void Reset(World& w) {
 static B* Manager(World& w, U vtable, B* bits) {
     B* m = w.Take(0x200); Put<U>(m, 0, vtable); Put<U>(m, 0x90, A(bits)); return m;
 }
-static void Build(World& w, U seed) {
+static void Build(World& w, U seed, U agentCount = 48) {
     if (!w.base) {
         w.base = static_cast<B*>(VirtualAlloc(nullptr, kArena, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         Require(w.base != nullptr, "fixture arena");
     }
     std::memset(w.base, 0, kArena); w.used = 0; w.heaps.clear(); w.contacts.clear();
     Rng rng{ seed * 2654435761u + 0x9e3779b9u };
+    w.agents.resize(agentCount);
     for (B*& a : w.agents) a = w.Take(kAgentBytes);
     for (B*& o : w.owners) o = w.Take(kOwnerBytes);
     w.avoidBits = w.Take(kBitsBytes); w.avoidBits2 = w.Take(kBitsBytes);
@@ -329,7 +334,7 @@ static void Build(World& w, U seed) {
     std::memcpy(w.foreignTable, P(landTables[0]) - 4, 0x204); std::memcpy(w.oddTable, P(landTables[1]) - 4, 0x204);
     Put<U>(w.foreignTable + 4, 0x40, Fn(&ForeignContact)); Put<U>(w.oddTable + 4, 0xf0, Fn(&OddStub));
     // Agents: dense cluster so blocking/overlap/facing branches are all reached.
-    for (U i = 0; i < kAgents; ++i) {
+    for (U i = 0; i < agentCount; ++i) {
         B* a = w.agents[i];
         U table = landTables[rng.Below(static_cast<U>(landTables.size()))];
         U roll = rng.Below(100);
@@ -370,11 +375,11 @@ static void Build(World& w, U seed) {
         static const U owners67c[] = { 0, 1, 0x100, 0x10000 };
         Put<U>(a, 0x67c, owners67c[rng.Below(4)]); Put<U>(a, 0x22c + 0x67c, owners67c[rng.Below(4)]);
     }
-    for (U i = 0; i < kAgents; ++i) {
+    for (U i = 0; i < agentCount; ++i) {
         B* a = w.agents[i];
-        Put<U>(a, 0x3c, rng.Chance(8) ? Get<U>(w.agents[rng.Below(kAgents)], 0x2c) : 0xffffffffu);
-        Put<U>(a, 0x1ec, rng.Chance(6) ? A(w.agents[rng.Below(kAgents)]) : 0u);
-        Put<U>(a, 0x5b8, rng.Chance(4) ? A(w.agents[rng.Below(kAgents)]) : 0u);
+        Put<U>(a, 0x3c, rng.Chance(8) ? Get<U>(w.agents[rng.Below(agentCount)], 0x2c) : 0xffffffffu);
+        Put<U>(a, 0x1ec, rng.Chance(6) ? A(w.agents[rng.Below(agentCount)]) : 0u);
+        Put<U>(a, 0x5b8, rng.Chance(4) ? A(w.agents[rng.Below(agentCount)]) : 0u);
         if (rng.Chance(10)) Put<U>(w.avoidBits, (Get<U>(a, 0x2c) >> 5) * 4,
             Get<U>(w.avoidBits, (Get<U>(a, 0x2c) >> 5) * 4) | 1u << (Get<U>(a, 0x2c) & 31));
         if (rng.Chance(10)) Put<U>(w.combatBits, (Get<U>(a, 0x2c) >> 5) * 4,
@@ -385,7 +390,7 @@ static void Build(World& w, U seed) {
         B* t = w.owners[k] + kTracker;
         std::vector<uint16_t> keys;
         for (U n = rng.Below(4); n; --n) {
-            uint16_t key = static_cast<uint16_t>(Get<U>(w.agents[rng.Below(kAgents)], 0x2c));
+            uint16_t key = static_cast<uint16_t>(Get<U>(w.agents[rng.Below(agentCount)], 0x2c));
             U word = 0x20 + (key >> 5) * 4;
             if (Get<U>(t, word) & 1u << (key & 31)) continue;
             Put<U>(t, word, Get<U>(t, word) | 1u << (key & 31)); keys.push_back(key);
@@ -409,7 +414,7 @@ static void Build(World& w, U seed) {
         }
     }
     for (U n = 0; n < 2500; ++n) {
-        U r = rng.Below(kAgents), s = rng.Below(kAgents - 1);
+        U r = rng.Below(agentCount), s = rng.Below(agentCount - 1);
         if (s >= r) ++s;
         w.contacts.push_back({ w.agents[r], w.agents[s] });
     }
@@ -427,6 +432,7 @@ static void AppendQueue(std::vector<B>& out, B* manager) {
 }
 static std::vector<B> State(World& w) {
     std::vector<B> out;
+    out.reserve(w.used);
     for (B* a : w.agents) Append(out, a, kAgentBytes);
     for (B* o : w.owners) {
         B* t = o + kTracker;
@@ -514,6 +520,15 @@ static void CompareFacing(const C::Stage& st) {
 
 // ---------------------------------------------------------------------------------------------
 struct RunResult { std::vector<B> state; U words[C::WordCount]; };
+struct HighRun {
+    B* bits;
+    ULONGLONG plan, replay, whole;
+    U callbacks, x87, mxcsr;
+};
+static U X87State();
+static void BindCapacityBits(World& w, void* bits) {
+    Put<U>(w.model, 0xc4, A(bits)); Put<U>(w.avoid, 0x90, A(bits)); Put<U>(w.combat, 0x90, A(bits));
+}
 // Fixture cost census (informational; not asserted): QPC ticks and contacts per run kind.
 static ULONGLONG originalTicks, planTicks, replayTicks, timedContacts;
 static ULONGLONG Ticks() { LARGE_INTEGER v; QueryPerformanceCounter(&v); return static_cast<ULONGLONG>(v.QuadPart); }
@@ -529,24 +544,37 @@ static void Plan(const C::Stage& st, World& w, std::vector<C::Plan>& plans) {
     for (U i = 0; i < w.contacts.size(); ++i) C::Predict(st, plans[i], w.contacts[i][0], w.contacts[i][1]);
 }
 // mutate: optional change applied after planning and before replay (stale-plan tests).
-static void RunPlanned(World& w, U mode, RunResult& out, std::vector<C::Plan>* keep = nullptr, void (*mutate)(World&) = nullptr) {
+static void RunPlanned(World& w, U mode, RunResult& out, std::vector<C::Plan>* keep = nullptr,
+    void (*mutate)(World&) = nullptr, HighRun* high = nullptr) {
     Reset(w); InstallFp();
+    if (high) {
+        BindCapacityBits(w, high->bits);
+        high->callbacks = 0;
+        mappedHeap = {};
+    }
     C::Start(delta, mode);
+    const ULONGLONG stageStart = high ? Ticks() : 0;
     C::Stage st; Require(C::BeginStage(st, w.model), "stage admitted");
     ULONGLONG start = Ticks();
     std::vector<C::Plan> plans; Plan(st, w, plans);
     if (mode == C::ModeWorkers && !mutate) planTicks += Ticks() - start;
-    for (const C::Plan& p : plans) C::CountPlan(p);
     if (mutate) mutate(w);
     start = Ticks();
     for (U i = 0; i < plans.size(); ++i) {
         B *r = w.contacts[i][0], *s = w.contacts[i][1];
+        C::CountPlan(plans[i]);
         bool ok = mode == C::ModeShadow ? C::Shadow(st, plans[i], i, r, s, &OriginalCallback, nullptr)
                                         : C::Replay(st, plans[i], r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks);
         Require(ok, "planned contact completes");
+        if (high) high->callbacks += g_replayNativeCallbacks;
     }
     if (mode == C::ModeWorkers && !mutate) replayTicks += Ticks() - start;
     C::EndStage(st, static_cast<U>(plans.size()));
+    if (high) {
+        high->whole += Ticks() - stageStart;
+        high->plan += planTicks; high->replay += replayTicks;
+        high->x87 = X87State(); high->mxcsr = _mm_getcsr();
+    }
     out.state = State(w); C::Sample(out.words);
     if (keep) *keep = plans;
 }
@@ -561,6 +589,121 @@ static void Census(const std::vector<C::Plan>& plans, U counts[16]) {
         }
         if (p.kind == C::KindDiffTeam && (p.flags & (C::FlagDistR | C::FlagDistS))) ++counts[12];
     }
+}
+
+static void BuildReplayWorld(World& w, bool high) {
+    SetGlobals(0x4000, 0x1555); InstallFp();
+    // Spread contacts over enough distinct tracker keys to exercise real appends, not just visited bits.
+    Build(w, 7919u + 0x4000 + fp.cw, 432);
+    for (U i = 0; i < w.agents.size(); ++i) {
+        B* a = w.agents[i];
+        Put<U>(a, 0, landTables[i % landTables.size()]);
+        Put<U>(a, 0x28, A(w.env)); Put<U>(a, 0x44, 1);
+        // Distinct low keys let the unchanged 52EDB0 serve as a differential reference.
+        Put<U>(a, 0x2c, high ? C::kStockAvoidSerialCap + i * 123u : i);
+        Put<U>(a, 0x1f0, 0x1000u + 0x40u * (i % 6));
+        Put<U>(a, 0x22c, A(w.nodeTables[i % 3])); Put<U>(a, 0x388, A(w.owners[i % kOwners]));
+    }
+    // Reset must not reinstall Build's tiny heap blocks under the new vector capacities.
+    w.heaps.clear();
+    const U keys = static_cast<U>(w.agents.size());
+    for (B* owner : w.owners) {
+        std::memset(owner, 0, kOwnerBytes);
+        if (high) continue; // Exercise native initial allocation and doubling on every batch.
+        // One entry per distinct serial, so native append never grows or frees arena storage.
+        B* list = owner + kTracker + 0x2024;
+        Put<U>(list, 4, keys); Put<U>(list, 0xc, A(w.Take(keys * sizeof(uint16_t))));
+    }
+    std::memset(w.avoidBits, 0, kBitsBytes); std::memset(w.combatBits, 0, kBitsBytes);
+    const U contacts = static_cast<U>(w.contacts.size());
+    Put<U>(w.avoid, 0x10, contacts); Put<U>(w.avoid, 0x18, A(w.Take(contacts * sizeof(U))));
+}
+static void ReplayBenchmark(World& w) {
+    currentCase = "batched same-team plan and owner replay";
+    BuildReplayWorld(w, false);
+    const U contacts = static_cast<U>(w.contacts.size());
+    w.snapshot.assign(w.base, w.base + w.used);
+    auto trackerSize = [&] {
+        U count = 0;
+        for (B* owner : w.owners) count += Get<U>(owner + kTracker, 0x202c);
+        return count;
+    };
+    RunResult original, replay;
+    RunOriginal(w, original);
+    const U appends = trackerSize(), avoids = Get<U>(w.avoid, 0x14);
+    std::vector<C::Plan> plans;
+    RunPlanned(w, C::ModeWorkers, replay, &plans);
+    U counts[16] = {}; Census(plans, counts);
+    Require(counts[C::KindPort] == contacts && appends && counts[8] && counts[9] && avoids && counts[10] == avoids,
+        "all contacts publish port plans with native tracker, byte and queue effects");
+    U expected[C::WordCount] = {};
+    expected[C::Version] = C::kVersion; expected[C::ModeWord] = C::ModeWorkers; expected[C::Stages] = 1;
+    expected[C::Contacts] = expected[C::MaxContacts] = expected[C::PortContacts] = expected[C::Replays] = contacts;
+    expected[C::PredictedWriteR] = counts[8]; expected[C::PredictedWriteS] = counts[9];
+    expected[C::PredictedAvoid] = avoids; expected[C::TrackerReplays] = appends;
+    expected[C::AvoidVtable] = 0x1334234; expected[C::AvoidSlot14] = 0x629140;
+    expected[C::CombatVtable] = Get<U>(w.combat, 0) - delta;
+    constexpr U batches = 27 * 16;
+    planTicks = replayTicks = 0;
+    for (U batch = 0; batch < batches; ++batch) {
+        RunPlanned(w, C::ModeWorkers, replay);
+        Require(replay.state == original.state, "batched replay matches original state and ordered queues");
+        for (U i = 0; i < C::WordCount; ++i)
+            if (replay.words[i] != expected[i]) Fail("batch %u word %u: %u != %u", batch, i, replay.words[i], expected[i]);
+    }
+    LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
+    const double ns = 1e9 / double(frequency.QuadPart) / double(batches * contacts);
+    std::printf("contact-replay batches=%u contacts=%u replays=%u tracker_replays=%u write_r=%u write_s=%u avoid=%u "
+        "plan_ns_per_contact=%.2f count_replay_ns_per_contact=%.2f combined_ns_per_contact=%.2f\n",
+        batches, batches * contacts, batches * expected[C::Replays], batches * appends, batches * counts[8],
+        batches * counts[9], batches * avoids, double(planTicks) * ns, double(replayTicks) * ns, double(planTicks + replayTicks) * ns);
+}
+
+struct SampleJob {
+    const U* bounds;
+    HANDLE firstContact;
+    std::atomic<bool> done{false};
+};
+static DWORD WINAPI SampleThread(void* context) {
+    auto& job = *static_cast<SampleJob*>(context);
+    U previous[C::WordCount] = {}, sample[C::WordCount];
+    while (!job.done.load(std::memory_order_relaxed)) {
+        C::Sample(sample);
+        // No resets or wraps in this stage. Only compare each word with its own bounds.
+        for (U i = 0; i < C::WordCount; ++i)
+            if (sample[i] < previous[i] || sample[i] > job.bounds[i])
+                Fail("sample word %u: %u outside [%u,%u]", i, sample[i], previous[i], job.bounds[i]);
+        if (!previous[C::Contacts] && sample[C::Contacts]) SetEvent(job.firstContact);
+        std::memcpy(previous, sample, sizeof(previous));
+    }
+    return 0;
+}
+static void ConcurrentSample(World& w, const std::vector<C::Plan>& plans, const RunResult& reference) {
+    currentCase = "sample during serial contact replay";
+    Reset(w); InstallFp();
+    C::Start(delta, C::ModeWorkers);
+    C::Stage st; Require(C::BeginStage(st, w.model), "sampled stage admitted");
+    SampleJob job{reference.words, CreateEvent(nullptr, FALSE, FALSE, nullptr)};
+    Require(job.firstContact != nullptr, "sample event");
+    HANDLE thread = CreateThread(nullptr, 0, &SampleThread, &job, 0, nullptr);
+    Require(thread != nullptr, "sample thread");
+    for (U i = 0; i < plans.size(); ++i) {
+        C::CountPlan(plans[i]);
+        Require(C::Replay(st, plans[i], w.contacts[i][0], w.contacts[i][1], &OriginalCallback, nullptr,
+            g_replayNativeCallbacks), "sampled replay completes");
+        if (!i) Require(WaitForSingleObject(job.firstContact, 10000) == WAIT_OBJECT_0, "sample observes live stage");
+    }
+    C::EndStage(st, static_cast<U>(plans.size()));
+    job.done.store(true, std::memory_order_relaxed);
+    Require(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0, "sample thread joins");
+    CloseHandle(thread); CloseHandle(job.firstContact);
+    U words[C::WordCount]; C::Sample(words);
+    Require(!std::memcmp(words, reference.words, sizeof(words)), "sampled and serial counter totals agree");
+    Require(State(w) == reference.state, "sampled replay preserves native effects and queue order");
+    C::AddPlanTime(UINT32_MAX, UINT32_MAX - 1);
+    C::AddPlanTime(2, 5);
+    C::Sample(words);
+    Require(words[C::PlanUs] == 1 && words[C::PlanThreadUs] == 3, "time counters wrap modulo 2^32");
 }
 
 static U totals[16], wordTotals[C::WordCount];
@@ -589,6 +732,7 @@ static void Sequences(World& w) {
     U counts[16] = {}; Census(plans, counts);
     for (U i = 0; i < 16; ++i) totals[i] += counts[i];
     for (U i = 0; i < C::WordCount; ++i) wordTotals[i] += sw[i];
+    ConcurrentSample(w, plans, replay);
 }
 
 // Stale plans: the avoidance predicate's manager bitset changes after planning.
@@ -723,8 +867,14 @@ static void Refusals(World& w) {
     std::vector<B> saveR(r, r + kAgentBytes), saveS(s, s + kAgentBytes);
     Put<U>(r, 0, landTables[0]); Put<U>(s, 0, landTables[0]); Put<U>(r, 0x28, A(w.env)); Put<U>(s, 0x28, A(w.env));
     Put<U>(r, 0x44, 1); Put<U>(s, 0x44, 1); Put<B>(r, 0x117, 0); Put<U>(r, 0x110, 0);
-    Put<U>(r, 0x1ec, 0); Put<U>(r, 0x5b8, 0); Put<U>(r, 0x170, 0x10);
-    C::Plan plan; C::Predict(st, plan, r, s);
+    Put<U>(r, 0x1ec, 0); Put<U>(r, 0x5b8, 0);
+    C::Plan plan;
+    for (U mask : {1u, 2u, 3u}) {
+        Put<U>(r, 0x170, mask & 1 ? 0x10u : 0u); Put<U>(s, 0x170, mask & 2 ? 0x10u : 0u);
+        C::Predict(st, plan, r, s, true);
+        Require(plan.kind == C::KindDeferred, "neither frame may be followed during redistribution");
+    }
+    C::Predict(st, plan, r, s);
     Require(plan.kind == C::KindFault, "faulting prediction is classified, not raised");
     C::CountPlan(plan); C::Sample(words);
     Require(words[C::OwnerFaults] == 1, "fault census");
@@ -778,9 +928,6 @@ static bool CapacityCreationFits(U contextRef) {
 static bool CapacityWriteFits(U group, U agent) {
     __try { C::CheckAvoidWrite(group, agent); return true; }
     __except (GetExceptionCode() == 0xe0421200u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return false; }
-}
-static void BindCapacityBits(World& w, void* bits) {
-    Put<U>(w.model, 0xc4, A(bits)); Put<U>(w.avoid, 0x90, A(bits)); Put<U>(w.combat, 0x90, A(bits));
 }
 static void CapacityRefusal(C::Stage& st, B* r, B* s, U serial) {
     Put<U>(r, 0x2c, serial);
@@ -911,12 +1058,19 @@ static void AvoidBitsetCapacity(World& w) {
     // In-place shrinking avoids relying on nondeterministic HeapAlloc reuse; its old registry entry
     // and possible trailer remnants must not override the allocator's current live extent.
     void* reused = C::AllocBitset(C::kStockAvoidBitsetBytes);
+    BindCapacityBits(w, reused);
+    Require(C::BeginStage(st, w.model), "stage before same-address shrink");
+    C::Predict(st, stale, r, s);
+    Require(stale.kind == C::KindPort && C::Replay(st, stale, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks),
+        "high-serial replay authenticates the live extent before shrink");
     void* smaller = HeapReAlloc(GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, reused, C::kStockAvoidBitsetBytes);
     Require(smaller == reused && HeapSize(GetProcessHeap(), 0, reused) < C::kAvoidAllocBytes,
         "forced same-address stock allocation has authoritative stock extent");
+    Require(!C::Replay(st, stale, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+        capacityOriginalCalls == originalCalls, "same-stage shrink refuses replay before any native fallback");
+    C::EndStage(st, 2);
     Require(!C::IsEnlargedBitset(A(reused)), "stale registry address cannot enlarge a stock current allocation");
     std::memset(reused, 0, C::kStockAvoidBitsetBytes); Put<U>(reused, 68, 0x2468ace0);
-    BindCapacityBits(w, reused);
     Require(C::AdoptModelBitset(A(w.model)), "same-address stock replacement adopted as stock");
     B* replacement = P(Get<U>(w.model, 0xc4));
     Require(replacement != reused && Get<U>(replacement, 68) == 0x2468ace0 &&
@@ -997,6 +1151,340 @@ static void HighTrackerIdentity(World& w) {
         Get<U>(tracker, 0x202c) == 1, "legacy mode still aliases low-u16 serials exactly");
     Require(capacityOriginalCalls == fallbackBefore, "identity regression exercises owned replay, not callback echo");
     C::EndStage(st, 0); kntwr_query_identity::SetManager(nullptr); kntwr_query_identity::Stop();
+}
+
+static U X87State() {
+    unsigned short cw, sw;
+    __asm { fnstcw cw }
+    __asm { fnstsw sw }
+    return (U(cw) << 16) | sw;
+}
+static void MappedAppend(U* list, U key) {
+    const U target = Va(0x56ee80);
+    const bool inCapacity = list[2] < list[1];
+    const U x87 = X87State(), mxcsr = _mm_getcsr();
+    U before, after;
+    __asm {
+        mov before, esp
+        mov ecx, list
+        lea edx, key
+        push edx
+        call target
+        mov after, esp
+    }
+    Require(before == after, "56EE80 thiscall returns with its single argument popped");
+    if (inCapacity) Require(x87 == X87State() && mxcsr == _mm_getcsr(),
+        "mapped in-capacity append preserves x87 and SSE controls and status");
+}
+static void CheckTrackerAppend(World& w, const C::Stage& st) {
+    currentCase = "mapped u16 append vs ordered full-identity replay";
+    alignas(4) B owner[kOwnerBytes]{};
+    B* tracker = owner + kTracker;
+    B* list = tracker + 0x2024;
+    U reference[4] = {0x12345678, 3, 0, A(Allocate(6, nullptr))};
+    std::memcpy(list, reference, sizeof(reference));
+    Put<U>(list, 12, A(Allocate(6, nullptr)));
+    const U initial = Get<U>(list, 12);
+    const U serials[] = {65568, 65569, 131104, 131105};
+    for (U i = 0; i < 4; ++i) {
+        B* a = w.agents[i];
+        Put<U>(a, 0x2c, serials[i]); Put<U>(a, 0x388, A(owner));
+        Put<U>(a, 0x110, 1); Put<B>(a, 0xec, 0);
+    }
+    using Clear = void (__thiscall*)(void*);
+    const auto clear = reinterpret_cast<Clear>(Va(0x542aa0));
+    for (U pass = 0; pass < 2; ++pass) {
+        for (U n = 0; n < 4; n += 2) {
+            B* r = w.agents[n]; B* s = w.agents[n + 1];
+            C::Plan p; C::Predict(st, p, r, s);
+            Require(p.kind == C::KindPort && !(p.flags & C::FlagAvoid), "tracker-only high plan");
+            const bool growth = reference[2] + 2 > reference[1];
+            MappedAppend(reference, serials[n + 1]); MappedAppend(reference, serials[n]);
+            const U x87 = X87State(), mxcsr = _mm_getcsr();
+            Require(C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+                g_replayNativeCallbacks == 3, "two native appends plus high-serial authentication");
+            if (!growth) Require(x87 == X87State() && mxcsr == _mm_getcsr(),
+                "in-capacity replay preserves x87 and SSE controls and status");
+            Require(!std::memcmp(list, reference, 12) && reference[2] == n + 2 &&
+                !std::memcmp(P(Get<U>(list, 12)), P(reference[3]), reference[2] * 2),
+                "R then S appends preserve native header and ordered duplicate low keys");
+            Require(C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+                g_replayNativeCallbacks == 1 && Get<U>(list, 8) == n + 2,
+                "visited full identities suppress both appends but not live validation");
+            if (!pass && !n) Require(Get<U>(list, 12) == initial, "in-capacity append retains storage");
+        }
+        Require(reference[1] == 6 && Get<U>(list, 12) != initial && Get<U>(tracker, 0x24) == 3,
+            "native growth replaces the full vector and preserves both low bits");
+        clear(tracker + 0x20); reference[2] = 0;
+        Require(!Get<U>(list, 8) && !Get<U>(tracker, 0x24), "native clear drains all aliased entries");
+    }
+    Release(P(Get<U>(list, 12))); Release(P(reference[3]));
+    Put<U>(list, 12, 0);
+    C::Plan fault; C::Predict(st, fault, w.agents[0], w.agents[1]);
+    Require(!C::Replay(st, fault, w.agents[0], w.agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+        !Get<U>(list, 8) && Get<U>(tracker, 0x24) == 2,
+        "failed u16 store leaves R's bit set, count unchanged and S untouched");
+}
+static void __fastcall MarkUnavailable(void*, void*, void* s) {
+    B* model = P(Get<U>(P(Get<U>(s, 0x28)), 8));
+    B* bits = P(Get<U>(model, 0xc4));
+    const U serial = Get<U>(s, 0x2c), offset = (serial >> 5) * 4;
+    Put<U>(bits, offset, Get<U>(bits, offset) | (1u << (serial & 31)));
+}
+static void __fastcall ShortContact(void* r, void*, void* s) {
+    Put<U>(r, 4, Get<U>(r, 4) + 1);
+    Put<U>(r, 8, A(s));
+}
+static void CheckOpaqueCallbacks(World& w, B* native, B* resident) {
+    currentCase = "legacy fault and foreign callbacks with no accessible LAND fields";
+    ShapeGuarded guard(16);
+    B* s = guard.page + guard.pageSize - 16;
+    B* r = s + 4;
+    U table[0x44 / 4] = {};
+    table[0x40 / 4] = Fn(&ShortContact);
+    Put<U>(s, 0, landTables[0]); // real 64CC70 dispatches R's current +40 virtual
+    for (B* bits : {native, resident}) {
+        BindCapacityBits(w, bits);
+        C::Stage st;
+        Require(C::BeginStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "legacy enlarged stage");
+        for (auto kind : {C::KindForeign, C::KindFault}) {
+            // With both LAND tables the first serial read faults on the guard page.
+            // The owner then sees the live foreign virtual, not the planner's table.
+            Put<U>(r, 0, kind == C::KindFault ? landTables[0] : A(table));
+            C::Plan p; C::Predict(st, p, r, s, true);
+            Require(p.kind == kind, "overlap checks class identity before reading inaccessible LAND frame fields");
+            C::Predict(st, p, r, s);
+            Require(p.kind == kind, "opaque plan classified before owner dispatch");
+            Put<U>(r, 0, A(table)); Put<U>(r, 4, 0); Put<U>(r, 8, 0);
+            Require(C::Shadow(st, p, 0, r, s, &OriginalCallback, nullptr) &&
+                Get<U>(r, 4) == 1 && Get<U>(r, 8) == A(s), "shadow invokes the current virtual exactly once");
+            Require(C::Replay(st, p, r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks) &&
+                g_replayNativeCallbacks == 1 && Get<U>(r, 4) == 2 && Get<U>(r, 8) == A(s),
+                "legacy replay invokes the same virtual without reading LAND fields");
+            if (bits == resident) {
+                Put<U>(w.combat, 0x90, A(native));
+                Require(!C::Shadow(st, p, 0, r, s, &OriginalCallback, nullptr) &&
+                    !C::Replay(st, p, r, s, &OriginalCallback, nullptr, g_replayNativeCallbacks) &&
+                    !g_replayNativeCallbacks && Get<U>(r, 4) == 2, "opaque callback still requires a live resident binding");
+                Put<U>(w.combat, 0x90, A(bits));
+            }
+        }
+        C::EndStage(st, 2);
+    }
+}
+static bool CapacityFreeFits(B* bits) {
+    __try { C::FreeBitset(bits, C::kStockAvoidBitsetBytes); return true; }
+    __except (GetExceptionCode() == 0xe0421200u ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return false; }
+}
+static void CheckResidentLifecycle(World& w, B* bits, B* r, B* s) {
+    currentCase = "resident bitmap binding, retirement and exhaustion";
+    Reset(w); InstallFp(); BindCapacityBits(w, bits);
+    const U allocs = capacityAllocCalls, frees = capacityFreeCalls, originals = capacityOriginalCalls;
+    const U model = A(w.model);
+    C::SetAvoidCapacityFailure(&CapacityFailure);
+    C::ClearAvoidRegistry(); C::ResetAvoidCounters(); C::ConfigureAvoidHooks(delta);
+    Require(C::AdoptModelBitset(model) && Get<U>(w.model, 0xc4) == A(bits),
+        "clearing the native registry neither retires nor copies a resident bitmap");
+    U group[3] = {0, 0, A(w.avoid)};
+    Require(CapacityWriteFits(A(group), A(r)), "live model owns the writer's manager");
+    C::Stage st;
+    Require(C::BeginOwnedStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "resident stage admitted");
+    Put<U>(r, 0x388, 0); Put<U>(s, 0x388, 0);
+    const U serial = Get<U>(r, 0x2c), bitOffset = (serial >> 5) * 4;
+    Put<U>(bits, bitOffset, 0);
+    C::Plan p; C::Predict(st, p, r, s);
+    Require(p.kind == C::KindPort && (p.flags & C::FlagAvoid), "resident pair planned before mutation");
+    Put<U>(bits, bitOffset, 1u << (serial & 31));
+    Require(C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+        !g_replayNativeCallbacks && !Get<U>(w.avoid, 0x14) && capacityOriginalCalls == originals,
+        "selected resident replay replans a changed bit without a queue append or original callback");
+    auto refuse = [&] {
+        Require(!C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
+            !g_replayNativeCallbacks && !C::Shadow(st, p, 0, r, s, &CapacityOriginal, nullptr) &&
+            capacityOriginalCalls == originals, "stale resident binding refused before original, tracker or queue effects");
+    };
+    auto stale = [&](B* object, U offset, U replacement) {
+        const U before = Get<U>(object, offset);
+        Put<U>(object, offset, replacement); refuse(); Put<U>(object, offset, before);
+    };
+    Put<U>(w.avoid2, 0x90, A(bits)); Put<U>(w.combat2, 0x90, A(bits)); Put<U>(w.model2, 0xc4, A(bits));
+    C::Stage invalid;
+    Require(!C::AdoptModelBitset(A(w.model2)) && !C::BeginOwnedStage(invalid, w.model2),
+        "a second model cannot claim even three agreeing aliases");
+    stale(r, 0x28, A(w.env2)); stale(s, 0x28, A(w.env2));
+    stale(w.model, 0xc4, A(bits) + 4); stale(w.model, 0xc8, A(w.combat2)); stale(w.model, 0xcc, A(w.avoid2));
+    stale(w.combat, 0x90, A(bits) + 4); stale(w.avoid, 0x90, A(bits) + 4);
+    for (B* a : {r, s}) {
+        stale(a, 0x2c, Get<U>(a, 0x2c) + 1);
+        stale(a, 0x2c, C::kAvoidSerialCap);
+    }
+    B* army = P(Get<U>(w.model, 0xb0));
+    const U nextSerial = Get<U>(army, 0x1f0);
+    Put<U>(army, 0x1f0, C::kAvoidSerialCap + 1); refuse();
+    Require(!CapacityWriteFits(A(group), A(r)), "private writer also refuses a manager above the serial limit");
+    Put<U>(army, 0x1f0, nextSerial);
+    for (U offset : {1u, 4u, C::kAvoidBitsetBytes - 1, C::kAvoidBitsetBytes}) {
+        B* bad = P(A(bits) + offset); // Includes the next, still unissued slot.
+        BindCapacityBits(w, bad);
+        Require(!C::IsEnlargedBitset(A(bad)) && !C::AdoptModelBitset(model) &&
+            !C::BeginOwnedStage(invalid, w.model) && !CapacityWriteFits(A(group), A(r)),
+            "interior or unissued address cannot be adopted, staged or written");
+        if (offset == C::kAvoidBitsetBytes)
+            Require(CapacityFreeFits(bad), "an unissued exact slot cannot reach native free");
+        else
+            Require(!CapacityFreeFits(bad) && capacityFailureDetail == 0xca150005u,
+                "an interior free fails closed before native dispatch");
+        refuse();
+    }
+    BindCapacityBits(w, bits);
+    Require(C::IsEnlargedBitset(A(bits)), "malformed frees leave the live slot intact");
+    const U otherSerial = Get<U>(s, 0x2c);
+    Put<U>(r, 0x2c, 1); Put<U>(s, 0x2c, 2);
+    C::Plan low; C::Predict(st, low, r, s);
+    Require(low.kind == C::KindPort, "in-range plan established while slot is live");
+    Put<U>(r, 0x2c, serial); Put<U>(s, 0x2c, otherSerial);
+    C::FreeBitset(bits, C::kStockAvoidBitsetBytes); C::FreeBitset(bits, C::kStockAvoidBitsetBytes);
+    Require(!C::IsEnlargedBitset(A(bits)) && !C::AdoptModelBitset(model) &&
+        !C::BeginOwnedStage(invalid, w.model) && !CapacityWriteFits(A(group), A(r)),
+        "retirement remains terminal despite all three stale aliases");
+    refuse();
+    p.kind = C::KindUnsupported;
+    Require(!C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) && !g_replayNativeCallbacks,
+        "selected continuation also rejects a retired slot");
+    Put<U>(r, 0x2c, 1); Put<U>(s, 0x2c, 2);
+    p = low; refuse();
+    Require(!CapacityWriteFits(A(group), A(r)), "low serials cannot bypass retirement");
+    C::EndStage(st, 0);
+    for (U i = 1; i < 16; ++i) {
+        B* next = static_cast<B*>(C::TryIssueAvoidBitset(model));
+        Require(next && A(next) == A(bits) + i * C::kAvoidBitsetBytes &&
+            !Get<U>(next, C::kAvoidBitsetBytes - 4), "model address reuse gets distinct zeroed storage");
+        BindCapacityBits(w, next);
+        Require(C::AdoptModelBitset(model), "new model incarnation owns the fresh slot");
+        refuse();
+        Put<U>(next, C::kAvoidBitsetBytes - 4, i);
+        C::FreeBitset(next, C::kStockAvoidBitsetBytes);
+    }
+    C::ClearAvoidRegistry(); C::ResetAvoidCounters(); C::ConfigureAvoidHooks(delta);
+    Require(!C::TryIssueAvoidBitset(model) && !C::TryIssueAvoidBitset(model) &&
+        capacityAllocCalls == allocs && capacityFreeCalls == frees, "saturated pool never wraps or calls native allocation/free");
+    B* native = static_cast<B*>(C::AllocBitset(C::kStockAvoidBitsetBytes));
+    BindCapacityBits(w, native); Put<U>(r, 0x2c, 120000);
+    Require(C::BeginOwnedStage(st, w.model), "native fallback after exhaustion");
+    C::Predict(st, p, r, s);
+    Require(p.kind == C::KindPort && C::IsEnlargedBitset(A(native)), "native fallback has live heap authority");
+    Require(HeapReAlloc(GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, native, C::kStockAvoidBitsetBytes) == native &&
+        !C::Replay(st, p, r, s, &CapacityOriginal, nullptr, g_replayNativeCallbacks) && g_replayNativeCallbacks == 1 &&
+        capacityOriginalCalls == originals, "same-address native shrink still refused after pool exhaustion");
+    C::EndStage(st, 0);
+    C::FreeBitset(native, C::kStockAvoidBitsetBytes); BindCapacityBits(w, nullptr);
+    Require(capacityFreeBytes == C::kStockAvoidBitsetBytes, "shrunk fallback receives stock free size");
+    C::SetAvoidCapacityFailure(nullptr);
+}
+static void HighReplayBenchmark(World& w, U batches) {
+    BuildReplayWorld(w, true);
+    Jump(0x10d3140, Fn(&CapacityAllocate)); Jump(0x126e016, Fn(&CapacityRelease));
+    Require(FlushInstructionCache(GetCurrentProcess(), image, imageSize) != 0, "flush bitmap allocator seams");
+    C::ConfigureAvoidHooks(delta); C::ClearAvoidRegistry();
+    B* bits = static_cast<B*>(C::AllocBitset(C::kStockAvoidBitsetBytes));
+    BindCapacityBits(w, bits);
+    B* manager = w.Take(0x200);
+    Put<U>(manager, 0x1f0, 131106); Put<U>(w.model, 0xb0, A(manager));
+    kntwr_query_identity::SetManager(manager);
+    // Supply a reusable native queue pool page to 654F90, separate from the bitmap provider.
+    B* page = w.Take(0x2ee8);
+    Put<U>(w.avoid, 0x1c, A(page)); Put<U>(w.avoid, 0x20, A(page)); Put<U>(w.avoid, 0x24, 1);
+    C::Start(delta, C::ModeWorkers);
+    C::Stage st;
+    Require(C::BeginStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "authenticated high stage");
+    std::array<B*, 2> repeat{};
+    for (const auto& c : w.contacts) {
+        C::Plan p; C::Predict(st, p, c[0], c[1]);
+        if (p.kind == C::KindPort && (p.flags & C::FlagAvoid)) { repeat = c; break; }
+    }
+    Require(repeat[0] != nullptr, "high-domain fixture reaches native avoidance");
+    // A genuine foreign virtual changes a live high bit before the already-planned pair recurs.
+    B* foreign = w.Take(kAgentBytes);
+    Put<U>(foreign, 0, A(w.foreignTable + 4)); Put<U>(w.foreignTable + 4, 0x40, Fn(&MarkUnavailable));
+    w.contacts.push_back({foreign, repeat[0]}); w.contacts.push_back(repeat);
+    w.snapshot.assign(w.base, w.base + w.used);
+    CheckTrackerAppend(w, st); C::EndStage(st, 9);
+    currentCase = "high-domain plan and owner replay with growth and callback mutation";
+    RunResult original, replay;
+    mappedHeap = {};
+    RunOriginal(w, original);
+    const MappedHeapCost expectedHeap = mappedHeap;
+    const std::vector<B> expectedBits(bits, bits + C::kAvoidBitsetBytes);
+    const U contacts = static_cast<U>(w.contacts.size()), avoids = Get<U>(w.avoid, 0x14);
+    const U serial = Get<U>(repeat[0], 0x2c);
+    Require(Get<U>(bits, (serial >> 5) * 4) == (1u << (serial & 31)), "mapped callback mutates the high bit");
+    auto drain = [&] {
+        U count = 0;
+        for (B* owner : w.owners) {
+            B* tracker = owner + kTracker;
+            count += Get<U>(tracker, 0x202c);
+            Require(Get<U>(tracker, 0x2028) > 1, "each shared list grew natively");
+            reinterpret_cast<void (__thiscall*)(void*)>(Va(0x542aa0))(tracker + 0x20);
+            Release(P(Get<U>(tracker, 0x2030)));
+        }
+        return count;
+    };
+    const U appends = drain();
+    Require(!C::TryIssueAvoidBitset(0), "null model cannot reserve a slot");
+    B* resident = static_cast<B*>(C::TryIssueAvoidBitset(A(w.model)));
+    Require(resident && !(A(resident) % alignof(U)) && C::IsEnlargedBitset(A(resident)), "issued aligned resident bitmap");
+    for (U i = 0; i < C::kAvoidBitsetBytes; ++i) Require(!resident[i], "resident bitmap zeroed at birth");
+    HighRun runs[2] = {{bits}, {resident}};
+    U referenceWords[C::WordCount];
+    const U allocs = capacityAllocCalls, frees = capacityFreeCalls;
+    // Alternate which arm runs first. Time the complete stage; snapshot restore and differential checks stay outside.
+    for (U batch = 0; batch < batches; ++batch) {
+        for (U turn = 0; turn < 2; ++turn) {
+            const U arm = (batch + turn) & 1;
+            HighRun& run = runs[arm];
+            std::memset(run.bits, 0, C::kAvoidBitsetBytes);
+            planTicks = replayTicks = 0;
+            RunPlanned(w, C::ModeWorkers, replay, nullptr, nullptr, &run);
+            Require(replay.state == original.state && !std::memcmp(run.bits, expectedBits.data(), expectedBits.size()),
+                "high replay matches mapped effects, full bitmap, lists and queue order");
+            const U* words = replay.words;
+            Require(words[C::PortContacts] == contacts - 1 && words[C::Replays] == contacts - 2 &&
+                words[C::OwnerCallbacks] == 2 && words[C::ReplayRevalidated] == 1 && !words[C::ReplayFaults] &&
+                words[C::TrackerReplays] == appends && words[C::PredictedAvoid] == avoids + 1 &&
+                run.callbacks == appends + avoids + 2 + (arm ? 0 : contacts - 1),
+                "only native owner resolution disappears; both original callbacks remain ordered");
+            // Match RunOriginal's accounting window: drain itself releases one vector per owner.
+            if (mappedHeap.allocations != expectedHeap.allocations || mappedHeap.releases != expectedHeap.releases ||
+                mappedHeap.bytes != expectedHeap.bytes || capacityAllocCalls != allocs || capacityFreeCalls != frees)
+                Fail("batch %u %s mapped alloc/free/bytes %u/%u/%u expected %u/%u/%u; bitmap alloc/free %u/%u expected %u/%u",
+                    batch, arm ? "owned" : "native", mappedHeap.allocations, mappedHeap.releases, mappedHeap.bytes,
+                    expectedHeap.allocations, expectedHeap.releases, expectedHeap.bytes, capacityAllocCalls, capacityFreeCalls,
+                    allocs, frees);
+            Require(drain() == appends, "high replay drains the same number of tracker entries as the original");
+            if (!batch && !turn) std::memcpy(referenceWords, words, sizeof(referenceWords));
+            else Require(!std::memcmp(referenceWords, words, sizeof(referenceWords)), "all contact counters agree");
+        }
+        Require(runs[0].x87 == runs[1].x87 && runs[0].mxcsr == runs[1].mxcsr &&
+            (runs[0].x87 >> 16) == fp.cw && (runs[0].mxcsr & ~0x3fu) == fp.mxcsr,
+            "both high replay arms preserve controls and match complete FP status");
+    }
+    kntwr_query_identity::Stop();
+    CheckOpaqueCallbacks(w, bits, resident);
+    C::FreeBitset(bits, C::kStockAvoidBitsetBytes);
+    CheckResidentLifecycle(w, resident, repeat[0], repeat[1]);
+    C::ClearAvoidRegistry();
+    if (batches == 1) return;
+    LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
+    const double ns = 1e9 / double(frequency.QuadPart) / double(batches * contacts);
+    for (const auto& run : runs)
+        std::printf("contact-replay-high storage=%s batches=%u contacts=%u replays=%u tracker_replays=%u avoid=%u "
+            "revalidated=%u callbacks=%u mapped_allocs=%u mapped_frees=%u mapped_bytes=%u x87=%08x mxcsr=%08x "
+            "plan_ns_per_contact=%.2f count_replay_ns_per_contact=%.2f combined_ns_per_contact=%.2f whole_ns_per_contact=%.2f\n",
+            run.bits == resident ? "owned" : "native", batches, batches * contacts, batches * replay.words[C::Replays],
+            batches * appends, batches * avoids, batches * replay.words[C::ReplayRevalidated], batches * run.callbacks,
+            batches * expectedHeap.allocations, batches * expectedHeap.releases, batches * expectedHeap.bytes,
+            run.x87, run.mxcsr, double(run.plan) * ns, double(run.replay) * ns, double(run.plan + run.replay) * ns,
+            double(run.whole) * ns);
 }
 
 // The selected consumer's seam is the real contact plan/replay under the same canonical
@@ -1274,10 +1762,16 @@ static void OwnedContact(World& w) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: native_contact_oracle <Napoleon.exe>\n"); return 2; }
+    const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--bench-replay");
+    const bool high = argc == 3 && !std::strcmp(argv[2], "--bench-replay-high");
+    if (argc != 2 && !benchmark && !high) {
+        std::fprintf(stderr, "usage: native_contact_oracle <Napoleon.exe> [--bench-replay|--bench-replay-high]\n"); return 2;
+    }
     Map(argv[1]);
-    CanonicalShapeKernel();
     static World world;
+    if (benchmark) { ReplayBenchmark(world); return 0; }
+    if (high) { HighReplayBenchmark(world, 27 * 16); return 0; }
+    CanonicalShapeKernel();
     const FpEnv envs[2] = { { 0x27f, 0x1f80 }, { 0x07f, 0x9fc0 } };
     const uint16_t globals[3][2] = { { 0x4000, 0x1555 }, { 0x8000, 0x8000 }, { 0x0000, 0x2000 } };
     U worlds = 0;
@@ -1318,8 +1812,10 @@ int main(int argc, char** argv) {
     Require(combatDecisions && engageDecisions && foreignCalls && oddCalls, "every fixture seam reached");
     LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
     const double ns = 1e9 / double(frequency.QuadPart) / double(timedContacts);
-    std::printf("fixture cost per contact (single thread, warm caches): original %.1f ns, plan %.1f ns, owner replay %.1f ns\n",
+    std::printf("fixture cost per contact (single thread, warm caches): original %.1f ns, plan %.1f ns, owner count+replay %.1f ns\n",
         double(originalTicks) * ns, double(planTicks) * ns, double(replayTicks) * ns);
+    fp = {0x27f, 0x1f80};
+    HighReplayBenchmark(world, 1);
     std::printf("native_contact_oracle: %u worlds, %u checks passed\n", worlds, checks);
     return 0;
 }

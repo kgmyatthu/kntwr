@@ -199,6 +199,14 @@ static void HistogramGateCases() {
     Require(Same(out, native) && !Same(out, first) && Words(ac::WHistOutside) == 4, "retired at the batch end");
     ai_ctrl_batch_begin(&p, &n, reinterpret_cast<void*>(c.Addr()));
     Hist(c, 1, out); Require(Same(out, native) && Words(ac::WHistFirst) == 2, "next batch recomputes the changed inputs");
+    std::vector<U> parked;
+    c.list.swap(parked);
+    Hist(c, 1, out); NativeHist(c.Addr(), 1, native);
+    Require(Same(out, native) && ai_ctrl_batch_current()->open, "empty descriptor retires previous histogram without closing batch");
+    u[2][0xB44] = 1;
+    c.list.swap(parked);
+    Hist(c, 1, out); NativeHist(c.Addr(), 1, native);
+    Require(Same(out, native) && Same(out, first) && Words(ac::WHistFirst) == 4, "restored descriptor does not resurrect stale histogram");
     ai_ctrl_batch_end(AI_CTRL_END_REFRESH);
 
     // verify: a mutation inside the batch is caught, the NATIVE value is returned and the feature latches off

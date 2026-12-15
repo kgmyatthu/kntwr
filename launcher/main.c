@@ -54,12 +54,14 @@
 #include "army/native_army_storm.h"
 #include "army/native_formation_residual.h"
 #include "collision/native_contact.h"
+#include "render/native_render_diagnostics.h"
 
 #include "kntwr_runtime.h"
 #include "profile/kntwr_profile.h"
 #include "core/kntwr_gameplay_patch.h"
 #include "census.h"
 #include "setup.h"
+#include "sample_stream.h"
 
 #if !defined(_M_IX86) && !defined(__i386__)
 #error "KNTWR.exe must be built as a 32-bit x86 executable: it resolves 32-bit system exports for the 32-bit game process."
@@ -271,6 +273,7 @@ typedef struct Options {
     wchar_t replay[MAXP];
     wchar_t receipt[MAXP];
     wchar_t tick_log[MAXP];
+    wchar_t sample_stream[MAXP];
     uint32_t mask;
     uint32_t workers;
     uint32_t poll_ms;
@@ -311,6 +314,8 @@ typedef struct Options {
     BOOL tick_spin_assist;   /* --tick-spin-assist: explicit scheduling-only wait assistance; never implied by --features all */
     BOOL pool_census;        /* --pool-census: explicit measurement-only pool dispatch/chunk timing; never implied by --features all */
     BOOL snapshot_workers;   /* --snapshot-workers: experimental chunked render snapshot dispatch; never implied by --features all */
+    BOOL render_diagnostics; /* Explicit non-image renderer counters, never implied by --features all. */
+    BOOL brain_stage_census;
     BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
     BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
@@ -487,6 +492,7 @@ typedef struct Run {
     BOOL have_profile;
     TickTrace *trace;
     TickLog tick_log;
+    KntwrSampleCollector sample_stream;
     uint32_t overlay_words[KNTWR_OVERLAY_WORDS];
     struct OverlayMod {
         wchar_t name[64];
@@ -819,6 +825,23 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
             return L"kntwr_trace is smaller than the trace ABI";
     }
     {
+        static const char *const sample_name[1] = { "kntwr_samples_v1" };
+        uint32_t optional[1];
+        const wchar_t *sample_why = find_exports(local_rva, &x, ed->VirtualAddress, ed->Size, sample_name, 1, optional);
+        if (sample_why && wcscmp(sample_why, L"a required export is missing") != 0) return sample_why;
+        if (!sample_why) {
+            uint32_t ext;
+            sample_rva = optional[0];
+            s = section_of(&x, sample_rva);
+            if (!s || (s->Characteristics & IMAGE_SCN_MEM_EXECUTE) || !(s->Characteristics & IMAGE_SCN_MEM_READ))
+                return L"kntwr_samples_v1 is not in a readable data section";
+            ext = s->Misc.VirtualSize > s->SizeOfRawData ? s->Misc.VirtualSize : s->SizeOfRawData;
+            if ((uint64_t)sample_rva + KNTWR_NTS1_TRAILER_BYTES > (uint64_t)s->VirtualAddress + ext ||
+                (uint64_t)sample_rva + KNTWR_NTS1_TRAILER_BYTES > nt->OptionalHeader.SizeOfImage)
+                return L"kntwr_samples_v1 is smaller than the frozen NTS1 ring";
+        }
+    }
+    {
         unsigned i;
         for (i = 6; i < 8; ++i) {
             uint32_t ext;
@@ -841,6 +864,7 @@ static const wchar_t *parse_dll_view(const uint8_t *v, size_t n, DllInfo *out)
     out->state_rva = rvas[2];
     out->profile_rva = rvas[3];
     out->trace_rva = rvas[4];
+    out->sample_rva = sample_rva;
     out->variant_bootstrap_rva = rvas[5];
     out->army_parallel_rva = rvas[6];
     out->army_parallel_detail_rva = rvas[7];
@@ -1592,6 +1616,14 @@ static void print_counters(const kntwr_status *s)
         (unsigned long)s->storage_bytes, (unsigned long)s->retained_bytes,
         (unsigned long)s->path_fallbacks, (unsigned long)s->path_refused, (unsigned long)s->formation_epochs,
         (unsigned long)s->formation_refused, (unsigned long)s->ballistic_stages);
+    const uint32_t *stage = s->brain_stage_words;
+    if (stage[KNTWR_STAGE_version] == KNTWR_BRAIN_STAGE_VERSION)
+        say(L"  brain stage census: serial sweeps complete=%lu partial=%lu occurrences=%lu skipped=%lu LocalQuiet=%lu saturated=%lu\n",
+            (unsigned long)stage[KNTWR_STAGE_completed], (unsigned long)stage[KNTWR_STAGE_partial],
+            (unsigned long)stage[KNTWR_STAGE_occurrences], (unsigned long)stage[KNTWR_STAGE_skipped],
+            (unsigned long)stage[KNTWR_STAGE_reason_local_quiet], (unsigned long)stage[KNTWR_STAGE_saturated]);
+    else if (stage[KNTWR_STAGE_version])
+        say(L"  brain stage census: unsupported row version %lu\n", (unsigned long)stage[KNTWR_STAGE_version]);
 }
 /* In-process crash capture (kntwr_status::crash_words, layout in kntwr_runtime.h). Prints nothing when no exception was recorded. */
 static void print_crash(const kntwr_status *s)
@@ -1679,6 +1711,7 @@ static const char *const k_ai_async2_metrics[KNTWR_AI_ASYNC2_WORDS] = { KNTWR_AI
 static const char *const k_ai_async2_route_metrics[KNTWR_AI_ASYNC2_ROUTE_WORDS] = { KNTWR_AI_ASYNC2_ROUTE_LABELS };
 static const char *const k_ai_deferred_metrics[KNTWR_AI_DEFERRED_WORDS] = { KNTWR_AI_DEFERRED_LABELS };
 static const char *const k_ai_ctrl_reuse_metrics[KNTWR_AI_CTRL_REUSE_WORDS] = { KNTWR_AI_CTRL_REUSE_LABELS };
+static const char *const k_ai_ctrl_geometry_metrics[KNTWR_AI_CTRL_GEOMETRY_WORDS] = { KNTWR_AI_CTRL_GEOMETRY_LABELS };
 static const char *const k_brain_retarget_jitter_metrics[4] = { KNTWR_AI_RETARGET_JITTER_LABELS };
 static const char *const k_brain_target_cull_metrics[4] = { KNTWR_AI_TARGET_CULL_LABELS };
 static const char *const k_ai_prepass_census_metrics[KNTWR_AI_PREPASS_CENSUS_WORDS] = { KNTWR_AI_PREPASS_CENSUS_LABELS };
@@ -1770,17 +1803,22 @@ static void print_engage_census_line(const uint32_t *w)
             (unsigned long)w[6448], (unsigned long)w[6449], (unsigned long)w[EC_DIAG_UNITS]);
     }
 }
-/* --ai-ctrl-* (src/ai/kntwr_ai_ctrl_batch.h, src/ai/kntwr_ai_ctrl_geometry.h): one line, labelled words 0..23 (A: batch/histogram, B: geometry).
-   Words 16..23 are the geometry half only when no brain lever repurposes them (--brain-target-cull[-shadow] words 16..19,
-   --brain-retarget-jitter 20..23 have their own print lines and receipt objects). */
-static void print_ai_ctrl(const uint32_t *w, uint32_t ai_ctrl_flags)
+static BOOL ai_ctrl_geometry_measured(const kntwr_status *s, uint32_t flags)
 {
-    const unsigned count = (ai_ctrl_flags & KNTWR_AI_BRAIN_STEP_BITS) ? 16u : 24u;
+    return (s->ai_ctrl_reuse_words[15] & flags & (KNTWR_AI_CTRL_CENSUS | KNTWR_AI_CTRL_GEOMETRY)) != 0;
+}
+static void print_ai_ctrl(const kntwr_status *s, uint32_t ai_ctrl_flags)
+{
+    const uint32_t *w = s->ai_ctrl_reuse_words;
     unsigned i;
     if (!(w[15] & KNTWR_AI_CTRL_MODE_MASK)) return;
     say(L"  ai_ctrl: flags=0x%lX latched=0x%lX", (unsigned long)(w[15] & 0xFFu), (unsigned long)(w[15] >> 8));
-    for (i = 0; i < count; ++i)
-        if (i != 15) say(L" %hs=%lu", k_ai_ctrl_reuse_metrics[i], (unsigned long)w[i]);
+    for (i = 0; i < 15; ++i) say(L" %hs=%lu", k_ai_ctrl_reuse_metrics[i], (unsigned long)w[i]);
+    say(L"\n  ai_ctrl_geometry:");
+    if (ai_ctrl_geometry_measured(s, ai_ctrl_flags)) {
+        for (i = 0; i < KNTWR_AI_CTRL_GEOMETRY_WORDS; ++i)
+            say(L" %hs=%lu", k_ai_ctrl_geometry_metrics[i], (unsigned long)s->ai_ctrl_geometry_words[i]);
+    } else say(L" null");
     say(L"\n");
 }
 static double pct(uint32_t part, uint32_t whole) { return whole ? 100.0 * (double)part / (double)whole : 0.0; }
@@ -2719,11 +2757,14 @@ static void print_alloc_census(const uint32_t *w)
             (unsigned long)r[4], (unsigned long)r[5], (unsigned long)r[6], (unsigned long)r[7]);
     }
 }
-static void print_arena(const uint32_t *w)
+static void print_arena(const kntwr_status *s)
 {
+    const uint32_t *w = s->arena_words, *v = s->visual_words;
     unsigned i;
+    say(L"arena: pose_group_peak=%lu request_bytes_peak=%lu jumbo_allocations=%lu\n",
+        (unsigned long)v[KNTWR_POSE_GROUP_PEAK], (unsigned long)v[KNTWR_POSE_REQUEST_PEAK],
+        (unsigned long)v[KNTWR_POSE_JUMBO_ALLOCS]);
     if (!w[0]) return;
-    say(L"arena:\n");
     for (i = 0; i < KNTWR_ARENA_WORDS; ++i)
         say(L"  %hs=%lu%ls", k_arena_metrics[i], (unsigned long)w[i], (i + 1) % 4 ? L" " : L"\n");
 }
@@ -3138,7 +3179,7 @@ static void print_module_words(const kntwr_status *s, uint32_t brain_flags, uint
     print_army_residual(s->army_residual_words);
     print_army_solver(s->army_solver_words);
     print_alloc_census(s->alloc_census_words);
-    print_arena(s->arena_words);
+    print_arena(s);
     print_overlay(s->overlay_words);
     print_mounted_officer(s->mounted_officer_words);
     print_anim_guard(s->anim_guard_words);
@@ -3150,14 +3191,14 @@ static void print_module_words(const kntwr_status *s, uint32_t brain_flags, uint
     print_snapshot_workers(s->snapshot_words);
     print_brain_hot(s->brain_hot_words);
     print_engage_census(s->engage_census_words);
-    print_ai_ctrl(s->ai_ctrl_reuse_words, ai_ctrl_flags);
+    print_ai_ctrl(s, ai_ctrl_flags);
     print_ai_prepass(s->ai_prepass_census_words);
     print_ai_poly(s->ai_prepass_words, s->ai_completion_words[0] ? s->ai_completion_words[0] : s->planner_walk_words[0]);
     print_ai_record_test(s->ai_prepass_words + KNTWR_AI_POLY_WORDS);
     print_ai_spiral(s->ai_spiral_words);
     print_ai_claim_once(s->ai_ctrl_reuse_words);
-    if (!(s->requested_mask & KNTWR_AI_CTRL)) print_brain_retarget_jitter(s->ai_ctrl_reuse_words); /* words 20..23 are the geometry words under KNTWR_AI_CTRL (exclusive) */
-    if (!(s->requested_mask & KNTWR_AI_CTRL)) print_brain_target_cull(s->ai_ctrl_reuse_words); /* words 16..19 are the geometry words under KNTWR_AI_CTRL (exclusive) */
+    print_brain_retarget_jitter(s->ai_ctrl_reuse_words);
+    print_brain_target_cull(s->ai_ctrl_reuse_words);
     if (s->requested_mask & KNTWR_VISUAL) {
         const uint32_t *v = s->visual_words;
         say(L"  visual: calls=%lu sharded=%lu inline_fallbacks=%lu items_sum=%lu chunks=%lu "
@@ -4927,13 +4968,15 @@ static void sb_record_arena(Sb *b, const Run *r)
 }
 static void sb_arena(Sb *b, const Run *r)
 {
-    const uint32_t *w = r->last.arena_words;
+    const uint32_t *w = r->last.arena_words, *v = r->last.visual_words;
     unsigned i;
-    if (!r->have_status || (!w[0] && !(r->cfg.va_watch_flags & (KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE)))) {
+    if (!r->have_status) {
         sb_fmt(b, "  \"arena\": null,\n");
         return;
     }
-    sb_fmt(b, "  \"arena\": {\"words\": {");
+    sb_fmt(b, "  \"arena\": {\"pose_group_peak\": %lu, \"request_bytes_peak\": %lu, \"jumbo_allocations\": %lu, \"words\": {",
+           (unsigned long)v[KNTWR_POSE_GROUP_PEAK], (unsigned long)v[KNTWR_POSE_REQUEST_PEAK],
+           (unsigned long)v[KNTWR_POSE_JUMBO_ALLOCS]);
     for (i = 0; i < KNTWR_ARENA_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_arena_metrics[i], (unsigned long)w[i]);
     sb_fmt(b, "}, \"raw\": [");
     for (i = 0; i < KNTWR_ARENA_WORDS; ++i) sb_fmt(b, "%s%lu", i ? "," : "", (unsigned long)w[i]);
@@ -5040,6 +5083,65 @@ static void sb_tick_spin(Sb *b, const Run *r)
     for (i = 0; i < KNTWR_TICK_SPIN_WORDS; ++i) sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", names[i], (unsigned long)r->last.tick_spin_words[i]);
     sb_fmt(b, "}},\n");
 }
+static void sb_brain_stage_census(Sb *b, const Run *r)
+{
+#define KNTWR_STAGE_NAME(name) #name,
+    static const char *const names[] = { KNTWR_BRAIN_STAGE_FIELDS(KNTWR_STAGE_NAME) };
+#undef KNTWR_STAGE_NAME
+    const uint32_t *w = r->last.brain_stage_words;
+    unsigned i;
+    if (!r->opt.brain_stage_census) return;
+    sb_fmt(b, "  \"brain_stage_census\": {\"have_status\": %s, \"version\": %lu",
+           r->have_status ? "true" : "false", (unsigned long)w[KNTWR_STAGE_version]);
+    if (!r->have_status || w[KNTWR_STAGE_version] != KNTWR_BRAIN_STAGE_VERSION) {
+        sb_fmt(b, ", \"supported\": false},\n");
+        return;
+    }
+    LARGE_INTEGER frequency = {0};
+    QueryPerformanceFrequency(&frequency);
+    sb_fmt(b, ", \"supported\": true, \"cadence\": %u, \"semantics\": "
+           "\"Actual serial site 6 occurrences, cumulative complete sweeps only. Stale is a subset of partial. "
+           "Reasons partition callbacks; foreign_entry includes unknown targets. LocalQuiet is a local control-flow "
+           "observation, not a lease. Actor/timer-distinct runs do not prove alias freedom, shared-root safety, "
+           "lifetime or independence. QPC measures elapsed wall time, not CPU: callback brackets include wrapper "
+           "overhead; guard is separate. Full tick includes sampling overhead.\"",
+           KNTWR_BRAIN_STAGE_CADENCE);
+    for (i = 1; i < KNTWR_BRAIN_STAGE_WORDS; ++i)
+        sb_fmt(b, ", \"%s\": %lu", names[i], (unsigned long)w[i]);
+    sb_fmt(b, ", \"qpc_frequency\": %I64u, \"quiet_callback_qpc_ticks\": %I64u, "
+           "\"other_callback_qpc_ticks\": %I64u, \"guard_qpc_ticks\": %I64u},\n",
+           (ULONGLONG)frequency.QuadPart,
+           trace_qpc(w[KNTWR_STAGE_quiet_callback_qpc_lo], w[KNTWR_STAGE_quiet_callback_qpc_hi]),
+           trace_qpc(w[KNTWR_STAGE_other_callback_qpc_lo], w[KNTWR_STAGE_other_callback_qpc_hi]),
+           trace_qpc(w[KNTWR_STAGE_guard_qpc_lo], w[KNTWR_STAGE_guard_qpc_hi]));
+}
+static void sb_render_diagnostics(Sb *b, const Run *r)
+{
+#define KNTWR_RENDER_NAME(name) #name,
+    static const char *const header[] = { KNTWR_RENDER_FIELDS(KNTWR_RENDER_NAME) };
+    static const char *const row[] = { KNTWR_RENDER_ROW_FIELDS(KNTWR_RENDER_NAME) };
+#undef KNTWR_RENDER_NAME
+    static const char *const classes[] = { KNTWR_RENDER_CLASSES };
+    static const char *const modes[] = { KNTWR_RENDER_MODES };
+    const uint32_t *w = r->last.render_diagnostic_words;
+    size_t i, c, m;
+    if (!r->opt.render_diagnostics) return;
+    sb_fmt(b, "  \"render_diagnostics\": {\"have_status\": %s", r->have_status ? "true" : "false");
+    for (i = 0; i < _countof(header); ++i)
+        sb_fmt(b, ", \"%s\": %lu", header[i], (unsigned long)*w++);
+    for (c = 0; c < _countof(classes); ++c) {
+        sb_fmt(b, ", \"%s\": {", classes[c]);
+        for (m = 0; m < _countof(modes); ++m) {
+            sb_fmt(b, "%s\"%s\": {", m ? ", " : "", modes[m]);
+            for (i = 0; i < _countof(row); ++i)
+                sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", row[i], (unsigned long)*w++);
+            sb_fmt(b, "}");
+        }
+        sb_fmt(b, "}");
+    }
+    sb_fmt(b, "},\n");
+}
+
 static void sb_snapshot_workers(Sb *b, const Run *r)
 {
     static const char *const names[KNTWR_SNAPSHOT_WORKERS_WORDS] = { KNTWR_SNAPSHOT_WORKERS_LABELS };
@@ -5846,12 +5948,21 @@ static BOOL write_receipt(Run *r, int exit_code)
     GetSystemTimePreciseAsFileTime(&now);
     sb_put(&b, "{\n", 2);
     sb_fmt(&b, "  \"tool\": \"KNTWR.exe\",\n  \"abi\": %u,\n", KNTWR_ABI);
+    if (r->opt.sample_stream[0]) {
+        char binding_json[512];
+        if (!kntwr_sample_collector_binding_json(&r->sample_stream, exit_code >= 0,
+                !r->opt.timer_stream[0] || r->timer_stream.complete, binding_json, sizeof binding_json)) b.oom = TRUE;
+        else sb_fmt(&b, "  %s,\n", binding_json);
+    }
     iso_time(&r->t_start, ts, sizeof ts);
     sb_fmt(&b, "  \"started\": \"%s\",\n", ts);
     iso_time(&now, ts, sizeof ts);
     sb_fmt(&b, "  \"finished\": \"%s\",\n", ts);
     if (exit_code < 0)
-        sb_fmt(&b, "  \"receipt_complete\": false,\n  \"exit_code\": null,\n  \"outcome\": ");
+        sb_fmt(&b, r->opt.sample_stream[0] ? "  \"exit_code\": null,\n  \"outcome\": " :
+               "  \"receipt_complete\": false,\n  \"exit_code\": null,\n  \"outcome\": ");
+    else if (r->opt.sample_stream[0])
+        sb_fmt(&b, "  \"exit_code\": %d,\n  \"outcome\": ", exit_code);
     else
         sb_fmt(&b, "  \"receipt_complete\": true,\n  \"exit_code\": %d,\n  \"outcome\": ", exit_code);
     sb_wstr(&b, r->outcome ? r->outcome : L"unknown");
@@ -6012,6 +6123,9 @@ static BOOL write_receipt(Run *r, int exit_code)
            r->game_terminated ? "true" : "false", (unsigned long)r->game_stop_error);
     sb_trace(&b, r->trace);
     sb_tick_log(&b, r);
+    if (r->opt.army_storm_sample_ms)
+        sb_fmt(&b, "  \"profile_site\": %lu,\n  \"army_storm_sample_ms\": %lu,\n",
+               (unsigned long)(r->opt.profile_site - 1), (unsigned long)r->opt.army_storm_sample_ms);
     sb_profile_modules(&b, r);
     sb_brain(&b, r);
     sb_brain_states(&b, r);
@@ -6026,6 +6140,11 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_army_storm(&b, r);
     sb_army_residual(&b, r);
     sb_army_solver(&b, r);
+    if (r->have_status) {
+        const uint32_t *regroup = r->last.army_regroup_words;
+        sb_fmt(&b, "  \"army_regroup\": {\"invocations\": %lu, \"optimized_components\": %lu, \"native_components\": %lu, \"saturated\": %s},\n",
+               (unsigned long)regroup[0], (unsigned long)regroup[1], (unsigned long)regroup[2], regroup[3] ? "true" : "false");
+    } else sb_fmt(&b, "  \"army_regroup\": null,\n");
     sb_alloc_census(&b, r);
     sb_record_arena(&b, r);
     sb_arena(&b, r);
@@ -6038,6 +6157,8 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_tick_spin(&b, r);
     sb_pool_census(&b, r);
     sb_snapshot_workers(&b, r);
+    sb_render_diagnostics(&b, r);
+    sb_brain_stage_census(&b, r);
     sb_army_parallel(&b, r);
     sb_brain_hot(&b, r);
     sb_engage_census(&b, r);
@@ -6081,14 +6202,19 @@ static BOOL write_receipt(Run *r, int exit_code)
         sb_fmt(&b, "},\n");
     } else sb_fmt(&b, "  \"ai_deferred\": null,\n");
     if (r->have_status && (r->cfg.ai_ctrl_flags & KNTWR_AI_CTRL_MODE_MASK)) {
-        /* Words 16..23 belong to the brain levers when one is on (their own receipt objects carry them); 24..31 to claim-once. */
-        const unsigned ctrl_count = (r->cfg.ai_ctrl_flags & KNTWR_AI_BRAIN_STEP_BITS) ? 16u : 24u;
         unsigned ctrl_index;
         sb_fmt(&b, "  \"ai_ctrl\": {\"flags\": %lu", (unsigned long)r->cfg.ai_ctrl_flags);
-        for (ctrl_index = 0; ctrl_index < ctrl_count; ++ctrl_index)
+        for (ctrl_index = 0; ctrl_index < 16; ++ctrl_index)
             sb_fmt(&b, ", \"%s\": %lu", k_ai_ctrl_reuse_metrics[ctrl_index], (unsigned long)r->last.ai_ctrl_reuse_words[ctrl_index]);
         sb_fmt(&b, "},\n");
     } else sb_fmt(&b, "  \"ai_ctrl\": null,\n");
+    if (r->have_status && ai_ctrl_geometry_measured(&r->last, r->cfg.ai_ctrl_flags)) {
+        unsigned i;
+        sb_fmt(&b, "  \"ai_ctrl_geometry\": {");
+        for (i = 0; i < KNTWR_AI_CTRL_GEOMETRY_WORDS; ++i)
+            sb_fmt(&b, "%s\"%s\": %lu", i ? ", " : "", k_ai_ctrl_geometry_metrics[i], (unsigned long)r->last.ai_ctrl_geometry_words[i]);
+        sb_fmt(&b, "},\n");
+    } else sb_fmt(&b, "  \"ai_ctrl_geometry\": null,\n");
     if (r->have_status && (r->cfg.ai_ctrl_flags & KNTWR_AI_CLAIM_BITS)) {
         const uint32_t *cw = r->last.ai_ctrl_reuse_words;
         sb_fmt(&b, "  \"ai_claim_once\": {\"mode\": \"%s\", \"calls\": %lu, \"entries\": %lu, \"masked_recomputes\": %lu, \"calls_masked\": %lu, \"refused_state\": %lu, "
@@ -6127,7 +6253,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     } else sb_fmt(&b, "  \"brain_target_cull\": null,\n");
     if (r->have_status && r->cfg.ai_prepass_flags) {
         unsigned prepass_index;
-        sb_fmt(&b, "  \"ai_prepass_census\": {\"flags\": %lu", (unsigned long)r->cfg.ai_prepass_flags);
+        sb_fmt(&b, "  \"ai_prepass_census\": {\"requested_flags\": %lu", (unsigned long)r->cfg.ai_prepass_flags);
         for (prepass_index = 0; prepass_index < KNTWR_AI_PREPASS_CENSUS_WORDS; ++prepass_index)
             sb_fmt(&b, ", \"%s\": %lu", k_ai_prepass_census_metrics[prepass_index], (unsigned long)r->last.ai_prepass_census_words[prepass_index]);
         sb_fmt(&b, "},\n");
@@ -6207,6 +6333,14 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_u32_array(&b, "snapshot_words", s->snapshot_words, KNTWR_SNAPSHOT_WORKERS_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "brain_hot_words", s->brain_hot_words, KNTWR_BRAIN_HOT_WORDS);
+            if (r->opt.brain_stage_census) {
+                sb_fmt(&b, ",\n    ");
+                sb_u32_array(&b, "brain_stage_words", s->brain_stage_words, KNTWR_BRAIN_STAGE_WORDS);
+            }
+            if (r->opt.render_diagnostics) {
+                sb_fmt(&b, ",\n    ");
+                sb_u32_array(&b, "render_diagnostic_words", s->render_diagnostic_words, KNTWR_RENDER_DIAGNOSTIC_WORDS);
+            }
             sb_fmt(&b, "\n");
             sb_put(&b, "  }\n", 4);
         }
@@ -6683,6 +6817,7 @@ static int finish(Run *r, int code, const wchar_t *outcome)
     if (r->trace) { HeapFree(GetProcessHeap(), 0, r->trace); r->trace = NULL; }
     if (r->tick_log.entries) { HeapFree(GetProcessHeap(), 0, r->tick_log.entries); r->tick_log.entries = NULL; }
     if (r->tick_log.receipt_storage) { HeapFree(GetProcessHeap(), 0, r->tick_log.receipt_storage); r->tick_log.receipt_storage = NULL; }
+    kntwr_sample_collector_close(&r->sample_stream);
     if (r->proc) { CloseHandle(r->proc); r->proc = NULL; }
     if (r->exe_file) { CloseHandle(r->exe_file); r->exe_file = NULL; }
     if (r->dll_file) { CloseHandle(r->dll_file); r->dll_file = NULL; }
@@ -7157,9 +7292,12 @@ static int install_runtime(Run *r)
     r->cfg.scheduling_flags = (r->opt.tick_spin_assist ? KNTWR_TICK_SPIN_ASSIST : 0u) |
                               (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
+                              (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
+                              (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
+                              (r->opt.sample_stream[0] ? KNTWR_SAMPLE_STREAM : 0u) |
                               (r->opt.arena_shift << KNTWR_RECORD_ARENA_SHIFT);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
@@ -7653,7 +7791,9 @@ static BOOL launch_game(Run *r)
         si.wShowWindow = SW_SHOWNOACTIVATE;
     }
     say(L"Launching: %ls\n  working directory: %ls\n", cmd, r->game_dir);
-    if (r->opt.army_storm_census) say(L"  army storm census: ON, storm-gated sampler threshold %lu ms (0 = sampler unchanged)\n", (unsigned long)r->opt.army_storm_sample_ms);
+    if (r->opt.army_storm_census) say(L"  army storm census: ON\n");
+    if (r->opt.army_storm_sample_ms) say(L"  profile site %lu: sample after %lu ms\n",
+        (unsigned long)(r->opt.profile_site - 1), (unsigned long)r->opt.army_storm_sample_ms);
     if (r->opt.army_solver_memo || r->opt.army_solver_shadow) say(L"  army solver: %ls\n", r->opt.army_solver_memo ? L"MEMO (kernel replaces the native flag=1 solver)" : L"SHADOW (native authoritative, kernel compared)");
     if (r->opt.army_solver_workers) say(L"  army solver workers: ON (parallel supported solves; native ordered validated commit)\n");
     if (r->opt.alloc_census || r->opt.alloc_fix)
@@ -7664,6 +7804,8 @@ static BOOL launch_game(Run *r)
     if (r->opt.wounded) say(L"  wounded: ON %lu%% (GAMEPLAY change: shot deaths enter the native wounded/crawl loops instead of a static corpse; all multiplayer peers must use the same setting)\n", (unsigned long)r->opt.wounded_pct);
     if (r->opt.deferred_tick_join) say(L"  deferred tick join: ON (EXPERIMENTAL; orders can shift by one tick; every multiplayer peer must match)\n");
     if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
+    if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
+    if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
     if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
     if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
     if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
@@ -8074,8 +8216,8 @@ static void usage(void)
         L"                        route, sub-brackets the preparation/FSM/formation calls, and keeps the top-8 storm ticks (site 18\n"
         L"                        > 3 x its running 256-tick median) in army_storm_words (receipt army_storm); the longest unit,\n"
         L"                        route-unit count/us and >=5 ms units per tick go to tick-log slots 110/111. Default off.\n"
-        L"  --army-storm-sample-ms N  with --army-storm-census, --profile and --profile-site 18: the sampler admits a\n"
-        L"                        sample only once site 18 has been in progress for N ms (1..255), profiling just the storm tails.\n"
+        L"  --army-storm-sample-ms N  with profile and --profile-site 6, 18 or 34: sample the selected site's thread after\n"
+        L"                        N ms (1..255). No census required. Site 34 requires async AI off.\n"
         L"  --tick-pcore          requires profile or a simulation feature: on a hybrid CPU the thread executing a routed tick is\n"
         L"                        hard-pinned to the P cores (highest efficiency class) for the tick body and restored afterwards.\n"
         L"                        Placement only; inert on a non-hybrid host. Every tick-log entry carries the core census (flags).\n"
@@ -8088,6 +8230,8 @@ static void usage(void)
         L"  --pool-census         measurement-only, explicit opt-in (never --features all); observes pool work inside/outside ticks.\n"
         L"                        Pool body VA/label, dispatch wall, chunk occupancy and straggler timing in receipt/status;\n"
         L"                        paired TSC/QPC calibration, 24 keyed rows plus overflow; instrumentation adds overhead.\n"
+        L"  --render-diagnostics  Count render submissions, consumed groups and native failures in the receipt. No images.\n"
+        L"  --brain-stage-census  Sample actual serial site 6 callbacks every 64 calls; diagnostic receipt only.\n"
         L"  --snapshot-workers    EXPERIMENTAL, explicit opt-in only (never --features all): replace the 78BE50 snapshot task's\n"
         L"                        recursive TBB decomposition with 256-item ntw_pool chunks. Same 79FF50 body and arguments;\n"
         L"                        original fallback for empty/malformed ranges and inline execution if the pool is unavailable.\n"
@@ -8111,7 +8255,7 @@ static void usage(void)
     say(L"%ls",
         L"  --ai-ctrl-census      needs a routed tick (profile or a simulation feature); excludes ai_ctrl/ai_async2: AI controller scoring\n"
         L"                        batches observed (batches, scorer calls, eligible units, histogram repeats, B44/B41 transitions inside\n"
-        L"                        a batch); native always executes (ai_ctrl words, one line)\n"
+        L"                        a batch); native always executes (ai_ctrl and ai_ctrl_geometry counters)\n"
         L"  --ai-ctrl-histogram   the node scorer's seven-counter histogram is computed once per scoring batch and served from a copy\n"
         L"  --ai-ctrl-geometry    identity/pose/region-distance reuse inside a scoring batch\n"
         L"  --ai-ctrl-verify      with --ai-ctrl-histogram/-geometry: recompute native for every served value; a mismatch returns the\n"
@@ -8153,10 +8297,10 @@ static void usage(void)
         L"                        search cooldown is set to (agent+0x2C & 0xF) ticks (the engine's own per-man jitter, 0..15), so a target-loss\n"
         L"                        wave of searches spreads over 16 ticks; meanwhile the man has no target (walks to its slot or stands, as in the\n"
         L"                        native 40..55-tick failed-search wait). Forced melee targets (enemy within 3 m), the periodic 64-tick clear and the\n"
-        L"                        failed-search cooldown stay native. Needs a routed tick (e.g. --features all) and excludes ai_ctrl and\n"
-        L"                        --ai-ctrl-geometry (brain_retarget_jitter row: tracker_calls, losses, jittered, delay_sum)\n"
+        L"                        failed-search cooldown stay native. Needs a routed tick (e.g. --features all) and excludes ai_ctrl\n"
+        L"                        (brain_retarget_jitter row: tracker_calls, losses, jittered, delay_sum)\n"
         L"  --brain-target-cull   bit-exact host mirror of soldier-brain melee target search 0x553420 (src/brain/kntwr_target_cull.h); no gameplay\n"
-        L"                        change. Needs a routed tick, excludes ai_ctrl/--ai-ctrl-geometry and --brain-target-cull-shadow\n"
+        L"                        change. Needs a routed tick, excludes ai_ctrl and --brain-target-cull-shadow\n"
         L"  --brain-target-cull-shadow  native answers every target search while the host replacement runs beside it and is compared (mismatch\n"
         L"                        counters in the brain_target_cull row); excludes --brain-target-cull\n"
         L"  --workers N           worker threads 1..16 (default 8; pool supports 31, keep <= hardware threads - 2 for the tick and render threads)\n"
@@ -8174,6 +8318,7 @@ static void usage(void)
         L"                        profile, grid_census or ai_census also writes FILE.profile.bin at observation end (before exit/stop)\n"
         L"  --tick-log FILE       retain every observed tick (10 ms launcher polls, maximum 200000 entries)\n"
         L"                        write KNTWRTLOG binary at observation end; receipt includes summary and loss count\n"
+        L"  --sample-ring PATH    sampled IP + validated scan candidates (not unwinds); samples.nts1 basename, explicit profile\n"
         L"  --no-activate         launch the game without installing the runtime\n"
         L"  --check               read-only: resolve the game folder (saved config, then every Steam library; never a picker),\n"
         L"                        print it with workers and the Steam state; no dialog, nothing started, nothing saved\n"
@@ -8334,6 +8479,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--loco-parallel")) o->loco_parallel = TRUE;
         else if (!wcscmp(name, L"--loco-owned-services")) o->loco_owned = TRUE;
         else if (!wcscmp(name, L"--brain-census")) o->brain_census = TRUE;
+        else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
         else if (!wcscmp(name, L"--brain-timing")) o->brain_timing = TRUE;
         else if (!wcscmp(name, L"--brain-node-shadow")) o->brain_node_shadow = TRUE;
         else if (!wcscmp(name, L"--brain-fire-shadow")) o->brain_fire_shadow = TRUE;
@@ -8376,6 +8522,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--tick-spin-assist")) o->tick_spin_assist = TRUE;
         else if (!wcscmp(name, L"--pool-census")) o->pool_census = TRUE;
         else if (!wcscmp(name, L"--snapshot-workers")) o->snapshot_workers = TRUE;
+        else if (!wcscmp(name, L"--render-diagnostics")) o->render_diagnostics = TRUE;
         else if (!wcscmp(name, L"--battle-dod")) { o->battle_dod = TRUE; o->snapshot_workers = TRUE; }
         else if (!wcscmp(name, L"--army-parallel")) o->army_parallel = TRUE;
         else if (!wcscmp(name, L"--army-solver-memo")) o->army_solver_memo = TRUE;
@@ -8485,6 +8632,16 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
             NEEDVAL();
             if (!val[0] || wcslen(val) >= MAXP) { errsay(L"--tick-log needs a nonempty path shorter than MAXP.\n"); return -1; }
             wcscpy_s(o->tick_log, MAXP, val);
+        }
+        else if (!wcscmp(name, L"--sample-ring")) {
+            const wchar_t *leaf, *slash;
+            NEEDVAL();
+            if (!val[0] || wcslen(val) >= MAXP) { errsay(L"--sample-ring needs a nonempty path shorter than MAXP.\n"); return -1; }
+            leaf = wcsrchr(val, L'\\'); slash = wcsrchr(val, L'/');
+            if (!leaf || (slash && slash > leaf)) leaf = slash;
+            leaf = leaf ? leaf + 1 : val;
+            if (wcscmp(leaf, L"samples.nts1") != 0) { errsay(L"--sample-ring PATH must end in samples.nts1.\n"); return -1; }
+            wcscpy_s(o->sample_stream, MAXP, val);
         }
         else if (!wcscmp(name, L"--features")) {
             NEEDVAL();
@@ -8616,10 +8773,9 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         o->ai_claim_once = TRUE;
     /* The shipping set also implies the bit-exact melee target-search replacement (--brain-target-cull; tc-shadow/tc-shadow2:
        4.7 M compares, 0 mismatches; frontier: brain >80 ms 21 ticks -> 0, brain max 168 -> 49 ms, mean brain -2.4 ms/tick;
-       perf bad / waterloo unchanged at p50). --brain-target-cull-shadow, --ai-ctrl-geometry and ai_ctrl opt out.
+       perf bad / waterloo unchanged at p50). --brain-target-cull-shadow and ai_ctrl opt out.
        --brain-retarget-jitter (NO-GO as a lever, behaviour change) is never implied. */
-    if ((o->mask & KNTWR_ALL) == KNTWR_ALL && !(o->mask & KNTWR_AI_CTRL) && !o->brain_target_cull_shadow &&
-        !(o->ai_ctrl_flags & KNTWR_AI_CTRL_GEOMETRY))
+    if ((o->mask & KNTWR_ALL) == KNTWR_ALL && !(o->mask & KNTWR_AI_CTRL) && !o->brain_target_cull_shadow)
         o->brain_target_cull = TRUE;
     /* The shipping set also implies pathfinder +0x17C waypoint subnode leak reclamation
        (--alloc-fix; lh-fix/lh-fix600: 3.00 M nodes / 336.3 MiB reclaimed in 1800 s, non-arena heap leak slope
@@ -8724,10 +8880,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if ((o->brain_target_cull || o->brain_target_cull_shadow || o->brain_retarget_jitter) &&
-        ((o->brain_target_cull && o->brain_target_cull_shadow) || (o->ai_ctrl_flags & KNTWR_AI_CTRL_GEOMETRY) || (o->mask & KNTWR_AI_CTRL) ||
+        ((o->brain_target_cull && o->brain_target_cull_shadow) || (o->mask & KNTWR_AI_CTRL) ||
          !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT)))) {
         errsay(L"--brain-target-cull / --brain-target-cull-shadow / --brain-retarget-jitter need a routed tick (add profile or a simulation feature, e.g. --features all), "
-               L"exclude the ai_ctrl feature and --ai-ctrl-geometry; --brain-target-cull and --brain-target-cull-shadow are exclusive.\n");
+               L"exclude the ai_ctrl feature; --brain-target-cull and --brain-target-cull-shadow are exclusive.\n");
         return -1;
     }
     if (o->ai_prepass_flags && (o->mask & KNTWR_AI_ASYNC2)) {
@@ -8754,11 +8910,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--army-storm-census and --army-unit-shadow are exclusive (both bind sites 101/103).\n");
         return -1;
     }
-    /* The gated sampler is generic in the runtime (entry QPC of the selected --profile-site); the launcher admits site 18
-       (with the storm census) and site 34 (planner think tails, no census needed). */
     if (o->army_storm_sample_ms &&
-        (!(o->mask & KNTWR_PROFILE) || (o->profile_site != 7u && o->profile_site != 19u && o->profile_site != 35u) || (o->profile_site == 19u && !o->army_storm_census))) {
-        errsay(L"--army-storm-sample-ms requires --profile (or a feature list containing profile) and --profile-site 18 (with --army-storm-census), --profile-site 34 or --profile-site 6.\n");
+        (!(o->mask & KNTWR_PROFILE) || (o->profile_site != 7u && o->profile_site != 19u && o->profile_site != 35u) ||
+         (o->profile_site == 35u && (o->mask & KNTWR_AI_ASYNC)))) {
+        errsay(L"--army-storm-sample-ms requires --profile (or a feature list containing profile) and --profile-site 6, 18 or 34 (34 requires async AI off).\n");
         return -1;
     }
     if ((o->tick_pcore || o->tick_core_ab) &&
@@ -8819,6 +8974,12 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
     }
     if (!o->ai_deferred && (o->ai_deferred_k != KNTWR_AI_DEFERRED_DEFAULT_K || o->ai_deferred_budget != KNTWR_AI_DEFERRED_DEFAULT_BUDGET)) {
         errsay(L"--ai-deferred-k / --ai-deferred-budget require --ai-deferred.\n");
+        return -1;
+    }
+    if (o->brain_stage_census &&
+        (!(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT)) ||
+         (o->mask & (KNTWR_BRAIN | KNTWR_BRAIN2)) || o->brain_hot || o->battle_dod)) {
+        errsay(L"--brain-stage-census needs a manager-routed tick and excludes brain, brain2, --brain-hot and --battle-dod.\n");
         return -1;
     }
     if ((o->mask & KNTWR_BRAIN) && !(o->mask & KNTWR_PROFILE)) {
@@ -8974,6 +9135,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--exit-game-after-observe requires nonzero --observe-seconds and runtime activation (or --formation-census with --no-activate).\n");
         return -1;
     }
+    if (o->sample_stream[0] && (!(o->mask & KNTWR_PROFILE) || !o->activate || !o->receipt[0])) {
+        errsay(L"--sample-ring requires explicit profile, runtime activation and --receipt; it enables none automatically.\n");
+        return -1;
+    }
     if (o->setup && (o->game[0] || o->validate_only || o->no_launch)) {
         errsay(L"--setup cannot be combined with --game, --check/--validate-only or --no-launch.\n");
         return -1;
@@ -9064,9 +9229,12 @@ static int run_main(Run *r, int argc, wchar_t **argv)
     r->cfg.scheduling_flags = (r->opt.tick_spin_assist ? KNTWR_TICK_SPIN_ASSIST : 0u) |
                               (r->opt.pool_census ? KNTWR_POOL_CENSUS : 0u) |
                               (r->opt.snapshot_workers ? KNTWR_SNAPSHOT_WORKERS : 0u) |
+                              (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
+                              (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
+                              (r->opt.sample_stream[0] ? KNTWR_SAMPLE_STREAM : 0u) |
                               (r->opt.arena_shift << KNTWR_RECORD_ARENA_SHIFT);
     r->cfg.va_watch_flags |= (r->opt.army_solver_memo ? KNTWR_ARMY_SOLVER_MEMO : 0u) | (r->opt.army_solver_shadow ? KNTWR_ARMY_SOLVER_SHADOW : 0u) |
                              (r->opt.alloc_census ? KNTWR_ALLOC_CENSUS : 0u) | (r->opt.alloc_fix ? KNTWR_ALLOC_FIX : 0u) |
@@ -9104,6 +9272,10 @@ static int run_main(Run *r, int argc, wchar_t **argv)
     if (r->opt.activate || r->opt.validate_only || r->opt.setup) {
         if (!validate_runtime(r)) return finish(r, EXIT_VALIDATE, L"unusable runtime DLL");
     }
+    if ((r->opt.timer_stream[0] && !r->dll.timer_rva) || (r->opt.sample_stream[0] && !r->dll.sample_rva)) {
+        errsay(L"A requested capture export is absent from the validated runtime DLL; no process was launched.\n");
+        return finish(r, EXIT_VALIDATE, L"requested capture export absent");
+    }
     if (r->opt.setup) {
         if (!kntwr_setup_save(r->game_dir)) {
             wchar_t cfg[MAXP];
@@ -9126,11 +9298,14 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.deferred_tick_join) say(L"  deferred tick join: ON (EXPERIMENTAL; orders can shift by one tick; every multiplayer peer must match)\n");
         if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
         if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
+        if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
+        if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
         if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
         if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
         if (r->opt.army_parallel) say(L"  army parallel: ON (EXPERIMENTAL frozen-stage foreign/planner reads; 3-unit chunks, ordered native commits; never implied by --features all)\n");
         if (r->opt.engage_census) say(L"  engage census: ON (read-only observer after every routed tick)\n");
         if (r->opt.allow_concurrent) say(L"  concurrent: ALLOWED (a second game instance may run; timings are not comparable between concurrent runs)\n");
+        if (r->opt.sample_stream[0]) say(L"  sampled context: requested (read-only validation; no output created)\n");
         say(L"Validation complete; nothing was started.\n");
         return finish(r, EXIT_OK, L"validated");
     }
@@ -9172,6 +9347,22 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         }
         if (r->remote_leaked) say(L"A remote thread timed out inside the game; its memory is intentionally retained until the game exits.\n");
         return finish(r, code, code == EXIT_INTERRUPTED ? L"interrupted before install" : L"runtime installation failed");
+    }
+    kntwr_sample_collector_init(&r->sample_stream, r->proc,
+        r->dll.sample_rva ? r->dll_base + r->dll.sample_rva : 0u,
+        r->opt.sample_stream, r->opt.sample_stream[0] != 0);
+    r->sample_stream.expected_image_base = r->exe_base;
+    r->sample_stream.expected_runtime_base = r->dll_base;
+    if (r->sample_stream.requested && !r->opt.timer_stream[0]) {
+        uint8_t session[16];
+        LARGE_INTEGER frequency;
+        DWORD launcher = GetCurrentProcessId();
+        memcpy(session, &r->pid, 4);
+        memcpy(session + 4, &r->created, 8);
+        memcpy(session + 12, &launcher, 4);
+        if (!QueryPerformanceFrequency(&frequency) ||
+            !kntwr_sample_collector_bind(&r->sample_stream, session, (uint64_t)frequency.QuadPart))
+            return finish(r, EXIT_RECEIPT, L"sample session binding failed");
     }
     code = monitor(r);
     /* Requested game exit keeps safety hooks resident through native world

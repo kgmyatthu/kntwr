@@ -3,6 +3,7 @@
 #include <intrin.h>
 #include <string.h>
 #include "native_fire.h"
+#include "native_brain_hot_helpers.h"
 #include "loco/native_sweep.h"
 
 static_assert(sizeof(void*) == 4, "sequence port requires the pinned x86 ABI");
@@ -31,49 +32,6 @@ float X87Product(float a, float b) {
  __asm { fstp result }
  return result;
 }
-// Preserve the original x87 rounding-control-sensitive doubled-coordinate
-// conversion (7F1587/7F15B6), including unsigned clamp after adding bias.
-U Cell(float scaled, U bias, U upper) {
- int v;
- const float half = -0.5f;
- __asm {
-  fld scaled
-  fadd st(0), st(0)
-  fadd half
-  fistp v
- }
- const U index = static_cast<U>(v >> 1) + bias;
- return index > upper ? upper : index;
-}
-// 7F14C0: read-only terrain occupancy lookahead, not a weapon predicate.
-// Owner snapshot capture samples live terrain under the site's serial barrier;
-// no terrain address or native call escapes into Run.
-bool TerrainProbe(U soldier, float scale, bool& blocked) {
- const int count = _mm_cvtt_ss2si(_mm_set_ss(Mul(F(soldier + 0x4F0), scale)));
- blocked = false;
- if (!count) return true;
- // Negative/indefinite conversion would mean billions of unsigned iterations.
- // Preserve owner behavior by refusing, never truncate the original loop.
- if (count < 0) return false;
- const U model = D(D(soldier + 0x28) + 8), terrain = D(model + 0xA0);
- const U angle = *reinterpret_cast<const uint16_t*>(soldier + 0x64);
- const float dx = F(delta + 0x176CFF8 + angle * 8), dz = F(delta + 0x176CFFC + angle * 8);
- const float step = F(delta + 0x1325D20);
- float distance = step;
- for (int n = 0; n != count; ++n, distance = Add(distance, step)) {
-  const float x = Add(Mul(dx, distance), F(soldier + 0x48));
-  const float z = Add(Mul(dz, distance), F(soldier + 0x50));
-  // Original JB treats unordered as outside; JBE upper bounds do likewise.
-  if (!(x >= F(model + 0x84)) || !(z >= F(model + 0x88)) ||
-      !Above(F(model + 0x8C), x) || !Above(F(model + 0x90), z)) continue;
-  const U ix = Cell(Mul(x, F(terrain + 0x24)), D(terrain + 0x10), D(terrain + 0x14));
-  const U iz = Cell(Mul(z, F(terrain + 0x24)), D(terrain + 0x10), D(terrain + 0x14));
-  if (D(D(terrain) + 4 * (ix + (iz << (D(terrain + 8) & 31)))) & 0x100) {
-   blocked = true; return true;
-  }
- }
- return true;
-}
 void Position(U descriptor, float out[2]) {
  const U transform = D(descriptor + 0x10);
  if (!transform) { out[0] = F(descriptor); out[1] = F(descriptor + 8); return; }
@@ -87,16 +45,8 @@ void CaptureBody(U soldier, Snapshot& s, const kntwr_sweep::WorkerScene* environ
  s.tick_step = F(delta + 0x131A7B0);
  s.sample_scale = F(delta + 0x1325CAC);
  const U holder = soldier + 0x394;
- const U inlineCount = D(holder + 0x28), spillCount = D(holder + 0x34), labels = D(holder + 0x4C);
- // Exact unsigned sum/ordering of 807490. Each foreign +88 is snapshotted
- // before Run; labels may change in site 6, so this is NOT a static scene read.
- const U total = inlineCount + spillCount;
- for (U i = 0; i < total; ++i) {
-  const U subject = i < inlineCount ? D(holder + 0x18 + 4 * i) : D(D(holder + 0x38) + 4 * (i - inlineCount));
-  const U label = i < labels ? D(holder + 0x3C + 4 * i) : D(D(holder + 0x5C) + 4 * (i - labels));
-  if (D(subject + 0x88) != label) { s.holder_changed = true; break; }
- }
- s.holder_valid = true;
+ const auto captured = [](U, U, U) { return true; };
+ s.holder_valid = kntwr_brain_hot_helpers::guard::LabelsMatch(holder, captured, s.holder_changed);
  const U state = D(soldier + 0x390);
  if (state == 2) {
   const U pending = D(soldier + 0x39C);
@@ -137,13 +87,13 @@ void CaptureBody(U soldier, Snapshot& s, const kntwr_sweep::WorkerScene* environ
  if (state != 4 && state != 5) return;
  const float threshold = F(soldier + 0x4F4);
  if (Above(threshold, F(soldier + 0x148)) || Above(threshold, F(soldier + 0x14C))) return;
- s.terrain_known = TerrainProbe(soldier, s.sample_scale, s.terrain_blocked);
+ s.terrain_known = kntwr_brain_hot_helpers::guard::TerrainProbe(soldier, s.sample_scale, delta, captured, s.terrain_blocked);
  if (!s.terrain_known || !s.terrain_blocked) return;
  const U model = D(D(soldier + 0x28) + 8);
  if (environment && environment->built && environment->model == model)
   s.environment = environment;
  // Original converts unsigned tick through double, then rounds to float.
- s.candidate_time = Mul(static_cast<float>(static_cast<double>(D(model + 0x58))), s.tick_step);
+ s.candidate_time = Mul(kntwr_brain_hot_helpers::guard::UnsignedFloat(D(model + 0x58)), s.tick_step);
  if (Above(F(soldier + 0x5D4), s.candidate_time)) return;
  Position(soldier + 0x424, s.candidate_target); s.candidate_target_valid = true;
 }

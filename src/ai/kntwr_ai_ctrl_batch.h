@@ -19,6 +19,7 @@ struct AiCtrlBatch {
     void* C;        // scorer context (P+0x68; +0xC count, +0x10 unit array alias the planner unit list)
     void* R;        // resolved region/scoring object, published by the geometry slice (ai_ctrl_batch_set_region), else null
     int open;
+    uint32_t listRevision; // descriptor changes at scorer entry, including empty lists that skip the geometry loop
 };
 enum AiCtrlEnd { AI_CTRL_END_ASSIGN = 1, AI_CTRL_END_REFRESH = 2, AI_CTRL_END_CALLBACK = 3, AI_CTRL_END_EXIT = 4 };
 // Modes are kntwr_config::ai_ctrl_flags (KNTWR_AI_CTRL_*): CENSUS is shadow-only, HISTOGRAM serves the seven counters from a private
@@ -34,7 +35,7 @@ uint32_t ai_ctrl_batch_flags(void); // KNTWR_AI_CTRL_* currently live (latched-o
 
 namespace kntwr_ai_ctrl {
 typedef uint32_t U;
-// Status row words 0..15 (A half). Words 16..31 are the geometry half (kntwr_ai_ctrl_geometry::FillStatus).
+// Status words 0..15 here, 16..19 cull, 20..23 jitter, 24..31 claim. Geometry has a separate eight-word tail.
 enum Word : U {
     WBatches, WScorerCalls, WEligible, WHistCalls, WHistServed, WHistMismatch, WTransitions, WRepeatChanged,
     WEndAssign, WEndRefresh, WEndCallback, WEndExit, WMaxScorerBatch, WHistOutside, WHistFirst, WFlags,

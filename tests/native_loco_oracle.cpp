@@ -2513,6 +2513,8 @@ static U OwnedPhaseIndex(loco::OwnedTestPhase phase) {
     }
     return 3;
 }
+static std::vector<U> SpatialCells(const World& w) {
+    const Agent& agent = *w.agents[0]; const B* p = agent.b.p();
 static void ObserveOwned(U original, loco::Service service, U ordinal, loco::OwnedTestPhase phase) {
     const U p = OwnedPhaseIndex(phase);
     const U serial = Get<U>(reinterpret_cast<const void*>(static_cast<uintptr_t>(original)), 0x2c);
@@ -5290,7 +5292,9 @@ static void Cases() {
 
 int main(int argc, char** argv) {
     if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
+    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --relink-cases | --owned-service-cases | --spatial-census-cases | --spatial-census-fault-case | --spatial-publication-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
     Map(argv[1]); InstallHostSlots();
+        OwnedServiceCases(); OwnedValidationCases(); OwnedActivationCases(); OwnedFaultCases();
     if (argc == 3 && !std::strcmp(argv[2], "--brain-k0-cases")) {
         braink0::Cases();
         std::printf("PASS brain K0 cases=%u checks=%u\n", cases, checks);

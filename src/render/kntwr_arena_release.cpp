@@ -103,9 +103,151 @@ struct BirthHook {
     DWORD protection;
     bool owned, dirty;
 };
-// View birth stores, common SYSTEM destructor, and bounded scalar-factory probe.
-BirthHook g_birth[4] = {};
+// View/SYSTEM observers and the pose gates share one frozen install and rollback.
+constexpr U kObserverSites = 4, kPoseSites = 9, kHookCount = kObserverSites + kPoseSites;
+BirthHook g_birth[kHookCount] = {};
 volatile LONG g_tracking_records;
+U g_pose_resume[7] = {};
+kntwr_native_view::Failure g_pose_failure = nullptr;
+volatile U g_group_peak, g_request_peak;
+volatile LONG g_jumbo_allocations;
+
+inline U V(U va) { return va + g_delta; }
+
+struct Block {
+    unsigned char payload[kArenaBlockNextOffset];
+    Block* next;
+    U used;
+};
+struct Arena {
+    Block* head;
+    Block* current;
+    U blocks;
+    U unused[4];
+    unsigned char threaded;
+    U** provider;
+    U slots_vector[3];
+    Block** slots;
+    CRITICAL_SECTION lock;
+};
+static_assert(sizeof(Block)==kArenaBlockAllocBytes && offsetof(Block,used)==kArenaBlockUsedOffset);
+static_assert(offsetof(Arena,threaded)==0x1C && offsetof(Arena,provider)==0x20 &&
+              offsetof(Arena,slots)==0x30 && offsetof(Arena,lock)==0x34);
+
+__declspec(noreturn) void PoseFailure(U detail) {
+    g_pose_failure(detail);
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+
+void ObservePeak(volatile U& peak,U value) {
+    U previous=peak;
+    while(value>previous) {
+        const U actual=static_cast<U>(_InterlockedCompareExchange(
+            reinterpret_cast<volatile LONG*>(&peak),static_cast<LONG>(value),static_cast<LONG>(previous)));
+        if(actual==previous) break;
+        previous=actual;
+    }
+}
+
+void __fastcall GuardPoseCount(U count,U caller) {
+    // The first array has the largest stride and alignment of this whole group.
+    if(count>(UINT32_MAX-kArenaBlockAllocBytes-15u)/48u) PoseFailure(0x10CD420u);
+    if(caller==V(0x771465u)) ObservePeak(g_group_peak,count);
+}
+
+U BlockBytes(const Block* block) {
+    struct Provider { U table, index; HANDLE heap; };
+    struct Owner { const Block* base; Provider* provider; } owner;
+    using Resolve = Owner* (__cdecl *)(Owner*,const Block*);
+    reinterpret_cast<Resolve>(V(0xFF8950u))(&owner,block);
+    const SIZE_T size=HeapSize(owner.provider->heap,0,block);
+    if(size==SIZE_T(-1) || size<kArenaBlockAllocBytes) PoseFailure(0xFF8950u);
+    return static_cast<U>(size);
+}
+
+U AlignedOffset(const Block* block,U offset,U alignment) {
+    const U address=reinterpret_cast<U>(block)+offset;
+    return offset+((0u-address)&(alignment-1u));
+}
+
+// A claimed worker block's next link is not its private continuation. Only
+// the master can claim the first unclaimed successor, under the arena lock.
+void* AllocatePose(Arena* arena,U bytes,U exponent,bool threaded) {
+    if(exponent>=32) PoseFailure(0x79AF00u);
+    const U alignment=1u<<exponent;
+    if(bytes>UINT32_MAX-kArenaBlockAllocBytes-(alignment-1u)) PoseFailure(0x79AF00u);
+    ObservePeak(g_request_peak,bytes);
+    const U reserve=bytes+alignment;
+    const bool jumbo=reserve>kArenaBlockNextOffset;
+    const bool shared=threaded && arena->threaded;
+    Block** slot=nullptr;
+    if(shared && arena->provider) {
+        using SlotIndex = U (__fastcall *)(U**,void*);
+        const U index=reinterpret_cast<SlotIndex>((*arena->provider)[1])(arena->provider,nullptr);
+        slot=arena->slots+index;
+    } else if(shared) {
+        EnterCriticalSection(&arena->lock);
+    }
+
+    Block* block=slot ? *slot : arena->current;
+    U offset=0;
+    bool fits=false;
+    if(block && block->used<kArenaBlockNextOffset) {
+        if(jumbo) {
+            offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
+            fits=BlockBytes(block)>=offset+bytes;
+        } else {
+            offset=AlignedOffset(block,block->used,alignment);
+            fits=reserve<=kArenaBlockNextOffset-block->used;
+        }
+    }
+    if(!fits) {
+        if(slot) EnterCriticalSection(&arena->lock);
+        Block*& link=arena->head ? arena->current->next : arena->head;
+        block=link;
+        // A successor becomes current with logically zero usage. Check its
+        // tail before publishing anything, retaining an undersized successor.
+        if(block && jumbo) {
+            offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
+            if(BlockBytes(block)<offset+bytes) block=nullptr;
+        }
+        if(!block) {
+            const U size=jumbo ? kArenaBlockAllocBytes+alignment-1u+bytes : kArenaBlockAllocBytes;
+            using Allocate = Block* (__cdecl *)(U);
+            block=reinterpret_cast<Allocate>(V(0x10D3140u))(size);
+            if(!block) {
+                if(shared) LeaveCriticalSection(&arena->lock);
+                PoseFailure(0x10D3140u);
+            }
+            block->next=link;
+            block->used=0;
+            link=block;
+            ++arena->blocks;
+            if(jumbo) {
+                offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
+                _InterlockedIncrement(&g_jumbo_allocations);
+            }
+        } else {
+            block->used=0;
+        }
+        arena->current=block;
+        if(slot) {
+            *slot=block;
+            LeaveCriticalSection(&arena->lock);
+        }
+        if(!jumbo) offset=AlignedOffset(block,0,alignment);
+    }
+    block->used=jumbo ? kArenaBlockNextOffset : block->used+reserve;
+    if(shared && !slot) LeaveCriticalSection(&arena->lock);
+    return reinterpret_cast<unsigned char*>(block)+offset;
+}
+
+void* __fastcall SerialPose(Arena* arena,U bytes,U exponent) {
+    return AllocatePose(arena,bytes,exponent,false);
+}
+void* __fastcall ThreadedPose(Arena* arena,U bytes,U exponent) {
+    return AllocatePose(arena,bytes,exponent,true);
+}
 
 void __cdecl ObserveEmpty(U system) {
     if (kntwr_record_arena::Armed) kntwr_record_arena::BeginLoad(system);
@@ -144,6 +286,122 @@ void __cdecl ObserveOwnedDisplay(U outer,U caller) {
 }
 
 #pragma code_seg(push, ".text$nvh")
+__declspec(naked) void SerialPoseGate() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov edx,[esp+4]
+        push dword ptr [esp+8]
+        call SerialPose
+        lock dec dword ptr [g_observer_depth]
+        ret 8
+    }
+}
+__declspec(naked) void ThreadedPoseGate() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov edx,[esp+4]
+        push dword ptr [esp+8]
+        call ThreadedPose
+        lock dec dword ptr [g_observer_depth]
+        ret 8
+    }
+}
+__declspec(naked) void PoseCountGate() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        push ecx
+        mov edx,[esp+4]
+        mov ecx,[esp+8]
+        call GuardPoseCount
+        pop ecx
+        mov eax,[esp+4]
+        push ebp
+        push esi
+        mov esi,ecx
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume]
+    }
+}
+// Each inline allocation uses alignment exponent 2. Stack offsets are those
+// of 770450, with the original nonvolatile registers live across the call.
+__declspec(naked) void Pose770CBB() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov [esp+14h],eax
+        mov edx,eax
+        mov ecx,esi
+        push 2
+        call ThreadedPose
+        mov [esp+10h],eax
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+4]
+    }
+}
+__declspec(naked) void Pose770E57() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov edx,eax
+        mov ecx,esi
+        push 2
+        call ThreadedPose
+        mov [esp+2Ch],eax
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+8]
+    }
+}
+__declspec(naked) void Pose770FE4() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov edx,[esp+20h]
+        mov ecx,esi
+        push 2
+        call ThreadedPose
+        mov edx,eax
+        mov [esp+20h],edx
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+12]
+    }
+}
+__declspec(naked) void Pose77148E() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov [esp+44h],eax
+        mov edx,eax
+        mov ecx,esi
+        push 2
+        call ThreadedPose
+        mov esi,eax
+        mov [esp+2Ch],esi
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+16]
+    }
+}
+__declspec(naked) void Pose771630() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov [esp+4Ch],ecx
+        mov edx,ecx
+        mov ecx,eax
+        push 2
+        call ThreadedPose
+        mov [esp+20h],eax
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+20]
+    }
+}
+__declspec(naked) void Pose7717E5() {
+    __asm {
+        lock inc dword ptr [g_observer_depth]
+        mov edx,[esp+4Ch]
+        mov ecx,eax
+        push 2
+        call ThreadedPose
+        mov edx,eax
+        mov [esp+10h],edx
+        lock dec dword ptr [g_observer_depth]
+        jmp dword ptr [g_pose_resume+24]
+    }
+}
 __declspec(naked) void EmptySystemCall() {
     __asm {
         pushfd
@@ -278,12 +536,54 @@ __declspec(naked) void ScalarFactoryHook() {
 }
 #pragma code_seg(pop)
 
+struct PoseSite {
+    U entry, span, resume;
+    void (*gate)();
+};
+const PoseSite kPose[kPoseSites]={
+    {0x79AF00,5,0,SerialPoseGate},
+    {0x10E9DC0,8,0,ThreadedPoseGate},
+    {0x10CD420,8,0x10CD428,PoseCountGate},
+    {0x770CBB,8,0x770E3B,Pose770CBB},
+    {0x770E57,6,0x770FD3,Pose770E57},
+    {0x770FE4,6,0x771174,Pose770FE4},
+    {0x77148E,8,0x771616,Pose77148E},
+    {0x771630,8,0x7717D2,Pose771630},
+    {0x7717E5,6,0x77198C,Pose7717E5}
+};
+
+// Relocation-free in both the stock and patched images. Include the group
+// producers, all skipped branches and the first eight bytes of each join.
+bool PosePinsMatch() {
+    static constexpr struct { U begin,end; uint64_t hash; } pins[]={
+        {0x79AF00,0x79AFF5,0xE86E481408A44934ull},
+        {0x10E9DC0,0x10E9F30,0x4481BBF796B44AABull},
+        {0x10CD420,0x10CD48D,0xA17878701AD47ED1ull},
+        {0x770C1D,0x77117C,0xC737CA44F0B45295ull},
+        {0x7713FB,0x771994,0xDA7B30528064220Aull}
+    };
+    __try {
+        for(const auto& pin:pins) {
+            uint64_t hash=0xCBF29CE484222325ull;
+            const auto* code=reinterpret_cast<const unsigned char*>(V(pin.begin));
+            for(U i=0;i<pin.end-pin.begin;++i) hash=(hash^code[i])*0x100000001B3ull;
+            if(hash!=pin.hash) return false;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
+
 U HookEnd(U begin,U resume_address) {
     const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
     for(U offset=0;offset+6<=256;++offset) {
         U operand=0;
         memcpy(&operand,code+offset+2,4);
-        if(code[offset]==0xFF && code[offset+1]==0x25 && operand==resume_address) return begin+offset+6;
+        if(resume_address && code[offset]==0xFF && code[offset+1]==0x25 && operand==resume_address) return begin+offset+6;
+        if(!resume_address && offset+10<=256 && code[offset]==0xF0 && code[offset+1]==0xFF &&
+           code[offset+2]==0x0D && code[offset+7]==0xC2 && code[offset+8]==8 && code[offset+9]==0) {
+            memcpy(&operand,code+offset+3,4);
+            if(operand==reinterpret_cast<U>(&g_observer_depth)) return begin+offset+10;
+        }
     }
     return 0;
 }
@@ -336,10 +636,14 @@ bool ObserverGuard(U& begin,U& end) {
         if(!ends[i]) return false;
         begin=(std::min)(begin,starts[i]);end=(std::max)(end,ends[i]);
     }
+    for(U i=0;i<kPoseSites;++i) {
+        const U start=reinterpret_cast<U>(kPose[i].gate);
+        const U finish=HookEnd(start,i<2 ? 0u : reinterpret_cast<U>(&g_pose_resume[i-2]));
+        if(!finish) return false;
+        begin=(std::min)(begin,start);end=(std::max)(end,finish);
+    }
     return true;
 }
-
-inline U V(U va) { return va + g_delta; }
 
 bool ReadWordSafe(U address, U& out) {
     __try {
@@ -532,6 +836,7 @@ U TrimArenaTail(U arena, U keep_blocks) {
     const U max_steps = (cnt - keep_blocks) + 4u;
     while (tail && freed < max_steps) {
         const U next = *reinterpret_cast<const U*>(static_cast<uintptr_t>(tail + kArenaBlockNextOffset));
+        g_words[kWTrimBytesFreed]+=BlockBytes(reinterpret_cast<const Block*>(tail));
         fn_free(reinterpret_cast<void*>(static_cast<uintptr_t>(tail)));
         ++freed;
         tail = next;
@@ -555,7 +860,6 @@ void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals, U system
             if (freed) {
                 ++g_words[kWTrimEvents];
                 g_words[kWTrimBlocksFreed] += freed;
-                g_words[kWTrimBytesFreed]  += freed * kArenaBlockAllocBytes;
             }
             g_trim_under[slot_idx] = 0u;
             g_trim_hw[slot_idx] = used_blocks;
@@ -582,6 +886,7 @@ U FreeAllArenaBlocks(U arena) {
     const U max_steps = cnt ? (cnt + 4u) : 512u;
     while (cur && freed < max_steps) {
         const U next = *reinterpret_cast<const U*>(static_cast<uintptr_t>(cur + kArenaBlockNextOffset));
+        g_words[kWTeardownBytesFreed]+=BlockBytes(reinterpret_cast<const Block*>(cur));
         fn_free(reinterpret_cast<void*>(static_cast<uintptr_t>(cur)));
         ++freed;
         cur = next;
@@ -626,7 +931,6 @@ void ExecuteTeardown(U scene, U ctx) {
     g_words[kWTeardownPoseBlocks]    += pose_freed;
     g_words[kWTeardownScratchBlocks] += scratch_freed;
     g_words[kWTeardownBlocksFreed]   += total_freed;
-    g_words[kWTeardownBytesFreed]    += total_freed * kArenaBlockAllocBytes;
 }
 
 void RunHeapOptimize(bool is_watermark) {
@@ -823,10 +1127,15 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
     if(ObserversInstalled())
         return g_base==image_base && g_system_original_callback==original_system &&
             (_InterlockedCompareExchange(&g_tracking_views,0,0)!=0)==observe_views;
-    if(!original_system) return false;
+    if(!original_system || !on_failure) return false;
     g_tracking_records=kntwr_record_arena::Armed ? 1 : 0;
     g_base=image_base; g_delta=image_base-kPreferredBase;
     g_system_original_callback=original_system;
+    g_pose_failure=on_failure;
+    g_group_peak=0;
+    g_request_peak=0;
+    g_jumbo_allocations=0;
+    if(!PosePinsMatch()) return false;
     if(observe_views && !kntwr_native_view::Start(on_failure)) return false;
     const unsigned char empty[10]={0xC7,0x85,0x00,0x82,0x02,0x00,0x00,0x00,0x00,0x00};
     const unsigned char display[8]={0x89,0x88,0x00,0x82,0x02,0x00,0x8B,0xCB};
@@ -859,15 +1168,21 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
                         static_cast<U>(reinterpret_cast<uintptr_t>(&DisplayStoreHook)),
                         static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemHook)),
                         static_cast<U>(reinterpret_cast<uintptr_t>(&ScalarFactoryHook))};
-    for(U i=0;i<4;++i) {
+    for(U i=0;i<kPoseSites;++i) {
+        auto& hook=g_birth[kObserverSites+i];
+        hook.address=V(kPose[i].entry);
+        hook.span=kPose[i].span;
+        memcpy(hook.stock,reinterpret_cast<const void*>(hook.address),8);
+        if(i>=2) g_pose_resume[i-2]=V(kPose[i].resume);
+    }
+    for(U i=0;i<kHookCount;++i) {
         if(!g_birth[i].address) continue;
         memcpy(g_birth[i].patch,g_birth[i].stock,8);
         g_birth[i].patch[0]=0xE9;
-        const U relative=targets[i]-g_birth[i].address-5;
+        const U target=i<kObserverSites ? targets[i] : reinterpret_cast<U>(kPose[i-kObserverSites].gate);
+        const U relative=target-g_birth[i].address-5;
         memcpy(g_birth[i].patch+1,&relative,4);
-        // Entries #2 and #3 displace six bytes. The two following pinned
-        // body bytes stay identical in the atomic eight-byte store.
-        if(i==2 || i==3) g_birth[i].patch[5]=0x90;
+        if(g_birth[i].span==6) g_birth[i].patch[5]=0x90;
     }
     const U destructorTarget=static_cast<U>(reinterpret_cast<uintptr_t>(&RenderRootDtorGate));
     const bool destructorWasOwned=g_slots[2].owned;
@@ -895,7 +1210,7 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
             kntwr_entry_patch::FrozenThreads peers;
             if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers)) {
                 finished=true;
-                bool matching=true;
+                bool matching=PosePinsMatch();
                 for(const auto& hook:g_birth) if(hook.address)
                     matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),hook.stock,8);
                 if(observe_views)
@@ -913,10 +1228,10 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
                             SwapArenaSlot(g_slots[2],true);
                         if(installed) installed=SwapArenaSlot(g_owner_slot,true);
                     }
-                    for(U i=0;i<4 && installed;++i)
+                    for(U i=0;i<kHookCount && installed;++i)
                         if(g_birth[i].address) installed=SwapBirthFrozen(g_birth[i],true);
                     if(!installed) {
-                        for(U i=4;i;--i) if(g_birth[i-1].owned) (void)SwapBirthFrozen(g_birth[i-1],false);
+                        for(U i=kHookCount;i;--i) if(g_birth[i-1].owned) (void)SwapBirthFrozen(g_birth[i-1],false);
                         if(g_owner_slot.owned) (void)SwapArenaSlot(g_owner_slot,false);
                         if(g_slots[2].owned && !destructorWasOwned) (void)SwapArenaSlot(g_slots[2],false);
                     }
@@ -982,7 +1297,7 @@ bool StopObservers() {
                    (!ReadWordSafe(g_owner_slot.address,slot) || slot!=
                     (g_owner_slot.owned ? g_owner_slot.replacement : g_owner_slot.original))) return false;
                 bool restored=true;
-                for(U i=4;i;--i) if(g_birth[i-1].owned && !SwapBirthFrozen(g_birth[i-1],false)) restored=false;
+                for(U i=kHookCount;i;--i) if(g_birth[i-1].owned && !SwapBirthFrozen(g_birth[i-1],false)) restored=false;
                 if((g_owner_slot.owned || g_owner_slot.protection_dirty) && !SwapArenaSlot(g_owner_slot,false)) restored=false;
                 if((g_slots[2].owned || g_slots[2].protection_dirty) && !SwapArenaSlot(g_slots[2],false)) restored=false;
                 for(auto& hook:g_birth) {
@@ -1099,11 +1414,13 @@ void Stop(StopMode mode) {
 
 void Sample(uint32_t* out_words) {
     if (!out_words) return;
-    if (!g_flags) {
-        for (U i = 0u; i < KNTWR_ARENA_WORDS; ++i) out_words[i] = 0u;
-        return;
-    }
     for (U i = 0u; i < KNTWR_ARENA_WORDS; ++i) out_words[i] = g_words[i];
+}
+
+void SamplePose(volatile U* visual) {
+    visual[KNTWR_POSE_GROUP_PEAK]=g_group_peak;
+    visual[KNTWR_POSE_REQUEST_PEAK]=g_request_peak;
+    visual[KNTWR_POSE_JUMBO_ALLOCS]=static_cast<U>(g_jumbo_allocations);
 }
 
 void OnVaWatch(uint32_t avail_mib) {

@@ -50,7 +50,7 @@ constexpr U kStockAvoidBitsetBytes = 0x2004u, kStockAvoidSerialCap = (kStockAvoi
 constexpr U kAvoidBitsetBytes = 0x8004u, kAvoidSerialCap = (kAvoidBitsetBytes / 4u) * 32u;               // 262,176
 constexpr U kAvoidTrailerBytes = 16u, kAvoidAllocBytes = kAvoidBitsetBytes + kAvoidTrailerBytes;         // 0x8014
 constexpr U kAvoidTrailerMagic = 0x4E545732u, kAvoidTrailerXor = 0xA5C35A3Cu;
-enum Kind : uint16_t { KindPort, KindDiffTeam, KindForeign, KindUnsupported, KindFault, KindSerialOutOfBounds };
+enum Kind : uint16_t { KindPort, KindDiffTeam, KindForeign, KindUnsupported, KindFault, KindSerialOutOfBounds, KindDeferred };
 enum Flag : uint16_t {
     FlagRUnit = 1,        // R+0x1F0 != 0 (S-side tracker appends R's key)
     FlagSUnit = 2,        // S+0x1F0 != 0 (R-side tracker appends S's key)
@@ -99,10 +99,12 @@ bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
 // Owner, after the callback pass (checks the runtime words, publishes timers and the maximum).
 void EndStage(Stage& stage, U contacts);
 // Pure; any thread with the owner's MXCSR/x87 control word installed. Never faults out.
-void Predict(const Stage& stage, Plan& plan, void* r, void* s);
+// During redistribution, deferFrames returns KindDeferred without following either LAND
+// frame. The owner must complete those rows with ordinary Predict after the label stores.
+void Predict(const Stage& stage, Plan& plan, void* r, void* s, bool deferFrames = false);
 void CountPlan(const Plan& plan);   // owner-side census of one plan
-// wallUs: QPC around the plan dispatch; threadUs: per-chunk QPC occupancy (elapsed inside each
-// chunk, including preemption; not CPU time) summed over owner+workers.
+// wallUs: dispatch start through the last plan chunk (not a longer redistribution tail).
+// threadUs: summed plan chunk QPC occupancy, not CPU time. Both include deferred owner work.
 void AddPlanTime(U wallUs, U threadUs);
 // Owner, in contact order. False on a fault, invalid live model/manager prerequisite or serial
 // contract violation. Selected stale/unsupported plans use the same owned arithmetic and explicit
@@ -115,7 +117,7 @@ bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original ori
     U& native_callbacks);
 void Sample(U out[WordCount]);
 // Avoidance bitset (model+0xC4, shared at combat+0x90 and avoid+0x90) enlargement hooks and counters.
-// AllocBitset/FreeBitset replace the model ctor/dtor allocator calls. AllocBitset requests 0x8014
+// For native-backed constructors AllocBitset requests 0x8014
 // bytes (0x8004 bitmap + validated identity trailer), zeroes the bitmap and records its generation.
 // Identity requires the current owning native heap allocation to span the trailer: old addresses and
 // trailers alone are never trusted. FreeBitset supplies the matched stock/enlarged allocation size.
@@ -130,8 +132,12 @@ void __cdecl CheckCreationSerial(U context_ref); // 0x7EB610 first stack argumen
 void __cdecl CheckAvoidWrite(U group, U agent);  // 0x629180 / 0x65FF20 this and first stack argument
 void ResetAvoidCounters();
 void ClearAvoidRegistry();
+// Only the large constructor binding may issue, after the permanent destructor is installed.
+// A slot can outlive any generation; exhaustion is permanent and selects native allocation.
+void* TryIssueAvoidBitset(U model);
 void* __cdecl AllocBitset(U requested_bytes);
-void __cdecl FreeBitset(void* block, U passed_bytes);
+// After Stop, classify private addresses but forward other blocks directly to the pinned native free.
+void __cdecl FreeBitset(void* block, U passed_bytes, U stopped_native_free = 0);
 bool IsEnlargedBitset(U bits_address);
 bool AdoptModelBitset(U model);
 void SampleAvoidWords(U& allocs, U& frees, U& serial_refusals, U& active_bytes);

@@ -2,6 +2,7 @@
 #define KNTWR_PROFILE_H
 #include <stdint.h>
 #include <stddef.h>
+#include "kntwr_sample_stream.h"
 
 /* ABI 8 keeps the ABI-7 status header, seven image histograms and 4612-byte
    tick-chain trailer unchanged. Then comes this tagged section, entirely LE
@@ -51,6 +52,10 @@ typedef struct kntwr_profile_runtime_wait { uint32_t rva, kind, count; } kntwr_p
 
 #ifdef __cplusplus
 
+extern "C" __declspec(dllexport) __declspec(align(64)) unsigned char kntwr_samples_v1[KNTWR_NTS1_TRAILER_BYTES];
+/* Owned-process native fixture only: nonzero thread_id starts the real sampler; zero joins it. */
+extern "C" __declspec(dllexport) uint32_t __stdcall kntwr_sample_stream_probe_v1(uint32_t thread_id, uint32_t scheduling_flags);
+
 struct kntwr_grid_census_status;
 /* Called only with the prior sampler stopped and runtime gates quiesced. */
 void kntwr_grid_census_reset(bool enabled);
@@ -62,8 +67,10 @@ extern volatile uint32_t kntwr_grid_census_site;
 /* Monitor-owned lifecycle. SetActive(false) drains the current sample before
    returning; call before publishing RESTORING/FAILED or reclaiming any code.
    Stop joins the sampler before freeing its one histogram allocation. */
+struct kntwr_clone_set;
 uint32_t kntwr_profile_start(uint32_t thread_id, uint32_t image_base, uint32_t image_size,
-                            uint32_t runtime_base, uint32_t clone_base, uint32_t clone_size);
+                            uint32_t runtime_base, uint32_t clone_base, uint32_t clone_size,
+                            uint32_t scheduling_flags, const kntwr_clone_set* clones);
 void kntwr_profile_set_active(bool active);
 uint32_t kntwr_profile_storage_bytes();
 /* Legacy all-thread/tick tables are gated by this tick or selected-site word. */

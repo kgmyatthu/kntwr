@@ -69,6 +69,9 @@ struct Bank {
     alignas(16) uint8_t pristine[kGraphBytes], graph[kGraphBytes];
     Result result;
 };
+// Monitor-owned CAS8 bytes, bound before Initialize and cleared after Shutdown.
+// Intercepted native owners must run on the owner, not in a stock worker frame.
+void BindNeighborEntry(U clone, const uint8_t* patch);
 // One source-pinned execution image is shared by banks; never patches the game.
 // Initialize/Shutdown are owner-only and must bracket all joined participants.
 // FilesPerRow accepts stock bytes or the hook's authenticated installed detour;

@@ -12,6 +12,8 @@ kntwr_runtime_sources(
   native_finalizer.cpp
   native_fire.cpp
   native_idle_node.cpp
+  native_move_census.cpp
+  native_move_guard.cpp
   native_move_node.cpp
   native_node.cpp
   native_node_projection.cpp

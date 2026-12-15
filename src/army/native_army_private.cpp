@@ -27,6 +27,16 @@ struct Code {
 Code g_code{};
 bool DragLadderRow(U va) { return va == 0x642C90 || va == 0x642C91 || va == 0x642C93; }
 bool DragLadderRefusal(U va) { return g_code.dragLadder && DragLadderRow(va); }
+const uint8_t* neighborPatches[KNTWR_CLONE_COUNT];
+const uint8_t* NeighborPatch(U va) {
+    switch (va) {
+#define NEIGHBOR_ROW(address, id, span) case address: return neighborPatches[id];
+        KNTWR_NEIGHBOR_ROOTS(NEIGHBOR_ROW)
+#undef NEIGHBOR_ROW
+    default: return nullptr;
+    }
+}
+bool OwnerOnly(U va) { return DragLadderRefusal(va) || NeighborPatch(va); }
 __declspec(thread) Bank* g_bank;
 U Pointer(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 U D(U p) { return *reinterpret_cast<const U*>(p); }
@@ -479,7 +489,7 @@ void __cdecl ResolveJump(U* frame) {
 }
 void __cdecl ResolveRefusal(U* frame) {
     const auto& s = g_code.spec[frame[10]];
-    const Reason reason = DragLadderRefusal(s.va) ? Reason::Callback : static_cast<Reason>(s.reason);
+    const Reason reason = OwnerOnly(s.va) ? Reason::Callback : static_cast<Reason>(s.reason);
     if (reason == Reason::UnknownCallee)
         RefuseUnknown(*g_bank, UnknownBranch::InstructionRefusal, s.va, 0, s.target ? Live(s.target) : 0, s.va);
     Refuse(*g_bank, reason, s.va);
@@ -756,9 +766,8 @@ bool Emit(U index, uint8_t* output, U origin, U& bytes) {
     const auto& s = g_code.spec[index];
     const uint8_t* source = reinterpret_cast<const uint8_t*>(Live(s.va));
     Writer w{output, 0, origin};
-    if (DragLadderRefusal(s.va)) {
-        // The installed hook updates shared diagnostic counters. Its exact
-        // authenticated entry is owner-only, never a stock-semantics substitute.
+    if (OwnerOnly(s.va)) {
+        // A speculative worker cannot reproduce an installed owner's effects.
         w.Gate(index, Pointer(RefusalGate)); w.Byte(0xCC);
         bytes = w.at;
         return true;
@@ -831,6 +840,11 @@ uint64_t SourceHash(const kntwr_army_instruction& s) {
     return Hash(bytes, s.size);
 }
 bool SourceMatches(const kntwr_army_instruction& s) {
+    if (const auto* patch = NeighborPatch(s.va)) {
+        // Each overlapping W9 row is a six-byte stack allocation. The entire
+        // rel32 fits inside it; all following rows retain their own source pins.
+        return s.size == 6 && !memcmp(reinterpret_cast<const void*>(Live(s.va)), patch, 8);
+    }
     if (DragLadderRefusal(s.va)) {
         const U bytes = s.va == 0x642C90 ? 1u : s.va == 0x642C91 ? 2u : 5u;
         return s.size == bytes && kntwr_drag_ladder_hook::MatchesInstalled(g_code.base);
@@ -899,7 +913,7 @@ const Result& Compute(U va, U receiver, const U* args, U count, Bank& b, bool st
     __try {
         const U index = Find(va);
         if (index == ~0u) RefuseUnknown(b, UnknownBranch::EntryMissing, va, 0, Live(va), va);
-        if (DragLadderRefusal(va)) Refuse(b, Reason::Callback, va);
+        if (OwnerOnly(va)) Refuse(b, Reason::Callback, va);
         if (g_code.spec[index].kind == KNTWR_ARMY_REFUSE) {
             const auto& s = g_code.spec[index];
             if (s.reason == static_cast<U>(Reason::UnknownCallee))
@@ -923,6 +937,9 @@ const Result& Compute(U va, U receiver, const U* args, U count, Bank& b, bool st
 }
 } // namespace
 
+void BindNeighborEntry(U clone, const uint8_t* patch) {
+    neighborPatches[clone] = patch;
+}
 uint64_t Hash(const void* bytes, U count) {
     const uint8_t* p = static_cast<const uint8_t*>(bytes);
     uint64_t h = 0xCBF29CE484222325ull;

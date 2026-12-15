@@ -13,7 +13,7 @@ AiCtrlBatch g_batch;
 U g_flags, g_latched, g_histNative, g_scorerNative, g_scorerClone;
 U g_words[kWords];
 U g_batchScorer; // scorer calls inside the open batch (incremented by ScorerGate)
-struct Cache { U epoch; bool valid; U out[7]; } g_cache;
+struct Cache { U epoch, count, list; bool valid; U out[7]; } g_cache;
 void (*g_retire[4])(uint32_t);
 U g_retireCount;
 // Census: the first histogram call of a batch is the reference for its repeats.
@@ -61,6 +61,16 @@ void CensusFirst(U C, const U* out, U eligible) {
 void __fastcall HistogramGate(U* out, U, U C, U filter) {
     ++g_words[WHistCalls];
     const U live = Live();
+    // This gate precedes even the empty-list branch and runs with histogram reuse disabled.
+    if (g_batch.open && C == Addr(g_batch.C)) {
+        const U count = Load32(Bytes(C) + 0xC);
+        const U list = count ? Load32(Bytes(C) + 0x10) : 0;
+        if (g_cache.count != count || g_cache.list != list) {
+            g_cache.count = count; g_cache.list = list; g_cache.valid = false;
+            ++g_batch.listRevision;
+            g_batch.R = nullptr;
+        }
+    }
     if (!g_batch.open || (filter & 0xFF) != 1 || C != Addr(g_batch.C) || !(live & (KNTWR_AI_CTRL_CENSUS | KNTWR_AI_CTRL_HISTOGRAM))) {
         ++g_words[WHistOutside];
         Native(out, C, filter);

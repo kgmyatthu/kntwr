@@ -210,7 +210,9 @@ def parse_header(path):
         m = re.search(r'enum\s+' + tag + r'\s*\{(.*?)\}\s*;', text, flags=re.S)
         if not m:
             fail(f'header {path} does not define enum {tag}')
-        return [n.strip().split('=')[0].strip() for n in m.group(1).split(',') if n.strip()]
+        if '=' in m.group(1):
+            fail(f'header {tag} requires implicit sequential IDs')
+        return [n.strip() for n in m.group(1).split(',') if n.strip()]
 
     bindings = enum_names('kntwr_binding')
     clones = enum_names('kntwr_clone_id')
@@ -375,6 +377,7 @@ def plan_clone(image, sources, cfg, header_clones, header_bindings):
          abs_expected expected number of retargeted operands
          indirect_ok  {site}                                      allowed indirect jmp sites
          insn_patches {site: (old bytes, new bytes)}               whole-instruction rewrite (same extent; mov/nop only)
+         operand_patches {site: (field offset, value)}             change only a non-relocated disp32/imm32
          call_rewrites {site: (old bytes, Target[, keep])}         a run of whole instructions (plain mov... then one indirect
                                                                    call) replaced by one `call rel32 Target` of the SAME
                                                                    length; no branch may enter the run's interior. Without
@@ -407,6 +410,7 @@ def plan_clone(image, sources, cfg, header_clones, header_bindings):
     ret_patches = cfg.get('ret_patches', {})
     thunk_targets = tuple(cfg.get('thunk_targets', ()))
     insn_patches = cfg.get('insn_patches', {})
+    operand_patches = dict(cfg.get('operand_patches', {}))
     redirects = cfg.get('redirects', {})
     tail_cfg = cfg.get('tail', [])
     abs_retarget = cfg.get('abs_retarget')
@@ -472,7 +476,8 @@ def plan_clone(image, sources, cfg, header_clones, header_bindings):
             run.append(insns[k])
             got += insns[k].size
             k += 1
-        if got != len(old) or (len(run) < 2 and not cfg.get('forward_gates')):
+        nop_gate = len(run) == 1 and run[0].mnemonic == 'nop' and len(old) == 5
+        if got != len(old) or (len(run) < 2 and not nop_gate and not cfg.get('forward_gates') and site not in region_rewrites):
             fail(f'{name}: run rewrite at {site:#x} does not tile {len(old)} bytes into whole instructions')
         if site not in region_rewrites and pieces_length(rpieces) != len(old):
             fail(f'{name}: run rewrite at {site:#x} changes the instruction stream length')
@@ -592,6 +597,13 @@ def plan_clone(image, sources, cfg, header_clones, header_bindings):
         rel = is_rel_branch(ins)
         is_call = bool(ins.group(capstone.CS_GRP_CALL))
         is_jump = bool(ins.group(capstone.CS_GRP_JUMP))
+        if ins.address in operand_patches:
+            off, value = operand_patches.pop(ins.address)
+            if (rel or is_call or is_jump or ins.group(capstone.CS_GRP_RET) or
+                    off not in {o for o, _ in operand_fields(ins)} or image.span_relocs(ins.address + off, 4)):
+                fail(f'{name}: invalid operand patch at {ins.address:#x}+{off}')
+            patches.append((d + off, u32(value)))
+            exp['operand'] = off, value
         if ins.group(capstone.CS_GRP_RET):
             expected = cfg.get('expect_rets', {})
             patched = ret_patches.get(ins.address)
@@ -716,6 +728,8 @@ def plan_clone(image, sources, cfg, header_clones, header_bindings):
              f'{sorted(hex(x) for x in cfg["indirect_calls"])}')
     if {p[0] for p in plan.insn_patches} != set(insn_patches):
         fail(f'{name}: not every instruction patch was applied')
+    if operand_patches:
+        fail(f'{name}: not every operand patch was applied')
     if 'expect_calls' in cfg and set(plan.external_calls) != set(cfg['expect_calls']):
         extra = sorted(hex(x) for x in set(plan.external_calls) - set(cfg['expect_calls']))
         missing = sorted(hex(x) for x in set(cfg['expect_calls']) - set(plan.external_calls))
@@ -954,6 +968,9 @@ def verify_plan(image, plan, mat, bases, delta, resolver, expect_rets_final):
         want = bytearray(image.live(ins.address, ins.size, delta))
         if exp['kind'] == 'ret_patch':
             want = bytearray(exp['bytes'])
+        if 'operand' in exp:
+            off, value = exp['operand']
+            want[off:off + 4] = u32(value)
         for fo, retarget in exp.get('abs', []):
             want[fo:fo + 4] = u32(resolver.resolve(retarget))
         if bytes(new.bytes) != bytes(want):
@@ -2236,8 +2253,22 @@ AI_CTRL_SCORER_SLOT = 0x18
 AI_CTRL_PINS = {
     0x749135: '8b01ff5030', 0x7491A6: '8b5018' '8d4368' '50' '56' 'ffd2', 0x749259: '51' '8bc8' 'e88f610800',
     0x749284: '8bcb' 'e875fdffff', 0x749299: 'c3', 0x7496D3: 'c20400', 0x7B127F: '6a01' 'ff750c', 0x7B12BC: 'e8cf8af9ff',
-    0x7B1484: AI_CTRL_IDENTITY_RUN.hex(), 0x7B1554: 'c20800',
+    0x7B145D: '33db8b410c8944241485c00f84a2000000', 0x7B146E: '8b550883c21089542428',
+    0x7B1484: AI_CTRL_IDENTITY_RUN.hex(), 0x7B14FB: '8b4d0c438b5424283b590c0f826cffffff',
+    0x7B150C: '8b7c24208b74242c03f0', 0x7B1554: 'c20800',
 }
+
+
+# PRE declines with -1: recover the original count and TEST flags before 7B146E.
+# On a hit reproduce the nonempty loop exit (ESI is overwritten at 7B1510).
+AI_CTRL_RANK_HIT = bytes.fromhex(
+    '8b5c2414' '89442414'                 # ebx=n; remaining=count
+    '8b5508' '83c210' '89542428'          # edx=U+10; saved identity receiver
+    '3b590c' '8b7c2420')                  # final cmp ebx,[ecx+C]; restore edi
+AI_CTRL_RANK_PRE = [b'\xe8', Fix('rel', Bind('AI_CTRL_RANK_PRE')),
+                    b'\x83\xf8\xff\x74' + bytes([len(AI_CTRL_RANK_HIT) + 5]),
+                    AI_CTRL_RANK_HIT, b'\xe9', Fix('rel', SrcRef(0x7B1510)),
+                    bytes.fromhex('8b44241485c0')]
 
 
 def ai_ctrl_configs():
@@ -2254,6 +2285,8 @@ def ai_ctrl_configs():
              indirect_calls={0x7490BB, 0x749269}, expect_rets={0x749299: b'\xc3'}),
         dict(clone='AI_CTRL_SCORER', source='AI_CTRL_SCORER',
              site_calls={0x7B12BC: Bind('AI_CTRL_HISTOGRAM')},
+             inserts={0x7B146E: AI_CTRL_RANK_PRE,
+                      0x7B150C: [b'\xe8', Fix('rel', Bind('AI_CTRL_RANK_POST'))]},
              run_rewrites={0x7B1484: (AI_CTRL_IDENTITY_RUN, [b'\xe8', Fix('rel', Bind('AI_CTRL_IDENTITY')), b'\x90' * 10])},
              region_rewrites={0x7B1497: (0x7B14DB, [b'\xe8', Fix('rel', Bind('AI_CTRL_POINT_DISTANCE'))])},
              indirect_calls=set(), expect_rets={0x7B1554: RET(8)}),
@@ -2385,6 +2418,18 @@ def clone_configs():
         dict(clone='ARMY_UPDATE', source='ARMY_UPDATE',
              site_calls={site: Bind(f'SITE_CALL_{95+i}') for i, (site, _) in enumerate(ARMY_UPDATE_CALLS)},
              indirect_calls={0x580556, 0x5805A0}, expect_rets={0x5805D4: b'\xc3'}),
+        dict(clone='ARMY_PREP_BOUNDS', source='ARMY_PREP_BOUNDS',
+             calls={0x56CBF0: (Clone('ARMY_PREP_REGROUP'), 1, [0x57F07A]),
+                    0x5857A0: (Bind('ARMY_BOUNDS'), 1, [0x57F081])},
+             indirect_calls=set(), expect_rets={}, must_end_with={'call'},
+             tail=[('resume', [b'\xe9', Fix('rel', Img(0x57F086))])]),
+        dict(clone='ARMY_PREP_REGROUP', source='ARMY_PREP_REGROUP',
+             calls={0x57B0E0: (Bind('ARMY_REGROUP'), 1, [0x56CC24])},
+             indirect_calls=set(), expect_rets={0x56CC7F: RET(4)}, must_end_with={'ret'}),
+        # Replace only the alignment NOP: native repeat passes branch past the gate to 57B4C0.
+        dict(clone='ARMY_REGROUP', source='ARMY_REGROUP',
+             run_rewrites={0x57B4BB: (bytes.fromhex('0f1f440000'), [b'\xe8', Fix('rel', Bind('ARMY_REGROUP_DISCOVERY'))])},
+             indirect_calls=set(), expect_rets={0x57BE34: b'\xc3'}, must_end_with={'jmp'}),
         dict(clone='ARMY_UNIT', source='ARMY_UNIT',
              site_calls={ARMY_UNIT_FSM_SITE: Bind('ARMY_FSM_UPDATE'), ARMY_UNIT_PREP_SITE: Bind('ARMY_PREP'),
                          ARMY_UNIT_FORMATION_SITE: Bind('ARMY_FORMATION')},
@@ -2537,6 +2582,11 @@ EXPECT_CALLS = {
     'ARMY': set(),
     'ARMY_UPDATE': set(),
     'ARMY_UNIT': ARMY_UNIT_CALLS,
+    'ARMY_PREP_BOUNDS': set(),
+    'ARMY_PREP_REGROUP': {0x548770, 0x54C6D0, 0x54F170, 0x57B060, 0x57EA80},
+    'ARMY_REGROUP': {0x444B40, 0x449E10, 0x4FF140, 0x5006A0, 0x52F770, 0x539CE0, 0x548770, 0x54AA80,
+                     0x54B930, 0x54FDD0, 0x55C2E0, 0x56AE50, 0x56AE70, 0x5722F0, 0x572510, 0x575560,
+                     0x57AFA0, 0x57B060, 0x659480, 0x7F6F90, 0xFF7EF0, 0x126DEF6, 0x126DF40, 0x126E299, 0x12A3320},
     'AIWRAP': set(),
     'AICTRL': set(),
     'AI_STATE_UPDATE': set(),
@@ -2588,6 +2638,7 @@ EXPECT_CALLS['BRAIN_U'], _U_CORE_CENSUS = unit_core_expectations()
 _U_POLICY_CALLS, _U_POLICY_CENSUS = unit_policy_expectations()
 EXPECT_CALLS.update(_U_POLICY_CALLS)
 EXPECT_JUMPS = {'FORM_COMMAND': {0x58123C, 0x581286}, 'AI_POSITION_UPDATE': {0x6D3E30}, 'AI_CONTROLLER': {0x7C8F70},
+                'ARMY_REGROUP': {0x542B60},
                 'AI2_POSITION_UPDATE': {0x6D3E30}, 'BRAIN_S0_5FCEB0': {0x5B9720}, 'BRAIN_S0_FINALIZE': {0x444B60}}
 # (decoded instructions, HIGHLOW relocations, external call sites kept original, external jump sites). QUERY matches the
 # earlier source-pinned census: 641 instructions, 30 image absolutes + 1 jump-table reference, 34 external calls.
@@ -2601,6 +2652,8 @@ EXPECT_CENSUS = {
     'ARMIES': (104, 1, 0, 0), 'AIPASS': (60, 0, 0, 0), 'ARMY': (38, 0, 0, 0),
     'ARMY_UPDATE': (176, 0, 0, 0),
     'ARMY_UNIT': (165, 1, 14, 0),
+    'ARMY_PREP_BOUNDS': (9, 0, 0, 0),
+    'ARMY_PREP_REGROUP': (44, 0, 5, 0), 'ARMY_REGROUP': (996, 77, 50, 1),
     'AIWRAP': (4, 0, 0, 0), 'AICTRL': (99, 0, 0, 0),
     'AI_STATE_UPDATE': (7, 0, 0, 0), 'AI_POSITION_UPDATE': (233, 11, 19, 1),
     'AI_SHAPE_SEARCH': (256, 17, 21, 0), 'AI_WALK': (112, 17, 4, 0), 'AI_GATHER': (117, 12, 6, 0),
@@ -2964,7 +3017,7 @@ AVOID_PINS = {
 def avoid_configs():
     return [
         dict(clone='AVOID_506C00', source='AVOID_506C00',
-             site_calls={0x50748A: Bind('AVOID_ALLOC')},
+             site_calls={0x50748A: Bind('AVOID_MODEL_ALLOC')},
              run_rewrites={0x50749D: (bytes.fromhex('68042000006a00'), [bytes.fromhex('68048000006a00')])},
              indirect_calls={0x50783A}, expect_rets={0x5079AE: RET(0x14)}),
         dict(clone='AVOID_51F150', source='AVOID_51F150',
@@ -3755,6 +3808,300 @@ EXPECT_CENSUS.update({
 EXPECT_JUMPS.update({'QUERY_6F6620': {0x542AA0}, 'QUERY_804690': {0x542AA0}})
 
 
+# Stock unit-neighbor searches all share a 100-pointer inline array followed by its count.
+# Source end, instruction/relocation/external-call census, then the LEAs producing each list.
+# Repeated searches may share one list; separate lists in one frame must grow independently.
+NEIGHBOR_ROOTS = {
+    0x513760: (0x5139A4, 124, 9, 10),
+    0x51DDB0: (0x51DF24, 92, 3, 7, 0x51DE75),
+    0x51FC30: (0x51FCE9, 52, 6, 7),
+    0x53B970: (0x53BB38, 138, 0, 9, 0x53B986, 0x53BA3B),
+    0x53CBD0: (0x53D08B, 348, 1, 31, 0x53CC2C, 0x53CD57),
+    0x5428A0: (0x542A99, 129, 3, 14),
+    0x54C2B0: (0x54C4F5, 145, 1, 11, 0x54C30C, 0x54C445),
+    0x54C9D0: (0x54CEC3, 310, 1, 27, 0x54CA9E, 0x54CC33),
+    0x554600: (0x554854, 155, 13, 18, 0x55474C),
+    0x554E40: (0x5557DE, 495, 20, 4, 0x554F7E, 0x555333),
+    0x55C500: (0x55C673, 117, 2, 7, 0x55C5B3),
+    0x5622E0: (0x563035, 726, 103, 47, 0x562372),
+    0x563AB0: (0x563B09, 39, 0, 2),
+    0x5819D0: (0x581ADE, 71, 3, 4, 0x581A11),
+    0x585EC0: (0x585F6B, 46, 0, 3, 0x585F03),
+    0x601500: (0x60177D, 172, 5, 11, 0x60158A),
+    0x643270: (0x643508, 163, 23, 10, 0x6433CC),
+    0x6562E0: (0x65649A, 93, 1, 7, 0x6563A2),
+    0x65B230: (0x65B35B, 90, 0, 8, 0x65B2FF),
+    0x790C70: (0x79101E, 194, 8, 6, 0x790DE1),
+    0x799B90: (0x799C9D, 72, 1, 3, 0x799BDB),
+    0x7CFA50: (0x7D05E1, 554, 10, 29, 0x7D01BB, 0x7D0412),
+    0x7D23E0: (0x7D2CB0, 479, 29, 36, 0x7D2450, 0x7D2AA9),
+    0x7D2CF0: (0x7D2FA2, 150, 8, 10, 0x7D2D5D),
+    0x835870: (0x835BBB, 195, 7, 17, 0x835B1B),
+    0x837900: (0x837DDE, 339, 3, 21, 0x837B67),
+    0x839B90: (0x83A24C, 474, 7, 26, 0x839BD7),
+    0x83D060: (0x83D897, 433, 9, 36, 0x83D73E, 0x83D7F4),
+    0x83D9F0: (0x83DEAE, 242, 14, 17, 0x83DC56),
+    0x83E660: (0x83EC86, 329, 11, 24, 0x83E7F4, 0x83EBC7),
+    0x83F060: (0x83F63E, 351, 4, 20, 0x83F102),
+    0x841FB0: (0x842971, 582, 15, 51, 0x84229D, 0x84285B),
+    0x842990: (0x843AD0, 988, 18, 77, 0x842CCB, 0x842EC4, 0x84323C),
+    0x843AD0: (0x844820, 723, 28, 48, 0x843C3F),
+    0x844B20: (0x844F68, 274, 8, 25, 0x844D55),
+    0x84B400: (0x84B53C, 88, 1, 7, 0x84B4DC),
+    0x84BE30: (0x84C42C, 416, 1, 29, 0x84C14F),
+    0x84EC60: (0x84F028, 234, 7, 17, 0x84EEFA),
+}
+# Same census for private callees. The final field is the append count store (after
+# the native filter/dedup), or zero for the scorer, wrapper and entry trampoline.
+NEIGHBOR_PRIVATE = {
+    0x552620: (0x552979, 216, 8, 17, 0),
+    0x6C9C60: (0x6C9D4F, 70, 0, 2, 0x6C9D0E),
+    0x6C9D50: (0x6C9E37, 63, 0, 2, 0x6C9DFD),
+    0x6C9E40: (0x6C9FC0, 100, 0, 5, 0x6C9F70),
+    0x701140: (0x7011A8, 34, 0, 1, 0x701190),
+    0x7011B0: (0x7011D5, 11, 0, 0, 0),
+    0x7011E0: (0x701257, 45, 0, 1, 0x701241),
+    0x701260: (0x701304, 48, 0, 2, 0x7012E9),
+    0x701310: (0x701422, 68, 0, 5, 0x7013F9),
+    0x701430: (0x7015B9, 85, 3, 2, 0x70159A),
+    0x7015C0: (0x70190B, 194, 4, 4, 0x7018D7),
+    0x18EFA00: (0x18EFA1D, 9, 0, 1, 0),
+}
+NEIGHBOR_SWITCHES = {
+    0x790C70: (0x790E54, 0x791020, (0x790E5B, 0x790EB1, 0x790EFF, 0x790F5A)),
+    0x7D23E0: (0x7D24F8, 0x7D2CB0, (0x7D24FF, 0x7D2563, 0x7D2632, 0x7D273D, 0x7D27E9,
+                                   0x7D2891, 0x7D28BC, 0x7D2B26, 0x7D2B48)),
+    0x841FB0: (0x841FE1, 0x842974, (0x841FE8, 0x842184, 0x8423BE, 0x842747)),
+}
+NEIGHBOR_TAILS = {0x51FCE4: 0x522660, 0x60176D: 0x5CA4F0}
+NEIGHBOR_CAPACITY = 2048
+NEIGHBOR_GROWTH = 4 * (NEIGHBOR_CAPACITY - 100)
+# Nonzero RET n cleanup of direct callees. The two indirect RET 4 sites are keyed by caller.
+NEIGHBOR_POP = {callee: n for n, callees in {
+    4: (0x453A60, 0x483D40, 0x484520, 0x4880E0, 0x514A80, 0x51DD90, 0x5301C0, 0x531220, 0x53EA60, 0x53FAF0,
+        0x54C980, 0x54FFA0, 0x557240, 0x55A860, 0x55C7B0, 0x55C9A0, 0x560AE0, 0x565150, 0x5774A0, 0x57A150,
+        0x57A6F0, 0x57D3B0, 0x57EB50, 0x5CA310, 0x6530E0, 0x654A80, 0x69A550, 0x6AFB70, 0x6B05B0, 0x754660,
+        0x75C230, 0x76DD00, 0x7E6C10, 0x7ED260, 0x7F1CF0, 0x7F1D40, 0x80E9D0, 0x82D900, 0x83D8A0, 0x840E80),
+    8: (0x51A0C0, 0x51CFF0, 0x54E3C0, 0x559E20, 0x55A1B0, 0x55C0F0, 0x64F230, 0x6BD320, 0x6D4960, 0x6F3B30,
+        0x7AF4E0, 0x7E41D0, 0x7F1CC0, 0x7F6D70, 0x8301F0, 0x83C680, 0x83FA10, 0x84E220, 0x10D0900),
+    12: (0x5187A0, 0x537340, 0x55FBE0, 0x560F20, 0x5612D0, 0x57EEE0, 0x5A3DC0, 0x6B1C60, 0x6C9C60, 0x6C9E40,
+         0x701140, 0x7011B0, 0x701310, 0x7015C0, 0x7E1BD0, 0x7F6D20, 0x7F6E80, 0x7FC3D0, 0x7FCA40),
+    16: (0x537FA0, 0x559E50, 0x5A3D60, 0x5FB670, 0x63D6A0, 0x6995D0, 0x6C9D50, 0x7011E0, 0x701260, 0x701430, 0x7D0AA0),
+    20: (0x69A570,), 28: (0x554BE0,),
+}.items() for callee in callees}
+
+
+def neighbor_stack_depths(root, by_va):
+    # The approved overlay performs 83F060's frame allocation before rejoining at +6.
+    pending = [(0x83F066, 0x1CC)] if root == 0x83F060 else [(root, 0)]
+    depths = {}
+    while pending:
+        site, depth = pending.pop()
+        if site in depths:
+            if depths[site] != depth:
+                fail(f'neighbor: inconsistent stack depth at {site:#x}')
+            continue
+        if site not in by_va or depth < 0:
+            fail(f'neighbor: invalid stack path at {site:#x}')
+        depths[site] = depth
+        ins = by_va[site]
+        op = ins.mnemonic
+        if op in ('push', 'pop'):
+            depth += 4 if op == 'push' else -4
+        elif op in ('sub', 'add') and ins.operands[0].reg == x86.X86_REG_ESP:
+            if ins.operands[1].type != x86.X86_OP_IMM:
+                fail(f'neighbor: variable stack adjustment at {site:#x}')
+            depth += ins.operands[1].imm * (1 if op == 'sub' else -1)
+        elif op == 'call':
+            depth -= NEIGHBOR_POP.get(branch_target(ins), 0) if is_rel_branch(ins) else (
+                4 if site in (0x842BAF, 0x51DF01) else 0)
+        elif op == 'ret' or site in NEIGHBOR_TAILS:
+            if depth:
+                fail(f'neighbor: unbalanced exit at {site:#x}')
+            continue
+        elif ins.group(capstone.CS_GRP_JUMP):
+            if is_rel_branch(ins):
+                pending.append((branch_target(ins), depth))
+            else:
+                dispatch, _, entries = NEIGHBOR_SWITCHES[root]
+                if site != dispatch:
+                    fail(f'neighbor: unpinned switch at {site:#x}')
+                pending.extend((target, depth) for target in entries)
+            # The patched image bypasses four original arms. Prove their layouts too.
+            if op == 'jmp' and site not in (0x7D26F3, 0x7D2D36, 0x83F35B, 0x83F392):
+                continue
+        elif x86.X86_REG_ESP in ins.regs_access()[1]:
+            fail(f'neighbor: unsupported stack write at {site:#x}')
+        pending.append((site + ins.size, depth))
+    if set(by_va) - depths.keys() != ({0x83F060, 0x83F065} if root == 0x83F060 else set()):
+        fail(f'neighbor: incomplete stack proof for {root:#x}')
+    return depths
+
+
+def neighbor_probes(growth):
+    # Touch each intervening Windows guard page before the original small SUB ESP.
+    pieces = []
+    while growth:
+        step = min(growth, 0x1000)
+        pieces.append(b'\x81\xec' + u32(step) + b'\xf6\x04\x24\x00')
+        growth -= step
+    return pieces
+
+
+def neighbor_frame(root, by_va, list_sites, inserts, operands):
+    depths = neighbor_stack_depths(root, by_va)
+    frame = 0x1CC if root == 0x83F060 else by_va[root].operands[1].imm
+    cuts = set()
+    for site in list_sites:
+        ins = by_va[site]
+        if ins.mnemonic != 'lea' or ins.operands[1].mem.base != x86.X86_REG_ESP or ins.operands[1].mem.index:
+            fail(f'neighbor: output list at {site:#x} is not a stack LEA')
+        cuts.add(depths[site] - ins.disp - 0x190)
+    if min(cuts) < 4 or max(cuts) + 0x190 > frame or any(
+            b - a < 0x194 for a, b in zip(sorted(cuts), sorted(cuts)[1:])):
+        fail(f'neighbor: overlapping or out-of-frame storage at {root:#x}')
+    growth = len(cuts) * NEIGHBOR_GROWTH
+    if root != 0x83F060:
+        if by_va[root].bytes != b'\x81\xec' + u32(frame) or frame >= 0x1000:
+            fail(f'neighbor: unrecognized prologue at {root:#x}')
+        inserts[root] += neighbor_probes(growth)
+    elif growth != NEIGHBOR_GROWTH:
+        fail('neighbor: trampoline frame size changed')
+    for site, depth in depths.items():
+        ins = by_va[site]
+        if ins.mnemonic == 'add' and ins.operands[0].reg == x86.X86_REG_ESP and ins.operands[1].imm == frame:
+            operands[site] = ins.imm_offset, frame + growth
+        # Depth is positive *below* entry ESP. Insert space immediately before
+        # each count: all higher addresses, including arguments, move by that gap.
+        if any(op.type == x86.X86_OP_MEM and op.mem.base == x86.X86_REG_ESP for op in ins.operands):
+            shift = NEIGHBOR_GROWTH * sum(depth - ins.disp <= cut for cut in cuts)
+            if shift:
+                if ins.disp_size != 4:
+                    fail(f'neighbor: displacement widening required at {site:#x}')
+                operands[site] = ins.disp_offset, ins.disp + shift
+
+
+def neighbor_retain(owner_push, operation):
+    # Save the original register file before calling C. Lookup returns the stable
+    # list in saved ESI; publication consumes EAX (the collector's returned list).
+    return [b'\x9c\x60\x8b\xdc\x81\xec\x20\x02\x00\x00\x83\xe4\xf0\x0f\xae\x04\x24',
+            b'\x6a' + bytes([operation]), b'\x50' if operation == 1 else b'\x6a\x00', owner_push,
+            b'\xe8', Fix('rel', Bind('NEIGHBOR_RETAIN')), b'\x83\xc4\x0c',
+            b'\x89\x43\x04' if operation == 0 else b'',
+            b'\x0f\xae\x0c\x24\x8b\xe3\x61\x9d']
+
+
+def neighbor_plan(image, registry, root, spec, plans, clones, bindings):
+    name = f'NEIGHBOR_{root:X}'
+    end, count, relocs, calls, *sites = spec
+    _, insns = decode_span(image, root, end - root)
+    by_va = {i.address: i for i in insns}
+    inserts, operands, patches, regions, jumps = {}, {}, {}, {}, {}
+    returns = {i.address: i.bytes for i in insns if i.mnemonic == 'ret'}
+    external = {target for site, target in NEIGHBOR_TAILS.items() if site in by_va}
+    count_offset = u32(4 * NEIGHBOR_CAPACITY)
+    if root in NEIGHBOR_ROOTS:
+        inserts[root] = query_depth_change(True)
+        for site in (*returns, *(s for s in NEIGHBOR_TAILS if s in by_va)):
+            inserts[site] = query_depth_change(False)
+        if sites:
+            neighbor_frame(root, by_va, sites, inserts, operands)
+        if root == 0x83F060:
+            jumps[root] = 0x18EFA00, Clone('NEIGHBOR_18EFA00')
+        elif root in (0x513760, 0x51FC30):
+            inserts[0x5138DC if root == 0x513760 else 0x51FC64] = neighbor_retain(b'\x56', 2)
+        elif root == 0x585EC0:
+            # Reproduce the old copy loop's final registers: EDX=count, ECX=last
+            # index and EAX=last pointer (unchanged list address when empty).
+            publish = neighbor_retain(b'\x57', 1)
+            publish += [b'\x8b\x90' + count_offset + b'\x31\xc9\x85\xd2\x74\x06\x8d\x4a\xff\x8b\x04\x88']
+            regions[0x585F0D] = 0x585F62, publish
+        elif root in (0x5428A0, 0x563AB0):
+            first, second, reload = ((0x542994, 0x54299A, 0x542A7E) if root == 0x5428A0 else
+                                     (0x563AB3, 0x563ABB, 0x563AE7))
+            lookup = first if root == 0x5428A0 else second
+            inserts[lookup] = neighbor_retain(b'\x57' if root == 0x5428A0 else b'\x51', 0)
+            for site in (first, second):
+                patches[site] = by_va[site].bytes, b'\x8b\x86' + count_offset if site == lookup else b'\x90' * 6
+            operands[reload] = by_va[reload].disp_offset, 4 * NEIGHBOR_CAPACITY
+        elif root == 0x643270:
+            # Consume the returned local list directly instead of round-tripping it
+            # through the non-reentrant 100-slot global at 14D0880.
+            load_count = b'\x8b\x8c\x24' + u32(0x44 + 4 * NEIGHBOR_CAPACITY)
+            regions[0x6433DC] = 0x643421, [load_count, b'\x8b\xd1']
+            regions[0x643429] = 0x643435, [b'\x8d\x5c\x24\x44\x8d\x04\x8b']
+            regions[0x643460] = 0x643466, [b'\x90']
+            inserts[0x643466] = [load_count]
+            regions[0x64346F] = 0x643476, [b'\x8d\x44\x8c\x44']
+            regions[0x6434AF] = 0x6434BE, [b'\x31\xc9']
+    elif root == 0x18EFA00:
+        inserts[0x18EFA0F] = neighbor_probes(NEIGHBOR_GROWTH)
+        inserts[0x18EFA1A] = query_depth_change(False)
+        jumps[0x18EFA15] = 0x83F066, Clone('NEIGHBOR_83F060', plans['NEIGHBOR_83F060'].mapping[0x83F066])
+    else:
+        for ins in insns:
+            if ins.disp == 0x190:
+                operands[ins.address] = ins.disp_offset, 4 * NEIGHBOR_CAPACITY
+        store = sites[0]
+        if store:
+            # CMP the original index, not the incremented count: refuse before
+            # either write, even on UINT32_MAX. Preserve flags on success.
+            reg = by_va[store].operands[1].reg
+            cmp_index = {x86.X86_REG_EAX: b'\x81\xf9', x86.X86_REG_ECX: b'\x81\xfa'}[reg]
+            if store not in operands or by_va[store].mnemonic != 'mov':
+                fail(f'neighbor: expected append count store at {store:#x}')
+            inserts[store] = [b'\x9c' + cmp_index + u32(NEIGHBOR_CAPACITY) + b'\x72\x0c\x68' + u32(0xCA160001),
+                              b'\xe8', Fix('rel', Bind('NEIGHBOR_FAILURE')), b'\x0f\x0b\x9d']
+    # Four short conditions cross an inserted guard/exit. Promote only these
+    # sites and let the normal planner check reachability of every other branch.
+    for site in (0x6C9E0D, 0x70127D, 0x7D2F15, 0x83F444):
+        if site in by_va:
+            ins = by_va[site]
+            if not (ins.size == 2 and 0x70 <= ins.bytes[0] <= 0x7F):
+                fail(f'neighbor: expected short condition at {site:#x}')
+            inserts[site] = [bytes([0x0F, ins.bytes[0] + 0x10]), Fix('rel', SrcRef(branch_target(ins)))]
+            patches[site] = ins.bytes, b'\x90\x90'
+    site_calls = {i.address: Clone(f'NEIGHBOR_{branch_target(i):X}') for i in insns
+                  if i.mnemonic == 'call' and is_rel_branch(i) and
+                  (branch_target(i) in NEIGHBOR_ROOTS or branch_target(i) in NEIGHBOR_PRIVATE)}
+    cfg = dict(clone=name, source=name, inserts=inserts, operand_patches=operands, insn_patches=patches,
+               region_rewrites=regions, site_jumps=jumps, site_calls=site_calls, expect_rets=returns,
+               expect_jumps=external)
+    if root in NEIGHBOR_SWITCHES:
+        dispatch, table, entries = NEIGHBOR_SWITCHES[root]
+        offset = end - root + sum(map(pieces_length, inserts.values()))
+        cfg.update(indirect_ok={dispatch}, abs_expected=1, abs_retarget=lambda value, field:
+                   Clone(name, offset) if value == table and field == dispatch + 3 else None)
+    plan = plan_clone(image, registry, cfg, clones, bindings)
+    if (len(plan.instructions), len(plan.source['relocs']), sum(plan.external_calls.values())) != (count, relocs, calls):
+        fail(f'{name}: instruction/relocation/call census changed')
+    if root in NEIGHBOR_SWITCHES:
+        append_table(image, registry, plan, dict(clone=name, source=name + '_TABLE', target_clone=name,
+                                                 jump=dispatch, offset=offset, expected_entries=entries))
+    return plan
+
+
+def neighbor_sources(registry, header_path):
+    text = Path(header_path).read_text(encoding='utf-8')
+    declared = re.findall(r'X\(0x([0-9A-F]+)u, KNTWR_CLONE_NEIGHBOR_([0-9A-F]+), (\d+)u\)', text)
+    if ([int(va, 16) for va, _, _ in declared] != list(NEIGHBOR_ROOTS) or
+            f'#define KNTWR_NEIGHBOR_CAPACITY {NEIGHBOR_CAPACITY}u' not in text):
+        fail('neighbor: unknown root set or capacity')
+    for va, ident, span in declared:
+        root = int(va, 16)
+        _, head = decode_span(registry.image, root, int(span))
+        if va != ident or int(span) < 8 or sum(i.size for i in head[:-1]) >= 8 or root % 8:
+            fail(f'neighbor: invalid atomic entry span at {root:#x}')
+    specs = {}
+    for va, spec in {**NEIGHBOR_ROOTS, **NEIGHBOR_PRIVATE}.items():
+        name = f'NEIGHBOR_{va:X}'
+        registry.add(name, va, spec[0], 'clone')
+        specs[name] = va, spec
+    for va, (_, table, entries) in NEIGHBOR_SWITCHES.items():
+        registry.add(f'NEIGHBOR_{va:X}_TABLE', table, table + 4 * len(entries), 'table_data', code=False)
+    return specs
+
+
 def build_all(image, header_path):
     header_bindings, header_clones = parse_header(header_path)
     registry = SourceRegistry(image)
@@ -3764,6 +4111,21 @@ def build_all(image, header_path):
             if not va <= field_va <= end - 4 or image.read(field_va, 4) != u32(value):
                 fail(f'{name}: pinned non-pointer operand changed at {field_va:#x}')
         registry.add(name, va, end, role, code=not role.endswith('data'), hidden_abs_ok=allowed)
+    neighbors = neighbor_sources(registry, header_path)
+    registry.add('ARMY_PREP_BOUNDS', 0x57F070, 0x57F086, 'clone')
+    registry.add('PIN_ARMY_PREP_RESUME', 0x57F086, 0x57F093, 'pin')
+    for name, start, end, digest in (
+            ('ARMY_PREP_REGROUP', 0x56CBF0, 0x56CC82, 0x3830C62A86C89C0C),
+            ('ARMY_REGROUP', 0x57B0E0, 0x57BEA1, 0x468CAD80F9817562)):
+        if registry.add(name, start, end, 'clone')['hash'] != digest:
+            fail(f'{name}: native source changed')
+    for name, expected in (
+            ('ARMY_PREP_BOUNDS', '83ec085355566a008bd9e871dbfeff8bcbe81a670000'),
+            ('PIN_ARMY_PREP_RESUME', '8d83800a00008bc8e81d310000'),
+            ('PIN_HOT_FALSE_BYTE', '32c0c3'), ('PIN_HOT_ZERO_U32', '33c0c3')):
+        source = registry.by_name[name]
+        if image.read(source['va'], source['size']) != bytes.fromhex(expected):
+            fail(f'ARMY_PREP_BOUNDS: {name} changed')
     plans = {}
     configs = {cfg['clone']: cfg for cfg in clone_configs()}
     for name, cfg in configs.items():
@@ -3781,6 +4143,8 @@ def build_all(image, header_path):
             plans[name] = plan_table(image, registry, table_cfg, registry.by_name['QUERY'])
         elif name in BRAIN_W_SOURCES:
             plans[name] = brain_w_plan(image, registry, name, header_clones, header_bindings)
+        elif name in neighbors:
+            plans[name] = neighbor_plan(image, registry, *neighbors[name], plans, header_clones, header_bindings)
         elif name in configs:
             plans[name] = plan_clone(image, registry, configs[name], header_clones, header_bindings)
         else:
@@ -3796,6 +4160,12 @@ def build_all(image, header_path):
     loco_extra_checks(image, plans, header_path)
     node_projection_extra_checks(image, plans, header_clones, header_path)
     solver_extra_checks(image, plans, header_path)
+    regroup = plans['ARMY_REGROUP'].mapping
+    declared = re.search(r'^#define\s+KNTWR_ARMY_REGROUP_SUCCESS_OFFSET\s+(0x[0-9A-Fa-f]+)u$',
+                         Path(header_path).read_text(encoding='utf-8'), re.M)
+    if (regroup[0x57B4BB] + 5 != regroup[0x57B4C0] or not declared or
+            int(declared.group(1), 16) != regroup[0x57B75B]):
+        fail('ARMY_REGROUP: discovery return or success continuation does not match clone layout')
     avoid_extra_checks(image)
     cmd_split_extra_checks(image, plans)
     manager = plans['MANAGER']
@@ -3890,7 +4260,7 @@ def build_all(image, header_path):
                sum(plan.external_calls.values()), sum(plan.external_jumps.values()))
         if got != expected:
             fail(f'{name}: census (instructions, relocations, external call sites, external jump sites) {got} != {expected}')
-    if set(EXPECT_CENSUS) | set(BRAIN_W_SOURCES) != set(plans):
+    if set(EXPECT_CENSUS) | set(BRAIN_W_SOURCES) | set(neighbors) != set(plans):
         fail('census is not pinned for every clone')
     readonly = set()
     for s in image.pe.sections:
@@ -3915,6 +4285,9 @@ def build_all(image, header_path):
                         not (plan.name.startswith('BRAIN_U') and target in U_ORIGINAL_OK) and \
                         not (plan.name.startswith('PS_') and target in PS_ORIGINAL_OK) and \
                         not (plan.name == 'SOLVER_584E10' and target == 0x81C080) and \
+                        not (plan.name == 'ARMY_UNIT' and target == 0x601500 and plan.external_calls.get(target) == 1) and \
+                        not (plan.name in ('NEIGHBOR_835870', 'NEIGHBOR_83D9F0') and target == 0x7F1D40 and
+                             plan.external_calls.get(target) == 1) and \
                         not (plan.name == 'QUERY_ID' and target == 0x809620 and plan.external_calls.get(target) == 1):
                     fail(f'{plan.name}: untouched call/jump to {target:#x} inside cloned original {owner}')
         if plan.source is not None and plan.source['code']:
@@ -4020,8 +4393,10 @@ def edge_route(plan, field, reader_va):
 
 def grid_metadata(plans, header_clones, path):
     """Inventory surviving source calls; never overwrite their resolved targets."""
-    document = json.loads(Path(path).read_text(encoding='utf-8'))
-    readers = document['readers']
+    return grid_reader_metadata(plans, header_clones, json.loads(Path(path).read_text(encoding='utf-8'))['readers'])
+
+
+def grid_reader_metadata(plans, header_clones, readers):
     if not 0 < len(readers) <= 64:
         fail('grid census requires 1..64 readers')
     previous = 0
@@ -4558,7 +4933,7 @@ def emit_army_private_metadata(image):
     return '\n'.join(out)
 
 
-def emit(image, registry, plans, header_bindings, header_clones, grid=None):
+def emit(image, registry, plans, header_bindings, header_clones, grid=None, army=None):
     out = []
     w = out.append
     w('/* Generated by tools/generate_clone_specs.py -- do not edit. Deterministic.')
@@ -4688,7 +5063,7 @@ def emit(image, registry, plans, header_bindings, header_clones, grid=None):
     if grid is None:
         grid = grid_metadata(plans, header_clones, HERE.parent.parent / 'analysis' / 'native-grid-reader-census.json')
     w(emit_grid_metadata(grid))
-    w(emit_army_private_metadata(image))
+    w(emit_army_private_metadata(image) if army is None else army)
     return '\n'.join(out) + '\n'
 
 
@@ -4725,7 +5100,7 @@ def manifest(image, registry, plans, header_bindings, header_clones):
                           for label, d, pieces in p.tails if p.source is not None]}
         if hasattr(p, 'mapping'):
             entry['mapping_entry_offsets'] = {hex(k): v for k, v in p.mapping.items() if k in (
-                p.source['va'], 0x6F6BFF, 0x78BB9D, 0x78BBF5, 0x78BC1E)}
+                p.source['va'], 0x6F6BFF, 0x78BB9D, 0x78BBF5, 0x78BC1E, 0x57B4BB, 0x57B4C0, 0x57B75B)}
         if hasattr(p, 'embedded_table'):
             offset, entries = p.embedded_table
             entry['embedded_table'] = {'destination': hex(offset),
@@ -4734,13 +5109,63 @@ def manifest(image, registry, plans, header_bindings, header_clones):
     return m
 
 
+# The closure JSONs are external analysis artifacts. An explicit pinned .inc can
+# supply only their emitted data; re-emit and authenticate every legacy byte too.
+PRE_NEIGHBOR_SHA256 = 'fb969e49854bfd19317e40f407306f58ce69a735cfce69e84a0fab07850d8abf'
+PRE_RANK_SHA256 = '4d469342648ecf654789f1eb8d690dc70b45d49faae67ca1b1a560e3d99c6b0f'
+PRE_BOUNDS_SHA256 = '7cb28363ba273c7359092b30de3b153c761b8a431a21c60cafcb5da37b2fa4c7'
+PRE_REGROUP_SHA256 = 'd8f7a640336212a9be3b746ca7bb01290d2f857429cc405a25ed0ac7e32ddcd2'
+PRE_MODEL_ALLOC_SHA256 = '13005388f2683fbc9205906ace4c93c3d2f64d9249d1787375b8fa738a773c1d'
+
+
+def emit_with_capacity_inputs(image, registry, plans, bindings, clones, prior):
+    if (hashlib.sha256('\n'.join(bindings[:-3] + clones[:-2]).encode()).hexdigest() !=
+            'eec436cc42213182d9d7a0b7ff21179702417bbe816b212fb2cd8f05a8028f55' or
+            bindings[-3:] != ['ARMY_REGROUP', 'ARMY_REGROUP_DISCOVERY', 'AVOID_MODEL_ALLOC'] or
+            clones[-2:] != ['ARMY_PREP_REGROUP', 'ARMY_REGROUP']):
+        fail('capacity inputs: legacy enum IDs changed')
+    old_bindings = bindings[:-8]
+    old_clones = clones[:-len(NEIGHBOR_ROOTS) - len(NEIGHBOR_PRIVATE) - 3]
+    marker = '#if defined(KNTWR_DEFINE_ARMY_PRIVATE_METADATA)'
+    if prior.count(marker) != 1 or not prior.endswith('\n'):
+        fail('capacity inputs: invalid army closure')
+    army = prior[prior.index(marker):-1]
+    table = re.search(r'static const kntwr_grid_reader_spec kntwr_grid_readers\[\] = \{\n(.*?)\n\};', prior, re.S)
+    if not table:
+        fail('capacity inputs: missing reader census')
+    rows = re.findall(r'    \{ 0x([0-9A-F]+)u, 0x([0-9A-F]+)u \},', table.group(1))
+    readers = [dict(id=k, va=int(lo, 16), end=int(hi, 16)) for k, (lo, hi) in enumerate(rows)]
+    legacy = SourceRegistry(image)
+    legacy.items = registry.items[:len(SOURCES)]
+    # Reconstruct the pre-rank layout for the original proof, not just the current scorer.
+    scorer = next(cfg for cfg in ai_ctrl_configs() if cfg['clone'] == 'AI_CTRL_SCORER')
+    del scorer['inserts']
+    legacy.by_name = {s['name']: s for s in legacy.items}
+    model = next(cfg for cfg in avoid_configs() if cfg['clone'] == 'AVOID_506C00')
+    model['site_calls'][0x50748A] = Bind('AVOID_ALLOC')
+    old_plans = dict(plans, AI_CTRL_SCORER=plan_clone(image, legacy, scorer, old_clones, old_bindings),
+                     AVOID_506C00=plan_clone(image, legacy, model, old_clones, old_bindings))
+    old_grid = grid_reader_metadata(old_plans, old_clones, readers)
+    original = emit(image, legacy, old_plans, old_bindings, old_clones, old_grid, army)
+    if hashlib.sha256(original.encode()).hexdigest() != PRE_NEIGHBOR_SHA256:
+        fail('capacity inputs: changed legacy sources, clones, grid proof or army closure')
+    grid = grid_reader_metadata(plans, clones, readers)
+    result = emit(image, registry, plans, bindings, clones, grid, army)
+    if prior != original and prior != result and hashlib.sha256(prior.encode()).hexdigest() not in (
+            PRE_RANK_SHA256, PRE_BOUNDS_SHA256, PRE_REGROUP_SHA256, PRE_MODEL_ALLOC_SHA256):
+        fail('capacity inputs: expected the complete pinned legacy or regenerated metadata')
+    return result
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--image', default=DEFAULT_IMAGE)
     ap.add_argument('--output', default=str(HERE.parent / 'src' / 'clones' / OUTPUT_NAME))
     ap.add_argument('--header', default=str(HERE.parent / 'src' / 'clones' / HEADER_NAME))
     ap.add_argument('--manifest', default=None, help='optional JSON inspection manifest')
-    ap.add_argument('--grid-census', default=str(HERE.parent.parent / 'analysis' / 'native-grid-reader-census.json'))
+    ap.add_argument('--grid-census')
+    ap.add_argument('--preserve-capacity-inputs', metavar='PATH.inc',
+                    help='reuse the authenticated generated reader/army proofs when external analysis JSONs are unavailable')
     ap.add_argument('--grid-report', default=None, help='optional JSON report of surviving/removed reader call edges')
     ap.add_argument('--check', action='store_true', help='compare with --output instead of writing')
     args = ap.parse_args(argv)
@@ -4748,10 +5173,17 @@ def main(argv=None):
         image = Image(args.image)
         registry, plans, header_bindings, header_clones = build_all(image, args.header)
         self_check(image, registry, plans, header_bindings, header_clones)
-        grid = grid_metadata(plans, header_clones, args.grid_census)
-        if args.grid_report:
-            write_grid_report(args.grid_report, grid)
-        text = emit(image, registry, plans, header_bindings, header_clones, grid)
+        if args.preserve_capacity_inputs:
+            if args.grid_census or args.grid_report:
+                fail('preserved metadata does not include the external grid report declarations')
+            prior = Path(args.preserve_capacity_inputs).read_text(encoding='utf-8')
+            text = emit_with_capacity_inputs(image, registry, plans, header_bindings, header_clones, prior)
+        else:
+            census = args.grid_census or HERE.parent.parent / 'analysis' / 'native-grid-reader-census.json'
+            grid = grid_metadata(plans, header_clones, census)
+            if args.grid_report:
+                write_grid_report(args.grid_report, grid)
+            text = emit(image, registry, plans, header_bindings, header_clones, grid)
     except GenerationError as error:
         print(f'generate_clone_specs: error: {error}', file=sys.stderr)
         return 1

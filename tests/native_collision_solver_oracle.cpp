@@ -224,7 +224,7 @@ struct Spec {
     // Require native intermediate callback sums to differ from final solver sums.
     bool expectFinalObservation = false;
     U expectedShapedPairs = 0xffffffffu;
-    bool checkCellHistogram = false;
+    bool checkCellCoverage = false;
     bool expectFinalOwnerObservation = false;
 };
 struct Fixture {
@@ -542,7 +542,7 @@ static void CheckSolverCounts(const Fixture& actual, const Spec& spec, const U* 
     if (spec.expectedShapedPairs != 0xffffffffu)
         Require(after[kntwr_collide::ShapedPairs] - before[kntwr_collide::ShapedPairs] == spec.expectedShapedPairs,
             "original radius leaf runs exactly once per eligible shaped pair");
-    if (spec.checkCellHistogram) {
+    if (spec.checkCellCoverage) {
         U occupied = 0, candidates = 0;
         bool multicell = false;
         for (U cell : actual.cells) if (cell) ++occupied;
@@ -551,11 +551,11 @@ static void CheckSolverCounts(const Fixture& actual, const Spec& spec, const U* 
             for (U k = i + 1; k < actual.records.size(); ++k)
                 if (actual.ShareCell(i, k)) candidates += 2;
         }
-        Require(occupied > 1 && multicell, "dense histogram fixture spans multiple real native cells");
+        Require(occupied > 1 && multicell, "dense fixture spans multiple real native cells");
         Require(after[kntwr_collide::Cells] - before[kntwr_collide::Cells] == occupied,
-            "histogram occupied-cell total matches real native insertion");
+            "occupied-cell total matches real native insertion");
         Require(after[kntwr_collide::Pairs] - before[kntwr_collide::Pairs] == candidates,
-            "histogram scatter preserves every directed shared-cell candidate exactly once");
+            "every directed shared-cell candidate is counted exactly once");
     }
     // Eligible-query gate at stage entry: snapshot +30 nonzero (NOT active==1) and (flags&3)!=0.
     // Counts native-local and solver queries per initial worklist entry, never destination-only slots.
@@ -810,14 +810,14 @@ static void MultiRecordCases() {
         } while (std::next_permutation(perm.begin(), perm.end()));
     }
     for (bool reverse : {false, true}) {
-        s = Spec{}; s.input.resize(192); s.reverseInsertion = reverse; s.checkCellHistogram = true;
+        s = Spec{}; s.input.resize(192); s.reverseInsertion = reverse; s.checkCellCoverage = true;
         for (U i = 0; i < s.input.size(); ++i) {
             s.input[i].x = float(i % 16) * 0.3f; s.input[i].z = float(i / 16) * 0.35f;
             s.input[i].radius = 0.8f + float(i % 3) * 0.1f;
             s.input[i].mass = float(1 + i % 4); s.input[i].inverse = 1.0f / s.input[i].mass;
             s.input[i].label = i + 1;
         }
-        Run("dense multicell histogram, dedup and exact native callback order", s);
+        Run("dense multicell coverage, dedup and exact native callback order", s);
     }
     // Radius .25 leaves broadphase-visible, noncontact neighbors. BFS must use
     // first-seen candidate IDs, not just accepted contacts. Three distant groups.
@@ -836,11 +836,11 @@ static void MultiRecordCases() {
 // Contact-mode plan chunks split the dense contact range, not records: 128 five-record clusters give
 // 1280 contacts (4/3/2/1/0 per cluster), so the 10 plan chunks' boundaries fall inside a record's
 // contact run. A plan row left unwritten would replay as an effect-free port plan and drop a callback.
-static Spec ClusterWorld() {
-    Spec s; s.input.resize(640);
+static Spec ClusterWorld(U width = 5) {
+    Spec s; s.input.resize(128 * width);
     for (U i = 0; i < s.input.size(); ++i) {
-        U group = i / 5;
-        s.input[i].x = -60.0f + float(group % 16) * 8.0f + float(i % 5) * 0.125f;
+        U group = i / width;
+        s.input[i].x = -60.0f + float(group % 16) * 8.0f + float(i % width) * (width == 5 ? 0.125f : 0.0625f);
         s.input[i].z = -56.0f + float(group / 16) * 8.0f;
         s.input[i].radius = 0.5f;
     }
@@ -863,7 +863,7 @@ static void StartPool(U workers) {
 // pair (+0x40 = 0x64CAD0, +0x44 = 0x64CC70), so the native stage and the shadow pass run the original
 // callback. +0x117 alternates blocking roles inside each cluster, so a plan's WriteR/WriteS depends on
 // its orientation and its keys identify its pair; both-blocked pairs take the availability path
-// (manager bits recorded and revalidated). Checked per lane count 1/3/8 and mode: final state equals
+// (manager bits recorded and revalidated). Checked per worker count 0/1/3/8 and mode: final state equals
 // the native stage, plan rows are predicted exactly once (counted at prediction), each row equals a
 // serial Predict of its own (R, S), the rows cover the geometric pair set once, shadow agrees with the
 // original on every row, and rows and final +0x13C state are identical across lane counts and modes.
@@ -877,20 +877,43 @@ static void MakeLand(Fixture& f) {
     }
     for (U i = 0; i < f.records.size(); i += 7) f.avoidBits[i >> 3] |= B(1u << (i & 7));
 }
-static void LandPlanCases() {
+static void CompareExact(const Fixture& a, const Fixture& b, const char* what);
+static void LandPlanCases(bool framed) {
     landVtable[0x40 / 4] = A(At(0x64cad0)); landVtable[0x44 / 4] = A(At(0x64cc70));
-    const Spec spec = ClusterWorld();
+    // The framed world also exercises all 32 plan chunks plus the redistribution chunk.
+    const U width = framed ? 10 : 5;
+    Spec spec = ClusterWorld(width);
+    constexpr U r = 160, s = 162;
+    if (framed) {
+        // The first pair's final velocities and labels become the later pair's frame X/Z.
+        // Before redistribution neither blocks; without the label commit only R blocks.
+        spec.input[0].flags = 0x21;
+        spec.input[1].vx = 2 * spec.input[r].x;
+        spec.input[0].label = Get<U>(&spec.input[r].z, 0);
+    }
     std::vector<Pair> pairs;
     for (U i = 0; i < spec.input.size(); ++i)
-        for (U j = i + 1; j < spec.input.size() && j / 5 == i / 5; ++j) pairs.push_back({i, j});
-    Require(pairs.size() == 1280, "LAND cluster world has 1280 geometric pairs");
+        for (U j = i + 1; j < spec.input.size() && j / width == i / width; ++j) pairs.push_back({i, j});
+    Require(pairs.size() == (framed ? 5760u : 1280u), "LAND cluster world has all within-cluster geometric pairs");
     std::vector<kntwr_contact::Plan> firstRows;
-    std::vector<U> firstState;
-    for (U workers : {1u, 3u, 8u}) for (U mode : {U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)}) {
-        currentCase = mode == kntwr_contact::ModeShadow ? "LAND contact plans (shadow)" : "LAND contact plans (workers)";
-        StartPool(workers); auto bind = Binding(workers); bind.contact_mode = mode;
+    std::unique_ptr<Fixture> serial;
+    for (U workers : {0u, 1u, 3u, 8u}) for (U mode : {U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)}) {
+        currentCase = framed ? "LAND contact plans with collision-record frames" : "LAND contact plans";
+        if (workers) StartPool(workers);
+        auto bind = Binding(workers); bind.contact_mode = mode;
         Require(kntwr_collide::Start(bind), "contact-mode solver starts");
-        Fixture expected(spec), actual(spec); MakeLand(expected); MakeLand(actual);
+        Fixture expected(spec);
+        auto fixture = std::make_unique<Fixture>(spec);
+        Fixture& actual = *fixture;
+        for (Fixture* f : {&expected, &actual}) {
+            MakeLand(*f);
+            if (framed) {
+                Put(f->records[r].bytes, 0x170, A(f->records[0].bytes));
+                Put(f->records[s].bytes, 0x170, A(f->records[1].bytes));
+            }
+        }
+        // Without a pool only a high next-serial selects the safety solver.
+        if (!workers) Put(actual.manager.data(), 0x1f0, U(65538));
         ActivateFixture(actual);
         U before[kntwr_collide::WordCount], after[kntwr_collide::WordCount]; kntwr_collide::Sample(before);
         Execute(expected, true); Execute(actual, false);
@@ -924,14 +947,20 @@ static void LandPlanCases() {
             kntwr_contact::Predict(stage, p, actual.records[plans[n].keyR].bytes, actual.records[plans[n].keyS].bytes);
             Require(!std::memcmp(&p, &plans[n], sizeof(p)), "row equals a serial prediction of its own (R, S)");
         }
-        std::vector<U> state;
-        for (const Record& r : actual.records) state.push_back(Get<U>(r.bytes, 0x13c));
-        if (firstRows.empty()) { firstRows.assign(plans, plans + rows); firstState = state; }
+        if (framed) {
+            auto pair = std::find_if(plans, plans + rows, [](const auto& p) { return p.keyR == r && p.keyS == s; });
+            constexpr U writes = kntwr_contact::FlagWriteR | kntwr_contact::FlagWriteS;
+            Require(pair != plans + rows && (pair->flags & writes) == writes &&
+                after[kntwr_collide::Redistributions] == 1 && after[kntwr_collide::LabelChanges] == 1,
+                "both sides observe the committed frame velocity and label");
+        }
+        if (!serial) { firstRows.assign(plans, plans + rows); serial = std::move(fixture); }
         else {
             Require(!std::memcmp(firstRows.data(), plans, rows * sizeof(kntwr_contact::Plan)), "plan rows identical across lane counts and modes");
-            Require(state == firstState, "final +0x13C state identical across lane counts and modes");
+            CompareExact(*serial, actual, "callback, worklist and numeric state match serial redistribution then planning");
         }
-        kntwr_collide::Stop(); Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after LAND plans");
+        kntwr_collide::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after LAND plans");
         ++cases;
     }
 }
@@ -1100,6 +1129,39 @@ static void FallbackCases(U workers) {
     // Type16 uses the native payload alias but deliberately has no type8 callback.
     s = Two(); s.foreignNodes = true; s.expectedContacts = 0; s.expectedNativeQueries = 2;
     Run("foreign nodes use record-local original queries", s);
+    {
+        currentCase = "repaired native cells resume solver contacts without reactivation";
+        Fixture actual(s);
+        const auto initial = actual.records;
+        ActivateFixture(actual);
+        U before[kntwr_collide::WordCount], after[kntwr_collide::WordCount];
+        kntwr_collide::Sample(before);
+        Execute(actual, false);
+        kntwr_collide::Sample(after);
+        CheckLocalQueries(actual, s, before, after);
+        std::copy(initial.begin(), initial.end(), actual.records.begin());
+        for (U i = 0; i < actual.records.size(); ++i)
+            for (U n = 0; n < Get<U>(actual.records[i].bytes, 0xac); ++n) actual.nodes[i][n].type = 8;
+        const Spec repaired = Two();
+        Fixture expected(repaired);
+        Execute(expected, true);
+        kntwr_collide::Sample(before);
+        Execute(actual, false);
+        kntwr_collide::Sample(after);
+        Compare(expected, actual, repaired, false);
+        Require(after[kntwr_collide::NativeQueries] == before[kntwr_collide::NativeQueries] &&
+            after[kntwr_collide::UnsupportedCells] == before[kntwr_collide::UnsupportedCells] &&
+            after[kntwr_collide::Contacts] == before[kntwr_collide::Contacts] + 1,
+            "prior bad-cell classification does not survive a clean audit");
+        std::copy(initial.begin(), initial.end(), actual.records.begin());
+        for (U i = 0; i < actual.records.size(); ++i)
+            for (U n = 0; n < Get<U>(actual.records[i].bytes, 0xac); ++n) actual.nodes[i][n].type = 16;
+        kntwr_collide::Sample(before);
+        Execute(actual, false);
+        kntwr_collide::Sample(after);
+        CheckLocalQueries(actual, s, before, after);
+        ++cases;
+    }
     // Keep the binding/counters: each later stage must refresh its own node diagnostic.
     s = Spec{}; s.input.resize(4); s.reverseInsertion = true;
     for (U i = 0; i < s.input.size(); ++i) {
@@ -1489,6 +1551,7 @@ static void DenseContactGrowthCases() {
     // unchanged merged-record ceiling after the successful contact-only replacement.
     spec.input.back().active = 0; spec.input.back().inserted = false;
     Require(accepted > seed, "dense demand exceeds twice activation.primary, not just twice live count");
+    std::unique_ptr<Fixture> serial[2]; // zero-worker, unplanned owner callbacks, reuse and rebuild
     for (U workers : {0u, 1u, 3u, 8u})
         for (U mode : {U(kntwr_contact::ModeOff), U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)})
             for (B rebuild : {B(0), B(1)}) {
@@ -1500,7 +1563,9 @@ static void DenseContactGrowthCases() {
                 initialContactAllocation = nullptr;
                 Require(kntwr_collide::Start(bind), "dense growth binding starts");
                 spec.rebuild = rebuild;
-                Fixture expected(spec), actual(spec);
+                Fixture expected(spec);
+                auto fixture = std::make_unique<Fixture>(spec);
+                Fixture& actual = *fixture;
                 // Only the manager's NEXT serial selects full-identity refusal semantics.
                 // Physical record/node serials stay native-comparable indices.
                 Put(actual.manager.data(), 0x1f0, U(65538));
@@ -1632,6 +1697,8 @@ static void DenseContactGrowthCases() {
                 Put(actual.manager.data(), 0x278, U(1)); Put(actual.manager.data(), 0x27c, A(&extra));
                 unchangedBounds(kntwr_collide::CapacityMergedRecords);
                 actual.manager = managerAfter;
+                if (!serial[rebuild]) serial[rebuild] = std::move(fixture);
+                else CompareExact(*serial[rebuild], actual, "dense numeric state, worklist and every callback match serial order");
                 kntwr_collide::Stop();
                 initialContactAllocation = nullptr;
                 if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after dense growth");
@@ -1792,7 +1859,7 @@ static std::vector<OwnedCase> OwnedSpecs() {
         } while (std::next_permutation(perm.begin(), perm.end()));
     }
     for (bool reverse : {false, true}) {
-        s = Spec{}; s.input.resize(192); s.reverseInsertion = reverse; s.checkCellHistogram = true;
+        s = Spec{}; s.input.resize(192); s.reverseInsertion = reverse; s.checkCellCoverage = true;
         for (U i = 0; i < s.input.size(); ++i) {
             s.input[i].x = float(i % 16) * 0.3f; s.input[i].z = float(i / 16) * 0.35f;
             s.input[i].radius = 0.8f + float(i % 3) * 0.1f; s.input[i].mass = float(1 + i % 4);
@@ -2341,8 +2408,14 @@ static void LargeCandidateCases(U workers) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe\n"); return 2; }
+    const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--bench-native-audit");
+    if (argc != 2 && !benchmark) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
+    if (benchmark) {
+        NativeAuditBenchmark();
+        Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
+        return 0;
+    }
     GuardedStageCases();
     FullIdentityCases();
     DenseContactGrowthCases();
@@ -2381,7 +2454,8 @@ int main(int argc, char** argv) {
             contact[kntwr_contact::Contacts], "every foreign plan runs the original callback");
         kntwr_collide::Stop(); Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after contact wiring");
     }
-    LandPlanCases();
+    LandPlanCases(false);
+    LandPlanCases(true);
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);
         OwnedCases(workers);

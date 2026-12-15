@@ -125,6 +125,9 @@ uint32_t GuardedStage(void* manager,uint32_t stageFn,uint32_t queryFn,uint32_t f
 uint32_t RebuildGuards();
 void Sample(uint32_t words[WordCount]);
 void SampleSource(uint32_t words[SourceWordCount]);
+// Internal oracle seam, owner-only between stages; not part of the runtime status ABI.
+// Counts registry-map build attempts and exact-registry reuse hits since Start.
+void RegistryMapOperations(uint32_t& builds, uint32_t& hits);
 // Oracle seam, owner only, between stages: the most recent stage's contact plan rows
 // (plans[0, rows) in contact order; null without a contact mode) and the number of Predict
 // calls its plan phase made (counted at prediction, per chunk). Zero rows when no plan phase ran.

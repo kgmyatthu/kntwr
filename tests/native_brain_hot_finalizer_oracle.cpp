@@ -8,6 +8,7 @@
 #include <xmmintrin.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,10 +31,18 @@ template<class T> static T Get(const void* p, U offset) { T v; memcpy(&v, static
 template<class T> static void Put(void* p, U offset, T value) { memcpy(static_cast<B*>(p) + offset, &value, sizeof(value)); }
 [[noreturn]] static void Fail(const char* what) { std::fprintf(stderr, "FAIL [%s] case %u: %s\n", label, cases, what); std::exit(1); }
 static void Require(bool ok, const char* what) { ++checks; if (!ok) Fail(what); }
-static void ResetFp(uint16_t control = 0x027F, U csr = 0x1F80) {
+static void ResetFp(uint16_t control = 0x027F, U csr = 0x1F80, uint16_t status = 0) {
     __asm fninit
     __asm fldcw word ptr [control]
     _mm_setcsr(csr);
+    if (status) {
+        // 32-bit protected-mode x87 environment: status at byte 4, empty tags
+        // retained from FNINIT. Tests seed masked sticky flags, never live values.
+        alignas(4) B environment[28];
+        __asm fnstenv environment
+        memcpy(environment + 4, &status, sizeof(status));
+        __asm fldenv environment
+    }
 }
 
 static void Map(const char* path) {
@@ -84,6 +93,14 @@ struct Event {
 static std::vector<Event> trace;
 static U FloatBits(float value) { U bits; memcpy(&bits, &value, 4); return bits; }
 
+struct FpState { U csr; uint16_t control, status; };
+static_assert(sizeof(FpState) == 8 && offsetof(FpState, control) == 4 &&
+    offsetof(FpState, status) == 6, "callback-entry assembly layout");
+// Fixed slots: these callbacks occur at most once per finalizer invocation.
+// Naked entry shims sample before any compiler prologue, trace allocation or FP work.
+static FpState headingEntryFp, turnEntryFp;
+static U headingEntryCount, turnEntryCount;
+
 struct World {
     alignas(16) B agent[0x700]{};
     alignas(16) B root[0x10]{};
@@ -109,16 +126,25 @@ struct World {
 };
 static World* currentWorld;
 
-static uint8_t __fastcall AttachedHeading(void*, void*, uint16_t* heading, float yaw) {
+static uint8_t __fastcall AttachedHeadingBody(void*, void*, uint16_t* heading, float yaw) {
     trace.push_back({1, *heading, FloatBits(yaw)});
     if (currentWorld->headingResult == 1) *heading = currentWorld->suppliedHeading;
     return static_cast<uint8_t>(currentWorld->headingResult);
+}
+__declspec(naked) static uint8_t __fastcall AttachedHeading(void*, void*, uint16_t*, float) {
+    __asm {
+        fnstcw word ptr [headingEntryFp + 4]
+        fnstsw word ptr [headingEntryFp + 6]
+        stmxcsr dword ptr [headingEntryFp]
+        inc dword ptr [headingEntryCount]
+        jmp AttachedHeadingBody
+    }
 }
 static const float* __fastcall AttachedDirections(void*, void*, float yaw) {
     trace.push_back({2, FloatBits(yaw), 0});
     return currentWorld->directions;
 }
-static void __fastcall CustomTurnRate(void* receiver, void*, U output) {
+static void __fastcall CustomTurnRateBody(void* receiver, void*, U output) {
     trace.push_back({3, Get<U>(reinterpret_cast<void*>(output), 0), currentWorld->customTurnValue});
     *reinterpret_cast<U*>(output) = currentWorld->customTurnValue;
     if (currentWorld->mutatePosition) {
@@ -126,6 +152,15 @@ static void __fastcall CustomTurnRate(void* receiver, void*, U output) {
         const float z = Get<float>(receiver, 0x50) - 0.5f;
         Put<float>(receiver, 0x48, x); Put<float>(receiver, 0x50, z);
         trace.push_back({9, FloatBits(x), FloatBits(z)});
+    }
+}
+__declspec(naked) static void __fastcall CustomTurnRate(void*, void*, U) {
+    __asm {
+        fnstcw word ptr [turnEntryFp + 4]
+        fnstsw word ptr [turnEntryFp + 6]
+        stmxcsr dword ptr [turnEntryFp]
+        inc dword ptr [turnEntryCount]
+        jmp CustomTurnRateBody
     }
 }
 static U __fastcall CustomNext(void*, void*, void*) { trace.push_back({4, 0, 0}); return 0; }
@@ -242,6 +277,26 @@ static void InitWorld(World& w, const Spec& s) {
     }
 }
 
+// Test-only instruction tracing: count executed FPATAN opcodes without adding
+// a counter, callback or FP-environment save/restore to the production path.
+// Windows restores the exception CONTEXT, including FP state, on continuation.
+static volatile U instructionTrace, instructionStop, instructionSteps, fpatanCount;
+static volatile U tracedHeadingEntries, tracedTurnEntries;
+static LONG CALLBACK CountInstructions(EXCEPTION_POINTERS* exception) {
+    if (!instructionTrace || exception->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (instructionStop) {
+        exception->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    const B* next = reinterpret_cast<const B*>(exception->ContextRecord->Eip);
+    ++instructionSteps;
+    if (next == reinterpret_cast<const B*>(&AttachedHeading)) ++tracedHeadingEntries;
+    if (next == reinterpret_cast<const B*>(&CustomTurnRate)) ++tracedTurnEntries;
+    if (next[0] == 0xD9 && next[1] == 0xF3) ++fpatanCount;
+    exception->ContextRecord->EFlags |= 0x100;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
 static U abiOk;
 __declspec(naked) static void __cdecl CallChecked(U fn, U receiver) {
     __asm {
@@ -254,7 +309,15 @@ __declspec(naked) static void __cdecl CallChecked(U fn, U receiver) {
         mov edi, 0x24681357
         mov ebx, 0x10293847
         mov ecx, dword ptr [ebp + 0x0C]
+        mov instructionStop, 0
+        cmp instructionTrace, 0
+        je invoke
+        pushfd
+        or dword ptr [esp], 0x100
+        popfd
+    invoke:
         call dword ptr [ebp + 8]
+        mov instructionStop, 1
         cmp esi, 0x13572468
         jne bad
         cmp edi, 0x24681357
@@ -273,7 +336,6 @@ __declspec(naked) static void __cdecl CallChecked(U fn, U receiver) {
         ret
     }
 }
-struct FpState { U csr; uint16_t control, status; };
 static FpState CaptureFp() {
     FpState f; uint16_t control, status;
     f.csr = _mm_getcsr();
@@ -289,6 +351,8 @@ struct Result {
     std::vector<float> samples;
     std::vector<Event> events;
     FpState fp;
+    FpState headingFp, turnFp;
+    U headingCount, turnCount;
 };
 template<class T> static std::vector<B> Bytes(const T& value) {
     const B* p = reinterpret_cast<const B*>(&value);
@@ -314,11 +378,18 @@ static void NormalizeFixturePointers(Result& r, const World& w) {
     NormalizePointer(r.object, 0, Addr(w.attachedVtable), 0x2007);
     NormalizePointer(r.customState, 0, Addr(w.customStateVtable), 0x2008);
 }
-static Result Run(World& w, U fn, uint16_t control, U csr) {
-    currentWorld = &w; trace.clear(); abiOk = 0; ResetFp(control, csr);
+static Result Run(World& w, U fn, uint16_t control, U csr, uint16_t status = 0) {
+    currentWorld = &w; trace.clear(); abiOk = 0;
+    headingEntryFp = {}; turnEntryFp = {}; headingEntryCount = turnEntryCount = 0;
+    ResetFp(control, csr, status);
+    const FpState initial = CaptureFp();
+    Require(initial.control == control && initial.status == status && initial.csr == csr,
+        "requested initial FP controls/sticky flags installed");
     CallChecked(fn, Addr(w.agent));
     Result r;
     r.fp = CaptureFp(); r.events = trace;
+    r.headingFp = headingEntryFp; r.turnFp = turnEntryFp;
+    r.headingCount = headingEntryCount; r.turnCount = turnEntryCount;
     r.agent = Bytes(w.agent); r.root = Bytes(w.root); r.model = Bytes(w.model); r.grid = Bytes(w.grid); r.field = Bytes(w.field);
     r.frame = Bytes(w.frame); r.surface = Bytes(w.surface); r.attached = Bytes(w.attached); r.object = Bytes(w.object);
     r.agentVtable = Bytes(w.agentVtable); r.attachedVtable = Bytes(w.attachedVtable);
@@ -328,6 +399,13 @@ static Result Run(World& w, U fn, uint16_t control, U csr) {
     NormalizeFixturePointers(r, w);
     Require(abiOk == 1, "callee-saved register ABI");
     return r;
+}
+static void CompareEntryFp(const char* callback, const FpState& expected, const FpState& actual) {
+    const bool equal = expected.csr == actual.csr && expected.control == actual.control && expected.status == actual.status;
+    if (!equal) std::fprintf(stderr,
+        "%s entry: stock CW=%04x SW=%04x MXCSR=%08x; native CW=%04x SW=%04x MXCSR=%08x\n",
+        callback, expected.control, expected.status, expected.csr, actual.control, actual.status, actual.csr);
+    Require(equal, callback);
 }
 static void Compare(const Result& expected, const Result& actual) {
     Require(expected.agent == actual.agent, "receiver bytes");
@@ -341,6 +419,12 @@ static void Compare(const Result& expected, const Result& actual) {
     Require(expected.directions == actual.directions, "attached direction storage");
     Require(expected.cells == actual.cells && expected.samples == actual.samples, "terrain data");
     Require(expected.events == actual.events, "native callback/FSM trace");
+    Require(expected.headingCount == actual.headingCount && expected.headingCount <= 1,
+        "AttachedHeading entry count/fixed capacity");
+    Require(expected.turnCount == actual.turnCount && expected.turnCount <= 1,
+        "CustomTurnRate entry count/fixed capacity");
+    if (expected.headingCount) CompareEntryFp("AttachedHeading", expected.headingFp, actual.headingFp);
+    if (expected.turnCount) CompareEntryFp("CustomTurnRate", expected.turnFp, actual.turnFp);
     Require(expected.fp.csr == actual.fp.csr, "MXCSR status/control");
     Require(expected.fp.control == actual.fp.control && expected.fp.status == actual.fp.status, "x87 control/status");
 }
@@ -352,7 +436,59 @@ static void RunCase(const Spec& s, uint16_t control = 0x027F, U csr = 0x1F80) {
     Compare(a, b); ++cases;
 }
 
+static void RunZeroCase(U xBits, U zBits, uint16_t control = 0x027F, U csr = 0x1F80, uint16_t status = 0) {
+    char name[112];
+    std::snprintf(name, sizeof(name), "callback zeros x=%08x z=%08x CW=%04x SW=%04x MXCSR=%08x", xBits, zBits, control, status, csr);
+    label = name;
+    World expected, actual;
+    const Spec zero{.support = 2, .customTurn = 1};
+    InitWorld(expected, zero); InitWorld(actual, zero);
+    for (World* w : {&expected, &actual}) {
+        // Opposite input signs make each exact subtraction retain the requested zero
+        // sign even under round-down: +0 - -0 = +0 and -0 - +0 = -0.
+        Put<U>(w->agent, 0x48, xBits ^ 0x80000000u);
+        Put<U>(w->agent, 0x50, zBits ^ 0x80000000u);
+        Put<U>(w->agent, 0x160, xBits); Put<U>(w->agent, 0x168, zBits);
+    }
+    const Result a = Run(expected, Addr(At(0x819770)), control, csr, status);
+    const Result b = Run(actual, kntwr_finalizer::NativeEntry(), control, csr, status);
+    Require(a.headingCount == 1 && a.turnCount == 1, "zero fixture reaches both eager callbacks");
+    Require(a.events.size() == 3 && a.events[0].kind == 1 && a.events[1].kind == 3 &&
+        a.events[2].kind == 2, "zero fixture callback order heading/turn/directions");
+    Compare(a, b); ++cases;
+    label = "differential";
+}
+
 static void Scenarios() {
+    for (U x : {0u, 0x80000000u}) for (U z : {0u, 0x80000000u})
+        for (U x87Round = 0; x87Round != 4; ++x87Round)
+            for (U sseRound = 0; sseRound != 4; ++sseRound)
+                // C1 is also seeded: bypassing the entire heading helper must not
+                // leak that incoming condition bit to the eager callbacks.
+                for (U flags : {0u, 0x21u, 0x3fu, 0x221u})
+                    RunZeroCase(x, z, static_cast<uint16_t>(0x027F | (x87Round << 10)),
+                        0x1F80 | (sseRound << 13) | (flags & 0x3fu), static_cast<uint16_t>(flags));
+    // First slice: raw signed-zero inputs, no frame, default x87/SSE controls.
+    // FP mismatches are observable callback differences, not proof of gameplay failure.
+    label = "callback-entry +0,-0 default";
+    World expected, actual;
+    const Spec zero{.support = 2, .customTurn = 1};
+    InitWorld(expected, zero); InitWorld(actual, zero);
+    for (World* w : {&expected, &actual}) {
+        Put<U>(w->agent, 0x48, 0); Put<U>(w->agent, 0x50, 0);
+        Put<U>(w->agent, 0x160, 0); Put<U>(w->agent, 0x168, 0x80000000);
+    }
+    const Result a = Run(expected, Addr(At(0x819770)), 0x027F, 0x1F80);
+    const Result b = Run(actual, kntwr_finalizer::NativeEntry(), 0x027F, 0x1F80);
+    Require(a.headingCount == 1 && a.turnCount == 1, "signed-zero fixture reaches both callbacks");
+    const auto report = [](const char* callback, const FpState& stock, const FpState& native) {
+        std::printf("%s [%s]: stock CW=%04x SW=%04x MXCSR=%08x; native CW=%04x SW=%04x MXCSR=%08x\n",
+            callback, label, stock.control, stock.status, stock.csr, native.control, native.status, native.csr);
+    };
+    report("AttachedHeading", a.headingFp, b.headingFp);
+    report("CustomTurnRate", a.turnFp, b.turnFp);
+    Compare(a, b); ++cases;
+    label = "differential";
     std::vector<Spec> specs;
     specs.push_back({.inactive = 1});
     specs.push_back({});
@@ -385,6 +521,42 @@ static void Scenarios() {
     RunCase(specs[5], 0x0F7F, 0x9F80);
 }
 
+static void InstructionPath(U xBits, U zBits, bool baseline) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "FPATAN instruction path x=%08x z=%08x", xBits, zBits);
+    label = name;
+    World stock, plain, traced;
+    const Spec zero{.support = 2, .customTurn = 1, .zeroDistance = 1};
+    InitWorld(stock, zero); InitWorld(plain, zero); InitWorld(traced, zero);
+    for (World* w : {&stock, &plain, &traced}) {
+        Put<U>(w->agent, 0x48, (xBits & 0x7fffffffu) ? 0u : xBits ^ 0x80000000u);
+        Put<U>(w->agent, 0x50, (zBits & 0x7fffffffu) ? 0u : zBits ^ 0x80000000u);
+        Put<U>(w->agent, 0x160, xBits); Put<U>(w->agent, 0x168, zBits);
+    }
+    const Result normal = Run(plain, kntwr_finalizer::NativeEntry(), 0x027F, 0x1F80);
+    PVOID handler = AddVectoredExceptionHandler(1, CountInstructions);
+    Require(handler != nullptr, "install test-only instruction observer");
+    instructionSteps = 0; fpatanCount = 0; tracedHeadingEntries = 0; tracedTurnEntries = 0; instructionTrace = 1;
+    const Result original = Run(stock, Addr(At(0x819770)), 0x027F, 0x1F80);
+    instructionTrace = 0;
+    const U stockCount = fpatanCount;
+    Require(instructionSteps > 0 && stockCount == 1, "stock calibration executes one FPATAN");
+    Require(tracedHeadingEntries == 1 && tracedTurnEntries == 1, "stock tracing reaches both callbacks");
+    instructionSteps = 0; fpatanCount = 0; tracedHeadingEntries = 0; tracedTurnEntries = 0; instructionTrace = 1;
+    const Result observed = Run(traced, kntwr_finalizer::NativeEntry(), 0x027F, 0x1F80);
+    instructionTrace = 0;
+    const U nativeCount = fpatanCount;
+    Require(RemoveVectoredExceptionHandler(handler) != 0, "remove instruction observer");
+    Require(instructionSteps > 0, "native instruction observer ran");
+    Require(tracedHeadingEntries == 1 && tracedTurnEntries == 1, "native tracing reaches both callbacks");
+    Compare(original, normal);
+    Compare(normal, observed); // Prove tracing did not alter outputs, callbacks or FP state.
+    const U wanted = !baseline && (xBits & 0x7fffffffu) == 0 && zBits == 0 ? 0u : 1u;
+    std::printf("%s: stock=%u native=%u expected-native=%u\n", label, stockCount, nativeCount, wanted);
+    Require(nativeCount == wanted, "bounded native FPATAN operation count");
+    ++cases;
+}
+
 static double NsPerCall(const LARGE_INTEGER& begin, const LARGE_INTEGER& end, double frequency, U count) {
     return static_cast<double>(end.QuadPart - begin.QuadPart) * 1e9 / frequency / count;
 }
@@ -412,13 +584,21 @@ static void Bench(U count) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: native_brain_hot_finalizer_oracle <stock Napoleon.exe> <angle-table.bin> [--bench [calls]]\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: native_brain_hot_finalizer_oracle <stock Napoleon.exe> <angle-table.bin> [--baseline-fpatan | --bench [calls]]\n"); return 2; }
     Map(argv[1]); LoadAngles(argv[2]); label = "bind";
     kntwr_finalizer::Bind(Addr(image));
     const U entry = kntwr_finalizer::NativeEntry(); Require(entry != 0, "bound native entry");
     kntwr_finalizer::Bind(0); Require(kntwr_finalizer::NativeEntry() == entry, "hot binding survives unbind/reset transitions");
     kntwr_finalizer::Bind(Addr(image)); Require(kntwr_finalizer::NativeEntry() == entry, "same-image binding idempotent");
     label = "differential"; Scenarios();
+    // Diagnostic baseline mode changes only the operation-count expectation.
+    // All byte, FP, callback and ABI comparisons remain mandatory.
+    const bool baseline = argc >= 4 && !std::strcmp(argv[3], "--baseline-fpatan");
+    for (U x : {0u, 0x80000000u}) for (U z : {0u, 0x80000000u}) InstructionPath(x, z, baseline);
+    for (U nonzero : {0x3f800000u, 0xbf800000u}) {
+        InstructionPath(nonzero, 0, baseline);
+        InstructionPath(0, nonzero, baseline);
+    }
     std::printf("native_brain_hot_finalizer_oracle OK: %u cases, %u checks\n", cases, checks);
     if (argc >= 4 && !std::strcmp(argv[3], "--bench")) {
         const U count = argc >= 5 ? static_cast<U>(std::strtoul(argv[4], nullptr, 0)) : 20000;

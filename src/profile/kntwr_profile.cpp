@@ -16,6 +16,7 @@ extern volatile kntwr_status kntwr_state;
 __declspec(dllexport) volatile kntwr_profile_status kntwr_profile = {
     KNTWR_PROFILE_ABI, sizeof(kntwr_profile_status), KNTWR_PROFILE_BUCKET_BYTES
 };
+__declspec(dllexport) __declspec(align(64)) unsigned char kntwr_samples_v1[KNTWR_NTS1_TRAILER_BYTES];
 }
 volatile uint32_t* kntwr_profile_tick_gate;
 volatile uint32_t* kntwr_profile_main_tick_gate;
@@ -54,6 +55,110 @@ struct WaitCount { U handle, count; } waitCounts[4096];
 struct PhaseWaitCount { U handle, kind, count; } mainWaitCounts[KNTWR_PROFILE_MAIN_PHASES][4096];
 struct ModuleRange { U base, size, kind; } modules[256];
 U moduleCount;
+bool sampleStream;
+const kntwr_clone_set* sampleClones;
+uint64_t lastSampleNonce;
+U streamRecord[KNTWR_NTS1_RECORD_WORDS];
+volatile U* StreamHeader() { return reinterpret_cast<volatile U*>(kntwr_samples_v1); }
+
+void ResetSampleStream() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t nonce = static_cast<uint64_t>(now.QuadPart);
+    if (nonce <= lastSampleNonce) nonce = lastSampleNonce + 1;
+    lastSampleNonce = nonce;
+    volatile U* h = StreamHeader();
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(h), 0);
+    ZeroMemory(kntwr_samples_v1 + sizeof(U), KNTWR_NTS1_TRAILER_BYTES - sizeof(U));
+    h[KNTWR_NTS1_H_VERSION] = KNTWR_NTS1_VERSION;
+    h[KNTWR_NTS1_H_HEADER_BYTES] = KNTWR_NTS1_HEADER_BYTES;
+    h[KNTWR_NTS1_H_RECORD_BYTES] = KNTWR_NTS1_RECORD_BYTES;
+    h[KNTWR_NTS1_H_CAPACITY] = KNTWR_NTS1_CAPACITY;
+    h[KNTWR_NTS1_H_QPC_FREQ_LO] = static_cast<U>(frequency.QuadPart);
+    h[KNTWR_NTS1_H_QPC_FREQ_HI] = static_cast<U>(static_cast<uint64_t>(frequency.QuadPart) >> 32);
+    h[KNTWR_NTS1_H_IMAGE_BASE] = imageBase;
+    h[KNTWR_NTS1_H_IMAGE_CODE_BYTES] = imageCodeBytes;
+    h[KNTWR_NTS1_H_RUNTIME_BASE] = runtimeBase;
+    h[KNTWR_NTS1_H_RUNTIME_CODE_BYTES] = runtimeCodeBytes;
+    h[KNTWR_NTS1_H_CLONE_BASE] = cloneBase;
+    h[KNTWR_NTS1_H_CLONE_BYTES] = cloneSize;
+    h[KNTWR_NTS1_H_DICT_CAPACITY] = KNTWR_NTS1_DICT_CAPACITY;
+    h[KNTWR_NTS1_H_DICT_OFFSET] = KNTWR_NTS1_DICT_OFFSET;
+    h[KNTWR_NTS1_H_RECORDS_OFFSET] = KNTWR_NTS1_RECORDS_OFFSET;
+    h[KNTWR_NTS1_H_TRAILER_BYTES] = KNTWR_NTS1_TRAILER_BYTES;
+    h[KNTWR_NTS1_H_SCAN_WORDS] = KNTWR_NTS1_SCAN_WORDS;
+    h[KNTWR_NTS1_H_MAX_CANDIDATES] = KNTWR_NTS1_MAX_CANDIDATES;
+    h[KNTWR_NTS1_H_MAX_SITES] = KNTWR_NTS1_MAX_SITES;
+    h[KNTWR_NTS1_H_SELF_VA] = static_cast<U>(reinterpret_cast<uintptr_t>(kntwr_samples_v1));
+    MEMORY_BASIC_INFORMATION memory = {};
+    if (VirtualQuery(kntwr_samples_v1, &memory, sizeof(memory)))
+        h[KNTWR_NTS1_H_ALLOC_VA] = static_cast<U>(reinterpret_cast<uintptr_t>(memory.AllocationBase));
+    h[KNTWR_NTS1_H_NONCE_LO] = static_cast<U>(nonce);
+    h[KNTWR_NTS1_H_NONCE_HI] = static_cast<U>(nonce >> 32);
+    h[KNTWR_NTS1_H_MAIN_THREAD_ID] = kntwr_profile.main_thread_id;
+    h[KNTWR_NTS1_H_SAMPLER_THREAD_ID] = sampler ? GetThreadId(sampler) : 0;
+    h[KNTWR_NTS1_H_IMAGE_SIZE] = imageSize;
+    h[KNTWR_NTS1_H_RUNTIME_SIZE] = runtimeSize;
+    ZeroMemory(streamRecord, sizeof(streamRecord));
+    MemoryBarrier();
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(h), KNTWR_NTS1_MAGIC);
+}
+
+void RememberSampleAddress(U address) {
+    if (!sampleClones || address < cloneBase || address - cloneBase >= cloneSize) return;
+    volatile U* h = StreamHeader();
+    U* hash = reinterpret_cast<U*>(kntwr_samples_v1 + KNTWR_NTS1_SCAN_OFFSET + KNTWR_NTS1_SCAN_WORDS * sizeof(U));
+    U* dict = reinterpret_cast<U*>(kntwr_samples_v1 + KNTWR_NTS1_DICT_OFFSET);
+    U index = (address * 2654435761u) & (KNTWR_NTS1_DICT_CAPACITY - 1);
+    for (U probe = 0; probe < KNTWR_NTS1_DICT_CAPACITY; ++probe, index = (index + 1) & (KNTWR_NTS1_DICT_CAPACITY - 1)) {
+        if (hash[index] && dict[(hash[index] - 1) * 3] == address) return;
+        if (hash[index]) continue;
+        const U count = h[KNTWR_NTS1_H_DICT_COUNT];
+        if (count == KNTWR_NTS1_DICT_CAPACITY) break;
+        U clone = UINT32_MAX;
+        h[KNTWR_NTS1_H_CLONE_ORIGIN_CALLS] = h[KNTWR_NTS1_H_CLONE_ORIGIN_CALLS] + 1;
+        const U origin = kntwr_clone_origin(sampleClones, address, &clone);
+        dict[count * 3] = address;
+        dict[count * 3 + 1] = origin;
+        dict[count * 3 + 2] = clone;
+        hash[index] = count + 1;
+        MemoryBarrier();
+        h[KNTWR_NTS1_H_DICT_COUNT] = count + 1;
+        return;
+    }
+    h[KNTWR_NTS1_H_DICT_OVERFLOW] = h[KNTWR_NTS1_H_DICT_OVERFLOW] + 1;
+}
+
+void PublishSample() {
+    volatile U* h = StreamHeader();
+    // 0xFFFFFFFF is reserved for partial publication; rotate identity before exhausting sequences.
+    if (h[KNTWR_NTS1_H_WRITE_SEQ] == KNTWR_NTS1_PARTIAL - 1) {
+        U saved[KNTWR_NTS1_RECORD_WORDS];
+        CopyMemory(saved, streamRecord, sizeof(saved));
+        ResetSampleStream();
+        CopyMemory(streamRecord, saved, sizeof(saved));
+    }
+    RememberSampleAddress(streamRecord[KNTWR_NTS1_R_EIP]);
+    const U count = (streamRecord[KNTWR_NTS1_R_FLAGS] >> 16) & 0xFF;
+    for (U i = 0; i < count; ++i) RememberSampleAddress(streamRecord[KNTWR_NTS1_R_CANDIDATES + i]);
+    const U flags = streamRecord[KNTWR_NTS1_R_FLAGS];
+    if (!(flags & KNTWR_NTS1_CONTEXT_OK)) h[KNTWR_NTS1_H_CONTEXT_FAILED] = h[KNTWR_NTS1_H_CONTEXT_FAILED] + 1;
+    if (!(flags & KNTWR_NTS1_RESUME_OK)) h[KNTWR_NTS1_H_RESUME_FAILED] = h[KNTWR_NTS1_H_RESUME_FAILED] + 1;
+    if (flags & KNTWR_NTS1_STACK_UNREADABLE) h[KNTWR_NTS1_H_STACK_UNREADABLE] = h[KNTWR_NTS1_H_STACK_UNREADABLE] + 1;
+    if (flags & KNTWR_NTS1_CANDIDATES_TRUNCATED) h[KNTWR_NTS1_H_CANDIDATES_TRUNCATED] = h[KNTWR_NTS1_H_CANDIDATES_TRUNCATED] + 1;
+    // The measured timer's TLS stacks have no safe foreign-thread accessor; never invent site hints.
+    h[KNTWR_NTS1_H_SITE_STACK_UNAVAILABLE] = h[KNTWR_NTS1_H_SITE_STACK_UNAVAILABLE] + 1;
+    const U seq = h[KNTWR_NTS1_H_WRITE_SEQ];
+    volatile U* record = reinterpret_cast<volatile U*>(kntwr_samples_v1 + KNTWR_NTS1_RECORDS_OFFSET) +
+        (seq & (KNTWR_NTS1_CAPACITY - 1)) * KNTWR_NTS1_RECORD_WORDS;
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(record), static_cast<LONG>(KNTWR_NTS1_PARTIAL));
+    for (U i = 1; i < KNTWR_NTS1_RECORD_WORDS - 1; ++i) record[i] = streamRecord[i];
+    record[KNTWR_NTS1_R_TAIL] = seq;
+    MemoryBarrier();
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(record), static_cast<LONG>(seq));
+    MemoryBarrier();
+    h[KNTWR_NTS1_H_WRITE_SEQ] = seq + 1;
+}
 
 bool InRange(U address, U base, U size) { return address >= base && address - base < size; }
 U MainPhase() {
@@ -258,26 +363,47 @@ bool FollowsCall(U address, U base = imageBase) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-U ReadFrameBuckets(U esp, U& chainLength) {
+U ReadFrameBuckets(U esp, U& chainLength, bool countFrames) {
     MEMORY_BASIC_INFORMATION memory;
     if (!VirtualQuery(reinterpret_cast<void*>(esp), &memory, sizeof(memory)) ||
         memory.State != MEM_COMMIT || (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
         !(memory.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        if (sampleStream) streamRecord[KNTWR_NTS1_R_FLAGS] |= KNTWR_NTS1_STACK_UNREADABLE;
         return 0;
+    }
     // Subtract before adding so even a region ending at 4 GiB cannot wrap.
     const SIZE_T available = memory.RegionSize - (esp - reinterpret_cast<uintptr_t>(memory.BaseAddress));
     const U words = available < sizeof(frameBuckets) ? static_cast<U>(available / sizeof(U)) : 1024;
-    U count = 0;
+    U count = 0, candidates = 0;
     __try {
         const auto stack = reinterpret_cast<const volatile U*>(esp);
         for (U i = 0; i < words; ++i) {
             const U address = stack[i];
-            if (!InRange(address, imageBase, imageCodeBytes)) continue;
+            const bool inImage = InRange(address, imageBase, imageCodeBytes);
+            bool followsCall = false;
+            if (sampleStream) {
+                streamRecord[KNTWR_NTS1_R_STACK_WORDS] = i + 1;
+                const U base = inImage ? imageBase :
+                    InRange(address, runtimeBase, runtimeCodeBytes) ? runtimeBase :
+                    InRange(address, cloneBase, cloneSize) ? cloneBase : 0;
+                followsCall = base && FollowsCall(address, base);
+                if (followsCall) {
+                    if (candidates == KNTWR_NTS1_MAX_CANDIDATES) {
+                        streamRecord[KNTWR_NTS1_R_FLAGS] |= KNTWR_NTS1_CANDIDATES_TRUNCATED;
+                    } else {
+                        streamRecord[KNTWR_NTS1_R_CANDIDATES + candidates] = address;
+                        streamRecord[KNTWR_NTS1_R_INDICES + candidates / 2] |= i << (16 * (candidates % 2));
+                        ++candidates;
+                    }
+                }
+            }
+            if (!countFrames || !inImage) continue;
             const U bucket = (address - imageBase) / KNTWR_PROFILE_BUCKET_BYTES;
             const U bit = 1u << (bucket & 31);
             const bool seen = (framesSeen[bucket / 32] & bit) != 0;
-            if ((seen && chainLength == KNTWR_PROFILE_CHAIN_DEPTH) || !FollowsCall(address)) continue;
+            if ((seen && chainLength == KNTWR_PROFILE_CHAIN_DEPTH) ||
+                !(sampleStream ? followsCall : FollowsCall(address))) continue;
             // Preserve stack-word order, exact addresses and repeated frames.
             if (chainLength < KNTWR_PROFILE_CHAIN_DEPTH)
                 frameChain[chainLength++] = 0x400000u + (address - imageBase);
@@ -285,7 +411,10 @@ U ReadFrameBuckets(U esp, U& chainLength) {
             frameBuckets[count++] = bucket;
             framesSeen[bucket / 32] |= bit;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (sampleStream) streamRecord[KNTWR_NTS1_R_FLAGS] |= KNTWR_NTS1_STACK_UNREADABLE;
+    }
+    if (sampleStream) streamRecord[KNTWR_NTS1_R_FLAGS] |= candidates << 16;
     return count;
 }
 
@@ -465,11 +594,19 @@ void Sample(U slot, CONTEXT& context) {
     const bool main = kntwr_profile.thread_id[slot] == kntwr_profile.main_thread_id;
     if (!main && !(kntwr_profile_main_tick_gate && *kntwr_profile_main_tick_gate)) {
         kntwr_profile.overflow[5] = kntwr_profile.overflow[5] + 1;
+        if (sampleStream) StreamHeader()[KNTWR_NTS1_H_SKIPPED_NOT_IN_TICK] = StreamHeader()[KNTWR_NTS1_H_SKIPPED_NOT_IN_TICK] + 1;
         return;
+    }
+    LARGE_INTEGER suspendedAt = {};
+    if (sampleStream) {
+        ZeroMemory(streamRecord, sizeof(streamRecord));
+        streamRecord[KNTWR_NTS1_R_TID] = kntwr_profile.thread_id[slot];
+        QueryPerformanceCounter(&suspendedAt);
     }
     context.ContextFlags = CONTEXT_CONTROL;
     if (SuspendThread(threads[slot]) == static_cast<DWORD>(-1)) {
         kntwr_profile.failed = kntwr_profile.failed + 1;
+        if (sampleStream) StreamHeader()[KNTWR_NTS1_H_SUSPEND_FAILED] = StreamHeader()[KNTWR_NTS1_H_SUSPEND_FAILED] + 1;
         return;
     }
     // No allocation, loader/CRT locks or runtime locks while any target is suspended.
@@ -477,7 +614,7 @@ void Sample(U slot, CONTEXT& context) {
     const U phase = main ? MainPhase() : KNTWR_PROFILE_PHASE_C;
     U tickThread = kntwr_profile_tick_gate ? *kntwr_profile_tick_gate : 0;
     if (tickThread && kntwr_profile_storm_threshold_ms) {
-        // --army-storm-sample-ms: the selected site (18) admits a sample only once it has been in progress for the threshold.
+        // --army-storm-sample-ms: measure from the selected site's outermost entry.
         const LONGLONG entry = InterlockedCompareExchange64(&stormEntry, 0, 0);
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
@@ -491,9 +628,33 @@ void Sample(U slot, CONTEXT& context) {
     const bool gated = tickThread != 0;
     const bool tick = gated && kntwr_profile.thread_id[slot] == tickThread;
     const U actualTickThread = kntwr_profile_main_tick_gate ? *kntwr_profile_main_tick_gate : 0;
+    if (sampleStream) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const uint64_t started = static_cast<uint64_t>(InterlockedCompareExchange64(&lastTickStart, 0, 0));
+        const uint64_t ended = static_cast<uint64_t>(InterlockedCompareExchange64(&lastTickEnd, 0, 0));
+        streamRecord[KNTWR_NTS1_R_QPC_LO] = static_cast<U>(now.QuadPart);
+        streamRecord[KNTWR_NTS1_R_QPC_HI] = static_cast<U>(static_cast<uint64_t>(now.QuadPart) >> 32);
+        streamRecord[KNTWR_NTS1_R_TICK_START_LO] = static_cast<U>(started);
+        streamRecord[KNTWR_NTS1_R_TICK_START_HI] = static_cast<U>(started >> 32);
+        streamRecord[KNTWR_NTS1_R_TICK_END_LO] = static_cast<U>(ended);
+        streamRecord[KNTWR_NTS1_R_TICK_END_HI] = static_cast<U>(ended >> 32);
+        streamRecord[KNTWR_NTS1_R_ACTUAL_GATE] = actualTickThread;
+        streamRecord[KNTWR_NTS1_R_SELECTED_GATE] = kntwr_profile_tick_gate ? *kntwr_profile_tick_gate : 0;
+    }
     const bool runtimeTick = actualTickThread && kntwr_profile.thread_id[slot] == actualTickThread;
     const U aiThread = kntwr_state.ai_slice_words[7];
     const U waitKind = got ? WaitKind(context.Eip) : 6;
+    if (sampleStream) {
+        streamRecord[KNTWR_NTS1_R_FLAGS] = (got ? KNTWR_NTS1_CONTEXT_OK : 0) | (main ? KNTWR_NTS1_MAIN : 0) |
+            (runtimeTick ? KNTWR_NTS1_OWNER : 0) | (tick ? KNTWR_NTS1_SELECTED : 0) |
+            (kntwr_profile.thread_id[slot] == aiThread ? KNTWR_NTS1_AI_WORKER : 0) | (waitKind << 5);
+        if (got) {
+            streamRecord[KNTWR_NTS1_R_EIP] = context.Eip;
+            streamRecord[KNTWR_NTS1_R_ESP] = context.Esp;
+            streamRecord[KNTWR_NTS1_R_EBP] = context.Ebp;
+        }
+    }
     U waitHandle = 0, mainWaitCount = 0;
     const bool singleWait = got && tick && waitKind == 0;
     const bool readWait = singleWait && ReadWaitHandle(context.Esp, waitHandle);
@@ -501,12 +662,21 @@ void Sample(U slot, CONTEXT& context) {
     const bool readMainWait = mainHandleWait && ReadMainWaitHandles(context.Esp, waitKind, mainWaitCount);
     U chainLength = 0;
     const bool mainChain = main && (phase == KNTWR_PROFILE_PHASE_A1 || phase == KNTWR_PROFILE_PHASE_B);
-    const U frameCount = got && (tick || runtimeTick || mainChain) ? ReadFrameBuckets(context.Esp, chainLength) : 0;
+    const bool countFrames = tick || runtimeTick || mainChain;
+    const U frameCount = got && (sampleStream || countFrames) ? ReadFrameBuckets(context.Esp, chainLength, countFrames) : 0;
     bool waitDirect = false;
     const U runtimeWaitCaller = got && runtimeTick && waitKind < 6
         ? ReadRuntimeWaitCaller(context.Esp, waitDirect) : 0;
     // Exactly one resume for our one suspension; preserve pre-existing suspend counts.
     const DWORD resumed = ResumeThread(threads[slot]);
+    if (sampleStream) {
+        LARGE_INTEGER resumedAt;
+        QueryPerformanceCounter(&resumedAt);
+        const uint64_t window = static_cast<uint64_t>(resumedAt.QuadPart - suspendedAt.QuadPart);
+        streamRecord[KNTWR_NTS1_R_SUSPEND_WINDOW] = window > UINT32_MAX ? UINT32_MAX : static_cast<U>(window);
+        if (resumed != static_cast<DWORD>(-1)) streamRecord[KNTWR_NTS1_R_FLAGS] |= KNTWR_NTS1_RESUME_OK;
+        PublishSample();
+    }
     for (U i = 0; i < frameCount; ++i) {
         const U bucket = frameBuckets[i];
         framesSeen[bucket / 32] &= ~(1u << (bucket & 31));
@@ -611,6 +781,7 @@ void Sample(U slot, CONTEXT& context) {
 
 DWORD WINAPI Sampler(void*) {
     kntwr::probeDepth = 1; // every __try on this thread is a deliberate probe of another thread's stack/image bytes (not a crash)
+    if (sampleStream) StreamHeader()[KNTWR_NTS1_H_SAMPLER_THREAD_ID] = GetCurrentThreadId();
     CONTEXT context = {};
     const HANDLE waits[2] = {stopEvent, timer};
     LONGLONG delay = 0, nextRefresh = 0;
@@ -746,8 +917,12 @@ void kntwr_profile_stop() {
 }
 uint32_t kntwr_profile_storage_bytes() { return histogramBytes; }
 
-uint32_t kntwr_profile_start(U threadId, U base, U bytes, U self, U clones, U cloneBytes) {
+uint32_t kntwr_profile_start(U threadId, U base, U bytes, U self, U clones, U cloneBytes,
+                            U schedulingFlags, const kntwr_clone_set* cloneSet) {
     kntwr_profile_stop();
+    if (sampleStream) InterlockedExchange(reinterpret_cast<volatile LONG*>(StreamHeader()), 0);
+    sampleStream = (schedulingFlags & KNTWR_SAMPLE_STREAM) != 0;
+    sampleClones = cloneSet;
     imageBase = base; imageSize = bytes; runtimeBase = self; runtimeSize = ModuleSize(self);
     // Histograms are RVA-indexed code coverage, not storage for .data/.bss.
     // Keep full module extents for attribution while reserving only code buckets.
@@ -834,10 +1009,24 @@ uint32_t kntwr_profile_start(U threadId, U base, U bytes, U self, U clones, U cl
     if (!stopEvent || !timer || !QueryPerformanceFrequency(&frequency)) { error = GetLastError(); goto failed; }
     postTickWindow = frequency.QuadPart * KNTWR_PROFILE_POST_TICK_MS / 1000;
     startTickWindow = frequency.QuadPart * KNTWR_PROFILE_START_TICK_MS / 1000;
+    if (sampleStream) ResetSampleStream();
     sampler = CreateThread(nullptr, 0, Sampler, nullptr, 0, nullptr);
     if (!sampler) { error = GetLastError(); goto failed; }
     return 0;
 failed:
     kntwr_profile_stop();
+    if (sampleStream) InterlockedExchange(reinterpret_cast<volatile LONG*>(StreamHeader()), 0);
     return error ? error : ERROR_GEN_FAILURE;
+}
+
+extern "C" __declspec(dllexport) uint32_t __stdcall kntwr_sample_stream_probe_v1(U threadId, U schedulingFlags) {
+    if (!threadId) { kntwr_profile_stop(); return 0; }
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&kntwr_sample_stream_probe_v1), &self)) return GetLastError();
+    const U base = static_cast<U>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    const U error = kntwr_profile_start(threadId, base, ModuleSize(base),
+        static_cast<U>(reinterpret_cast<uintptr_t>(self)), 0, 0, schedulingFlags, nullptr);
+    if (!error) kntwr_profile_set_active(true);
+    return error;
 }

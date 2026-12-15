@@ -3,6 +3,7 @@
 #include "native_army_solver.h"
 #include "native_army_solver_workers.h"
 #include "formation/native_formation_solver.h"
+#include "formation/experimental_formation_rank.h"
 #include "clones/kntwr_clones.h"
 #include "core/kntwr_entry_patch.h"
 #include <windows.h>
@@ -43,6 +44,99 @@ U g_cmdSite;
 unsigned char g_cmdPatch[8];
 volatile U g_gateAddress;
 Entry12 g_shadowCopy[ntw_solver::kMaxM];
+U g_rank[kRankWords], g_rankSlots, g_rankEntries, g_rankFlag, g_rankSelected;
+__declspec(thread) U t_rankDepth;
+bool g_admissionCensus;
+U g_admission[kCensusWords];
+volatile LONG g_admissionUnowned, g_admissionUnownedOverflow;
+static_assert(ntw_rank::ObservationWords == kCensusTupleWords, "admission tuple geometry");
+// Naked/nonwaiting: the existing RankSolve SEH frame may introduce WAIT before its body.
+__declspec(naked) void __cdecl CaptureAdmissionFp(ntw_rank::Observation*) {
+    __asm {
+        mov eax, dword ptr [esp + 4]
+        mov dword ptr [eax + 12], 0
+        fnstcw word ptr [eax + 12]
+        stmxcsr dword ptr [eax + 16]
+        ret
+    }
+}
+constexpr bool AdmissionWouldOverflow(U counter, U amount) { return counter > 0xFFFFFFFFu - amount; }
+constexpr U AdmissionSum(U counter, U amount) { return AdmissionWouldOverflow(counter, amount) ? 0xFFFFFFFFu : counter + amount; }
+static_assert(AdmissionSum(0xFFFFFFFEu, 1) == 0xFFFFFFFFu && !AdmissionWouldOverflow(0xFFFFFFFEu, 1) &&
+              AdmissionSum(0xFFFFFFFFu, 1) == 0xFFFFFFFFu && AdmissionWouldOverflow(0xFFFFFFFFu, 1) &&
+              AdmissionSum(0xFFFFFFFEu, 3) == 0xFFFFFFFFu && AdmissionWouldOverflow(0xFFFFFFFEu, 3),
+              "admission counters saturate without wrapping and distinguish exact maximum");
+__declspec(noinline) void AdmissionAdd(U& counter, U amount = 1) {
+    if (AdmissionWouldOverflow(counter, amount)) g_admission[7] = 1;
+    counter = AdmissionSum(counter, amount);
+}
+__declspec(noinline) void AdmissionBegin(ntw_rank::Observation& observation, Entry12* begin, Entry12* end, U limit, const float* threshold) {
+    using namespace ntw_rank;
+    U* const row = observation.words;
+    for (U i = 0; i < ObservationWords; ++i) if (i != CwRaw && i != MxcsrRaw) row[i] = 0;
+    row[ValidBits] = HasFp;
+    row[KernelCapacity] = ntw_solver::kMaxM;
+    row[LimitRaw] = limit;
+    memcpy(row + ThresholdBits, threshold, sizeof(U));
+    row[FlagLow] = g_rankFlag & 255u; row[OriginRaw] = static_cast<U>(g_origin);
+    row[AssignmentDepth] = g_assignDepth; row[Route2Depth] = t_rankDepth;
+    row[ImageDelta] = g_delta; row[SelectedIndexRaw] = g_rankSelected;
+    if (g_assignDepth) { row[MemberCount] = g_curMembers; row[ValidBits] |= HasMembers; }
+    const U b = static_cast<U>(reinterpret_cast<uintptr_t>(begin)), e = static_cast<U>(reinterpret_cast<uintptr_t>(end));
+    if (b && e > b && (e - b) % sizeof(Entry12) == 0) {
+        row[SuffixCount] = (e - b) / sizeof(Entry12); row[ValidBits] |= HasSuffix;
+    }
+    AdmissionAdd(g_admission[2]);
+    U i = 0;
+    for (; i < g_admission[9]; ++i) {
+        U* const mode = g_admission + kCensusHeaderWords + i * kCensusFpWords;
+        if (mode[0] == row[CwRaw] && mode[1] == (row[MxcsrRaw] & 0xFFC0u)) break;
+    }
+    if (i == kCensusFpModes) { AdmissionAdd(g_admission[10]); return; }
+    U* const mode = g_admission + kCensusHeaderWords + i * kCensusFpWords;
+    if (i == g_admission[9]) {
+        ++g_admission[9]; mode[0] = row[CwRaw]; mode[1] = row[MxcsrRaw] & 0xFFC0u; mode[2] = row[MxcsrRaw];
+    }
+    mode[3] |= row[MxcsrRaw] & 0x3Fu; AdmissionAdd(mode[4]);
+}
+__declspec(noinline) void AdmissionSize(U offset, bool valid, U value, bool buckets) {
+    U* const stats = g_admission + offset;
+    if (!valid) { AdmissionAdd(stats[1]); return; }
+    if (!stats[0] || value < stats[2]) stats[2] = value;
+    if (!stats[0] || value > stats[3]) stats[3] = value;
+    AdmissionAdd(stats[0]);
+    if (buckets) AdmissionAdd(stats[4 + (value == 0 ? 0 : value <= 64 ? 1 : value <= 256 ? 2 :
+                                       value <= 800 ? 3 : value <= 1600 ? 4 : 5)]);
+}
+__declspec(noinline) void AdmissionComplete(ntw_rank::Observation& observation, ntw_rank::Reason reason) {
+    using namespace ntw_rank;
+    U* const row = observation.words;
+    row[AdmissionReason] = reason;
+    AdmissionAdd(g_admission[3]);
+    if (row[ValidBits] != 0x7FFu) AdmissionAdd(g_admission[4]);
+    AdmissionSize(16, (row[ValidBits] & HasSuffix) != 0, row[SuffixCount], true);
+    AdmissionSize(26, (row[ValidBits] & HasMembers) != 0, row[MemberCount], true);
+    AdmissionSize(36, (row[ValidBits] & HasEntries) != 0, row[EntryCount], true);
+    AdmissionSize(46, (row[ValidBits] & HasSlots) != 0, row[SlotCount], true);
+    AdmissionSize(56, (row[ValidBits] & HasPrefix) != 0, row[PrefixCount], false);
+    U i = 0;
+    for (; i < g_admission[5]; ++i) {
+        const U* const tuple = g_admission + kCensusHeaderWords + kCensusFpModes * kCensusFpWords + i * kCensusTupleWords;
+        U j = 1; for (; j < kCensusTupleWords && tuple[j] == row[j]; ++j) {}
+        if (j == kCensusTupleWords) break;
+    }
+    if (i == kCensusTuples) { AdmissionAdd(g_admission[6]); return; }
+    U* const tuple = g_admission + kCensusHeaderWords + kCensusFpModes * kCensusFpWords + i * kCensusTupleWords;
+    if (i == g_admission[5]) {
+        ++g_admission[5]; for (U j = 1; j < kCensusTupleWords; ++j) tuple[j] = row[j];
+    }
+    AdmissionAdd(tuple[0]);
+}
+bool RankMode() { return g_mode == ModeRank || g_mode == ModeRankLimited; }
+void RankAdd(RankWord word, U amount = 1) {
+    if (g_rank[word] > 0xFFFFFFFFu - amount) { g_rank[word] = 0xFFFFFFFFu; g_rank[RankOverflow] = 1; }
+    else g_rank[word] += amount;
+}
 
 struct Totals {
     u64 ticks, seen, flag1, kernel, flag0, foreign, fallback[8], compares, mismatchSolves, mismatchEntries, mismatchEax, assignCalls,
@@ -139,6 +233,50 @@ U NativeLimited(NativeSolve native, const float* ctx, void* edx, Entry12* begin,
     sink(static_cast<u64>(t1 - t0));
     return eax;
 }
+bool RankEpoch() {
+    return g_tickOwnerPtr && g_epochMaskPtr && g_routedMask &&
+        *reinterpret_cast<const volatile long*>(static_cast<uintptr_t>(g_tickOwnerPtr)) == static_cast<long>(GetCurrentThreadId()) &&
+        (*reinterpret_cast<const volatile U*>(static_cast<uintptr_t>(g_epochMaskPtr)) & g_routedMask);
+}
+U RankSolve(NativeSolve native, const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr,
+            ntw_rank::Observation* observation) {
+    RankAdd(RankSolveEntries);
+    ntw_rank::Reason reason = ntw_rank::Ok;
+    if (g_assignDepth != 1 || g_origin != Origin::Ordinary || GetCurrentThreadId() != g_ownerTid ||
+        t_rankDepth != 1 || !RankEpoch()) reason = ntw_rank::Route;
+    else if (g_mode == ModeRankLimited ? (limit != 1 || (g_rankFlag & 255u) != 0 || thr != 16.0f)
+                                       : (limit != 0 || (g_rankFlag & 255u) != 1)) reason = ntw_rank::Limit;
+    else if (static_cast<int32_t>(g_rankSelected) < -1 ||
+             (static_cast<int32_t>(g_rankSelected) >= 0 && g_rankSelected >= g_curMembers)) reason = ntw_rank::Range;
+    ntw_rank::Work work = {};
+    if (reason == ntw_rank::Ok) {
+        g_rank[RankPending] = 1;
+        __try {
+            reason = ntw_rank::Run(g_env, g_delta, g_curFormation, g_rankSlots, g_rankEntries, ctx, begin, end, thr, work,
+                                   g_mode == ModeRankLimited, observation);
+        } __finally {
+            g_rank[RankPending] = 0;
+            RankAdd(RankValidationMembers, work.validation);
+            RankAdd(RankPairCostCalls, work.pairCosts);
+            if (AbnormalTermination()) RankAdd(RankFaults);
+        }
+    }
+    if (observation) AdmissionComplete(*observation, reason);
+    if (reason == ntw_rank::Ok) {
+        const U count = static_cast<U>((reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(begin)) / sizeof(*begin));
+        RankAdd(RankEligible); RankAdd(RankCommits); RankAdd(RankBypassedSearch);
+        RankAdd(RankMembers, count); RankAdd(RankMaterializedEntries, count);
+        if (count > g_rank[RankMaxMembers]) g_rank[RankMaxMembers] = count;
+        // Limited policy consumes one native iteration; neither native outer caller consumes solver EAX.
+        return work.done;
+    }
+    RankAdd(RankRefused);
+    if (reason == ntw_rank::Fault) RankAdd(RankFaults);
+    else RankAdd(static_cast<RankWord>(RankReasonRange + static_cast<U>(reason) - 1));
+    RankAdd(RankOldSolverCalls);
+    if (limit) ++g_total.flag0; // Only actual native limited work contributes to Flag0Native.
+    return limit ? NativeLimited(native, ctx, edx, begin, end, limit, thr) : native(ctx, edx, begin, end, limit, thr);
+}
 } // namespace
 
 // ---- host gates (bound into the SOLVER clones)
@@ -147,6 +285,24 @@ U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end
     const NativeSolve native = reinterpret_cast<NativeSolve>(g_nativeSolve);
     const bool viaShim = g_viaShim != 0; // set by SolveShim's forward path just before it jumps here; 18F12AA's direct call leaves it clear
     g_viaShim = 0;
+    if (g_started && RankMode()) {
+        ntw_rank::Observation observation;
+        ntw_rank::Observation* sample = nullptr;
+        // The tick-owner lease outlives this callback; snapshots run after it returns or unwinds.
+        if (g_admissionCensus) {
+            CaptureAdmissionFp(&observation);
+            if (__readfsdword(0x24) == g_ownerTid && RankEpoch()) {
+                AdmissionBegin(observation, begin, end, limit, &thr);
+                sample = &observation;
+            } else if (static_cast<U>(_InterlockedIncrement(&g_admissionUnowned)) == 0) {
+                _InterlockedExchange(&g_admissionUnownedOverflow, 1);
+            }
+        }
+        ++g_total.seen;
+        if (!viaShim) ++g_total.direct;
+        if (!limit) ++g_total.flag1;
+        return RankSolve(native, ctx, edx, begin, end, limit, thr, sample);
+    }
     if (!g_started || !g_assignDepth || GetCurrentThreadId() != g_ownerTid) {
         if (g_started) ++g_total.foreign;
         return native(ctx, edx, begin, end, limit, thr);
@@ -231,6 +387,12 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     NoteFormation(f);
     const U savedFormation = g_curFormation, savedMembers = g_curMembers;
     const Origin savedOrigin = g_origin;
+    const U savedSlots = g_rankSlots, savedEntries = g_rankEntries, savedFlag = g_rankFlag, savedSelected = g_rankSelected;
+    const U rankFaultsBefore = g_rank[RankFaults];
+    if (RankMode()) {
+        RankAdd(RankAssignmentEntries);
+        g_rankSlots = a1; g_rankFlag = a2; g_rankEntries = a3; g_rankSelected = a4;
+    }
     g_origin = origin;
     const bool censusTimed = t_censusProbe && !g_assignDepth; // census only: outermost scope inside the routed GateAssign (default: one TLS load + test, no QPC)
     if (!g_assignDepth++) g_ownerTid = GetCurrentThreadId();
@@ -238,15 +400,21 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     const LONGLONG scopeT0 = censusTimed ? Now() : 0;
     U r = 0;
     bool committed = false;
-    if (workerR2)
-        committed = kntwr_army_solver_workers::TryCommitR2(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
-    else if (origin == Origin::Command)
-        committed = kntwr_army_solver_workers::TryCommit(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
-    if (!committed) r = reinterpret_cast<NativeAssign>(target)(formation, edx, a1, a2, a3, a4);
-    if (censusTimed) { g_total.assignScopeQ += static_cast<u64>(Now() - scopeT0); ++g_total.assignScopeCalls; }
-    if (g_assignDepth) --g_assignDepth; // saturates: Stop()/Reset() may have cleared the depth while the occurrence was live
-    g_curFormation = savedFormation; g_curMembers = savedMembers;
-    g_origin = savedOrigin;
+    __try {
+        if (workerR2)
+            committed = kntwr_army_solver_workers::TryCommitR2(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
+        else if (origin == Origin::Command)
+            committed = kntwr_army_solver_workers::TryCommit(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
+        if (!committed) r = reinterpret_cast<NativeAssign>(target)(formation, edx, a1, a2, a3, a4);
+    } __finally {
+        if (RankMode() && AbnormalTermination() && g_rank[RankFaults] == rankFaultsBefore) RankAdd(RankFaults);
+        if (censusTimed) { g_total.assignScopeQ += static_cast<u64>(Now() - scopeT0); ++g_total.assignScopeCalls; }
+        if (g_assignDepth) --g_assignDepth;
+        g_curFormation = savedFormation; g_curMembers = savedMembers;
+        g_rankSlots = savedSlots; g_rankEntries = savedEntries; g_rankFlag = savedFlag;
+        g_rankSelected = savedSelected;
+        g_origin = savedOrigin;
+    }
     return r;
 }
 // 555CEB: ECX = formation, four stack arguments, ret 0x10.
@@ -256,7 +424,7 @@ U __fastcall AssignGate(void* formation, void* edx, U a1, U a2, U a3, U a4) {
     if (!g_started) return reinterpret_cast<NativeAssign>(g_nativeAssign)(formation, edx, a1, a2, a3, a4);
     // R2's 0x576B3D container and native 0x555CD5 layout generation have completed at this existing 0x555CEB hook.
     // Only the assignment solves are parked; PrepareRoute2 returns false outside the exact 0x581AE0 scope.
-    const bool workerR2 = kntwr_army_solver_workers::PrepareRoute2(formation, a1, a2, a3, static_cast<int32_t>(a4));
+    const bool workerR2 = !RankMode() && kntwr_army_solver_workers::PrepareRoute2(formation, a1, a2, a3, static_cast<int32_t>(a4));
     return RunAssign(formation, edx, a1, a2, a3, a4, g_cloneAssign, command ? Origin::Command : Origin::Ordinary, workerR2);
 }
 // 57AC3B: replay the fully pinned 539C90 wrapper. Run 15 selects its stock 5373F0 or overlaid 18F0A00 target.
@@ -416,7 +584,9 @@ void Bind(U delta, uint32_t* bindings) {
 
 bool Start(const Binding& binding) {
     if (!Stop()) return false;   // a previous command route that could not be restored stays armed for the retry; never start over it
-    if (binding.mode != ModeMemo && binding.mode != ModeShadow && binding.mode != ModeForward) return false; // ModeForward: workers or chain oracle, native solver on every miss
+    if (binding.mode != ModeMemo && binding.mode != ModeShadow && binding.mode != ModeForward &&
+        binding.mode != ModeRank && binding.mode != ModeRankLimited) return false;
+    if (binding.admissionCensus && binding.mode != ModeRank && binding.mode != ModeRankLimited) return false;
     g_delta = binding.delta;
     g_mode = binding.mode;
     // The native solver the gates replace/shadow is the original 0x502770 (prologue `mov eax, fs:[2C]`); refuse any other bytes there.
@@ -438,6 +608,18 @@ bool Start(const Binding& binding) {
     else if (memcmp(cacheWrapper, cacheOverlay, sizeof(cacheOverlay)) == 0) g_cacheCloneAssign = binding.cloneAssign;
     else return false;
     if (!binding.cloneAssign || !binding.cloneStockAssign) return false;
+    if (RankMode()) {
+        static const unsigned char anchored[] = {0x8B,0x01,0xFF,0x90,0xA8,0x00,0x00,0x00,0x85,0xC0,0x0F,0x95,0xC0,0xC3};
+        static const unsigned char zero[] = {0x33,0xC0,0xC3};
+        static const unsigned char cost[] = {0x83,0xEC,0x10,0x8B,0x4C,0x24,0x18};
+        if (binding.cloneCommandAssign || !binding.tickOwner || !binding.epochMask || !binding.routedMask ||
+            !BytesAre(V(0x64FA80), anchored, sizeof(anchored)) || !BytesAre(V(0x461180), zero, sizeof(zero)) ||
+            !BytesAre(V(0x5281D0), cost, sizeof(cost)) || Bits(V(0x1333714 + 0xF4)) != V(0x64FA80) ||
+            Bits(V(0x1333714 + 0xA8)) != V(0x461180)) return false;
+        g_tickOwnerPtr = FnAddress(const_cast<const long*>(binding.tickOwner));
+        g_epochMaskPtr = FnAddress(const_cast<const U*>(binding.epochMask));
+        g_routedMask = binding.routedMask;
+    }
     g_env = ntw_solver::Env();
     g_env.angleTable = reinterpret_cast<const float*>(static_cast<uintptr_t>(V(0x176cff8)));
     g_env.zero = *reinterpret_cast<const float*>(static_cast<uintptr_t>(V(0x131a7a4)));
@@ -449,13 +631,13 @@ bool Start(const Binding& binding) {
     g_env.release = reinterpret_cast<void (__cdecl*)(void*)>(static_cast<uintptr_t>(V(0xff7ef0)));
     g_env.listGuard = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(V(0x14a40b0)));
     g_env.tlsIndex = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(V(0x1841bb8)));
-    g_ws = ntw_solver::CreateWorkspace();
-    if (!g_ws) return false;
+    g_ws = RankMode() ? nullptr : ntw_solver::CreateWorkspace();
+    if (!RankMode() && !g_ws) return false;
     g_cloneAssign = binding.cloneAssign;
     g_limitedSink = binding.limitedSink;
     g_shimExpected = binding.cloneAssign + KNTWR_SOLVER_ASSIGN_RET_OFFSET;
     QueryPerformanceFrequency(&g_frequency);
-    { // TSC rate: ~20 ms spin against QPC (the kernel's phase counters are raw rdtsc ticks)
+    if (!RankMode()) { // TSC calibration is only used by memo/shadow telemetry.
         LARGE_INTEGER a, b;
         QueryPerformanceCounter(&a);
         const unsigned long long t0 = __rdtsc();
@@ -465,6 +647,7 @@ bool Start(const Binding& binding) {
         g_tscPerSecond = static_cast<u64>(static_cast<double>(t1 - t0) * static_cast<double>(g_frequency.QuadPart) / static_cast<double>(b.QuadPart - a.QuadPart));
     }
     Reset();
+    g_admissionCensus = binding.admissionCensus != 0;
     g_started = true;
     if (binding.cloneCommandAssign && !InstallCommandRoute(binding)) { Stop(); return false; }
     return true;
@@ -474,13 +657,18 @@ bool Stop() {
     // Called from StopModules (src/core/kntwr_runtime.cpp), which first waits until tickOwner == 0, so no gate/assign occurrence is live here.
     const bool restored = RemoveCommandRoute();   // first: the native bytes return before the clone chain's gates are retired
     g_started = false;
+    g_admissionCensus = false;
     g_limitedSink = nullptr;
     if (g_ws) ntw_solver::DestroyWorkspace(g_ws);
     g_ws = nullptr;
     g_assignDepth = 0;
+    t_rankDepth = 0;
+    g_rank[RankPending] = 0;
+    g_rankSlots = g_rankEntries = g_rankFlag = g_rankSelected = 0;
     g_origin = Origin::Ordinary;
     g_cacheCloneAssign = 0;
     g_pendingCommand = 0;
+    g_ownerTid = 0;
     return restored;
 }
 void Reset() {
@@ -493,6 +681,12 @@ void Reset() {
     g_curFormation = g_curMembers = 0;
     g_origin = Origin::Ordinary;
     g_pendingCommand = 0; g_cmdGateNative = 0;
+    memset(g_rank, 0, sizeof(g_rank));
+    memset(g_admission, 0, sizeof(g_admission));
+    g_admissionUnowned = g_admissionUnownedOverflow = 0;
+    g_ownerTid = 0;
+    t_rankDepth = 0;
+    g_rankSlots = g_rankEntries = g_rankFlag = g_rankSelected = 0;
 }
 bool Started() { return g_started; }
 void ReadCensus(CensusSnapshot* out) {
@@ -504,6 +698,13 @@ void ReadCensus(CensusSnapshot* out) {
 void CensusProbeEnter() { ++t_censusProbe; }
 void CensusProbeLeave() { if (t_censusProbe) --t_censusProbe; }
 void CensusProbeReset() { t_censusProbe = 0; }
+void RankRoute2Enter() {
+    if (g_started && RankMode()) {
+        if (t_rankDepth != 0xFFFFFFFFu) ++t_rankDepth;
+        else g_rank[RankOverflow] = 1;
+    }
+}
+void RankRoute2Leave() { if (t_rankDepth) --t_rankDepth; }
 unsigned long long StorageBytes() { return g_ws ? ntw_solver::WorkspaceBytes() : 0ull; }
 void NoteRoute(Route route) {
     if (!g_started) return;
@@ -524,6 +725,21 @@ void TickEnd(U tick) {
 }
 void Snapshot(U* w) {
     memset(w, 0, sizeof(U) * kWords);
+    memcpy(w + kCensusBase, g_admission, sizeof(g_admission));
+    w[kCensusBase] = kCensusVersion;
+    w[kCensusBase + 1] = g_started && g_admissionCensus ? 1u : 0u;
+    w[kCensusBase + 8] = ntw_solver::kMaxM;
+    const U unowned = static_cast<U>(g_admissionUnowned);
+    w[kCensusBase + 2] = AdmissionSum(g_admission[2], unowned);
+    w[kCensusBase + 7] |= g_admissionUnownedOverflow || AdmissionWouldOverflow(g_admission[2], unowned) ? 1u : 0u;
+    w[kCensusBase + 11] = w[kCensusBase + 2] >= g_admission[3] ? w[kCensusBase + 2] - g_admission[3] : 0;
+    w[kCensusBase + 12] = unowned;
+    if (RankMode()) {
+        memcpy(w + kRankBase, g_rank, sizeof(g_rank));
+        w[kRankBase + RankVersion] = kRankVersion;
+        w[kRankBase + RankPolicyVersion] = g_mode == ModeRankLimited ? 2u : 1u;
+        w[kRankBase + RankEffective] = g_started ? 1 : 0;
+    }
     if (!g_started && !g_total.seen && !g_total.assignCalls) return;
     const Totals& t = g_total;
     w[Version] = kVersion; w[WMode] = g_mode; w[WStarted] = g_started ? 1 : 0; w[Ticks] = Sat(t.ticks);

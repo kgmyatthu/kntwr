@@ -53,6 +53,15 @@ release-distribution update. The final local native regression gate passed all 7
 (131,072 primary), and the known serial-allocation ceiling is 262,176, with 262,175 the last valid serial; secondary and
 lifetime-created IDs count toward that ceiling. This is not an unlimited-army claim.
 
+Optimized simulation may produce different outcomes from the stock game. Determinism targets matching KNTWR
+builds, settings and inputs; multiplayer compatibility and cross-machine determinism still require qualification.
+
+Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
+uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
+required release hook resident, including after an interrupted world load. Even a refused Stop disables new private
+bitmap issuance until restart: existing bitmaps remain valid and new allocations use the native heap.
+Ordinary-mode restart in that same process is refused; exit the game before changing modes.
+
 ## Native brain hotspots (experimental)
 
 `--brain-hot=LIST` enables independent native replacements of six stock function bodies, in measured-hotspot priority
@@ -174,6 +183,39 @@ The shim installs only after the first successful runtime activation, not while 
 receipts may show it uninstalled (or `null` when not requested). Enabling this experiment pins the runtime DLL for
 the rest of the process lifetime: parked native waits can retain shim return addresses even after its IAT entry
 is restored. Teardown still disables spinning and restores the original IAT entry, but the pinned DLL cannot unload.
+
+## Brain stage census (measurement only)
+
+`--brain-stage-census` observes actual serial site 6 callbacks on owner calls 1, 65, 129 and so on.
+Other calls use the original loop. This opt-in diagnostic excludes Brain, Brain2, brain-hot and battle-DOD.
+The version 2 receipt accumulates complete sampled sweeps within one activation. `partial` sweeps,
+including `stale` model, tick or generation observations, contribute no occurrence counts or timings.
+`list_changes` counts changes in the live list base or count, not rewrites of individual slots.
+`occurrences - skipped` counts callbacks, including duplicates and foreign targets. Each has one
+first reason. `reason_local_quiet` is split by driver and commit, with timer presence counted separately.
+
+A quiet observation is not permission to run a callback elsewhere. Predicted runs require distinct
+actor and nonzero timer identities; refusals, repeats, capacity limits, list changes and sweep end break
+runs. Skipped entries alone do not. Borrowed aliases, shared roots, lifetimes and independence remain
+unproven. QPC ticks measure elapsed wall time, not CPU: quiet and other callback brackets include
+wrapper overhead, while guard time is separate. Site 6 and the full tick include observation overhead.
+Use this for diagnosis, not performance acceptance; `saturated` means totals are lower bounds.
+Older row versions are not decoded as actual callback counts.
+
+To profile long army updates without the per-unit census, use `--profile --profile-site 18 --army-storm-sample-ms 20`.
+This samples the executing thread after 20 ms in each call. The threshold accepts 1–255 ms at sites 6, 18 and 34
+(site 34 requires async AI off). Add `--army-storm-census` only for the separate per-unit breakdown.
+
+## Renderer diagnostics (measurement only)
+
+`--render-diagnostics` is an explicit opt-in, off by default even under `--features all`.
+It adds `render_diagnostics` to the receipt: observed weighted, rigid and unknown submissions, palette uploads,
+buffer/binding failures, and actual draw results. It does not capture pixels or control the camera.
+
+Submission counters cover the named observation site, not every possible submission. Counts are draw entries,
+not soldiers; multiple passes can consume an entry more than once. Submission–consumption differences therefore
+do not prove loss, and zero reported failures do not prove that every soldier body was visible.
+The instrumentation adds work: use it for diagnosis, not performance acceptance.
 
 ## Pool census (measurement only)
 

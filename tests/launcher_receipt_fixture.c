@@ -1,0 +1,56 @@
+/* Exercise the private receipt writer without starting the launcher or a game. */
+#define wmain launcher_wmain
+#include "../launcher/main.c"
+#undef wmain
+
+int wmain(int argc, wchar_t **argv)
+{
+    wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore",
+                       L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
+                       L"--brain-stage-census"};
+    if (argc != 4 && argc != 6) return 1;
+    g_run.have_status = TRUE;
+    g_run.cfg.ai_prepass_flags = 72;
+    for (int i = 1; i <= 2; ++i) {
+        ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+        if (parse_args((int)_countof(args) - 2 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+            !!g_run.opt.brain_stage_census != (i == 2)) return 1;
+        g_run.cfg.ai_ctrl_flags = g_run.opt.ai_ctrl_flags | KNTWR_AI_TARGET_CULL;
+        if (wcscpy_s(g_run.opt.receipt, _countof(g_run.opt.receipt), argv[i])) return 1;
+        if (i == 2 && argc == 6) {
+            FILE *file = NULL;
+            if (_wfopen_s(&file, argv[4], L"rb")) return 1;
+            size_t rows = fread(&g_run.last, sizeof(g_run.last), 1, file);
+            if (fclose(file) || rows != 1 || g_run.last.size != sizeof(g_run.last) || g_run.last.abi != KNTWR_ABI) return 1;
+            if (_wfopen_s(&file, argv[5], L"rb")) return 1;
+            if (fseek(file, (long)offsetof(kntwr_status, brain_stage_words), SEEK_SET)) { fclose(file); return 1; }
+            rows = fread(g_run.last.brain_stage_words, sizeof(g_run.last.brain_stage_words), 1, file);
+            if (fclose(file) || rows != 1) return 1;
+        } else {
+            uint32_t *stage = g_run.last.brain_stage_words;
+            stage[KNTWR_STAGE_version] = KNTWR_BRAIN_STAGE_VERSION;
+            stage[KNTWR_STAGE_generation] = 2;
+            stage[KNTWR_STAGE_calls] = stage[KNTWR_STAGE_attempts] = stage[KNTWR_STAGE_completed] = 1;
+            stage[KNTWR_STAGE_occurrences] = stage[KNTWR_STAGE_reason_local_quiet] = 1;
+            stage[KNTWR_STAGE_quiet_zero_watcher_commit] = stage[KNTWR_STAGE_quiet_timer_present] = 1;
+            stage[KNTWR_STAGE_quiet_callback_qpc_lo] = 123;
+            stage[KNTWR_STAGE_quiet_callback_qpc_hi] = 5;
+            stage[KNTWR_STAGE_guard_qpc_lo] = 17;
+        }
+        g_run.last.ai_prepass_census_words[63] = i == 1 ? 0 : KNTWR_AI_PREPASS_CENSUS;
+        /* Distinct words also in the off case: presence must depend on the CLI request. */
+        uint32_t *w = g_run.last.render_diagnostic_words;
+        for (uint32_t k = 3; k < KNTWR_RENDER_DIAGNOSTIC_WORDS; ++k) w[k] = 1000 + k;
+        w[0] = w[1] = 1;
+        w[2] = 0;
+        w[81] = 0x88760827u; /* weighted.single.draw_last_failure_hresult */
+        if (i == 2) {
+            uint32_t *row = g_run.last.army_regroup_words;
+            row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;
+        }
+        if (!write_receipt(&g_run, 0)) return 1;
+    }
+    g_run.last.brain_stage_words[KNTWR_STAGE_version] = 1;
+    if (wcscpy_s(g_run.opt.receipt, _countof(g_run.opt.receipt), argv[3])) return 1;
+    return !write_receipt(&g_run, 0);
+}

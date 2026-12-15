@@ -1,6 +1,5 @@
 // Oracle for src/ai/kntwr_ai_ctrl_geometry.{h,cpp} against the real supported image mapped privately (0x76DCD0 center distance,
-// 0x53FBE0 + 0x80E9D0 pose [both branches], 0x57E910 identity getter).  Bit-exact comparison; the two production naked
-// trampolines are exercised through a harness that reproduces the cloned scorer's register/stack contract.
+// 0x53FBE0 + 0x80E9D0 pose [both branches], 0x57E910 identity getter), then the full production scorer and assignment clones.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -61,8 +60,8 @@ static void Map(const char* path) {
 
 // ---------------- fixtures ----------------
 struct Unit {   // unit object: +4 identity, +0x10 sub-object (vptr), +0xADC -> formation frame F; pose Q = F+0x6DC
-    alignas(16) B raw[0xB00];
-    alignas(16) B frame[0x800];
+    alignas(16) B raw[0xC00];
+    alignas(16) B frame[0x2800];
     alignas(16) B parent[0x200];
 };
 static U vtableStd[4], vtableAlt[4];
@@ -105,7 +104,7 @@ static U RefDist(U v, U r) {
 }
 
 // ---------------- trampoline harness (scorer contract) ----------------
-static U h_stack[256];
+static U h_stack[4096];
 static U h_top, h_binding, h_eaxIn, h_edxIn, h_ebxIn, h_saved;
 static U h_eax, h_esi, h_edi, h_ebx, h_ebp, h_espAfter, h_fsw0, h_fswBefore, h_fswAfter;
 static float h_fp;
@@ -157,7 +156,7 @@ static void RunDistance() {
     }
 }
 #pragma optimize("", on)
-static void Frame(U v, U r) { h_top = A(&h_stack[64]); h_stack[64 + 6] = r; h_stack[64 + 9] = v; }
+static void Frame(U v, U r) { h_top = A(&h_stack[4000]); h_stack[4006] = r; h_stack[4009] = v; }
 struct IdResult { U idU, idV, edi; };
 static IdResult CallIdentity(U v, U uThis, U i, U r) {
     Frame(v, r); h_binding = A(G::IdentityBindingAddress()); h_eaxIn = v; h_edxIn = uThis; h_ebxIn = i;
@@ -218,8 +217,7 @@ static B listObj[0x40];   // C: count at +0xC, data pointer at +0x10
 
 static void BuildWorld() {
     for (U i = 0; i < kList; ++i) {
-        const bool alt = (i % 11) == 4;
-        MakeUnit(list[i], 1000 + i % 7, alt, (i & 1) != 0, static_cast<float>(i) * 3.5f - 40.f, 2.f, 17.f - static_cast<float>(i % 9) * 5.25f, 77 + i);
+        MakeUnit(list[i], 1000 + i % 7, false, (i & 1) != 0, static_cast<float>(i) * 3.5f - 40.f, 2.f, 17.f - static_cast<float>(i % 9) * 5.25f, 77 + i);
         listPtrs[i] = A(list[i].raw);
     }
     // exotic poses: -0, inf, NaN (payload), denormal, huge
@@ -228,7 +226,7 @@ static void BuildWorld() {
     Put(list[8].frame + 0x6DC, 0, 0x7f800000u); Put(list[8].frame + 0x6DC, 0x10, 0);
     Put(list[10].frame + 0x6DC, 8, 0x7fa00001u); Put(list[10].frame + 0x6DC, 0x10, 0);
     Put(list[12].frame + 0x6DC, 0, 0x7f7fffffu); Put(list[12].frame + 0x6DC, 8, 0xff7fffffu);
-    for (U c = 0; c < kCand; ++c) MakeUnit(cand[c], 1000 + c % 7, c == 5, (c & 1) != 0, 0, 0, 0, 5 + c);
+    for (U c = 0; c < kCand; ++c) MakeUnit(cand[c], 1000 + c % 7, false, (c & 1) != 0, 0, 0, 0, 5 + c);
     std::memset(listObj, 0, sizeof listObj); Put(listObj, 0xC, kList); Put(listObj, 0x10, A(listPtrs));
     SetCenter(region, 12.5f, -3.25f);
 }
@@ -308,6 +306,8 @@ static void TestLiveTables() {
     ai_ctrl_batch_begin(nullptr, nullptr, listObj);
     Require(CallDistance(v0, A(region.raw), vi) == RefDist(v0, A(region.raw)), "new batch recomputes");
     // unsupported identity getter class (slot != 0x57E910) takes the native virtual call
+    for (U i = 4; i < kList; i += 11) Put(list[i].raw, 0x10, A(vtableAlt));
+    Put(cand[5].raw, 0x10, A(vtableAlt));
     for (U i = 0; i < kList; ++i) if (RefId(listPtrs[i] + 0x10) != Get(reinterpret_cast<void*>(listPtrs[i]), 4)) {
         const IdResult r = CallIdentity(listPtrs[i], A(cand[0].raw) + 0x10, i, A(region.raw));
         Require(r.idV == Get(reinterpret_cast<void*>(listPtrs[i]), 4) + 100, "alt-class V uses its own getter");
@@ -371,8 +371,343 @@ static void TestCensus() {
     ai_ctrl_batch_end(AI_CTRL_END_EXIT);
 }
 
+// ---------------- production clones vs the mapped scorer ----------------
+namespace AC = kntwr_ai_ctrl;
+static kntwr_clone_set ranked, memo;
+static U slots[G::kCapacity + 1], otherSlots[G::kCapacity + 1];
+static B node[2][0x150], owner[0x240], type[0x30];
+static U regionPtr, nodeVtable[13];
+static Region otherRegion;
+static U scoreTarget, scoreUnit, scoreContext, scoreNode, mxIn, mxOut, cwIn, cwOut;
+
+__declspec(naked) static void Decline() { __asm { mov eax, -1
+                                                  ret } }
+__declspec(naked) static void NoPost() { __asm { ret } }
+static void BuildClones(U* bindings) {
+    Require(AC::Bind(bindings), "controller bindings");
+    for (U i = 0; i < KNTWR_BIND_COUNT; ++i)
+        if (!bindings[i]) bindings[i] = A(At(0x7B1270)); // unrelated clones never entered
+    U detail = 0;
+    Require(!kntwr_build_clones(A(image), bindings, &ranked, &detail), "production scorer and assignment clones");
+    bindings[KNTWR_BIND_AI_CTRL_RANK_PRE] = reinterpret_cast<U>(&Decline);
+    bindings[KNTWR_BIND_AI_CTRL_RANK_POST] = reinterpret_cast<U>(&NoPost);
+    Require(!kntwr_build_clones(A(image), bindings, &memo, &detail), "same scorer with only rank disabled");
+}
+
+static void Configure(U scorer, bool verify = false) {
+    AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM | (verify ? KNTWR_AI_CTRL_VERIFY : 0), delta, scorer);
+    G::Configure(false, true, verify);
+    G::Reset();
+}
+static void World(U n, bool verify = false) {
+    Configure(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], verify);
+    region = {};
+    Put(region.raw, 0x34, Bits(1.f)); Put(region.raw, 0x40, Bits(1.f)); // identity rectangle axes; zero extents
+    regionPtr = A(region.raw);
+    Put(owner, 0x174, 1); Put(owner, 0x178, A(&regionPtr)); // 754690 -> first region, id 0
+    nodeVtable[6] = A(At(0x7B1270));
+    std::memset(node, 0, sizeof node);
+    for (auto& p : node) { Put(p, 0, A(nodeVtable)); Put(p, 0x30, A(owner)); }
+    for (U i = 0; i < kList; ++i) {
+        MakeUnit(list[i], i % 5, false, false, static_cast<float>(i), 0, 0, 0);
+        Put(list[i].raw, 0x2C, A(type));
+        list[i].raw[0xB41] = list[i].raw[0xB44] = 1;
+        Put(list[i].raw, 0xAA0, 1); Put(list[i].raw, 0x2CC, 1);
+    }
+    for (U i = 0; i < kCand; ++i) MakeUnit(cand[i], i, false, false, 4.f, 0, 0, 0);
+    for (U i = 0; i < n; ++i) slots[i] = A(list[i % kList].raw);
+    Put(listObj, 0xC, n); Put(listObj, 0x10, A(slots));
+    scoreNode = A(node[0]); scoreContext = A(listObj);
+    mxIn = 0x1f80; cwIn = 0x37f;
+    ai_ctrl_batch_begin(nullptr, node[0], listObj);
+}
+
+// Compare normal empty-stack calls and a fallback with a live x87 value below the scorer's temporaries.
+static U occupied;
+#pragma optimize("", off)
+static void RunScore() {
+    __asm {
+        pushad
+        mov h_saved, esp
+        fninit
+        fldcw word ptr [cwIn]
+        ldmxcsr mxIn
+        cmp occupied, 0
+        je emptyStack
+        fld1
+    emptyStack:
+        mov ebx, 12345678h
+        mov ebp, 34567890h
+        mov esi, 56789012h
+        mov edi, 78901234h
+        mov ecx, scoreNode
+        push scoreContext
+        push scoreUnit
+        call dword ptr [scoreTarget]
+        mov h_eax, eax
+        mov h_ebx, ebx
+        mov h_ebp, ebp
+        mov h_esi, esi
+        mov h_edi, edi
+        mov h_espAfter, esp
+        stmxcsr mxOut
+        fnstcw word ptr [cwOut]
+        fnstsw word ptr [h_fswAfter]
+        cmp occupied, 0
+        je done
+        fstp dword ptr [h_fp]
+    done:
+        mov esp, h_saved
+        popad
+    }
+}
+#pragma optimize("", on)
+static U Score(U target) {
+    alignas(16) B env[512];
+    __asm {
+        lea eax, env
+        fxsave [eax]
+    }
+    scoreTarget = target;
+    RunScore();
+    __asm {
+        lea eax, env
+        fxrstor [eax]
+    }
+    Require(h_espAfter == h_saved && h_ebx == 0x12345678 && h_ebp == 0x34567890 &&
+            h_esi == 0x56789012 && h_edi == 0x78901234, "scorer RET 8 and callee-saved registers");
+    Require(cwOut == cwIn && (h_fswAfter & 0x3800) == (occupied ? 0x3800u : 0u) &&
+            (!occupied || Bits(h_fp) == Bits(1.f)), "x87 control, depth and sentinel");
+    return h_eax;
+}
+enum Path { Scan, Hit, Either };
+static U Compare(U c, Path path) {
+    scoreUnit = A(cand[c].raw);
+    G::Status before, after; Counters(before);
+    const U expected = Score(A(At(0x7B1270))), sw = h_fswAfter, mx = mxOut;
+    const U actual = Score(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER]);
+    Counters(after);
+    if (actual != expected || sw != h_fswAfter || mx != mxOut)
+        std::fprintf(stderr, "candidate=%u native=%x/%x/%x clone=%x/%x/%x\n", c, expected, sw, mx, actual, h_fswAfter, mxOut);
+    Require(expected == actual && sw == h_fswAfter && mx == mxOut, "whole score, x87 status and MXCSR");
+    if (path == Scan) Require(after.id_calls - before.id_calls == Get(listObj, 0xC), "original scan executed");
+    if (path == Hit) Require(after.id_calls == before.id_calls && after.dist_calls == before.dist_calls, "rank skips both helpers");
+    mxIn = mx;
+    return actual;
+}
+static U callbackOpen, callbackCalls;
+static U __fastcall Foreign(U self, U) {
+    ++callbackCalls;
+    callbackOpen |= ai_ctrl_batch_current()->open;
+    SetPose(list[3], 100.f, 0);
+    return Get(reinterpret_cast<void*>(self - 0x10), 4);
+}
+static void TestScorer() {
+    World(0); Require(Compare(0, Scan) == 60, "empty list");
+    for (U n : {1u, 2u, 8u, G::kCapacity, G::kCapacity + 1}) {
+        World(n);
+        Compare(0, Scan); Compare(0, Scan); // same candidate cannot fill its own slots
+        U px, pz;
+        Require(!G::CachedPose(0, slots[0], &px, &pz), "excluded pose not gathered");
+        Compare(1, Scan); Compare(0, n <= G::kCapacity ? Hit : Scan);
+    }
+    World(8);
+    Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
+    Put(listObj, 0xC, 0); Compare(0, Scan);
+    Require(ai_ctrl_batch_current()->open, "empty list keeps the batch open");
+    SetPose(list[2], 100.f, 0);
+    Put(listObj, 0xC, 8); Compare(0, Scan);
+    World(8);
+    for (U i = 0; i < 8; ++i) {
+        Put(list[i].raw, 4, 0);
+        Put(list[i].raw, 0xADC, 0); // no legal pose access for an excluded ID
+    }
+    Require(Compare(0, Scan) == 68 && Compare(0, Scan) == 68, "all same ID, incomplete evidence");
+
+    World(8);
+    slots[1] = slots[2]; slots[6] = slots[0];
+    Put(list[5].raw, 4, 0); SetPose(list[5], 1.f, 0);
+    SetPose(list[7], Flt(Bits(4.f) - 1), 0);
+    SetPose(list[3], Flt(Bits(4.f) + 1), 0);
+    Compare(0, Scan); Compare(1, Scan);
+    Require(Compare(0, Hit) == 65, "duplicate pointers and IDs; strict below, equal and above");
+    for (U x : {0u, 0x80000000u, Bits(100.f), Bits(100.f) + 1, Bits(200.f), Bits(200.f) + 1}) {
+        Put(cand[0].frame, 0x6DC, x);
+        Compare(0, Hit);
+    }
+    // T comes from a distinct oriented rectangle, not the point-distance center.
+    Put(region.raw, 0x20, Bits(3.f)); Put(region.raw, 0x2C, Bits(4.f)); Put(region.raw, 0x30, Bits(2.f));
+    SetPose(cand[0], 6.f, 0);
+    Require(Compare(0, Hit) == 68, "rectangle edge at x=5 gives T=1, not 36");
+    Put(node[0], 0x138, 0xfffffff0u);
+    Require(Compare(0, Hit) == 52, "score addition wraps");
+    Put(node[0], 0x138, 0x80000000u);
+    Put(node[0], 0x12C, 1);
+    cand[0].frame[0x278D] = 1;
+    Require(Compare(0, Hit) == 0x08000004u, "two logical shifts of a high-bit score");
+    otherRegion = region; regionPtr = A(otherRegion.raw);
+    Compare(0, Scan); Compare(1, Scan); Compare(1, Hit);
+    SetCenter(otherRegion, 17.f, -5.f);
+    Compare(0, Scan); Compare(1, Scan); Compare(1, Hit);
+    for (U i = 0; i < 8; ++i) otherSlots[i] = A(list[i + 10].raw);
+    Put(listObj, 0x10, A(otherSlots)); Compare(0, Scan);
+    Put(listObj, 0xC, 7); Compare(0, Scan);
+    ai_ctrl_batch_end(AI_CTRL_END_ASSIGN);
+    SetPose(list[11], 300.f, -50.f);
+    ai_ctrl_batch_begin(nullptr, node[0], listObj); Compare(0, Scan);
+    ai_ctrl_batch_begin(nullptr, node[0], listObj); Compare(0, Scan);
+
+    for (U x : {0x7fc00001u, 0x7f800000u, 0x1c800000u}) { // NaN, infinity, (2^-70)^2 subnormal
+        World(8); Put(list[2].frame, 0x6DC, x);
+        Compare(0, Scan); Compare(1, Scan); Compare(0, Scan);
+        World(8); Compare(0, Scan); Compare(1, Scan);
+        Put(cand[0].frame, 0x6DC, x); Compare(0, Scan);
+    }
+    World(8); SetPose(list[2], 1.1f, 0);
+    Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
+    Require(mxIn & 0x20, "inexact gather sets MXCSR precision");
+    mxIn &= ~0x20u; Compare(0, Scan);
+    mxIn |= 0x2000; Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
+    cwIn |= 0x400; Compare(0, Scan);
+    World(8); Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
+    occupied = 1; Compare(0, Scan); occupied = 0;
+
+    for (bool candidate : {false, true}) {
+        World(8);
+        U foreign[] = {reinterpret_cast<U>(&Foreign)};
+        if (candidate) { Compare(0, Scan); Compare(1, Scan); Compare(0, Hit); }
+        Put(candidate ? cand[2].raw : list[2].raw, 0x10, A(foreign));
+        callbackOpen = callbackCalls = 0;
+        scoreUnit = A(cand[2].raw);
+        const U actual = Score(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER]);
+        Require(callbackCalls == (candidate ? 8u : 1u) && !callbackOpen && !ai_ctrl_batch_current()->open,
+                "foreign getter observes closed batch on every invocation");
+        SetPose(list[3], 3.f, 0);
+        Require(Score(A(At(0x7B1270))) == actual, "getter mutation visible to following pose");
+    }
+    World(8, true); Compare(0, Scan); Compare(1, Scan); Compare(0, Scan);
+    Require(!G::Latched(), "verify agrees with native rank");
+    slots[2] = A(list[12].raw); // same ID, new pointer: leaf is a miss; only the predicted rank is wrong
+    Compare(0, Either);
+    Require(G::Latched(), "verify rejects stale rank and retains native result");
+    Compare(1, Either);
+    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
+}
+
+// The mapped 749090 and its clone both execute the real candidate filters, 7CDFC0 top two,
+// 7C7580 runner fallback and 749210 winner loop. Substitute only scratch ownership and the
+// external assignment side effect in the private mapping, after both clones are built.
+struct Top { U first, score, second, runner; };
+struct Choice { U winner, unit; Top rows[2]; };
+static Top scratch[8];
+static Choice choices[kList];
+static U assignments, refreshes;
+static bool allocated;
+static U __fastcall AllocateRows(U, U, U count) {
+    Require(!allocated && count == 8, "caller scratch lifetime");
+    allocated = true;
+    return A(scratch);
+}
+static void __fastcall ReleaseRows(U, U, U p) {
+    Require(allocated && p == A(scratch), "caller releases own rows");
+    allocated = false;
+}
+static void __fastcall Refresh(U, U) {
+    Require(!ai_ctrl_batch_current()->open, "node callback outside batch");
+    ++refreshes;
+}
+static void __fastcall Assign(U winner, U, U unit) {
+    Require(!ai_ctrl_batch_current()->open && assignments < kList, "assignment outside batch");
+    choices[assignments++] = {winner, unit, {scratch[0], scratch[1]}};
+    reinterpret_cast<B*>(unit)[0xB44] = 0;
+}
+template<class Fn> static void Redirect(U va, Fn fn) {
+    B* p = At(va);
+    p[0] = 0xe9;
+    Put(p, 1, reinterpret_cast<U>(fn) - A(p + 5));
+    Require(FlushInstructionCache(GetCurrentProcess(), p, 5) != 0, "private fixture redirect");
+}
+static void TestAssignments() {
+    Redirect(0x453680, &AllocateRows);
+    Redirect(0x453A60, &ReleaseRows);
+    Redirect(0x7CF3F0, &Assign);
+    constexpr U n = 9;
+    Choice expected[n];
+    for (bool clone : {false, true}) {
+        World(n);
+        ai_ctrl_batch_end(AI_CTRL_END_EXIT);
+        assignments = refreshes = 0;
+        nodeVtable[11] = nodeVtable[12] = reinterpret_cast<U>(&Refresh);
+        U nodes[] = {A(node[0]), A(node[1])};
+        B planner[0xC0] = {};
+        Put(planner, 0x74, n); Put(planner, 0x78, A(slots));
+        Put(planner, 0x9C, 2); Put(planner, 0xA0, A(nodes));
+        for (U i = 0; i < n; ++i) SetPose(list[i], 0, 0);
+        // Both nodes tie for the global best. Only node 1 gives that unit a lead over the runner.
+        Put(node[0], 0x138, 100); Put(node[1], 0x138, 40);
+        Put(node[1], 0x28, 1); Put(node[1], 0x2C, A(slots));
+        const U target = clone ? ranked.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] : A(At(0x749090));
+        reinterpret_cast<void(__thiscall*)(void*)>(target)(planner);
+        Require(assignments == n && refreshes == 2 + 3 * n && !allocated && !ai_ctrl_batch_current()->open,
+                "all assignments, refreshes and exit");
+        Require(choices[0].winner == nodes[1] && choices[0].unit == slots[0] &&
+                choices[0].rows[0].second == slots[1] && choices[0].rows[0].score == choices[0].rows[0].runner,
+                "first tied unit retained, runner decides winning node");
+        Require(choices[n - 1].rows[0].second == slots[n - 1] &&
+                choices[n - 1].rows[0].score == choices[n - 1].rows[0].runner, "single survivor is own runner");
+        if (!clone) std::memcpy(expected, choices, sizeof expected);
+        else {
+            Require(!std::memcmp(expected, choices, sizeof expected), "native top-two records, winners and assignment order");
+            G::Status s; Counters(s);
+            Require(s.id_calls && s.id_calls < n * n * (n + 1), "real assignment loop skipped scans");
+        }
+    }
+}
+
+static void Benchmark() {
+    // One batch per node; include gather, sort, native threshold, histogram and score reduction.
+    constexpr U n = 256, batches = 4, rounds = 5;
+    World(n); ai_ctrl_batch_end(AI_CTRL_END_EXIT);
+    std::vector<Unit> units(n);
+    for (U i = 0; i < n; ++i) {
+        MakeUnit(units[i], i, false, false, static_cast<float>((i * 47) % n), 0, static_cast<float>(i % 17), 0);
+        Put(units[i].raw, 0x2C, A(type));
+        units[i].raw[0xB41] = units[i].raw[0xB44] = 1;
+        slots[i] = A(units[i].raw);
+    }
+    LARGE_INTEGER freq, start, stop;
+    QueryPerformanceFrequency(&freq);
+    using Scorer = U(__thiscall*)(void*, U, U);
+    const U targets[] = {A(At(0x7B1270)), memo.entries[KNTWR_CLONE_AI_CTRL_SCORER], ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER]};
+    double times[3][rounds];
+    U expected = 0, scans[3] = {};
+    for (U r = 0; r < rounds; ++r) for (U j = 0; j < 3; ++j) {
+        const U mode = (r + j) % 3;
+        Configure(targets[mode]);
+        const auto score = reinterpret_cast<Scorer>(targets[mode]);
+        U checksum = 0;
+        QueryPerformanceCounter(&start);
+        for (U b = 0; b < batches; ++b) {
+            if (mode) ai_ctrl_batch_begin(nullptr, node[0], listObj);
+            for (U i = 0; i < n; ++i) checksum = checksum * 31 + score(node[0], slots[i], A(listObj));
+            if (mode) ai_ctrl_batch_end(AI_CTRL_END_ASSIGN);
+        }
+        QueryPerformanceCounter(&stop);
+        times[mode][r] = 1000. * (stop.QuadPart - start.QuadPart) / freq.QuadPart;
+        if (!r && !j) expected = checksum;
+        Require(checksum == expected, "whole-scoring benchmark checksum");
+        G::Status s; Counters(s); scans[mode] = s.id_calls;
+    }
+    Require(scans[1] == batches * n * n && scans[2] < scans[1], "benchmark memo scans vs rank skips");
+    for (auto& values : times) std::sort(values, values + rounds);
+    std::printf("whole scorer %u x %u candidates (median of %u, ms): native=%.3f memo=%.3f rank=%.3f id_calls=%u/%u checksum=%08x\n",
+                batches, n, rounds, times[0][rounds / 2], times[1][rounds / 2], times[2][rounds / 2], scans[1], scans[2], expected);
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) { std::fprintf(stderr, "usage: native_ai_ctrl_geometry_oracle Napoleon.exe\n"); return 2; }
+    if (argc != 2 && !(argc == 3 && !std::strcmp(argv[2], "--bench"))) {
+        std::fprintf(stderr, "usage: native_ai_ctrl_geometry_oracle Napoleon.exe [--bench]\n"); return 2;
+    }
     Map(argv[1]);
     U bindings[KNTWR_BIND_COUNT] = {};
     Require(G::Bind(A(image), bindings), "bind");
@@ -386,6 +721,10 @@ int main(int argc, char** argv) {
     TestLiveTables();
     TestVerify();
     TestCensus();
+    BuildClones(bindings);
+    TestScorer();
+    TestAssignments();
+    if (argc == 3) Benchmark();
     std::printf("native_ai_ctrl_geometry_oracle: %u checks, 0 failures\n", checks);
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "native_move_node.h"
+#include "native_brain_hot_helpers.h"
 #include "native_node_projection.h"
 #include "army/kntwr_mounted_officer.h"
 #include <intrin.h>
@@ -33,14 +34,10 @@ struct FpGuard {
 } // namespace
 // 64F8F0 -> 55B0A0 -> 55AD60. No virtual calls or mutable static state.
 bool First(U owner) {
-    U group = Read<U>(owner + 0x1f0);
-    if (!group || Read<B>(group + 0xda4) == 1) return false;
-    U model = Read<U>(Read<U>(group + 0x14) + 8);
-    U mode = Read<U>(Read<U>(model + 0xb0) + 0x14);
-    if (mode != 0 && mode != 1 && _mm_comigt_ss(
-        _mm_load_ss(reinterpret_cast<const float*>(Native(0x1325d24))),
-        _mm_load_ss(reinterpret_cast<const float*>(group + 0xda8)))) return false;
-    return Read<B>(group + 0xd9e) != 0;
+    return kntwr_brain_hot_helpers::guard::First(Read<U>(owner + 0x1f0), Native(0x1325d24), [](U group) {
+        const U model = Read<U>(Read<U>(group + 0x14) + 8);
+        return Read<U>(Read<U>(model + 0xb0) + 0x14);
+    });
 }
 bool StubByte(U target, B& value) {
     if (target == Native(0x462cb0) || target == Native(0x461180)) { value = 0; return true; }

@@ -160,6 +160,7 @@ set(KNTWR_EXPORTS_RUNTIME_ABI
   /EXPORT:kntwr_start=_kntwr_start@4
   /EXPORT:kntwr_variant_bootstrap=_kntwr_variant_bootstrap@4
   /EXPORT:kntwr_stop=_kntwr_stop@4
+  /EXPORT:kntwr_timer_call_tree_probe_v9=_kntwr_timer_call_tree_probe_v9@0
   /EXPORT:kntwr_site_callee=_kntwr_site_callee@4
   /EXPORT:kntwr_activation_boundary=_kntwr_activation_boundary@4
   /EXPORT:kntwr_ai_boundary=_kntwr_ai_boundary@12
@@ -211,9 +212,11 @@ if(KNTWR_BUILD_RUNTIME)
     loco/native_move_delta.cpp loco/native_relink.cpp loco/native_grid_probation.cpp
     brain2/native_node.cpp brain2/native_node_projection.cpp brain2/native_fire.cpp brain2/native_finalizer.cpp
     brain2/native_brain_hot.cpp brain2/native_brain_hot_dispatch.cpp brain2/native_brain_hot_step.cpp brain2/native_brain_hot_helpers.cpp
+    brain2/native_move_census.cpp brain2/native_move_guard.cpp
     brain2/native_move_node.cpp brain2/native_brain_workers.cpp brain2/native_unit_brain.cpp
     brain2/native_idle_node.cpp brain2/native_action_node.cpp army/native_army_unit.cpp army/native_army_storm.cpp
-    army/native_army_private.cpp army/native_army_parallel.cpp
+    army/native_army_private.cpp army/native_army_parallel.cpp army/native_unit_neighbors.cpp
+    army/native_army_regroup.cpp
     army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp army/native_army_solver_workers.cpp
     formation/native_formation_solver.cpp
     brain2/native_brain_s0.cpp brain2/native_brain_locality.cpp brain2/native_unit_posture_engage.cpp
@@ -222,6 +225,8 @@ if(KNTWR_BUILD_RUNTIME)
     brain2/native_unit_select.cpp brain2/native_unit_policy.cpp brain2/native_unit_fatigue.cpp ai/kntwr_planner_search.cpp
     ai/kntwr_spiral.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp
     render/native_variant_identity.cpp
+    render/native_weighted_render_list.cpp
+    render/native_render_diagnostics.cpp
     render/native_view_lifetime.cpp
     render/native_snapshot_workers.cpp
     core/kntwr_record_arena.cpp

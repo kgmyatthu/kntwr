@@ -23,11 +23,10 @@ constexpr U kPacketFlagMask=3u,kNoPacket=0x3fffffffu;
 // nothing; actual packet indices must fit below the separate 30-bit link sentinel.
 // At most kChunks increments can race its first refusal, all still positive LONGs.
 static_assert(kNoPacket+kChunks<0x7fffffffu,"contact count must not wrap a signed LONG");
-U kRecords,kPrimary,kCells,kMembers,kPairs,kHash,kContacts,kLanes,kHistogram;
-struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes,histogram; };
+U kRecords,kPrimary,kCells,kMembers,kPairs,kHash,kContacts,kLanes;
+struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes; };
 struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
-struct Entry { U key,value; };
-enum Phase : U { GatherPhase, MembershipPhase, HistogramPhase, AuditPhase, CachePhase,
+enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     NativeClassifyPhase, PacketPhase, IncomingFillPhase, ReducePhase,
     CommitPhase, LabelCommitPhase, ContactPlanPhase };
 struct Arena {
@@ -40,7 +39,7 @@ struct Arena {
     const U *left,*right,*top,*bottom; // Inclusive bounds in both modes.
     float *mass,*inverse,*auditX,*auditY,*auditZ,*auditExtent,*auditRadius;
     U *auditLeft,*auditRight,*auditTop,*auditBottom;
-    U *first,*span,*nativeRecord,*memberFirst;
+    U *first,*span,*nativeRecord;
     U *accepted,*acceptedFirst,*incomingFirst,*incomingCount,*incomingCursor,*shaped,*labels;
     float *sum70,*sum74,*sum78,*sum7c;
     // Shared cell-order geometry; native audit remains available after owned-view retirement/refusal.
@@ -52,8 +51,7 @@ struct Arena {
     U *badCell,*firstRecord,*occupied,*badList;
     U occupiedCount;
     volatile LONG badCount;
-    Entry* entries;
-    U *histogram,*scratch;
+    U* scratch;
     uint16_t* ids;
     // Contact-response plans (native_contact.h), one per accepted contact at acceptedFirst[i]+n;
     // reserved only when a contact mode is bound.
@@ -85,19 +83,17 @@ ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
     RECORD(incomingFirst); RECORD(incomingCount); RECORD(incomingCursor); RECORD(labels);
     RECORD(sum70); RECORD(sum74); RECORD(sum78); RECORD(sum7c);
     BUFFER(cellX,limits.members); BUFFER(cellZ,limits.members); BUFFER(cellRadius,limits.members);
-        RECORD(memberFirst);
-        RECORD(auditX); RECORD(auditY); RECORD(auditZ); RECORD(auditExtent); RECORD(auditRadius);
-        RECORD(auditLeft); RECORD(auditRight); RECORD(auditTop); RECORD(auditBottom);
-        a.x=a.auditX; a.y=a.auditY; a.z=a.auditZ; a.extent=a.auditExtent; a.radius=a.auditRadius;
-        a.left=a.auditLeft; a.right=a.auditRight; a.top=a.auditTop; a.bottom=a.auditBottom;
-        BUFFER(stamps,limits.lanes*limits.records); BUFFER(epochs,limits.lanes);
-        U dense=(std::min)(limits.cells,limits.members);
-        BUFFER(counts,dense); BUFFER(starts,dense); BUFFER(firstRecord,dense);
-        BUFFER(cellDense,limits.cells); BUFFER(csr,limits.members);
-        BUFFER(cellTeam,limits.members); BUFFER(cellFlags,limits.members);
-        BUFFER(badCell,limits.cells); BUFFER(occupied,limits.cells); BUFFER(badList,limits.cells);
-        BUFFER(entries,limits.members); BUFFER(histogram,limits.histogram);
-        BUFFER(scratch,0x2014/4); BUFFER(ids,65536);
+    RECORD(auditX); RECORD(auditY); RECORD(auditZ); RECORD(auditExtent); RECORD(auditRadius);
+    RECORD(auditLeft); RECORD(auditRight); RECORD(auditTop); RECORD(auditBottom);
+    a.x=a.auditX; a.y=a.auditY; a.z=a.auditZ; a.extent=a.auditExtent; a.radius=a.auditRadius;
+    a.left=a.auditLeft; a.right=a.auditRight; a.top=a.auditTop; a.bottom=a.auditBottom;
+    BUFFER(stamps,limits.lanes*limits.records); BUFFER(epochs,limits.lanes);
+    U dense=(std::min)(limits.cells,limits.members);
+    BUFFER(counts,dense); BUFFER(starts,dense); BUFFER(firstRecord,dense);
+    BUFFER(cellDense,limits.cells); BUFFER(csr,limits.members);
+    BUFFER(cellTeam,limits.members); BUFFER(cellFlags,limits.members);
+    BUFFER(badCell,limits.cells); BUFFER(occupied,limits.cells); BUFFER(badList,limits.cells);
+    BUFFER(scratch,0x2014/4); BUFFER(ids,65536);
 #undef RECORD
 #undef BUFFER
     return bytes;
@@ -135,7 +131,6 @@ bool CapacityLimits(const kntwr_workload::Capacity& capacity,Limits& limits) {
     // Modest activation seed only. A complete read-only overflow traversal measures
     // accepted demand before an owner-boundary replacement, never a fixed multiplier cap.
     limits.contacts=(std::min)(2*limits.primary,limits.pairs);
-    limits.histogram=(((std::min)(limits.cells,limits.members)+15)&~15u)*limits.lanes;
     return true;
 }
 U ReservationBytes(const Limits& limits) {
@@ -152,18 +147,19 @@ struct Job {
     U count, primaryCount, workCount, cells, shift, origin, maximum, chunkSize, chunks;
     U owner, mxcsr, phase, totalPairs;
     ContactCounter contactCount;
-    U sortCount,sortKeys,sortStride,sortChunks;
     U auditCount,nativeQueries;
     volatile LONG auditVisits;
-    ULONGLONG workerCpu,chunkCpu[kChunks];
+    // The combined dispatch adds one serial redistribution chunk before the plan chunks.
+    ULONGLONG workerCpu,chunkCpu[kChunks+1];
     // PacketPhase candidate totals. Chunk n is the sole writer of chunkPairs[n] (one store at chunk end); the
     // owner folds them into totalPairs after the dispatch barrier.
     U chunkPairs[kChunks];
     // Contact-plan dispatch: accepted contacts of the stage (dense plan rows), contact-range
     // chunk count, per-chunk QPC occupancy ticks (plan_thread_us; GetThreadTimes is 15.6 ms
     // quanta) and per-chunk Predict calls (oracle seam ContactPlans).
-    U acceptedTotal,planChunks,chunkPlanned[kChunks];
-    ULONGLONG chunkBusy[kChunks];
+    U acceptedTotal,planChunks,chunkPlanned[kChunks],chunkDeferred[kChunks];
+    ULONGLONG chunkBusy[kChunks],chunkPlanEnd[kChunks];
+    bool chunkWorker[kChunks+1],overlap;
     unsigned short cw, headingBias;
     bool rebuild,owned,fullIdentity,forceNative;
     B* manager;
@@ -555,6 +551,42 @@ void Reduce(Job& j,U i) {
     }
     a.sum70[i]=x; a.sum74[i]=z; a.sum78[i]=ax; a.sum7c[i]=az;
 }
+void RedistributeAll(Job& j);
+// Split the dense record-order prefix sum by contacts, not records: melee runs cluster.
+U PlanStart(const Job& j,U chunk) {
+    return static_cast<U>(static_cast<ULONGLONG>(chunk)*j.acceptedTotal/j.planChunks);
+}
+void PlanRange(Job& j,U chunk) {
+    Arena& a=*arena;
+    U at=PlanStart(j,chunk),end=PlanStart(j,chunk+1);
+    if (at>=end) return;
+    U i=static_cast<U>(std::upper_bound(a.acceptedFirst,a.acceptedFirst+j.primaryCount,at)-a.acceptedFirst)-1;
+    // Reduce has drained. Reuse this chunk's incoming slots as a sparse row list so
+    // the owner never has to scan the unframed contacts again.
+    U* rows=a.incoming+at;
+    U planned=0,deferred=0;
+    for (;at<end && !j.failure;++i) {
+        U last=(std::min)(a.acceptedFirst[i]+a.accepted[i],end);
+        if (at>=last) continue;
+        if (!a.nativeRecord[i] && a.active[i] && (a.flags[i]&3)) {
+            B* r=a.rec[i];
+            for (U n=at;n<last;++n) {
+                auto& plan=a.plans[n];
+                U other=a.packets[a.outgoing[n]].other;
+                kntwr_contact::Predict(*j.contact,plan,r,a.rec[other],j.overlap);
+                if (plan.kind==kntwr_contact::KindDeferred) {
+                    // The unfinished row holds registry slots until Predict replaces it.
+                    plan.keyR=i; plan.keyS=other;
+                    rows[deferred++]=n;
+                }
+            }
+            planned+=last-at;
+        }
+        at=last;
+    }
+    j.chunkPlanned[chunk]=planned-deferred;
+    j.chunkDeferred[chunk]=deferred;
+}
 void AuditCell(Job& j,U cell);
 void Commit(Job& j,U i,bool labels) {
     Arena& a=*arena; B* r=a.rec[i];
@@ -580,41 +612,12 @@ void Body(Job& j,U chunk) {
         }
         return;
     }
-    if (j.phase==HistogramPhase) {
-        U size=(j.sortCount+j.sortChunks-1)/j.sortChunks,start=chunk*size,end=(std::min)(start+size,j.sortCount);
-        U* histogram=a.histogram+chunk*j.sortStride;
-        memset(histogram,0,j.sortKeys*sizeof(U));
-        for (U n=start;n<end;++n) ++histogram[a.entries[n].key];
-        return;
-    }
     if (j.phase==AuditPhase) {
         U size=(j.auditCount+j.chunks-1)/j.chunks,start=chunk*size,end=(std::min)(start+size,j.auditCount);
         for (U n=start;n<end && !j.failure;++n) AuditCell(j,a.occupied[n]);
         return;
     }
-    if (j.phase==ContactPlanPhase) {
-        // Contact-balanced: plan rows are dense (acceptedFirst is the record-order prefix sum), and
-        // contacts cluster in melee slot ranges, so split the contact index range, not the records.
-        // Exactly the contacts ApplyRecord dispatches; read-only, from the state the callbacks see.
-        U at=static_cast<U>(static_cast<ULONGLONG>(chunk)*j.acceptedTotal/j.planChunks);
-        U end=static_cast<U>(static_cast<ULONGLONG>(chunk+1)*j.acceptedTotal/j.planChunks);
-        j.chunkPlanned[chunk]=0;
-        if (at>=end) return;
-        // Owner of contact `at`: the last record whose first contact is <= at (acceptedFirst[0]==0).
-        U i=static_cast<U>(std::upper_bound(a.acceptedFirst,a.acceptedFirst+j.primaryCount,at)-a.acceptedFirst)-1;
-        for (;at<end && !j.failure;++i) {
-            U last=(std::min)(a.acceptedFirst[i]+a.accepted[i],end);
-            if (at>=last) continue;
-            if (!a.nativeRecord[i] && a.active[i] && (a.flags[i]&3)) {
-                B* r=a.rec[i];
-                for (U n=at;n<last;++n)
-                    kntwr_contact::Predict(*j.contact,a.plans[n],r,a.rec[a.packets[a.outgoing[n]].other]);
-                j.chunkPlanned[chunk]+=last-at;
-            }
-            at=last;
-        }
-        return;
-    }
+    if (j.phase==ContactPlanPhase) { PlanRange(j,chunk); return; }
     U start=chunk*j.chunkSize,end=(std::min)(start+j.chunkSize,j.count);
     U pairs=0; // PacketPhase only: this chunk's candidate tally
     for (U i=start;i<end && !j.failure;++i) {
@@ -626,11 +629,7 @@ void Body(Job& j,U chunk) {
             _mm_prefetch(reinterpret_cast<const char*>(a.rec[i+8]+0x80),_MM_HINT_T0);
         }
         if (j.phase==GatherPhase) Gather(j,i);
-        else if (j.phase==MembershipPhase) {
-            U at=a.memberFirst[i];
-            for (U y=a.top[i];y<=a.bottom[i];++y) for (U x=a.left[i];x<=a.right[i];++x)
-                a.entries[at++]={(y<<j.shift)+x,i};
-        } else if (j.phase==PacketPhase) {
+        else if (j.phase==PacketPhase) {
             if (a.nativeRecord[i]) continue;
             Enumerate<false>(j,chunk,i,pairs);
         }
@@ -659,7 +658,9 @@ void __fastcall Chunk(void* context,U chunk) {
     Job& j=*static_cast<Job*>(context);
     bool worker=GetCurrentThreadId()!=j.owner;
     ULONGLONG cpu=worker?ThreadClock():0;
-    bool plan=j.phase==ContactPlanPhase;
+    bool redistribute=j.phase==ContactPlanPhase && j.overlap && chunk==0;
+    bool plan=j.phase==ContactPlanPhase && !redistribute;
+    U index=plan && j.overlap?chunk-1:chunk;
     ULONGLONG busy=plan?Clock():0;
     U previous=_mm_getcsr(); unsigned short cw;
     __asm { fnstcw cw }
@@ -667,43 +668,30 @@ void __fastcall Chunk(void* context,U chunk) {
     unsigned short ownerCw=j.cw;
     __asm { fldcw ownerCw }
     __try {
-        __try { Body(j,chunk); }
-        // Once game stores begin, an access violation cannot be rolled back into ORIGINAL.
-        __except((j.phase==CommitPhase || j.phase==LabelCommitPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
+        // Never catch a store fault as a restartable preparation/plan fault.
+        if (redistribute) RedistributeAll(j);
+        else {
+            __try { Body(j,index); }
+            __except((j.phase==CommitPhase || j.phase==LabelCommitPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
+        }
     } __finally {
         _mm_setcsr(previous);
         __asm { fldcw cw }
     }
-    if (plan) j.chunkBusy[chunk]=Clock()-busy;
+    if (plan) {
+        j.chunkPlanEnd[index]=Clock();
+        j.chunkBusy[index]=j.chunkPlanEnd[index]-busy;
+    }
     ULONGLONG end=worker?ThreadClock():0;
     j.chunkCpu[chunk]=end>=cpu?end-cpu:0;
-    _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&words[worker?WorkerChunks:InlineChunks]));
+    j.chunkWorker[chunk]=worker;
 }
 void Dispatch(Job& j,U phase) {
     j.phase=phase;
-    U chunks=phase==HistogramPhase?j.sortChunks:phase==ContactPlanPhase?j.planChunks:j.chunks;
+    U chunks=phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
     if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
     else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
-    for (U n=0;n<chunks;++n) j.workerCpu+=j.chunkCpu[n];
-}
-bool SortEntries(Job& j,U count,U keys) {
-    j.sortCount=count; j.sortKeys=keys; j.sortStride=(keys+15)&~15u;
-    if (!count) return true;
-    if (!keys) return count==0;
-    // Audit-only dense occupied keys: histogram once, then native-chain ordered scatter.
-    j.sortChunks=(std::min)(j.chunks,kHistogram/j.sortStride);
-    Dispatch(j,HistogramPhase); if (j.failure) return false;
-    U next=0;
-    for (U key=0;key<keys;++key) {
-        U first=next;
-        for (U chunk=0;chunk<j.sortChunks;++chunk) {
-            U& bucket=arena->histogram[chunk*j.sortStride+key];
-            U countInBucket=bucket; bucket=next; next+=countInBucket;
-        }
-        arena->starts[key]=first; arena->counts[key]=next-first;
-    }
-    // Native-chain auditing supplies the grid scatter in its exact original order.
-    return !j.failure;
+    for (U n=0;n<chunks;++n) { j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks]; }
 }
 // Disjoint cells, read-only game accesses under the active epoch with AI parked.
 // Any chunk fault is handled before the first game write; ORIGINAL can still run once.
@@ -906,31 +894,36 @@ bool Prepare(Job& j,void* manager) {
     }
     Timing start=Begin(j); Dispatch(j,GatherPhase); End(j,start,GatherUs,GatherThreadUs);
     if (j.failure) return false;
-    start=Begin(j);
+    if (!j.owned) start=Begin(j);
     U members=0;
     for (U i=0;i<j.count;++i) {
-        if (!j.owned) arena->memberFirst[i]=members;
         U count=j.owned?(arena->rec[i]?j.view->inserted[i]:0):
             (arena->right[i]-arena->left[i]+1)*(arena->bottom[i]-arena->top[i]+1);
         if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
         members+=count;
     }
     if (j.owned) {
-        // Borrowed CSR: no binning, sort or chain audit. Every live membership must be published.
+        // Borrowed CSR: no binning or chain audit. Every live membership must be published.
         if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
         Dispatch(j,CachePhase); if (j.failure) return false;
     } else {
-        Dispatch(j,MembershipPhase); if (j.failure) return false;
-        for (U n=0;n<members;++n) {
-            Entry& entry=arena->entries[n];
-            U cell=entry.key,dense=arena->cellDense[cell];
-            if (!dense) {
-                dense=arena->cellDense[cell]=++arena->occupiedCount;
-                arena->occupied[dense-1]=cell; arena->firstRecord[dense-1]=entry.value+1;
+        // First encounter fixes diagnostic order; AuditCell fills each range in native chain order.
+        Arena& a=*arena;
+        for (U i=0;i<j.count;++i) {
+            for (U y=a.top[i];y<=a.bottom[i];++y) for (U x=a.left[i];x<=a.right[i];++x) {
+                U cell=(y<<j.shift)+x,dense=a.cellDense[cell];
+                if (!dense) {
+                    dense=a.cellDense[cell]=++a.occupiedCount;
+                    a.occupied[dense-1]=cell; a.firstRecord[dense-1]=i+1;
+                    a.counts[dense-1]=1;
+                } else ++a.counts[dense-1];
             }
-            entry.key=dense-1;
         }
-        if (!SortEntries(j,members,arena->occupiedCount)) return false;
+        U next=0;
+        for (U n=0;n<a.occupiedCount;++n) {
+            a.starts[n]=next;
+            next+=a.counts[n];
+        }
         // Bounded cell keys form a perfect direct-address hash; clear only occupied keys next stage.
         // Add bad-only cells once, keeping the compact occupied-cell IDs unchanged.
         j.auditCount=arena->occupiedCount;
@@ -941,7 +934,7 @@ bool Prepare(Job& j,void* manager) {
         Timing audit=Begin(j); Dispatch(j,AuditPhase); End(j,audit,AuditUs,AuditThreadUs);
         End(j,start,BinUs,BinThreadUs); if (j.failure) return false;
     }
-    if (!j.owned) { Dispatch(j,NativeClassifyPhase); if (j.failure) return false; }
+    if (!j.owned && arena->badCount) { Dispatch(j,NativeClassifyPhase); if (j.failure) return false; }
     if (j.fullIdentity) {
         // A record-local stock query still deduplicates truncated serials. Unsupported
         // topology must refuse before numeric commit, never leak into NativeQuery.
@@ -995,7 +988,6 @@ bool Prepare(Job& j,void* manager) {
         incoming+=arena->incomingCount[i];
     }
     // Stable record/candidate order, independent of packet allocation/worker completion.
-    // The compact stream is small; no duplicated radix entries or per-lane record histogram.
     for (U n=0;n<contacts;++n) {
         U index=arena->outgoing[n],other=arena->packets[index].other;
         arena->incoming[arena->incomingCursor[other]++]=index;
@@ -1033,6 +1025,29 @@ void Redistribute(Job& j,U i,const Packet& p) {
         a.labelDirty[i]=a.labelDirty[p.other]=1;
     }
     ++words[Redistributions]; if (rl!=sl) ++words[LabelChanges];
+}
+void RedistributeAll(Job& j) {
+    // Single writer of velocities, private labels and redistribution counters. The owner
+    // folds chunk CPU and samples counters only after the dispatch barrier.
+    Arena& a=*arena;
+    Timing redistribution=Begin(j);
+    for (U n=0;n<j.workCount;++n) {
+        U i=a.order[n];
+        if (a.rank[i]==0xffffffffu) continue;
+        for (U p=0;p<a.accepted[i];++p) {
+            const Packet& packet=a.packets[a.outgoing[a.acceptedFirst[i]+p]];
+            if (p+4<a.accepted[i]) {
+                const Packet* next=&a.packets[a.outgoing[a.acceptedFirst[i]+p+4]];
+                _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(a.rec[next->other]+0x80),_MM_HINT_T0);
+            }
+            Redistribute(j,i,packet);
+        }
+    }
+    End(j,redistribution,RedistributeUs,RedistributeThreadUs);
+}
+void CommitLabels(Job& j) {
+    Timing stores=Begin(j); Dispatch(j,LabelCommitPhase); End(j,stores,StoreUs,StoreThreadUs);
 }
 using Callback=void (__thiscall*)(void*,void*);
 using Query=void (__thiscall*)(void*,void*);
@@ -1106,9 +1121,8 @@ void Apply(Job& j) {
     Arena& a=*arena;
     // All speculative phases were read-only. Parallel stores begin only after admission.
     // Store faults are not caught as restartable preparation faults.
-    Timing stores={};
     if (j.nativeQueries) {
-        stores=Begin(j); Dispatch(j,CommitPhase); End(j,stores,StoreUs,StoreThreadUs);
+        Timing stores=Begin(j); Dispatch(j,CommitPhase); End(j,stores,StoreUs,StoreThreadUs);
     }
     if (j.rebuild) {
         At<B>(j.manager,0x268)=0; ++words[Rebuilds];
@@ -1116,41 +1130,47 @@ void Apply(Job& j) {
         // first-seen IDs. Publishing it before callbacks keeps packet ranks and query order identical.
         for (U n=0;n<j.workCount;++n) j.work[n]=Address(a.rec[a.order[n]]);
     }
-    if (!j.nativeQueries) {
-        Timing redistribution=Begin(j);
-        for (U n=0;n<j.workCount;++n) {
-            U i=a.order[n];
-            if (a.rank[i]==0xffffffffu) continue;
-            for (U p=0;p<a.accepted[i];++p) {
-                const Packet& packet=a.packets[a.outgoing[a.acceptedFirst[i]+p]];
-                if (p+4<a.accepted[i]) {
-                    const Packet* next=&a.packets[a.outgoing[a.acceptedFirst[i]+p+4]];
-                    _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(a.rec[next->other]+0x80),_MM_HINT_T0);
-                }
-                Redistribute(j,i,packet);
-            }
-        }
-        End(j,redistribution,RedistributeUs,RedistributeThreadUs);
-        stores=Begin(j); Dispatch(j,LabelCommitPhase); End(j,stores,StoreUs,StoreThreadUs);
-    }
-    // Contact responses: plans are decided on the pool from the state the callbacks see (every
-    // effect a callback writes is outside the plan inputs, or revalidated at replay).
     kntwr_contact::Stage contactStage;
-    bool contactStageOpen=false;
-    j.contact=nullptr;
-    if (binding.contact_mode && a.plans && kntwr_contact::BeginStage(contactStage,ContactModel(j.manager))) {
-        contactStageOpen=true;
-        ULONGLONG wall=Clock(); j.contact=&contactStage;
-        // Each chunk >=kPlanGrain contacts (one owner-only chunk below 2*kPlanGrain, no wake),
-        // at most kChunks; the pool's dynamic claim balances them.
+    bool contactStageOpen=binding.contact_mode && a.plans &&
+        kntwr_contact::BeginStage(contactStage,ContactModel(j.manager));
+    j.contact=contactStageOpen?&contactStage:nullptr;
+    // Below one grain keep the no-wake serial path. Mixed native queries still redistribute
+    // at callback positions; without a pool the serial order is also the reference order.
+    j.overlap=contactStageOpen && !j.nativeQueries && binding.workers && j.acceptedTotal>=kPlanGrain;
+    if (!j.nativeQueries && !j.overlap) {
+        RedistributeAll(j);
+        CommitLabels(j);
+    }
+    if (contactStageOpen) {
         j.planChunks=(std::max)(1u,(std::min)(kChunks,j.acceptedTotal/kPlanGrain));
+        ULONGLONG wall=Clock();
         Dispatch(j,ContactPlanPhase);
-        ULONGLONG busy=0;
-        for (U n=0;n<j.planChunks;++n) { busy+=j.chunkBusy[n]; planPredicted+=j.chunkPlanned[n]; }
+        if (j.failure) {
+            // A plan chunk fault invalidates every plan, never the already admitted stores.
+            // Drain redistribution, finish the numeric commit and run original callbacks once.
+            j.contact=nullptr;
+            j.failure=0;
+        }
+        if (j.overlap) CommitLabels(j);
+        ULONGLONG end=wall,busy=0,deferred=0;
+        for (U n=0;n<j.planChunks;++n) {
+            end=(std::max)(end,j.chunkPlanEnd[n]);
+            busy+=j.chunkBusy[n];
+            if (j.contact && j.chunkDeferred[n]) {
+                if (!deferred) deferred=Clock();
+                const U* rows=a.incoming+PlanStart(j,n);
+                for (U i=0;i<j.chunkDeferred[n];++i) {
+                    auto& plan=a.plans[rows[i]];
+                    kntwr_contact::Predict(*j.contact,plan,a.rec[plan.keyR],a.rec[plan.keyS]);
+                }
+                planPredicted+=j.chunkDeferred[n];
+            }
+            planPredicted+=j.chunkPlanned[n];
+        }
+        if (deferred) deferred=Clock()-deferred;
         planRows=j.acceptedTotal;
-        kntwr_contact::AddPlanTime(Micros(wall),static_cast<U>(busy*1000000/frequency.QuadPart));
-        if (j.failure) j.contact=nullptr; // a solver-side chunk fault: no plan is trusted
+        kntwr_contact::AddPlanTime(static_cast<U>((end-wall+deferred)*1000000/frequency.QuadPart),
+            static_cast<U>((busy+deferred)*1000000/frequency.QuadPart));
     }
     // Approved split-pass visibility: supported callbacks see final sums, velocities,
     // conditional labels and processed bytes. Callback order itself is unchanged.
@@ -1281,7 +1301,7 @@ bool Activate(void* manager,const kntwr_workload::Capacity& capacity) {
     if (bytes==0xffffffffu) return false;
     kPrimary=limits.primary; kRecords=limits.records; kCells=limits.cells;
     kMembers=limits.members; kPairs=limits.pairs; kLanes=limits.lanes;
-    kHash=limits.hash; kContacts=limits.contacts; kHistogram=limits.histogram;
+    kHash=limits.hash; kContacts=limits.contacts;
     allocation=static_cast<B*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
     if (!allocation) return false;
     memset(allocation,0,bytes);
