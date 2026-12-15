@@ -143,6 +143,13 @@
     "cw_mode", "cw_admitted", "cw_events", "cw_refused_class", "cw_refused_gate", "cw_recheck_fallbacks", \
     "cw_shadow_compares", "cw_shadow_mismatches"
 
+// Opt-in owner-only observation; complete pairs never imply order-safe elision.
+#define KNTWR_LOCO_SPATIAL_LABELS \
+    "version", "attempts", "complete_pairs", "no_grid", "incomplete", "unsupported_signature", \
+    "class_wrapper", "relink_pending", "invalid_geometry", "invalid_nodes", "unreadable", "over_limit", \
+    "unchanged_pose", "same_footprint_mover", "changed_footprint", "empty_footprint", "multi_node", \
+    "old_nodes", "new_nodes", "order_unknown", "native_fallback", "guard_refused", "saturated", "fp_unsupported"
+
 #ifdef __cplusplus
 #include "native_owned_grid.h"
 namespace kntwr_sweep { struct WorkerScene; }
@@ -283,6 +290,13 @@ enum CwWord : uint32_t {
     CwMode = CwVtBase + 2 * CwVtEntries, CwAdmitted, CwEvents, CwRefusedClass, CwRefusedGate, CwRecheckFallbacks,
     CwShadowCompares, CwShadowMismatches, CwWordCount
 };
+enum SpatialWord : uint32_t {
+    SpatialVersion, SpatialAttempts, SpatialCompletePairs, SpatialNoGrid, SpatialIncomplete, SpatialUnsupportedSignature,
+    SpatialClassWrapper, SpatialRelinkPending, SpatialInvalidGeometry, SpatialInvalidNodes, SpatialUnreadable, SpatialOverLimit,
+    SpatialUnchangedPose, SpatialSameFootprintMover, SpatialChangedFootprint, SpatialEmptyFootprint, SpatialMultiNode,
+    SpatialOldNodes, SpatialNewNodes, SpatialOrderUnknown, SpatialNativeFallback, SpatialGuardRefused, SpatialSaturated,
+    SpatialFpUnsupported, SpatialWordCount
+};
 struct Binding {
     uint32_t image_delta;
     uint32_t wrap_clone;
@@ -323,6 +337,7 @@ struct Binding {
     // Compact battle deployment borrows Scene/Catalog/grid, never legacy movement slots,
     // receiver snapshots, private mover clones or owned participants.
     bool use_battle_dod;
+    bool use_spatial_census;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -340,6 +355,11 @@ void SampleGridV2(uint32_t words[GridV2WordCount]);
 void SampleGridBuild(uint32_t words[GridBuildWordCount]);
 void SampleRelink(uint32_t words[RelinkWordCount]);
 void SampleClassWrapper(uint32_t words[CwWordCount]);
+// Last completed Stage (or successful Start) row, retained after Stop. A busy reader gate returns false
+// without touching the destination; success may repeat the previous complete row while the owner runs.
+// The runtime monitor is the sole production consumer, serialized across restarts: activation/final drain
+// cannot contend. Any future additional production reader must explicitly handle false.
+bool SampleSpatial(uint32_t words[SpatialWordCount]);
 void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
@@ -450,6 +470,15 @@ OwnedLayoutForTest OwnedLayout();
 enum OwnedTestPhase { OwnedTestSerial, OwnedTestPort, OwnedTestReplay };
 using OwnedServiceObserverForTest = void (*)(uint32_t original, Service service, uint32_t ordinal, OwnedTestPhase phase);
 OwnedServiceObserverForTest SetOwnedServiceObserverForTest(OwnedServiceObserverForTest observer);
+// Edge probes use the production observer; both receiver and post-state are complete native-shaped fixture images.
+void ObserveSpatialForTest(uint32_t entity, const void* nativeShapedPost, uint32_t services, uint32_t serviceCount);
+void SetSpatialCounterForTest(SpatialWord word, uint32_t value);
+void FaultNextSpatialObservationForTest();
+enum SpatialPublicationPointForTest : uint32_t { SpatialAfterPair, SpatialBeforePublishExchange, SpatialReadPinned };
+void SetSpatialPublicationHookForTest(void (*hook)(uint32_t));
+void PublishSpatialForTest();
+// Restore the returned delta before invoking any mapped native code or lifecycle entry.
+uint32_t SetSpatialImageDeltaForTest(uint32_t delta);
 // Relink seams: the parallel-apply threshold (cell operations) of this run; the op-log service stub address (what
 // g_serviceTargets holds while relink is on); opening/closing the logging window outside Stage (close flushes and publishes).
 void SetRelinkMinCellsForTest(uint32_t cells);
@@ -468,5 +497,6 @@ static_assert(StorageWordCount == 11, "storage breakdown is the published memory
 static_assert(GridV2WordCount == 16, "Stage C diagnostics are a separate append-only tail");
 static_assert(RelinkWordCount == 32, "relink diagnostics are a separate append-only tail");
 static_assert(CwWordCount == 32, "class-wrapper census is a separate append-only tail");
+static_assert(SpatialWordCount == 24, "spatial census is a separate append-only tail");
 } // namespace kntwr_loco
 #endif

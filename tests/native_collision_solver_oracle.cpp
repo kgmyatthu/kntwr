@@ -2407,6 +2407,309 @@ static void LargeCandidateCases(U workers) {
     }
 }
 
+static void RegistryMapReuseCase(bool secondary) {
+    currentCase = secondary ? "exact secondary registry-map reuse" : "exact registry-map reuse";
+    StartPool(1);
+    Require(kntwr_collide::Start(Binding(1)), "registry-map test starts");
+    Spec spec = Two();
+    if (secondary) {
+        spec.primaryCount = 2; spec.secondaryRegistry = true;
+        spec.input.resize(3); spec.input[2].x = 0.5f; spec.input[2].z = 0.75f;
+    }
+    Fixture expected(spec), actual(spec);
+    ActivateFixture(actual);
+    for (U stage = 0; stage < 2; ++stage) {
+        for (U i = 0; i < actual.records.size(); ++i) {
+            Put(expected.records[i].bytes, 0x40, B(0));
+            Put(actual.records[i].bytes, 0x40, B(0));
+        }
+        Execute(expected, true); Execute(actual, false);
+        Compare(expected, actual, spec, false);
+    }
+    U builds, hits;
+    kntwr_collide::RegistryMapOperations(builds, hits);
+    Require(builds == 1 && hits == 1, "unchanged second stage reuses map instead of rebuilding");
+    kntwr_collide::Stop();
+    Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "registry-map pool drains");
+    ++cases;
+}
+
+static void CheckRegistryOperations(U expectedBuilds, U expectedHits) {
+    U builds, hits; kntwr_collide::RegistryMapOperations(builds, hits);
+    if (builds != expectedBuilds || hits != expectedHits)
+        Fail("registry operations builds=%u hits=%u expected=%u/%u", builds, hits, expectedBuilds, expectedHits);
+    ++checks;
+}
+static U RegistryStage(Fixture& f) {
+    events = &f.calls; f.calls.clear(); ResetFp();
+    const U result = kntwr_collide::Stage(f.manager.data());
+    events = nullptr;
+    return result;
+}
+static void RegistryMapMutationCases() {
+    struct Mutation { const char* name; std::function<void(Fixture&)> apply; };
+    const Mutation mutations[] = {
+        {"primary same-buffer reorder", [](Fixture& f) { std::swap(f.registry[0], f.registry[1]); }},
+        {"primary same-buffer replacement", [](Fixture& f) { f.registry[0] = f.secondary[0]; }},
+        {"primary null hole", [](Fixture& f) { f.registry[1] = 0; }},
+        {"primary count growth", [](Fixture& f) { f.registry.push_back(0); }},
+        {"primary count shrink", [](Fixture& f) { f.registry.pop_back(); }},
+        {"primary new buffer same contents", [](Fixture& f) {
+            std::vector<U> fresh(f.registry); fresh.swap(f.registry);
+        }},
+        {"secondary same-buffer reorder", [](Fixture& f) { std::swap(f.secondary[0], f.secondary[1]); }},
+        {"secondary primary duplicate", [](Fixture& f) { f.secondary[0] = f.registry[0]; }},
+        {"secondary internal duplicate", [](Fixture& f) { f.secondary[1] = f.secondary[0]; }},
+        {"secondary null hole", [](Fixture& f) { f.secondary[0] = 0; }},
+        {"secondary count growth", [](Fixture& f) { f.secondary.push_back(0); }},
+        {"secondary count shrink", [](Fixture& f) { f.secondary.pop_back(); }},
+        {"secondary new buffer same contents", [](Fixture& f) {
+            std::vector<U> fresh(f.secondary); fresh.swap(f.secondary);
+        }}
+    };
+    for (const Mutation& mutation : mutations) {
+        currentCase = mutation.name;
+        Spec spec; spec.input.resize(4); spec.primaryCount = 2; spec.secondaryRegistry = true;
+        for (Input& in : spec.input) { in.inserted = false; in.active = 0; }
+        Fixture f(spec);
+        f.registry.reserve(8); f.secondary.reserve(8);
+        Put(f.manager.data(), 0x1f0, U(65538));
+        Put(f.manager.data(), 0x260, U(0)); // Mapping/identity only; no query ordering ambiguity.
+        OwnedView view;
+        auto publish = [&]() {
+            Put(f.manager.data(), 0x24c, U(f.registry.size())); Put(f.manager.data(), 0x250, A(f.registry.data()));
+            Put(f.manager.data(), 0x278, U(f.secondary.size())); Put(f.manager.data(), 0x27c, A(f.secondary.data()));
+            BuildView(f, spec.tick, view); gView = &view.view;
+        };
+        publish();
+        auto binding = Binding(0); binding.read_grid = &ReadView;
+        Require(kntwr_collide::Start(binding), "mutation binding starts");
+        ActivateFixture(f);
+        Require(RegistryStage(f) == 0, "initial exact map builds"); CheckRegistryOperations(1, 0);
+        mutation.apply(f); publish();
+        Require(RegistryStage(f) == 0, "changed registry rebuilds successfully"); CheckRegistryOperations(2, 0);
+        Require(RegistryStage(f) == 0, "changed registry is reusable next stage"); CheckRegistryOperations(2, 1);
+        U source[kntwr_collide::SourceWordCount]{}; kntwr_collide::SampleSource(source);
+        Require(source[kntwr_collide::OwnedStages] == 3 && source[kntwr_collide::OwnedRefusals] == 0,
+            "every merged slot/order matches fresh publication without hiding a stale map through audit retry");
+        kntwr_collide::Stop(); gView = nullptr; ++cases;
+    }
+}
+
+static void RegistryMapFailureCases() {
+    struct FailureCase { const char* name; U reason, failure; bool hit, build; };
+    const FailureCase failures[] = {
+        {"duplicate primary precedes secondary capacity refusal", kntwr_collide::StagePrewriteRefusal, kntwr_collide::LayoutFallbacks, false, true},
+        {"secondary count above snapshot bound", kntwr_collide::CapacitySecondaryRecords, kntwr_collide::CapacityFallbacks, false, true},
+        {"partial merged map capacity refusal", kntwr_collide::CapacityMergedRecords, kntwr_collide::CapacityFallbacks, false, true},
+        {"cached map still validates live serial ceiling", kntwr_collide::CapacityRecordSerial, kntwr_collide::CapacityFallbacks, true, false},
+        {"cached map still validates worklist", kntwr_collide::StagePrewriteRefusal, kntwr_collide::LayoutFallbacks, true, false},
+        {"early layout failure invalidates prior map", kntwr_collide::StagePrewriteRefusal, kntwr_collide::LayoutFallbacks, false, false}
+    };
+    for (U which = 0; which < sizeof(failures) / sizeof(failures[0]); ++which) {
+        const FailureCase& test = failures[which]; currentCase = test.name;
+        Spec spec; spec.input.resize(4); spec.primaryCount = 2; spec.secondaryRegistry = true;
+        for (Input& in : spec.input) { in.inserted = false; in.active = 0; }
+        Fixture f(spec); f.secondary.resize(1);
+        Put(f.manager.data(), 0x278, U(1)); Put(f.manager.data(), 0x1f0, U(65538));
+        Put(f.manager.data(), 0x260, U(0));
+        const kntwr_workload::Capacity capacity{2,3,1024,32,32};
+        Require(kntwr_collide::Start(Binding(0)) && kntwr_collide::Activate(f.manager.data(), capacity), "failure fixture activates");
+        Require(RegistryStage(f) == 0, "failure fixture warms map"); CheckRegistryOperations(1, 0);
+        const auto manager = f.manager; const auto registry = f.registry; const auto work = f.worklist;
+        switch (which) {
+        case 0: f.registry[1] = f.registry[0]; Put(f.manager.data(), 0x278, U(131073)); break;
+        case 1: Put(f.manager.data(), 0x278, U(131073)); break;
+        case 2: f.secondary.push_back(A(f.records[3].bytes)); Put(f.manager.data(), 0x278, U(2)); break;
+        case 3: Put(f.records[0].bytes, 0x2c, U(kntwr_contact::kAvoidSerialCap)); break;
+        case 4: f.worklist[0] = A(f.records[3].bytes); Put(f.manager.data(), 0x260, U(1)); break;
+        case 5: Put(f.grid.data(), 8, U(32)); break;
+        }
+        const auto before = f.records;
+        Require(RegistryStage(f) == 0xffffffffu && f.calls.empty(), "failed preparation never falls back to unsafe stock or callbacks");
+        Require(!memcmp(before.data(), f.records.data(), before.size() * sizeof(Record)), "failed preparation performs no record writes");
+        U words[kntwr_collide::WordCount]{}; kntwr_collide::Sample(words);
+        Require(words[kntwr_collide::DiagnosticReason] == test.reason && words[kntwr_collide::DiagnosticId] == test.failure &&
+            words[kntwr_collide::Faults] == 0, "original refusal category and precedence retained");
+        CheckRegistryOperations(1 + U(test.build), U(test.hit));
+        f.manager = manager; f.registry = registry; f.worklist = work; f.secondary.resize(1);
+        Put(f.records[0].bytes, 0x2c, U(0)); Put(f.grid.data(), 8, U(5));
+        Require(RegistryStage(f) == 0, "repaired fixture recovers without reactivation");
+        CheckRegistryOperations(2 + U(test.build), U(test.hit));
+        Require(RegistryStage(f) == 0, "successful repair is reusable");
+        CheckRegistryOperations(2 + U(test.build), 1 + U(test.hit));
+        kntwr_collide::Stop(); ++cases;
+    }
+}
+static void RegistryMapIdentityCase() {
+    currentCase = "cached address map never substitutes for live serial or topology validation";
+    Fixture f(Two()); Put(f.manager.data(), 0x1f0, U(65538));
+    OwnedView view; BuildView(f, 1, view); gView = &view.view;
+    auto binding = Binding(0); binding.read_grid = &ReadView;
+    Require(kntwr_collide::Start(binding), "identity fixture starts"); ActivateFixture(f);
+    Require(RegistryStage(f) == 0, "identity fixture warms map"); CheckRegistryOperations(1, 0);
+    // Same object address, new full serial: the old publication is stale. Native audit
+    // must accept only the updated node serial, not a cached snapshot of either identity.
+    Put(f.records[1].bytes, 0x2c, U(65537));
+    for (Node& node : f.nodes[1]) node.serial = 65537;
+    for (Record& r : f.records) Put(r.bytes, 0x40, B(0));
+    Require(RegistryStage(f) == 0, "same-address new serial replans through fresh native audit");
+    CheckRegistryOperations(2, 1); // Owned hit refuses; audit retry must rebuild after invalidation.
+    U source[kntwr_collide::SourceWordCount]{}; kntwr_collide::SampleSource(source);
+    Require(source[kntwr_collide::OwnedRefusals] == 1 && source[kntwr_collide::Source] == kntwr_collide::SourceNativeAudit,
+        "cached mapping does not hide stale publication identity");
+    Require(f.calls.size() == 1 && (f.calls[0].receiver == 65537 || f.calls[0].argument == 65537),
+        "callback observes current full serial at reused address");
+    BuildView(f, 1, view); gView = &view.view;
+    Require(RegistryStage(f) == 0, "fresh publication accepts same cached mapping"); CheckRegistryOperations(2, 2);
+    const U payload = f.nodes[1][0].payload; f.nodes[1][0].payload = 0;
+    const auto before = f.records;
+    Require(RegistryStage(f) == 0xffffffffu && f.calls.empty(), "changed live node payload refuses owned and native audit before writes");
+    Require(!memcmp(before.data(), f.records.data(), before.size() * sizeof(Record)), "topology refusal preserves records");
+    CheckRegistryOperations(3, 3);
+    f.nodes[1][0].payload = payload;
+    Require(RegistryStage(f) == 0, "repaired node requires a fresh map after failure"); CheckRegistryOperations(4, 3);
+    kntwr_collide::Stop(); gView = nullptr; ++cases;
+}
+
+static void RegistryMapFaultCases() {
+    for (bool secondary : {false, true}) {
+        currentCase = secondary ? "unreadable cached secondary registry" : "unreadable cached primary registry";
+        Spec spec; spec.input.resize(3); spec.primaryCount = 2; spec.secondaryRegistry = true;
+        for (Input& in : spec.input) { in.inserted = false; in.active = 0; }
+        Fixture f(spec); Put(f.manager.data(), 0x1f0, U(65538));
+        U* page = static_cast<U*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(page != nullptr, "dedicated registry fault page allocated");
+        if (secondary) { page[0] = f.secondary[0]; Put(f.manager.data(), 0x27c, A(page)); }
+        else { page[0] = f.registry[0]; page[1] = f.registry[1]; Put(f.manager.data(), 0x250, A(page)); }
+        Require(kntwr_collide::Start(Binding(0)), "registry fault fixture starts"); ActivateFixture(f);
+        Require(RegistryStage(f) == 0, "readable registry warms map"); CheckRegistryOperations(1, 0);
+        DWORD previous;
+        Require(VirtualProtect(page, 4096, PAGE_NOACCESS, &previous) != 0, "registry becomes unreadable at identical address");
+        const auto before = f.records;
+        Require(RegistryStage(f) == 0xffffffffu && f.calls.empty(), "cached comparison fault refuses before writes");
+        Require(!memcmp(before.data(), f.records.data(), before.size() * sizeof(Record)), "comparison fault preserves every record byte");
+        U words[kntwr_collide::WordCount]{}; kntwr_collide::Sample(words);
+        Require(words[kntwr_collide::Faults] == 1 && words[kntwr_collide::LastException] == EXCEPTION_ACCESS_VIOLATION &&
+            words[kntwr_collide::DiagnosticId] == kntwr_collide::StickyFallbacks,
+            "comparison uses original SEH and sticky-fault contract");
+        CheckRegistryOperations(1, 0);
+        Require(VirtualProtect(page, 4096, PAGE_READWRITE, &previous) != 0, "registry readability restored");
+        Require(RegistryStage(f) == 0xffffffffu, "restoring memory does not bypass sticky failure"); CheckRegistryOperations(1, 0);
+        Require(kntwr_collide::Start(Binding(0)), "explicit restart clears sticky failure"); ActivateFixture(f);
+        Require(RegistryStage(f) == 0, "restart rebuilds readable registry"); CheckRegistryOperations(1, 0);
+        Require(RegistryStage(f) == 0, "restart mapping is reusable"); CheckRegistryOperations(1, 1);
+        kntwr_collide::Stop(); Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "fault page released after cache retirement"); ++cases;
+    }
+}
+static void RegistryMapLifecycleCase() {
+    currentCase = "registry map lifecycle, raw secondary bound and allocation estimate";
+    Spec spec; spec.input.resize(3); spec.primaryCount = 2; spec.secondaryRegistry = true;
+    for (Input& in : spec.input) { in.inserted = false; in.active = 0; }
+    Fixture f(spec);
+    // The raw sequence may be much longer than the merged population. Its last
+    // entry must be checked/copied even when all earlier entries are duplicates/null.
+    f.secondary.assign(131072, f.registry[0]); f.secondary[1] = 0;
+    f.secondary.back() = A(f.records[2].bytes);
+    Put(f.manager.data(), 0x278, U(f.secondary.size())); Put(f.manager.data(), 0x27c, A(f.secondary.data()));
+    Put(f.manager.data(), 0x1f0, U(65538));
+    const kntwr_workload::Capacity capacity{2,3,1024,32,32};
+    Require(kntwr_collide::Start(Binding(0)), "bounded snapshot fixture starts");
+    const U estimate = kntwr_collide::EstimateActivationBytes(capacity);
+    Require(estimate >= f.secondary.size() * sizeof(U) && estimate <= 4u * 65536 + f.secondary.size() * sizeof(U),
+        "small activation covers the full secondary snapshot within its existing storage budget");
+    Require(kntwr_collide::Activate(f.manager.data(), capacity) && kntwr_collide::StorageBytes() == estimate,
+        "actual activation storage equals snapshot-inclusive estimate");
+    Require(RegistryStage(f) == 0, "maximum raw secondary sequence is admitted"); CheckRegistryOperations(1, 0);
+    Require(RegistryStage(f) == 0, "maximum raw secondary sequence hits"); CheckRegistryOperations(1, 1);
+    f.secondary.back() = f.registry[1];
+    Require(RegistryStage(f) == 0, "mutation of final raw secondary entry rebuilds"); CheckRegistryOperations(2, 1);
+    Require(kntwr_collide::StorageBytes() == estimate, "stages never allocate cache storage");
+    kntwr_collide::RetireToOwnerAudit();
+    Require(RegistryStage(f) == 0, "optional retirement retains valid native mapping"); CheckRegistryOperations(2, 2);
+    Require(kntwr_collide::Activate(f.manager.data(), capacity), "same manager reactivates");
+    Require(RegistryStage(f) == 0, "reactivation cannot reuse old allocation map"); CheckRegistryOperations(3, 2);
+    Fixture other(spec); Put(other.manager.data(), 0x1f0, U(65538));
+    Require(RegistryStage(other) == 0xffffffffu, "different manager is refused"); CheckRegistryOperations(3, 2);
+    Require(RegistryStage(f) == 0, "manager refusal invalidates prior cache"); CheckRegistryOperations(4, 2);
+    kntwr_collide::Stop(); Require(kntwr_collide::StorageBytes() == 0, "stop releases cache storage");
+    Require(RegistryStage(f) == 0xffffffffu, "stopped mapping cannot be used"); CheckRegistryOperations(4, 2);
+    Require(kntwr_collide::Start(Binding(0)), "new binding resets operation counters"); CheckRegistryOperations(0, 0);
+    Require(kntwr_collide::Activate(other.manager.data(), capacity) && RegistryStage(other) == 0,
+        "new manager builds its own mapping after restart"); CheckRegistryOperations(1, 0);
+    Require(kntwr_collide::StorageBytes() == estimate, "new activation keeps exact bounded accounting");
+    kntwr_collide::Stop(); ++cases;
+}
+
+static void NativeAuditBenchmark() {
+    using namespace kntwr_collide;
+    currentCase = "native audit benchmark";
+    constexpr U groups = 16 * 16, count = groups * 4, repeats = 32;
+    Spec spec; spec.input.resize(count); spec.nodeCapacity = 4; spec.expectedContacts = groups * 6;
+    for (U i = 0; i < count; ++i) {
+        Input& in = spec.input[i];
+        in.x = -60.0f + float(i / 4 % 16) * 8.0f + float(i % 4) * 0.125f;
+        in.z = -60.0f + float(i / 64) * 8.0f;
+        in.radius = 0.75f;
+    }
+    Fixture reference(spec), actual(spec);
+    Execute(reference, true);
+    // High next-serial selects the guarded full-identity path even without a pool.
+    Put(actual.manager.data(), 0x1f0, U(65538));
+    const auto manager = actual.manager;
+    const auto cells = actual.cells;
+    const auto records = actual.records;
+    for (const Record& r : records)
+        Require(Get<U>(r.bytes, 0xac) == 4, "each cluster spans four native cells");
+    U checksum = 0;
+    for (U workers : {0u, 3u}) {
+        if (workers) StartPool(workers);
+        Require(Start(::Binding(workers)), "benchmark solver starts");
+        ActivateFixture(actual);
+        U before[WordCount], after[WordCount], start[WordCount], source[SourceWordCount];
+        // Keep one activation through populated -> empty -> populated, then time steady state.
+        for (U run = 0; run < repeats + 3; ++run) {
+            actual.manager = manager;
+            actual.cells = cells;
+            std::copy(records.begin(), records.end(), actual.records.begin());
+            std::copy(actual.registry.begin(), actual.registry.end(), actual.worklist.begin());
+            const bool empty = run == 1;
+            if (empty) {
+                actual.cells.fill(0);
+                for (Record& r : actual.records) Put(r.bytes, 0xac, U(0));
+            }
+            Sample(before);
+            Execute(actual, false);
+            Sample(after); SampleSource(source);
+            Require(source[Source] == SourceNativeAudit && after[SolverTicks] == before[SolverTicks] + 1 &&
+                !after[Faults] && !after[NativeQueries] && !after[UnsupportedCells], "complete native audit stage");
+            Require(after[Cells] - before[Cells] == (empty ? 0u : groups * 4) &&
+                after[Pairs] - before[Pairs] == (empty ? 0u : groups * 12) &&
+                actual.calls.size() == (empty ? 0u : spec.expectedContacts), "current occupied cells and deduplicated pairs");
+            if (empty) continue;
+            if (run < 3) Compare(reference, actual, spec, false);
+            U hash = 2166136261u;
+            auto mix = [&](U word) { hash = (hash ^ word) * 16777619u; };
+            for (const Record& r : actual.records) {
+                mix(Get<B>(r.bytes, 0x40)); mix(Get<U>(r.bytes, 0x13c));
+                for (U off = 0x70; off <= 0x88; off += 4) mix(Get<U>(r.bytes, off));
+            }
+            for (const Event& e : actual.calls) { mix(e.receiver); mix(e.argument); }
+            if (!workers && !run) checksum = hash;
+            Require(hash == checksum, "stable result and callback order across stages and lanes");
+            if (run == 2) std::copy_n(after, WordCount, start);
+        }
+        auto mean = [&](Word word) { return double(after[word] - start[word]) / repeats; };
+        std::printf("native-audit workers=%u repeats=%u records=%u memberships=%u cells=%.0f pairs=%.0f "
+            "contacts=%.0f worker_chunks=%u storage_bytes=%u checksum=%08x mean_stage_us=%.2f "
+            "mean_bin_us=%.2f mean_audit_us=%.2f\n", workers, repeats, count, count * 4,
+            mean(Cells), mean(Pairs), mean(Contacts), after[WorkerChunks] - start[WorkerChunks],
+            StorageBytes(), checksum, mean(StageUs), mean(BinUs), mean(AuditUs));
+        Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "benchmark pool drains");
+    }
+}
+
 int main(int argc, char** argv) {
     const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--bench-native-audit");
     if (argc != 2 && !benchmark) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit]\n"); return 2; }
@@ -2416,6 +2719,13 @@ int main(int argc, char** argv) {
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
         return 0;
     }
+    RegistryMapReuseCase(false);
+    RegistryMapReuseCase(true);
+    RegistryMapMutationCases();
+    RegistryMapFailureCases();
+    RegistryMapIdentityCase();
+    RegistryMapFaultCases();
+    RegistryMapLifecycleCase();
     GuardedStageCases();
     FullIdentityCases();
     DenseContactGrowthCases();

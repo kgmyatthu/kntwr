@@ -160,7 +160,22 @@ set(KNTWR_EXPORTS_RUNTIME_ABI
   /EXPORT:kntwr_start=_kntwr_start@4
   /EXPORT:kntwr_variant_bootstrap=_kntwr_variant_bootstrap@4
   /EXPORT:kntwr_stop=_kntwr_stop@4
+  /EXPORT:kntwr_timer_site_thunk_probe_v9=_kntwr_timer_site_thunk_probe_v9@0
   /EXPORT:kntwr_timer_call_tree_probe_v9=_kntwr_timer_call_tree_probe_v9@0
+  /EXPORT:kntwr_timer_reentry_probe_v9=_kntwr_timer_reentry_probe_v9@0
+  /EXPORT:kntwr_timer_stop_publish_probe_v9=_kntwr_timer_stop_publish_probe_v9@0
+  /EXPORT:kntwr_timer_arithmetic_probe_v9=_kntwr_timer_arithmetic_probe_v9@0
+  /EXPORT:kntwr_timer_route_observation_probe_v9=_kntwr_timer_route_observation_probe_v9@0
+  /EXPORT:kntwr_timer_worker_publish_probe_v9=_kntwr_timer_worker_publish_probe_v9@0
+  /EXPORT:kntwr_timer_worker_pre_observation_probe_v9=_kntwr_timer_worker_pre_observation_probe_v9@8
+  /EXPORT:kntwr_timer_worker_admission_pause_probe_v9=_kntwr_timer_worker_admission_pause_probe_v9@8
+  /EXPORT:kntwr_timer_worker_stream_stop_probe_v9=_kntwr_timer_worker_stream_stop_probe_v9@0
+  /EXPORT:kntwr_timer_installed_owner_pause_probe_v9=_kntwr_timer_installed_owner_pause_probe_v9@8
+  /EXPORT:kntwr_timer_installed_contention_scope_probe_v9=_kntwr_timer_installed_contention_scope_probe_v9@8
+  /EXPORT:kntwr_timer_installed_contention_probe_v9=_kntwr_timer_installed_contention_probe_v9@4
+  /EXPORT:kntwr_timer_installed_dispatch_probe_v9=_kntwr_timer_installed_dispatch_probe_v9@12
+  /EXPORT:kntwr_timer_installed_gate_routes_probe_v9=_kntwr_timer_installed_gate_routes_probe_v9@8
+  /EXPORT:kntwr_timer_installed_routes_probe_v9=_kntwr_timer_installed_routes_probe_v9@4
   /EXPORT:kntwr_site_callee=_kntwr_site_callee@4
   /EXPORT:kntwr_activation_boundary=_kntwr_activation_boundary@4
   /EXPORT:kntwr_ai_boundary=_kntwr_ai_boundary@12
@@ -168,7 +183,10 @@ set(KNTWR_EXPORTS_RUNTIME_ABI
   /EXPORT:kntwr_ai_async2_private_entry=_kntwr_ai_async2_private_entry@4
   /EXPORT:kntwr_grid_probation_probe=_kntwr_grid_probation_probe@8
   /EXPORT:kntwr_state,DATA
-  /EXPORT:kntwr_profile,DATA)
+  /EXPORT:kntwr_profile,DATA
+  /EXPORT:kntwr_samples_v1,DATA
+  /EXPORT:kntwr_sample_stream_probe_v1=_kntwr_sample_stream_probe_v1@8
+  /EXPORT:kntwr_timers_v9,DATA)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Product: kntwr_runtime.dll (loaded into the game by the launcher) + KNTWR.exe (launcher), side by side in bin/.
@@ -200,7 +218,7 @@ if(KNTWR_BUILD_RUNTIME)
   # (COMDATs are placed in input order), so it is pinned here instead of following the per-domain registration order.
   # Every source registered by a domain must appear exactly once.
   set(KNTWR_RUNTIME_LINK_ORDER
-    core/kntwr_runtime.cpp core/kntwr_deferred_join.cpp core/kntwr_tick_spin.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
+    core/kntwr_runtime.cpp core/kntwr_deferred_join.cpp core/kntwr_tick_spin.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp profile/timer_stream.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
     ai/kntwr_ai_deferred.cpp ai/kntwr_walk_memo.cpp
     battle/native_battle.cpp battle/native_battle_state.cpp battle/native_battle_identity.cpp
     battle/native_battle_units.cpp battle/native_battle_brain.cpp battle/native_battle_intent.cpp
@@ -218,7 +236,7 @@ if(KNTWR_BUILD_RUNTIME)
     army/native_army_private.cpp army/native_army_parallel.cpp army/native_unit_neighbors.cpp
     army/native_army_regroup.cpp
     army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp army/native_army_solver_workers.cpp
-    formation/native_formation_solver.cpp
+    formation/native_formation_solver.cpp formation/experimental_formation_rank.cpp
     brain2/native_brain_s0.cpp brain2/native_brain_locality.cpp brain2/native_unit_posture_engage.cpp
     ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp ai/kntwr_planner_prepass.cpp
     loco/native_sweep.cpp loco/native_resolve.cpp loco/native_env.cpp
@@ -269,6 +287,7 @@ if(KNTWR_BUILD_RUNTIME)
   foreach(_t kntwr_runtime ${_kntwr_runtime_objects})
     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:/Zi>")
   endforeach()
+  target_link_libraries(kntwr_runtime PRIVATE bcrypt)
   target_link_options(kntwr_runtime PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
   set_target_properties(kntwr_runtime PROPERTIES PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
   target_link_options(kntwr_runtime PRIVATE

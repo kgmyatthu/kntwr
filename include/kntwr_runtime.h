@@ -47,17 +47,21 @@ extern "C" {
 #define KNTWR_VA_HOLE_SHIFT 27u
 #define KNTWR_VA_HOLE_MASK (0x1Fu << KNTWR_VA_HOLE_SHIFT) /* bits 27..31: largest free hole floor in 32 MiB units (launcher --va-hole-mib 32..512; 0 = default 128 MiB, encoded 1..16 => 32..512 MiB) */
 #define KNTWR_ARMY_SOLVER_WORKERS 0x1u /* kntwr_config::army_solver_flags bit (launcher --army-solver-workers): opt-in cross-formation batching behind the 0x57B021 command route. Independent of MEMO/SHADOW; requires --workers >= 1 and a routed tick. */
-#define KNTWR_ARMY_SOLVER_FLAGS_VALID KNTWR_ARMY_SOLVER_WORKERS
+#define KNTWR_EXPERIMENTAL_FORMATION_RANK 0x2u /* Explicit --experimental-formation-rank: invocation-local R2 uncapped policy1; default off. */
+#define KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED 0x4u /* Explicit --experimental-formation-rank-limited: R2 one-swap approximate policy2; default off. */
+#define KNTWR_FORMATION_RANK_FLAGS (KNTWR_EXPERIMENTAL_FORMATION_RANK | KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED)
+#define KNTWR_FORMATION_RANK_ADMISSION_CENSUS 0x8u /* Explicit default-OFF diagnostic; requires exactly one rank policy, never a timing arm. */
+#define KNTWR_ARMY_SOLVER_FLAGS_VALID (KNTWR_ARMY_SOLVER_WORKERS | KNTWR_FORMATION_RANK_FLAGS | KNTWR_FORMATION_RANK_ADMISSION_CENSUS)
 #define KNTWR_TICK_SPIN_ASSIST 0x1u /* kntwr_config::scheduling_flags bit (launcher --tick-spin-assist): experimental bounded pool scheduling spins plus legacy tick-scoped IAT wait assistance; simulation unchanged; explicit opt-in, never implied by --features all */
 #define KNTWR_POOL_CENSUS 0x2u /* scheduling_flags: measurement-only opt-in per-dispatch and per-chunk TSC census */
 #define KNTWR_SNAPSHOT_WORKERS 0x4u /* scheduling_flags bit (launcher --snapshot-workers): experimental chunked ntw_pool execution of the 0x78BE50 render snapshot task; explicit opt-in, never implied by --features all */
 #define KNTWR_BATTLE_DOD 0x8u /* scheduling_flags: --battle-dod, default-off shared battle architecture. Simulation-divergent: every peer must match build/settings. Never implied by --features all; no post-activation stock fallback. */
 #define KNTWR_ARMY_PARALLEL 0x10u /* scheduling_flags: --army-parallel, explicit opt-in Stage B frozen-stage army compute/ordinal commit; requires --battle-dod, never implied by --features all. */
 #define KNTWR_RECORD_ARENA 0x20u /* scheduling_flags: --arena, layout-preserving load-only soldier-family ownership; explicit opt-in, never implied by --features all. */
+#define KNTWR_TIMER_STREAM 0x40u /* scheduling_flags: --timer-stream timers.ntt9, observation-only ABI9 timer transport; requires PROFILE; never implied by --features all. */
 #define KNTWR_SAMPLE_STREAM 0x80u /* scheduling_flags: --sample-ring samples.nts1, real sampled IP/context transport; requires PROFILE; never implied by --features all. */
 #define KNTWR_RECORD_ARENA_SHIFT 16u
 #define KNTWR_RECORD_ARENA_SHIFT_MASK 0x0FFF0000u /* --arena-shift=N, N*64 bytes, N 0..4095; requires --arena. */
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_RECORD_ARENA_SHIFT_MASK)
 #define KNTWR_RENDER_DIAGNOSTICS 0x100u /* Explicit --render-diagnostics only; no frame or image capture. */
 #define KNTWR_BRAIN_STAGE_CENSUS 0x200u /* --brain-stage-census: sample actual serial site 6 occurrences; never implied by all. */
 #define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_RECORD_ARENA_SHIFT_MASK)
@@ -101,7 +105,8 @@ enum kntwr_va_word {
 #define KNTWR_LOCO_GRID_INCREMENTAL 0x100u /* kntwr_config::loco_flags bit (launcher --loco-grid-incremental): patch the owned grid v2 instead of rebuilding it from scratch. Requires KNTWR_LOCO and KNTWR_LOCO_GRID (or GRID_VERIFY). Every record is re-read; only records whose cell-rectangle inputs changed pay for coverage, node validation and the per-cell delta tally, and the CSR is rebuilt from persistent per-cell counts. Falls back to the full build on the first build, a registry change, a geometry or rounding change, after a refused build, and (with backoff) when more than 35% of the records changed rectangle. Published arrays are bit-identical to the full build. With KNTWR_LOCO_GRID_VERIFY every stage also runs a full rebuild into a shadow store and memcmp's every published array (loco_grid_build_words shadow_compares / shadow_mismatches); costs one grid block of extra memory and two extra, uncounted dispatches per stage. Words: loco_grid_build_words. */
 #define KNTWR_LOCO_CW_SHADOW 0x800u /* kntwr_config::loco_flags bit (launcher --loco-cw-shadow): class-wrapper phase 2 in shadow. 0x132BA04 wrappers whose children are all World agents (vtable 0x1333714, no pre-step, state != 9, <= 8 children) are computed on workers with proxy children; the owner still runs the wrapper natively and compares receiver footprint and child relocations (loco_cw_words). Requires KNTWR_LOCO_OWNED_SERVICES; exclusive with KNTWR_LOCO_CW_WORKERS. Zero gameplay effect. */
 #define KNTWR_LOCO_CW_WORKERS 0x1000u /* kntwr_config::loco_flags bit (launcher --loco-cw-workers): class-wrapper phase 2 live: the worker result is committed and each child relocation is replayed on the owner through native 0x80BAC0 in ordinal order. Same requirements as KNTWR_LOCO_CW_SHADOW; exclusive with it. */
-#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS)
+#define KNTWR_LOCO_SPATIAL_CENSUS 0x2000u /* Explicit --loco-spatial-census: observation only, never implied by --features all. Requires LOCO_OWNED_SERVICES; incompatible with battle-dod (no owned replay seam). */
+#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS)
 /* Brain profiling geometry (see kntwr_status::brain_words). Families, in entry-site order 46..50:
    0 slot +0x0C = 0x66CE00 (11 vtables), 1 = 0x6F50F0 thunk (1), 2 = 0x6F4660 wrapper (6), 3 = 0x602EB0 wrapper (1), 4 = 0x5FCEB0 wrapper (4). */
 #define KNTWR_BRAIN_FAMILIES 5u
@@ -215,6 +220,7 @@ enum { KNTWR_BRAIN_STAGE_FIELDS(KNTWR_STAGE_INDEX) KNTWR_BRAIN_STAGE_WORDS };
 #define KNTWR_LOCO_RELINK_WORDS 32u /* loco_relink_words; labels KNTWR_LOCO_RELINK_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_CW_WORDS 32u /* loco_cw_words; labels KNTWR_LOCO_CW_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_GRID_BUILD_WORDS 16u /* loco_grid_build_words; labels KNTWR_LOCO_GRID_BUILD_LABELS in src/loco/native_loco.h */
+#define KNTWR_LOCO_SPATIAL_WORDS 24u /* loco_spatial_words; version 1, labels KNTWR_LOCO_SPATIAL_LABELS in src/loco/native_loco.h */
 #define KNTWR_RENDER_DIAGNOSTIC_WORDS 213u /* Version 1: header + renderer/mode rows in render/native_render_diagnostics.h. */
 #define KNTWR_COLLIDE_SOURCE_WORDS 4u
 #define KNTWR_CAPACITY_WORDS 9u
@@ -525,7 +531,70 @@ enum kntwr_memory_word {
 #define KNTWR_AI_SPIRAL_WORDS 32u /* ai_spiral_words (src/ai/kntwr_spiral.h row layout, version 1) */
 #define KNTWR_ARMY_SOLVER_WORKER_BASE 524u
 #define KNTWR_ARMY_SOLVER_WORKER_WORDS 10u
-#define KNTWR_ARMY_SOLVER_WORDS 534u /* 60 header + 16 x 13 tick + 16 x 16 solve + 10 worker-batch words at 524 */
+#define KNTWR_FORMATION_RANK_VERSION 1u
+#define KNTWR_FORMATION_RANK_WORDS 32u
+#define KNTWR_FORMATION_RANK_BASE 534u
+#define KNTWR_RANK_CENSUS_BASE 566u
+#define KNTWR_RANK_CENSUS_VERSION 1u
+#define KNTWR_RANK_CENSUS_HEADER_WORDS 64u
+#define KNTWR_RANK_CENSUS_FP_MODES 8u
+#define KNTWR_RANK_CENSUS_FP_WORDS 5u
+#define KNTWR_RANK_CENSUS_TUPLES 16u
+#define KNTWR_RANK_CENSUS_TUPLE_WORDS 24u
+#define KNTWR_RANK_CENSUS_WORDS 488u
+#define KNTWR_ARMY_SOLVER_WORDS 1054u /* Unchanged solver566, then bounded admission census488. */
+#define KNTWR_ARMY_REGROUP_WORDS 4u /* Invocations, optimized components, native components, saturated. */
+#define KNTWR_FORMATION_RANK_LABELS \
+    "version", "policy_version", "effective", "assignment_entries", "solve_entries", "eligible", "refused", "commits", \
+    "members", "bypassed_search", "old_solver_calls", "validation_members", "materialized_entries", "pair_cost_calls", "faults", "pending", \
+    "reason_range", "reason_capacity", "reason_route", "reason_limit", "reason_null", "reason_identity", "reason_role", "reason_geometry", \
+    "reason_fp", "reason_context", "reason_list", "reason_overlap", "reason_cost", "max_members", "overflow", "reserved"
+enum kntwr_formation_rank_word {
+    KNTWR_RANK_VERSION, KNTWR_RANK_POLICY_VERSION, KNTWR_RANK_EFFECTIVE, KNTWR_RANK_ASSIGNMENT_ENTRIES,
+    KNTWR_RANK_SOLVE_ENTRIES, KNTWR_RANK_ELIGIBLE, KNTWR_RANK_REFUSED, KNTWR_RANK_COMMITS,
+    KNTWR_RANK_MEMBERS, KNTWR_RANK_BYPASSED_SEARCH, KNTWR_RANK_OLD_SOLVER_CALLS, KNTWR_RANK_VALIDATION_MEMBERS,
+    KNTWR_RANK_MATERIALIZED_ENTRIES, KNTWR_RANK_PAIR_COST_CALLS, KNTWR_RANK_FAULTS, KNTWR_RANK_PENDING,
+    KNTWR_RANK_REASON_RANGE, KNTWR_RANK_REASON_CAPACITY, KNTWR_RANK_REASON_ROUTE, KNTWR_RANK_REASON_LIMIT,
+    KNTWR_RANK_REASON_NULL, KNTWR_RANK_REASON_IDENTITY, KNTWR_RANK_REASON_ROLE, KNTWR_RANK_REASON_GEOMETRY,
+    KNTWR_RANK_REASON_FP, KNTWR_RANK_REASON_CONTEXT, KNTWR_RANK_REASON_LIST, KNTWR_RANK_REASON_OVERLAP,
+    KNTWR_RANK_REASON_COST, KNTWR_RANK_MAX_MEMBERS, KNTWR_RANK_OVERFLOW, KNTWR_RANK_RESERVED
+};
+enum kntwr_rank_census_word {
+    KNTWR_RANK_CENSUS_SCHEMA, KNTWR_RANK_CENSUS_EFFECTIVE, KNTWR_RANK_CENSUS_OBSERVED,
+    KNTWR_RANK_CENSUS_COMPLETED, KNTWR_RANK_CENSUS_MISSING_SAMPLES, KNTWR_RANK_CENSUS_TUPLE_COUNT,
+    KNTWR_RANK_CENSUS_TUPLE_TRUNCATED, KNTWR_RANK_CENSUS_OVERFLOW, KNTWR_RANK_CENSUS_KERNEL_CAPACITY,
+    KNTWR_RANK_CENSUS_FP_MODE_COUNT, KNTWR_RANK_CENSUS_FP_MODE_TRUNCATED, KNTWR_RANK_CENSUS_INCOMPLETE,
+    KNTWR_RANK_CENSUS_UNOWNED_SAMPLES,
+    KNTWR_RANK_CENSUS_SUFFIX_STATS = 16, KNTWR_RANK_CENSUS_MEMBER_STATS = 26,
+    KNTWR_RANK_CENSUS_ENTRY_STATS = 36, KNTWR_RANK_CENSUS_SLOT_STATS = 46, KNTWR_RANK_CENSUS_PREFIX_STATS = 56,
+    KNTWR_RANK_CENSUS_FP_BASE = 64, KNTWR_RANK_CENSUS_TUPLE_BASE = 104
+};
+enum kntwr_rank_census_valid {
+    KNTWR_RANK_CENSUS_VALID_FP = 1u, KNTWR_RANK_CENSUS_VALID_SUFFIX = 2u,
+    KNTWR_RANK_CENSUS_VALID_MEMBERS = 4u, KNTWR_RANK_CENSUS_VALID_ENTRIES = 8u,
+    KNTWR_RANK_CENSUS_VALID_SLOTS = 16u, KNTWR_RANK_CENSUS_VALID_PREFIX = 32u,
+    KNTWR_RANK_CENSUS_VALID_CONTEXT0 = 64u, KNTWR_RANK_CENSUS_VALID_CONTEXT1 = 128u,
+    KNTWR_RANK_CENSUS_VALID_VTABLE = 256u, KNTWR_RANK_CENSUS_VALID_F4 = 512u, KNTWR_RANK_CENSUS_VALID_A8 = 1024u
+};
+/* Activation-only: pre-Start/off snapshots are not effective-policy evidence. */
+static __inline int kntwr_formation_rank_active_matches(const uint32_t *solver, uint32_t requested_flags) {
+    const uint32_t *rank = solver + KNTWR_FORMATION_RANK_BASE;
+    const uint32_t *census = solver + KNTWR_RANK_CENSUS_BASE;
+    const uint32_t census_requested = (requested_flags & KNTWR_FORMATION_RANK_ADMISSION_CENSUS) ? 1u : 0u;
+    const uint32_t requested = requested_flags & KNTWR_FORMATION_RANK_FLAGS;
+    const uint32_t policy = requested == KNTWR_EXPERIMENTAL_FORMATION_RANK ? 1u : 2u;
+    const uint32_t mode = requested == KNTWR_EXPERIMENTAL_FORMATION_RANK ? 4u : 5u;
+    if (census[KNTWR_RANK_CENSUS_EFFECTIVE] != census_requested ||
+        (census_requested && (!requested || census[KNTWR_RANK_CENSUS_SCHEMA] != KNTWR_RANK_CENSUS_VERSION)) ||
+        (census[KNTWR_RANK_CENSUS_SCHEMA] && census[KNTWR_RANK_CENSUS_SCHEMA] != KNTWR_RANK_CENSUS_VERSION)) return 0;
+    if (!requested)
+        return solver[1] != 4u && solver[1] != 5u && rank[KNTWR_RANK_EFFECTIVE] == 0u;
+    if (requested == KNTWR_FORMATION_RANK_FLAGS) return 0;
+    return solver[0] == 3u && solver[1] == mode && solver[2] == 1u &&
+        rank[KNTWR_RANK_VERSION] == KNTWR_FORMATION_RANK_VERSION &&
+        rank[KNTWR_RANK_POLICY_VERSION] == policy &&
+        rank[KNTWR_RANK_EFFECTIVE] == 1u;
+}
 #define KNTWR_ARMY_SOLVER_WORKER_LABELS \
     "worker_batches", "worker_prefetched", "worker_hits", "worker_stale_misses", \
     "worker_inline_fallbacks", "worker_time_us_lo", "worker_time_us_hi", "worker_gather_us_lo", "worker_gather_us_hi", "worker_high_water"
@@ -648,8 +717,8 @@ typedef struct kntwr_config {
     uint32_t ai_ctrl_flags;  /* Appended at offset 56 (config 56 -> 60 bytes). KNTWR_AI_CTRL_* flags (launcher --ai-ctrl-census/-histogram/-geometry/-verify) in bits 0..3, KNTWR_AI_CLAIM_ONCE / KNTWR_AI_CLAIM_ONCE_CENSUS (--ai-claim-once / --ai-claim-once-census) in bits 8 / 9, KNTWR_AI_TARGET_CULL_SHADOW / KNTWR_AI_TARGET_CULL / KNTWR_AI_RETARGET_JITTER in bits 10..12; 0: off. */
     uint32_t ai_prepass_flags; /* Appended at offset 60 (config 60 -> 64 bytes; the launcher's injection blob places the DLL path at sizeof(kntwr_config)). KNTWR_AI_PREPASS_* / KNTWR_AI_PRESIZE / KNTWR_AI_POLY* flags (launcher --ai-prepass-census, --ai-presize, --ai-poly-shadow, --ai-poly), KNTWR_AI_SPIRAL_CENSUS (--ai-spiral-census) and the spiral cap in metres in bits 16..31 (--ai-spiral-cap-m); 0: off. */
     uint32_t gameplay_flags;   /* Appended at offset 64 (config 64 -> 68 bytes). KNTWR_GAMEPLAY_* gameplay hooks that need no routed tick and no enabled_mask bit (launcher --drag-ladder, --wounded[=PCT]); 0: off (nothing patched); other bits refused. SHARED-SIMULATION change: every peer of a multiplayer game must run the same value. */
-    uint32_t army_solver_flags; /* Appended at offset 68 (config 68 -> 72 bytes). KNTWR_ARMY_SOLVER_WORKERS (--army-solver-workers); 0: off. */
-    uint32_t scheduling_flags; /* Offset 72, config remains 76 bytes / ABI 2. KNTWR_TICK_SPIN_ASSIST / KNTWR_POOL_CENSUS / KNTWR_SNAPSHOT_WORKERS / KNTWR_BATTLE_DOD; 0: off; unknown bits refused. */
+    uint32_t army_solver_flags; /* Offset 68: workers or one rank policy, optionally with admission census; 0: off. */
+    uint32_t scheduling_flags; /* Offset 72, config remains 76 bytes / ABI 2. KNTWR_TICK_SPIN_ASSIST / KNTWR_POOL_CENSUS / KNTWR_SNAPSHOT_WORKERS / KNTWR_BATTLE_DOD / KNTWR_ARMY_PARALLEL / KNTWR_RECORD_ARENA / KNTWR_TIMER_STREAM / KNTWR_SAMPLE_STREAM plus arena-shift bits; 0: off; unknown bits refused. */
 } kntwr_config;
 
 enum kntwr_phase {
@@ -1255,11 +1324,10 @@ typedef struct kntwr_status {
        edge exits and maxima, fallback observer calls with the entries-per-call histogram and 0x82F3A0 tail/same-tick/memo counts.
        Written by the thread executing the think; a poll is a non-atomic snapshot. Reset at activation, retained after stop. */
     uint32_t ai_spiral_words[KNTWR_AI_SPIRAL_WORDS];
-    /* --army-solver-memo / --army-solver-shadow (appended after ai_spiral_words; src/army/native_army_solver.h, labels KNTWR_ARMY_SOLVER_LABELS,
-       KNTWR_ARMY_SOLVER_TICK_LABELS, KNTWR_ARMY_SOLVER_SOLVE_LABELS): bit-exact flag=1 slot-solver counters. Header 60 words (version,
-       mode, solve/fallback/shadow-mismatch counts, native/kernel us, evals/iterations/scans, phase split, m histogram, cache-origin and command-route (native 57B000 call site rewrite) coverage), then the top-16 ticks
-       (13 words each, at word 60) and the top-16 single solves (16 words each, at word 268) ordered by solver us; 524 words in all. Written by the tick owner; a poll is a non-atomic snapshot. All zero without
-       the bits; reset at activation, retained after stop. */
+    /* Solver counters: header60, tick16x13 at60, solve16x16 at268, unchanged worker10 at524,
+       rank32 at534 (KNTWR_FORMATION_RANK_LABELS), admission census488 at566 (header64, modes8x5, tuples16x24).
+       Rank mode publishes both rows at the existing coherent completed-owner boundary; legacy memo/shadow polling remains non-atomic.
+       Reset at activation, retained after stop, with both effective words0. Rank and its census are explicit, never shipping defaults. */
     uint32_t army_solver_words[KNTWR_ARMY_SOLVER_WORDS];
     /* --alloc-census (appended after army_solver_words; owner module src/core/kntwr_alloc_census.*, labels KNTWR_ALLOC_CENSUS_LABELS):
        process-heap allocation callsite census. 32 header words + 128 rows x 8 words (callsite_va, size_class, live_bytes, live_count,
@@ -1305,6 +1373,9 @@ typedef struct kntwr_status {
     uint32_t snapshot_words[KNTWR_SNAPSHOT_WORKERS_WORDS];
     uint32_t brain_hot_words[KNTWR_BRAIN_HOT_WORDS]; /* --brain-hot: append-only patch lifecycle diagnostics. */
     uint32_t battle_words[KNTWR_BATTLE_WORDS]; /* --battle-dod: v2 phase/formation proof; formation cost rows include padding, not men. External storage: retained shared capacities plus measured private VA, not exclusive CRT heap reservation. */
+    /* Explicit spatial-maintenance census, appended after battle_words. Saturating cumulative counters;
+       same coverage never certifies native chain-order equivalence. All zero when disabled. */
+    uint32_t loco_spatial_words[KNTWR_LOCO_SPATIAL_WORDS];
     /* --ai-ctrl-census / --ai-ctrl-geometry (KNTWR_AI_CTRL_GEOMETRY_LABELS), independent of brain-step counters. */
     uint32_t ai_ctrl_geometry_words[KNTWR_AI_CTRL_GEOMETRY_WORDS];
     uint32_t render_diagnostic_words[KNTWR_RENDER_DIAGNOSTIC_WORDS]; /* Opt-in cumulative counts; zero when off. */
@@ -1795,10 +1866,17 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,pool_census) + KNTWR_POOL_CENSUS_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,snapshot_words) &&
               offsetof(kntwr_status,snapshot_words) + KNTWR_SNAPSHOT_WORKERS_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,brain_hot_words) &&
               offsetof(kntwr_status,brain_hot_words) + KNTWR_BRAIN_HOT_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,battle_words) &&
-              offsetof(kntwr_status,battle_words) + KNTWR_BATTLE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,battle_words) + KNTWR_BATTLE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,loco_spatial_words) &&
+              offsetof(kntwr_status,loco_spatial_words) + KNTWR_LOCO_SPATIAL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,ai_ctrl_geometry_words) &&
+              offsetof(kntwr_status,ai_ctrl_geometry_words) + KNTWR_AI_CTRL_GEOMETRY_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,render_diagnostic_words) &&
+              offsetof(kntwr_status,render_diagnostic_words) + KNTWR_RENDER_DIAGNOSTIC_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,brain_stage_words) &&
+              offsetof(kntwr_status,brain_stage_words) + KNTWR_BRAIN_STAGE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_regroup_words) &&
+              KNTWR_BRAIN_STAGE_WORDS == 71u && KNTWR_ARMY_REGROUP_WORDS == 4u &&
+              offsetof(kntwr_status,army_regroup_words) + KNTWR_ARMY_REGROUP_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              KNTWR_AI_CTRL_GEOMETRY_WORDS == 8u &&
+              KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
-              KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF003Fu &&
               KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_TIMER_STREAM == 0x40u && KNTWR_SAMPLE_STREAM == 0x80u &&
               KNTWR_RENDER_DIAGNOSTICS == 0x100u && KNTWR_BRAIN_STAGE_CENSUS == 0x200u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF03FFu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
@@ -1812,7 +1890,20 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_ALLOC_CENSUS_WORDS == 1056u && KNTWR_ARENA_WORDS == 32u && KNTWR_OVERLAY_WORDS == 16u && KNTWR_MOUNTED_OFFICER_WORDS == 16u &&
               KNTWR_ALLOC_CENSUS == 0x40u && KNTWR_ARENA_RELEASE == 0x80u && KNTWR_HEAP_OPTIMIZE == 0x10000u && KNTWR_ALLOC_FIX == 0x200000u &&
               KNTWR_MOUNTED_OFFICER == 0x20000u && KNTWR_MOUNTED_OFFICER_WIDEN == 0x40000u &&
-              KNTWR_ARMY_SOLVER_WORDS == 534u && KNTWR_ARMY_SOLVER_WORKER_BASE == 524u && KNTWR_ARMY_SOLVER_WORKER_WORDS == 10u && KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
+              KNTWR_ARMY_SOLVER_WORDS == 1054u && KNTWR_ARMY_SOLVER_WORKER_BASE == 524u && KNTWR_ARMY_SOLVER_WORKER_WORDS == 10u &&
+              KNTWR_FORMATION_RANK_BASE == KNTWR_ARMY_SOLVER_WORKER_BASE + KNTWR_ARMY_SOLVER_WORKER_WORDS &&
+              KNTWR_FORMATION_RANK_BASE + KNTWR_FORMATION_RANK_WORDS == KNTWR_RANK_CENSUS_BASE &&
+              KNTWR_FORMATION_RANK_WORDS == 32u && KNTWR_RANK_RESERVED + 1u == KNTWR_FORMATION_RANK_WORDS &&
+              KNTWR_RANK_CENSUS_BASE == 566u && KNTWR_RANK_CENSUS_VERSION == 1u && KNTWR_RANK_CENSUS_WORDS == 488u &&
+              KNTWR_RANK_CENSUS_HEADER_WORDS == 64u && KNTWR_RANK_CENSUS_FP_MODES == 8u && KNTWR_RANK_CENSUS_FP_WORDS == 5u &&
+              KNTWR_RANK_CENSUS_TUPLES == 16u && KNTWR_RANK_CENSUS_TUPLE_WORDS == 24u &&
+              KNTWR_RANK_CENSUS_FP_BASE == KNTWR_RANK_CENSUS_HEADER_WORDS &&
+              KNTWR_RANK_CENSUS_TUPLE_BASE == KNTWR_RANK_CENSUS_FP_BASE + KNTWR_RANK_CENSUS_FP_MODES * KNTWR_RANK_CENSUS_FP_WORDS &&
+              KNTWR_RANK_CENSUS_WORDS == KNTWR_RANK_CENSUS_TUPLE_BASE + KNTWR_RANK_CENSUS_TUPLES * KNTWR_RANK_CENSUS_TUPLE_WORDS &&
+              KNTWR_RANK_CENSUS_BASE + KNTWR_RANK_CENSUS_WORDS == KNTWR_ARMY_SOLVER_WORDS &&
+              KNTWR_EXPERIMENTAL_FORMATION_RANK == 0x2u && KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED == 0x4u &&
+              KNTWR_FORMATION_RANK_ADMISSION_CENSUS == 0x8u && KNTWR_FORMATION_RANK_FLAGS == 0x6u && KNTWR_ARMY_SOLVER_FLAGS_VALID == 0xFu &&
+              KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
               KNTWR_AI_PREPASS_CENSUS_WORDS == 82u && KNTWR_AI_POLY_WORDS == 32u && KNTWR_AI_RECORD_TEST_WORDS == 28u && KNTWR_AI_PREPASS_WORDS == 60u &&
               KNTWR_AI_PREPASS_CENSUS == 0x1u && KNTWR_AI_PRESIZE == 0x2u &&
               KNTWR_AI_POLY_SHADOW == 0x4u && KNTWR_AI_POLY == 0x8u && KNTWR_AI_SPIRAL_CENSUS == 0x10u && KNTWR_AI_SPIRAL_WORDS == 32u &&

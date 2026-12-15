@@ -16,6 +16,7 @@ namespace {
 using U = uint32_t;
 using B = unsigned char;
 constexpr U kChunks=32;
+constexpr U kSecondaryRegistrySlots=131072;
 // Minimum contacts per plan chunk (~10 us of Predict) so per-chunk dispatch cost stays small.
 constexpr U kPlanGrain=128;
 constexpr U kPacketFlagMask=3u,kNoPacket=0x3fffffffu;
@@ -31,6 +32,8 @@ enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     CommitPhase, LabelCommitPhase, ContactPlanPhase };
 struct Arena {
     B** rec;
+    // Raw registry order, including nulls and duplicates; not the merged destination list.
+    B** secondarySnapshot;
     U *pointerHash,*order,*seen,*rank;
     B *done,*labelDirty;
     U *serial,*exclusion,*team,*shape,*flags,*heading,*active,*adjust,*fixed;
@@ -73,6 +76,7 @@ ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
 #define BUFFER(field,count) Reserve(a.field,count,base,bytes)
 #define RECORD(field) BUFFER(field,limits.records)
     RECORD(rec); BUFFER(pointerHash,limits.hash); BUFFER(order,limits.primary);
+    BUFFER(secondarySnapshot,kSecondaryRegistrySlots);
     BUFFER(seen,(limits.records+31)/32); RECORD(rank); RECORD(done); RECORD(labelDirty);
     RECORD(serial); RECORD(exclusion); RECORD(team); RECORD(shape); RECORD(flags);
     RECORD(heading); RECORD(active); RECORD(adjust); RECORD(fixed);
@@ -182,6 +186,13 @@ U sourceWords[SourceWordCount];
 volatile LONG diagnosticClaim;
 // Most recent stage's plan rows and Predict calls (ContactPlans); reset at every stage entry.
 U planRows,planPredicted;
+U registryMapBuilds,registryMapHits;
+struct RegistryMapCache {
+    bool valid;
+    void* manager;
+    B **primary,**secondary;
+    U primaryCount,secondaryCount,mergedCount;
+} registryMap;
 bool faulted;
 LARGE_INTEGER frequency;
 
@@ -803,6 +814,54 @@ bool ValidView(const Job& j,void* manager,B* model,B* grid) {
         v.native_cells==Address(j.nativeCells) && v.row_shift==j.shift && v.origin==j.origin &&
         v.maximum==j.maximum && v.cell_count>=j.cells && published==live;
 }
+bool PrepareRegistryMap(Job& j,void* manager) {
+    B** registry=At<B**>(manager,0x250);
+    // Cache only the address-to-slot mapping, never a record's identity or contents.
+    // Gather and the native/owned topology audits still run on every preparation.
+    if (registryMap.valid && registryMap.manager==manager && registryMap.primary==registry &&
+        registryMap.primaryCount==j.primaryCount &&
+        (!j.primaryCount || !memcmp(registry,arena->rec,j.primaryCount*sizeof(B*))) &&
+        At<U>(manager,0x278)==registryMap.secondaryCount &&
+        At<B**>(manager,0x27c)==registryMap.secondary &&
+        (!registryMap.secondaryCount || !memcmp(registryMap.secondary,arena->secondarySnapshot,
+                                                registryMap.secondaryCount*sizeof(B*)))) {
+        j.count=registryMap.mergedCount;
+        ++registryMapHits;
+        return true;
+    }
+    registryMap.valid=false;
+    ++registryMapBuilds;
+    memset(arena->pointerHash,0,kHash*sizeof(U));
+    for (U i=0;i<j.count;++i) {
+        B* r=arena->rec[i]=registry[i]; if (!r) continue;
+        U h=(Address(r)>>4)*2654435761u & (kHash-1);
+        while (arena->pointerHash[h]) {
+            if (arena->rec[arena->pointerHash[h]-1]==r) { Fail(j,LayoutFallbacks); return false; }
+            h=(h+1)&(kHash-1);
+        }
+        arena->pointerHash[h]=i+1;
+    }
+    // 7EB935 registers the alternate population through manager+26C using the SAME
+    // 483D40 wrapper as primary+240: count/data are wrapper+0C/+10 => +278/+27C.
+    // These records are destinations, not additional queries or primary BFS ID entries.
+    U secondaryCount=At<U>(manager,0x278);
+    if (secondaryCount>kSecondaryRegistrySlots) {
+        RefuseCapacity(j,CapacitySecondaryRecords,secondaryCount,kSecondaryRegistrySlots); return false;
+    }
+    B** secondary=At<B**>(manager,0x27c);
+    for (U n=0;n<secondaryCount;++n) {
+        B* r=arena->secondarySnapshot[n]=secondary[n]; if (!r) continue;
+        U h=(Address(r)>>4)*2654435761u & (kHash-1);
+        while (arena->pointerHash[h] && arena->rec[arena->pointerHash[h]-1]!=r) h=(h+1)&(kHash-1);
+        if (arena->pointerHash[h]) continue;
+        if (j.count==kRecords) { RefuseCapacity(j,CapacityMergedRecords,j.count+1,kRecords,0xffffffffu,n); return false; }
+        arena->rec[j.count]=r; arena->pointerHash[h]=++j.count;
+    }
+    registryMap.manager=manager; registryMap.primary=registry; registryMap.primaryCount=j.primaryCount;
+    registryMap.secondary=secondary; registryMap.secondaryCount=secondaryCount; registryMap.mergedCount=j.count;
+    registryMap.valid=true;
+    return true;
+}
 bool Prepare(Job& j,void* manager) {
     j.manager=static_cast<B*>(manager);
     // High-serial publication refusal can safely retry the preallocated native-chain audit.
@@ -853,31 +912,7 @@ bool Prepare(Job& j,void* manager) {
     j.crossover=*reinterpret_cast<float*>(V(0x1331b04)); j.farScale=*reinterpret_cast<float*>(V(0x1335a50));
     // Runtime .data/.bss, not a file-backed constant or a SOURCE pin.
     j.headingBias=*reinterpret_cast<volatile uint16_t*>(V(0x150fbc4));
-    memset(arena->pointerHash,0,kHash*sizeof(U));
-    B** registry=At<B**>(manager,0x250);
-    for (U i=0;i<j.count;++i) {
-        B* r=arena->rec[i]=registry[i]; if (!r) continue;
-        U h=(Address(r)>>4)*2654435761u & (kHash-1);
-        while (arena->pointerHash[h]) {
-            if (arena->rec[arena->pointerHash[h]-1]==r) { Fail(j,LayoutFallbacks); return false; }
-            h=(h+1)&(kHash-1);
-        }
-        arena->pointerHash[h]=i+1;
-    }
-    // 7EB935 registers the alternate population through manager+26C using the SAME
-    // 483D40 wrapper as primary+240: count/data are wrapper+0C/+10 => +278/+27C.
-    // These records are destinations, not additional queries or primary BFS ID entries.
-    U secondaryCount=At<U>(manager,0x278);
-    if (secondaryCount>131072) { RefuseCapacity(j,CapacitySecondaryRecords,secondaryCount,131072); return false; }
-    B** secondary=At<B**>(manager,0x27c);
-    for (U n=0;n<secondaryCount;++n) {
-        B* r=secondary[n]; if (!r) continue;
-        U h=(Address(r)>>4)*2654435761u & (kHash-1);
-        while (arena->pointerHash[h] && arena->rec[arena->pointerHash[h]-1]!=r) h=(h+1)&(kHash-1);
-        if (arena->pointerHash[h]) continue;
-        if (j.count==kRecords) { RefuseCapacity(j,CapacityMergedRecords,j.count+1,kRecords,0xffffffffu,n); return false; }
-        arena->rec[j.count]=r; arena->pointerHash[h]=++j.count;
-    }
+    if (!PrepareRegistryMap(j,manager)) return false;
     // Unique-secondary append must reproduce the publication's slot count and order.
     if (j.owned && j.count!=j.view->count) { Fail(j,LayoutFallbacks); return false; }
     j.owner=GetCurrentThreadId(); j.mxcsr=_mm_getcsr();
@@ -1282,6 +1317,7 @@ U RebuildGuards() { return static_cast<U>(rebuildGuards); }
 bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
+    registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
     QueryPerformanceFrequency(&frequency);
     kntwr_pool_census::Name(&Chunk, "contact");
@@ -1348,6 +1384,7 @@ bool GrowContactStorage(void* manager,U contacts) {
     return true;
 }
 void Stop() {
+    registryMap=RegistryMapCache{};
     if (allocation) VirtualFree(allocation,0,MEM_RELEASE);
     if (contactAllocation) VirtualFree(contactAllocation,0,MEM_RELEASE);
     allocation=contactAllocation=nullptr; arena=nullptr; activationManager=nullptr;
@@ -1361,6 +1398,7 @@ void RetireToOwnerAudit() {
 }
 void Sample(U out[WordCount]) { memcpy(out,words,sizeof(words)); }
 void SampleSource(U out[SourceWordCount]) { memcpy(out,sourceWords,sizeof(sourceWords)); }
+void RegistryMapOperations(U& builds,U& hits) { builds=registryMapBuilds; hits=registryMapHits; }
 const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;
     return arena?arena->plans:nullptr;
@@ -1382,6 +1420,7 @@ U StageImpl(void* manager,bool nativeOnly) {
         __try { if (!Prepare(job,manager) && !job.failure) Fail(job,LayoutFallbacks); }
         __except(Fault(job,GetExceptionCode())) {}
     }
+    if (job.failure) registryMap.valid=false;
     if (job.failure && job.fullIdentity && !job.terminal && !nativeOnly && binding.read_grid &&
         job.refusalReason!=CapacityContactPackets && arena && manager==activationManager &&
         !faulted && (!binding.workers || binding.dispatch)) {
@@ -1393,6 +1432,7 @@ U StageImpl(void* manager,bool nativeOnly) {
     }
     U result=0;
     if (job.failure) {
+        registryMap.valid=false;
         if (job.failure==StickyFallbacks) faulted=true;
         ++words[FallbackTicks]; ++words[job.failure];
         // Owned mode requested: every original-stage fallback (missing/stale view included) is a refusal.
@@ -1402,6 +1442,7 @@ U StageImpl(void* manager,bool nativeOnly) {
         result=(job.terminal || job.fullIdentity)?0xffffffffu:Original(manager);
     } else {
         Timing apply=Begin(job); Apply(job); End(job,apply,ApplyUs,ApplyThreadUs);
+        if (faulted) registryMap.valid=false;
         ++words[SolverTicks]; words[Cells]+=job.owned?job.view->cells:arena->occupiedCount;
         sourceWords[Source]=job.owned?SourceOwned:SourceNativeAudit;
         ++sourceWords[job.owned?OwnedStages:NativeStages];

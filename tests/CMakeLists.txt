@@ -2,8 +2,8 @@
 # code.  Nothing here is part of the product and nothing here launches or touches the game: the oracles map a private
 # relocated copy of the supported image inside their own process.
 #
-#   KNTWR_TEST_IMAGE   path of the supported Napoleon.exe  -> enables the image oracles
-#   KNTWR_TEST_ASSETS  directory of pinned captures        -> enables kit/clone/table based tests
+#   KNTWR_TEST_IMAGE   path of the pinned patched Napoleon.exe -> enables the image oracles
+#   KNTWR_TEST_ASSETS  directory of pinned captures            -> enables kit/clone/table based tests
 # A test whose input is missing is NOT registered (and is listed at configure time); it is never registered as a pass.
 
 set(KNTWR_TEST_DIR "${CMAKE_BINARY_DIR}/bin/tests")
@@ -13,6 +13,24 @@ if(NOT KNTWR_TEST_IMAGE AND DEFINED ENV{KNTWR_TEST_IMAGE})
 endif()
 set(KNTWR_HAVE_IMAGE OFF)
 if(KNTWR_TEST_IMAGE AND EXISTS "${KNTWR_TEST_IMAGE}")
+  file(READ "${CMAKE_SOURCE_DIR}/include/kntwr_runtime.h" _kntwr_runtime_header)
+  string(REGEX MATCH "#define[ \t]+KNTWR_IMAGE_SHA256[ \t]+\"([0-9a-fA-F]+)\""
+    _kntwr_image_hash_define "${_kntwr_runtime_header}")
+  set(_kntwr_expected_image_sha256 "${CMAKE_MATCH_1}")
+  string(LENGTH "${_kntwr_expected_image_sha256}" _kntwr_expected_hash_length)
+  if(NOT _kntwr_image_hash_define OR NOT _kntwr_expected_hash_length EQUAL 64)
+    message(FATAL_ERROR "Cannot read the pinned KNTWR_IMAGE_SHA256 from include/kntwr_runtime.h")
+  endif()
+  string(TOLOWER "${_kntwr_expected_image_sha256}" _kntwr_expected_image_sha256)
+  file(SHA256 "${KNTWR_TEST_IMAGE}" _kntwr_actual_image_sha256)
+  if(NOT _kntwr_actual_image_sha256 STREQUAL _kntwr_expected_image_sha256)
+    message(FATAL_ERROR
+      "KNTWR_TEST_IMAGE must be the pinned patched Napoleon.exe\n"
+      "  path:     ${KNTWR_TEST_IMAGE}\n"
+      "  expected: ${_kntwr_expected_image_sha256}\n"
+      "  actual:   ${_kntwr_actual_image_sha256}\n"
+      "Keep KNTWR_STOCK_IMAGE on the unmodified Steam executable.")
+  endif()
   set(KNTWR_HAVE_IMAGE ON)
   file(TO_NATIVE_PATH "${KNTWR_TEST_IMAGE}" KNTWR_IMAGE_ARG)
 endif()
@@ -142,7 +160,18 @@ kntwr_note_registered(kntwr_module_audit_formation_runtime)
 
 # Product DLL contract: the ABI exports and every module export the runtime must keep resolvable.
 if(TARGET kntwr_runtime)
-  set(_runtime_exports kntwr_start kntwr_stop kntwr_state kntwr_variant_bootstrap
+  set(_runtime_exports kntwr_start kntwr_stop kntwr_state kntwr_variant_bootstrap kntwr_timers_v9
+      kntwr_samples_v1 kntwr_sample_stream_probe_v1
+      kntwr_timer_site_thunk_probe_v9 kntwr_timer_call_tree_probe_v9 kntwr_timer_reentry_probe_v9
+      kntwr_timer_stop_publish_probe_v9 kntwr_timer_arithmetic_probe_v9
+      kntwr_timer_route_observation_probe_v9 kntwr_timer_worker_publish_probe_v9
+      kntwr_timer_installed_dispatch_probe_v9 kntwr_timer_installed_routes_probe_v9
+      kntwr_timer_installed_gate_routes_probe_v9
+      kntwr_timer_worker_pre_observation_probe_v9
+      kntwr_timer_worker_admission_pause_probe_v9
+      kntwr_timer_worker_stream_stop_probe_v9
+      kntwr_timer_installed_owner_pause_probe_v9 kntwr_timer_installed_contention_scope_probe_v9
+      kntwr_timer_installed_contention_probe_v9
       nfr_initialize nfr_stop nfr_manager_hook nfr_assign_hook nfr_state
       nqc_initialize nqc_stop nqc_query_hook nqc_gather_hook nqc_unit_hook nqc_state
       npr_initialize npr_stop npr_scheduler_hook npr_prepass npr_end npr_solve npr_state npr_storage_bytes)
@@ -161,6 +190,21 @@ endif()
 # ---------------------------------------------------------------------------------------------------------------------
 # Self-contained native tests (no image, no capture)
 # ---------------------------------------------------------------------------------------------------------------------
+kntwr_harness(timer_stream_contract STD 20 FP strict
+  SOURCES timer_stream_contract.cpp "${KNTWR_SRC}/profile/timer_stream.cpp"
+  INCLUDES "${CMAKE_SOURCE_DIR}/include" "${KNTWR_SRC}/profile" LIBS bcrypt)
+kntwr_harness(timer_stream_routes STD 20 FP strict
+  SOURCES timer_stream_routes.cpp "${KNTWR_SRC}/profile/timer_stream.cpp"
+  INCLUDES "${CMAKE_SOURCE_DIR}/include" "${KNTWR_SRC}/profile" LIBS bcrypt)
+kntwr_harness(timer_stream_fp STD 20 FP strict
+  SOURCES timer_stream_fp.cpp "${KNTWR_SRC}/profile/timer_stream.cpp"
+  INCLUDES "${CMAKE_SOURCE_DIR}/include" "${KNTWR_SRC}/profile" LIBS bcrypt)
+kntwr_harness(timer_stream_concurrency STD 20 FP strict
+  SOURCES timer_stream_concurrency.cpp "${KNTWR_SRC}/profile/timer_stream.cpp"
+  INCLUDES "${CMAKE_SOURCE_DIR}/include" "${KNTWR_SRC}/profile" LIBS bcrypt)
+kntwr_harness(timer_stream_collector STD 20 FP strict
+  SOURCES timer_stream_collector.cpp "${KNTWR_SRC}/profile/timer_stream.cpp" "${CMAKE_SOURCE_DIR}/launcher/timer_stream.c"
+  INCLUDES "${CMAKE_SOURCE_DIR}/include" "${KNTWR_SRC}/profile" "${CMAKE_SOURCE_DIR}/launcher" LIBS bcrypt)
 kntwr_harness(sample_stream_collector STD 20 FP strict
   SOURCES sample_stream_collector.cpp "${KNTWR_SRC}/profile/timer_stream.cpp"
           "${CMAKE_SOURCE_DIR}/launcher/timer_stream.c" "${CMAKE_SOURCE_DIR}/launcher/sample_stream.c"
@@ -170,6 +214,7 @@ foreach(_sample_mode clean pending unavailable disabled overwrite torn duringcop
   set_tests_properties(kntwr_sample_stream_collector_${_sample_mode} PROPERTIES LABELS "native;unit;sample-stream" TIMEOUT 30)
   kntwr_note_registered(kntwr_sample_stream_collector_${_sample_mode})
 endforeach()
+if(TARGET kntwr_runtime)
   kntwr_harness(kntwr_sample_stream_runtime STD 20 FP strict
     SOURCES sample_stream_runtime.cpp INCLUDES "${CMAKE_SOURCE_DIR}/include")
   add_dependencies(kntwr_sample_stream_runtime kntwr_runtime)
@@ -185,7 +230,41 @@ endforeach()
   kntwr_note_registered(kntwr_sample_stream_collector_standalone)
 endif()
 if(TARGET kntwr_runtime)
+  kntwr_harness(timer_stream_thunk STD 20 FP strict SOURCES timer_stream_thunk.cpp)
+  add_dependencies(timer_stream_thunk kntwr_runtime)
+  add_test(NAME kntwr_timer_stream_thunk COMMAND timer_stream_thunk "$<TARGET_FILE:kntwr_runtime>")
+  set_tests_properties(kntwr_timer_stream_thunk PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+  kntwr_note_registered(kntwr_timer_stream_thunk)
+endif()
+foreach(_timer_test timer_stream_contract timer_stream_routes timer_stream_fp timer_stream_concurrency)
+  add_test(NAME kntwr_${_timer_test} COMMAND ${_timer_test})
+  set_tests_properties(kntwr_${_timer_test} PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+  kntwr_note_registered(kntwr_${_timer_test})
+endforeach()
+add_test(NAME kntwr_timer_stream_tid_reuse COMMAND timer_stream_concurrency tidreuse)
+set_tests_properties(kntwr_timer_stream_tid_reuse PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_tid_reuse)
+add_test(NAME kntwr_timer_stream_pre_admission_bypass COMMAND timer_stream_concurrency preadmission)
+set_tests_properties(kntwr_timer_stream_pre_admission_bypass PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_pre_admission_bypass)
+add_test(NAME kntwr_timer_stream_pending_bypass_retire COMMAND timer_stream_concurrency bypass-retire)
+set_tests_properties(kntwr_timer_stream_pending_bypass_retire PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_pending_bypass_retire)
+add_test(NAME kntwr_timer_stream_pending_bypass_stop COMMAND timer_stream_concurrency bypass-stop)
+set_tests_properties(kntwr_timer_stream_pending_bypass_stop PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_pending_bypass_stop)
+add_test(NAME kntwr_timer_stream_exhausted_bypass_retire COMMAND timer_stream_concurrency bypass-exhaust-retire)
+set_tests_properties(kntwr_timer_stream_exhausted_bypass_retire PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_exhausted_bypass_retire)
+add_test(NAME kntwr_timer_stream_worker_stop_admission COMMAND timer_stream_concurrency worker-stop-admission)
+set_tests_properties(kntwr_timer_stream_worker_stop_admission PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+kntwr_note_registered(kntwr_timer_stream_worker_stop_admission)
 foreach(_collector_mode clean existing tree treebad treeduplicate treeaggregate unreadable stop queue queuestop queuerestart epochrace earlydata mixedunknown drainedunknown bypassunknown shortwrite shortfail laneretry slotretry nostatus shutdown late laneidentity backwards crash doublecount encodingloss encodingresident lossboundarynear lossboundarysaturated abandon abandonbypass publishedretire)
+  add_test(NAME kntwr_timer_stream_collector_${_collector_mode} COMMAND timer_stream_collector ${_collector_mode})
+  set_tests_properties(kntwr_timer_stream_collector_${_collector_mode} PROPERTIES LABELS "native;unit;timer-stream" TIMEOUT 30)
+  kntwr_note_registered(kntwr_timer_stream_collector_${_collector_mode})
+endforeach()
+
 kntwr_harness(native_worker_dispatch_smoke STD 20 FP none
   SOURCES native_worker_dispatch_smoke.cpp INCLUDES "${KNTWR_SRC}/worker")
 add_dependencies(native_worker_dispatch_smoke kntwr_payload_worker_dispatch)
@@ -243,6 +322,71 @@ kntwr_harness(native_ballistics_query_cache_harness STD 20 FP strict
   INCLUDES "${KNTWR_SRC}/ballistics" "${KNTWR_SRC}/worker" LIBS bcrypt)
 add_dependencies(native_ballistics_query_cache_harness kntwr_module_query_cache kntwr_payload_worker_dispatch)
 
+kntwr_harness(persistent_formation_plan_test STD 20 FP strict
+  SOURCES persistent_formation_plan_test.cpp "${KNTWR_SRC}/formation/persistent_formation_plan.cpp"
+  OBJECTS kntwr_formation_slot kntwr_formation_solver)
+target_compile_options(persistent_formation_plan_test PRIVATE /Zi)
+target_link_options(persistent_formation_plan_test PRIVATE /DEBUG:FULL)
+add_test(NAME kntwr_persistent_formation_plan COMMAND persistent_formation_plan_test)
+set_tests_properties(kntwr_persistent_formation_plan PROPERTIES LABELS "native;unit" TIMEOUT 30)
+kntwr_note_registered(kntwr_persistent_formation_plan)
+
+kntwr_harness(formation_shared_intent_test STD 20 FP strict
+  SOURCES formation_shared_intent_test.cpp "${KNTWR_SRC}/formation/persistent_formation_plan.cpp"
+  OBJECTS kntwr_formation_shared_intent)
+add_test(NAME kntwr_formation_shared_intent COMMAND formation_shared_intent_test)
+set_tests_properties(kntwr_formation_shared_intent PROPERTIES LABELS "offline;unit" TIMEOUT 30)
+kntwr_note_registered(kntwr_formation_shared_intent)
+
+kntwr_harness(persistent_formation_native_test STD 20 FP strict
+  SOURCES persistent_formation_native_test.cpp "${KNTWR_SRC}/formation/persistent_formation_plan.cpp"
+    "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
+    "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+    "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
+    "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+  OBJECTS kntwr_formation_layout
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+target_compile_options(persistent_formation_native_test PRIVATE /Zi)
+target_link_options(persistent_formation_native_test PRIVATE /DEBUG:FULL)
+kntwr_asset(_persistent_table native-formation-angle-table-28252.bin)
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}" AND _persistent_table)
+  add_test(NAME kntwr_persistent_formation_native
+    COMMAND persistent_formation_native_test "${KNTWR_STOCK_IMAGE}" "${_persistent_table}")
+  set_tests_properties(kntwr_persistent_formation_native PROPERTIES LABELS "image;assets" TIMEOUT 30)
+  kntwr_note_registered(kntwr_persistent_formation_native)
+else()
+  kntwr_note_skipped(kntwr_persistent_formation_native "missing stock image or angle table")
+endif()
+
+kntwr_harness(native_formation_lifetime_test STD 20 FP strict
+  SOURCES native_formation_lifetime_test.cpp
+    "${KNTWR_SRC}/formation/formation_lifetime.cpp" "${KNTWR_SRC}/formation/formation_lifetime_native.cpp"
+    "${KNTWR_SRC}/formation/persistent_formation_plan.cpp"
+    "${KNTWR_SRC}/collision/native_contact.cpp" "${KNTWR_SRC}/collision/native_query_identity.cpp"
+    "${KNTWR_SRC}/collision/native_exclusion_identity.cpp"
+    "${KNTWR_SRC}/battle/native_battle_intent.cpp" "${KNTWR_SRC}/battle/native_battle_state.cpp"
+    "${KNTWR_SRC}/battle/native_battle_identity.cpp" "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
+    "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
+    "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+    "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
+    "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+  OBJECTS kntwr_formation_layout
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+target_compile_options(native_formation_lifetime_test PRIVATE /Zi /FAs)
+target_link_options(native_formation_lifetime_test PRIVATE /DEBUG:FULL)
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}" AND _persistent_table)
+  add_test(NAME kntwr_formation_lifetime_native
+    COMMAND native_formation_lifetime_test "${KNTWR_STOCK_IMAGE}" "${_persistent_table}")
+  set_tests_properties(kntwr_formation_lifetime_native PROPERTIES LABELS "image;assets" TIMEOUT 30)
+  kntwr_note_registered(kntwr_formation_lifetime_native)
+  add_test(NAME kntwr_formation_lifetime_clone_refusal
+    COMMAND native_formation_lifetime_test "${KNTWR_STOCK_IMAGE}" "${_persistent_table}" --clone-refusal)
+  set_tests_properties(kntwr_formation_lifetime_clone_refusal PROPERTIES LABELS "image;assets" TIMEOUT 30)
+  kntwr_note_registered(kntwr_formation_lifetime_clone_refusal)
+else()
+  kntwr_note_skipped(kntwr_formation_lifetime_native "missing stock image or angle table")
+endif()
+
 kntwr_harness(native_formation_slot_harness STD 17 FP strict
   SOURCES native_formation_slot_harness.cpp "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
   OBJECTS kntwr_formation_slot kntwr_formation_solver kntwr_worker_dispatch
@@ -265,6 +409,27 @@ kntwr_harness(native_army_solver_chain_oracle STD 20 FP strict
           "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
   OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_formation_predicate_oracle STD 20 FP strict
+  SOURCES native_formation_predicate_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
+          "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+          "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
+          "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+  OBJECTS kntwr_formation_layout
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+foreach(_rank_consumer native_army_solver_chain_oracle native_formation_predicate_oracle native_formation_lifetime_test persistent_formation_native_test)
+  target_sources(${_rank_consumer} PRIVATE "${KNTWR_SRC}/formation/experimental_formation_rank.cpp")
+endforeach()
+target_compile_options(native_formation_predicate_oracle PRIVATE /Zi)
+target_link_options(native_formation_predicate_oracle PRIVATE /DEBUG:FULL)
+kntwr_asset(_predicate_table native-formation-angle-table-28252.bin)
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}" AND _predicate_table)
+  add_test(NAME kntwr_formation_predicate_calibration
+    COMMAND native_formation_predicate_oracle "${KNTWR_STOCK_IMAGE}" "${_predicate_table}" --baseline)
+  set_tests_properties(kntwr_formation_predicate_calibration PROPERTIES LABELS "image;assets" TIMEOUT 60)
+  kntwr_note_registered(kntwr_formation_predicate_calibration)
+else()
+  kntwr_note_skipped(kntwr_formation_predicate_calibration "missing stock image or angle table")
+endif()
 kntwr_harness(native_formation_layout_oracle STD 20 FP strict
   SOURCES native_formation_layout_oracle.cpp OBJECTS kntwr_formation_layout LIBS bcrypt)
 kntwr_harness(native_formation_batch_harness STD 20 FP strict
@@ -520,6 +685,10 @@ kntwr_harness(native_brain_workers_oracle STD 20 FP strict
           "${KNTWR_SRC}/brain2/native_move_node.cpp"
           "${KNTWR_SRC}/brain2/native_idle_node.cpp" "${KNTWR_SRC}/brain2/native_action_node.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" DEFINES KNTWR_BRAIN_WORKERS_ORACLE LIBS bcrypt)
+kntwr_harness(native_formation_shared_preparation_oracle STD 20 FP strict
+  SOURCES native_formation_shared_preparation_oracle.cpp LIBS bcrypt)
+target_compile_options(native_formation_shared_preparation_oracle PRIVATE /Oy- /Zi)
+target_link_options(native_formation_shared_preparation_oracle PRIVATE /DEBUG:FULL)
 # Untouched mapped 585D50 versus the production two-loop port, plain and inside the real census occurrence.
 kntwr_harness(native_formation_residual_oracle STD 20 FP strict
   SOURCES native_formation_residual_oracle.cpp
@@ -552,6 +721,9 @@ kntwr_harness(native_formation_command_split_oracle STD 20 FP strict
           "${KNTWR_SRC}/clones/kntwr_clones.cpp"
   OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+foreach(_rank_consumer native_formation_residual_oracle native_formation_command_split_oracle)
+  target_sources(${_rank_consumer} PRIVATE "${KNTWR_SRC}/formation/experimental_formation_rank.cpp")
+endforeach()
 # Per-unit brain Stage A: synthetic soldiers/units (no image); links kntwr_brain2::RunWorklist for the observer seam.
 kntwr_harness(native_unit_brain_oracle STD 20 FP strict
   SOURCES native_unit_brain_oracle.cpp "${KNTWR_SRC}/brain2/native_unit_brain.cpp"
@@ -727,6 +899,35 @@ elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
     COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --cases 300 --seed 20261018)
   add_test(NAME kntwr_army_solver_chain_stock_cache
     COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --cases 300 --seed 20261018 --skip-cache-overlay 1)
+  add_test(NAME kntwr_formation_rank
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-only 1)
+  add_test(NAME kntwr_formation_rank_stock_cache
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-only 1 --skip-cache-overlay 1)
+  add_test(NAME kntwr_formation_rank_recovery
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-recovery 1)
+  add_test(NAME kntwr_formation_rank_recovery_stock_cache
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-recovery 1 --skip-cache-overlay 1)
+  set_tests_properties(kntwr_formation_rank_recovery kntwr_formation_rank_recovery_stock_cache PROPERTIES LABELS "image;experimental" TIMEOUT 30)
+  kntwr_note_registered(kntwr_formation_rank_recovery)
+  kntwr_note_registered(kntwr_formation_rank_recovery_stock_cache)
+  add_test(NAME kntwr_formation_rank_census
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-census 1)
+  add_test(NAME kntwr_formation_rank_census_stock_cache
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-census 1 --skip-cache-overlay 1)
+  set_tests_properties(kntwr_formation_rank_census kntwr_formation_rank_census_stock_cache PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+  kntwr_note_registered(kntwr_formation_rank_census)
+  kntwr_note_registered(kntwr_formation_rank_census_stock_cache)
+  # FP-PC-ADMIT-1: CW 0x027F vs 0x007F admission differential (+ negative Reason Fp matrix). Exit 0 only when 0x007F is admitted bit-identically.
+  add_test(NAME kntwr_formation_rank_fp_pc
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-fp-pc 1)
+  add_test(NAME kntwr_formation_rank_fp_pc_stock_cache
+    COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --rank-fp-pc 1 --skip-cache-overlay 1)
+  set_tests_properties(kntwr_formation_rank_fp_pc kntwr_formation_rank_fp_pc_stock_cache PROPERTIES LABELS "image;experimental" TIMEOUT 120)
+  kntwr_note_registered(kntwr_formation_rank_fp_pc)
+  kntwr_note_registered(kntwr_formation_rank_fp_pc_stock_cache)
+  set_tests_properties(kntwr_formation_rank kntwr_formation_rank_stock_cache PROPERTIES LABELS "image;experimental" TIMEOUT 30)
+  kntwr_note_registered(kntwr_formation_rank)
+  kntwr_note_registered(kntwr_formation_rank_stock_cache)
   set_tests_properties(kntwr_army_solver_chain kntwr_army_solver_chain_stock_cache PROPERTIES LABELS "image;assets" TIMEOUT 3600)
   kntwr_note_registered(kntwr_army_solver_chain)
   kntwr_note_registered(kntwr_army_solver_chain_stock_cache)
@@ -904,6 +1105,19 @@ if(KNTWR_HAVE_IMAGE)
   add_test(NAME kntwr_brain_workers_oracle COMMAND native_brain_workers_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_brain_workers_oracle PROPERTIES LABELS "image" TIMEOUT 600)
   kntwr_note_registered(kntwr_brain_workers_oracle)
+  if(_table)
+    add_test(NAME kntwr_formation_shared_preparation_native_baseline
+      COMMAND native_formation_shared_preparation_oracle "${KNTWR_IMAGE_ARG}" "${_table}" --baseline)
+    set_tests_properties(kntwr_formation_shared_preparation_native_baseline PROPERTIES LABELS "image;native" TIMEOUT 30)
+    kntwr_note_registered(kntwr_formation_shared_preparation_native_baseline)
+    add_test(NAME kntwr_formation_shared_preparation_fault_contract
+      COMMAND native_formation_shared_preparation_oracle "${KNTWR_IMAGE_ARG}" "${_table}" --fault-contract)
+    set_tests_properties(kntwr_formation_shared_preparation_fault_contract PROPERTIES LABELS "image;native" TIMEOUT 30)
+    kntwr_note_registered(kntwr_formation_shared_preparation_fault_contract)
+  else()
+    kntwr_note_skipped(kntwr_formation_shared_preparation_native_baseline "missing native-formation-angle-table-28252.bin")
+    kntwr_note_skipped(kntwr_formation_shared_preparation_fault_contract "missing native-formation-angle-table-28252.bin")
+  endif()
   add_test(NAME kntwr_formation_residual_oracle COMMAND native_formation_residual_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_formation_residual_oracle PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_formation_residual_oracle)
@@ -931,6 +1145,12 @@ if(KNTWR_HAVE_IMAGE)
   add_test(NAME kntwr_loco_oracle COMMAND native_loco_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_loco_oracle PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_loco_oracle)
+  add_test(NAME kntwr_loco_spatial_census COMMAND native_loco_oracle "${KNTWR_IMAGE_ARG}" --spatial-census-cases)
+  set_tests_properties(kntwr_loco_spatial_census PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+  kntwr_note_registered(kntwr_loco_spatial_census)
+  add_test(NAME kntwr_loco_spatial_publication COMMAND native_loco_oracle "${KNTWR_IMAGE_ARG}" --spatial-publication-cases)
+  set_tests_properties(kntwr_loco_spatial_publication PROPERTIES LABELS "image;diagnostic;concurrency" TIMEOUT 30)
+  kntwr_note_registered(kntwr_loco_spatial_publication)
   add_test(NAME kntwr_resolve_oracle COMMAND native_resolve_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_resolve_oracle PROPERTIES LABELS "image;shadow" TIMEOUT 300)
   kntwr_note_registered(kntwr_resolve_oracle)
@@ -970,6 +1190,14 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>")
     set_tests_properties(kntwr_runtime_lifecycle PROPERTIES LABELS "image" TIMEOUT 120)
     kntwr_note_registered(kntwr_runtime_lifecycle)
+    add_test(NAME kntwr_loco_spatial_config
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --loco-spatial-config)
+    set_tests_properties(kntwr_loco_spatial_config PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+    kntwr_note_registered(kntwr_loco_spatial_config)
+    add_test(NAME kntwr_formation_rank_config
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --formation-rank-config)
+    set_tests_properties(kntwr_formation_rank_config PROPERTIES LABELS "image;experimental" TIMEOUT 30)
+    kntwr_note_registered(kntwr_formation_rank_config)
     add_test(NAME native_neighbor_capacity_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --neighbor-capacity)
     set_tests_properties(native_neighbor_capacity_lifecycle PROPERTIES LABELS "image;battle" TIMEOUT 30)
@@ -982,6 +1210,14 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --capacity-tick-shutdown)
     set_tests_properties(native_capacity_tick_shutdown PROPERTIES LABELS "image;battle" TIMEOUT 30)
     kntwr_note_registered(native_capacity_tick_shutdown)
+    add_test(NAME kntwr_timer_stream_ai_worker
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --ai-timer-stream)
+    set_tests_properties(kntwr_timer_stream_ai_worker PROPERTIES LABELS "image;timer-stream" TIMEOUT 30)
+    kntwr_note_registered(kntwr_timer_stream_ai_worker)
+    add_test(NAME kntwr_timer_stream_installed_routes
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --timer-installed-route-matrix)
+    set_tests_properties(kntwr_timer_stream_installed_routes PROPERTIES LABELS "image;timer-stream" TIMEOUT 30)
+    kntwr_note_registered(kntwr_timer_stream_installed_routes)
   endif()
   add_test(NAME kntwr_exclusion_identity_oracle
     COMMAND native_exclusion_identity_oracle "${KNTWR_IMAGE_ARG}")
@@ -1016,15 +1252,20 @@ else()
              formation_layout path_workspace path_runtime animation_pose animation_render_batch walk_memo ai_ctrl_geometry ai_ctrl_oracle planner_prepass planner_search record_test collision_solver contact_oracle brain2_oracle brain_workers_oracle node_oracle fire_oracle loco_oracle resolve_oracle)
     kntwr_note_skipped(kntwr_${_t} "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endforeach()
+  kntwr_note_skipped(kntwr_formation_shared_preparation_native_baseline "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  kntwr_note_skipped(kntwr_formation_shared_preparation_fault_contract "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   kntwr_note_skipped(kntwr_query_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   kntwr_note_skipped(kntwr_exclusion_identity_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   kntwr_note_skipped(kntwr_tick_spin "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  kntwr_note_skipped(kntwr_loco_spatial_census "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   kntwr_note_skipped(kntwr_weighted_render_list_oracle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+  kntwr_note_skipped(kntwr_loco_spatial_publication "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   if(TARGET native_runtime_lifecycle)
     kntwr_note_skipped(kntwr_weighted_render_list_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_render_diagnostics_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_runtime_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_army_bounds_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+    kntwr_note_skipped(kntwr_loco_spatial_config "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(native_neighbor_capacity_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(native_avoid_bitmap_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endif()

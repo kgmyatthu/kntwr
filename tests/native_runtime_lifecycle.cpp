@@ -11,7 +11,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 #include "kntwr_runtime.h"
+#include "kntwr_timer_stream.h"
 #include "kntwr_sample_stream.h"
 #include "native_image_relocation.h"
 #include "clones/kntwr_clones.h"
@@ -75,7 +77,6 @@ static_assert(KNTWR_COLLIDE_LOD==0x400u && !(KNTWR_ALL&KNTWR_COLLIDE_LOD) &&
 static_assert(KNTWR_ALL==(KNTWR_AI_ASYNC|KNTWR_BATCH64|KNTWR_VISUAL|KNTWR_LOCO|KNTWR_COLLIDE), "KNTWR_ALL is exactly the optimization set batch64,ai,visual,loco,collide");
 static_assert(!(KNTWR_ALL&KNTWR_PROFILE) && (KNTWR_VALID_MASK&KNTWR_PROFILE), "profiling stays available only by explicit selection");
 static_assert(KNTWR_BRAIN_SLOTS==23u && KNTWR_BRAIN_FAMILIES==5u && KNTWR_BRAIN_SITE_FIRST==46u && KNTWR_BRAIN_SITES==49u && KNTWR_BRAIN_WORDS==512u, "brain profiling geometry");
-static_assert(sizeof(kntwr_status)==4*(29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS)+sizeof(kntwr_grid_census_status), "status ABI appends owned battle after brain hot without changing existing words");
 static_assert(sizeof(kntwr_status)==4*(29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS+KNTWR_LOCO_SPATIAL_WORDS+KNTWR_AI_CTRL_GEOMETRY_WORDS+KNTWR_RENDER_DIAGNOSTIC_WORDS+KNTWR_BRAIN_STAGE_WORDS+KNTWR_ARMY_REGROUP_WORDS)+sizeof(kntwr_grid_census_status), "status ABI appends regroup counts without changing existing words");
 static_assert(KNTWR_AI_SLICE_BUDGET_WORDS==8u && offsetof(kntwr_status,ai_slice_budget_words)==offsetof(kntwr_status,ai_ctrl_words)+16*sizeof(uint32_t), "slice budget words retain their shipped offset");
 static_assert(offsetof(kntwr_status,ai_park_words)==offsetof(kntwr_status,ai_slice_budget_words)+KNTWR_AI_SLICE_BUDGET_WORDS*sizeof(uint32_t) &&
@@ -151,7 +152,11 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,ai_prepass_census_words)+KNTWR_AI_PREPASS_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,ai_prepass_words) && KNTWR_AI_PREPASS_CENSUS_WORDS==82u &&
               offsetof(kntwr_status,ai_prepass_words)+KNTWR_AI_PREPASS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,ai_spiral_words) && KNTWR_AI_PREPASS_WORDS==60u && KNTWR_AI_POLY_WORDS==32u && KNTWR_AI_RECORD_TEST_WORDS==28u &&
               offsetof(kntwr_status,ai_spiral_words)+KNTWR_AI_SPIRAL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_solver_words) && KNTWR_AI_SPIRAL_WORDS==32u &&
-              offsetof(kntwr_status,army_solver_words)+KNTWR_ARMY_SOLVER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,alloc_census_words) && KNTWR_ARMY_SOLVER_WORDS==534u && KNTWR_ARMY_SOLVER_WORKER_BASE==524u && KNTWR_ARMY_SOLVER_WORKER_WORDS==10u &&
+              offsetof(kntwr_status,army_solver_words)+KNTWR_ARMY_SOLVER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,alloc_census_words) && KNTWR_ARMY_SOLVER_WORDS==1054u && KNTWR_ARMY_SOLVER_WORKER_BASE==524u && KNTWR_ARMY_SOLVER_WORKER_WORDS==10u &&
+              KNTWR_FORMATION_RANK_BASE==534u && KNTWR_FORMATION_RANK_WORDS==32u && KNTWR_FORMATION_RANK_BASE+KNTWR_FORMATION_RANK_WORDS==KNTWR_RANK_CENSUS_BASE &&
+              KNTWR_RANK_CENSUS_BASE==566u && KNTWR_RANK_CENSUS_WORDS==488u && KNTWR_RANK_CENSUS_HEADER_WORDS==64u &&
+              KNTWR_RANK_CENSUS_FP_MODES==8u && KNTWR_RANK_CENSUS_FP_WORDS==5u && KNTWR_RANK_CENSUS_TUPLES==16u && KNTWR_RANK_CENSUS_TUPLE_WORDS==24u &&
+              KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_WORDS==KNTWR_ARMY_SOLVER_WORDS &&
               offsetof(kntwr_status,alloc_census_words)+KNTWR_ALLOC_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,arena_words) && KNTWR_ALLOC_CENSUS_WORDS==1056u &&
               offsetof(kntwr_status,arena_words)+KNTWR_ARENA_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,overlay_words) && KNTWR_ARENA_WORDS==32u &&
               offsetof(kntwr_status,overlay_words)+KNTWR_OVERLAY_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,mounted_officer_words) && KNTWR_OVERLAY_WORDS==16u &&
@@ -167,7 +172,16 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,pool_census)+KNTWR_POOL_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,snapshot_words) &&
               offsetof(kntwr_status,snapshot_words)+KNTWR_SNAPSHOT_WORKERS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,brain_hot_words) &&
               offsetof(kntwr_status,brain_hot_words)+KNTWR_BRAIN_HOT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,battle_words) &&
-              offsetof(kntwr_status,battle_words)+KNTWR_BATTLE_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,battle_words)+KNTWR_BATTLE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,loco_spatial_words) &&
+              offsetof(kntwr_status,loco_spatial_words)+KNTWR_LOCO_SPATIAL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,ai_ctrl_geometry_words) &&
+              offsetof(kntwr_status,ai_ctrl_geometry_words)+KNTWR_AI_CTRL_GEOMETRY_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,render_diagnostic_words) &&
+              offsetof(kntwr_status,render_diagnostic_words)+KNTWR_RENDER_DIAGNOSTIC_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,brain_stage_words) &&
+              offsetof(kntwr_status,brain_stage_words)+KNTWR_BRAIN_STAGE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_regroup_words) &&
+              offsetof(kntwr_status,army_regroup_words)+KNTWR_ARMY_REGROUP_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) && KNTWR_ARMY_REGROUP_WORDS==4u &&
+              KNTWR_BRAIN_STAGE_WORDS==71u &&
+              sizeof(((kntwr_status*)nullptr)->loco_spatial_words)==24u*sizeof(uint32_t) &&
+              sizeof(((kntwr_status*)nullptr)->ai_ctrl_geometry_words)==8u*sizeof(uint32_t) &&
+              KNTWR_LOCO_SPATIAL_WORDS==24u && KNTWR_LOCO_SPATIAL_CENSUS==0x2000u &&
               sizeof(((kntwr_status*)nullptr)->battle_words)==KNTWR_BATTLE_WORDS*sizeof(uint32_t) &&
               KNTWR_BATTLE_WORDS==28u && KNTWR_BATTLE_VERSION==2u &&
               KNTWR_TICK_SPIN_WORDS==16u && KNTWR_POOL_CENSUS_WORDS==437u && KNTWR_SNAPSHOT_WORKERS_WORDS==16u && KNTWR_BRAIN_HOT_WORDS==16u &&
@@ -230,7 +244,6 @@ static_assert(KNTWR_BRAIN2_WORDS==48u && offsetof(kntwr_status,brain2_words)==of
               "brain2 words are appended after the collide words; the attribution arrays keep the byte positions of the former agents arrays");
 static_assert(offsetof(kntwr_status,collide_lod_words)==offsetof(kntwr_status,brain2_words)+KNTWR_BRAIN2_WORDS*sizeof(uint32_t) &&
               sizeof(((kntwr_status*)nullptr)->collide_lod_words)==16*sizeof(uint32_t), "collision LOD preserves every prior status offset");
-static_assert(KNTWR_ABI==2u && sizeof(kntwr_config)==76 && offsetof(kntwr_config,scheduling_flags)==72 && KNTWR_TICK_SPIN_ASSIST==0x1u && KNTWR_POOL_CENSUS==0x2u && KNTWR_SNAPSHOT_WORKERS==0x4u && KNTWR_BATTLE_DOD==0x8u && KNTWR_ARMY_PARALLEL==0x10u && KNTWR_RECORD_ARENA==0x20u && KNTWR_RECORD_ARENA_SHIFT_MASK==0x0FFF0000u && KNTWR_SCHEDULING_FLAGS_VALID==0x0FFF003Fu && KNTWR_SCHEDULING_FLAGS_VALID==(KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS|KNTWR_SNAPSHOT_WORKERS|KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL|KNTWR_RECORD_ARENA|KNTWR_RECORD_ARENA_SHIFT_MASK) && offsetof(kntwr_config,gameplay_flags)==64 && offsetof(kntwr_config,army_solver_flags)==68 && KNTWR_ARMY_SOLVER_WORKERS==0x1u && KNTWR_ARMY_SOLVER_FLAGS_VALID==KNTWR_ARMY_SOLVER_WORKERS && KNTWR_DRAG_LADDER==0x1u && KNTWR_WOUNDED==0x2u && KNTWR_LARGE_BATTLE==0x4u && KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u && KNTWR_DEFERRED_TICK_JOIN==0x8u && KNTWR_GAMEPLAY_FLAGS_VALID==(KNTWR_DRAG_LADDER|KNTWR_WOUNDED|KNTWR_LARGE_BATTLE|KNTWR_DEFERRED_TICK_JOIN|KNTWR_WOUNDED_PCT_MASK) && offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 && offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 && KNTWR_VA_WATCH==1u && KNTWR_VA_WATCH_FLAGS_VALID==(KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK|KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE|KNTWR_ALLOC_FIX|KNTWR_MOUNTED_OFFICER|KNTWR_MOUNTED_OFFICER_WIDEN|KNTWR_ENGAGE_CENSUS|KNTWR_FORMATION_CENSUS|KNTWR_VA_FLOOR_MASK|KNTWR_VA_HOLE_MASK) && KNTWR_FORMATION_CENSUS==0x100000u && KNTWR_ARMY_STORM_CENSUS==2u && KNTWR_ARMY_STORM_SAMPLE_MASK==0xFF00u && KNTWR_TICK_PCORE==4u && KNTWR_TICK_CORE_AB==8u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARMY_SOLVER_SHADOW==0x20u && KNTWR_ALLOC_CENSUS==0x40u && KNTWR_ARENA_RELEASE==0x80u && KNTWR_HEAP_OPTIMIZE==0x10000u && KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u && offsetof(kntwr_config,collide_lod_m)==32 && offsetof(kntwr_config,loco_flags)==36 &&
 static_assert(KNTWR_ABI==2u && sizeof(kntwr_config)==76 && offsetof(kntwr_config,scheduling_flags)==72 && KNTWR_TICK_SPIN_ASSIST==0x1u && KNTWR_POOL_CENSUS==0x2u && KNTWR_SNAPSHOT_WORKERS==0x4u && KNTWR_BATTLE_DOD==0x8u && KNTWR_ARMY_PARALLEL==0x10u && KNTWR_RECORD_ARENA==0x20u && KNTWR_TIMER_STREAM==0x40u && KNTWR_SAMPLE_STREAM==0x80u && KNTWR_RECORD_ARENA_SHIFT_MASK==0x0FFF0000u && KNTWR_RENDER_DIAGNOSTICS==0x100u && KNTWR_BRAIN_STAGE_CENSUS==0x200u && KNTWR_SCHEDULING_FLAGS_VALID==0x0FFF03FFu && KNTWR_SCHEDULING_FLAGS_VALID==(KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS|KNTWR_SNAPSHOT_WORKERS|KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL|KNTWR_RECORD_ARENA|KNTWR_TIMER_STREAM|KNTWR_SAMPLE_STREAM|KNTWR_RENDER_DIAGNOSTICS|KNTWR_BRAIN_STAGE_CENSUS|KNTWR_RECORD_ARENA_SHIFT_MASK) && offsetof(kntwr_config,gameplay_flags)==64 && offsetof(kntwr_config,army_solver_flags)==68 && KNTWR_ARMY_SOLVER_WORKERS==0x1u && KNTWR_EXPERIMENTAL_FORMATION_RANK==0x2u && KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED==0x4u && KNTWR_FORMATION_RANK_ADMISSION_CENSUS==0x8u && KNTWR_FORMATION_RANK_FLAGS==0x6u && KNTWR_ARMY_SOLVER_FLAGS_VALID==0xFu && KNTWR_DRAG_LADDER==0x1u && KNTWR_WOUNDED==0x2u && KNTWR_LARGE_BATTLE==0x4u && KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u && KNTWR_DEFERRED_TICK_JOIN==0x8u && KNTWR_GAMEPLAY_FLAGS_VALID==(KNTWR_DRAG_LADDER|KNTWR_WOUNDED|KNTWR_LARGE_BATTLE|KNTWR_DEFERRED_TICK_JOIN|KNTWR_WOUNDED_PCT_MASK) && offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 && offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 && KNTWR_VA_WATCH==1u && KNTWR_VA_WATCH_FLAGS_VALID==(KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK|KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE|KNTWR_ALLOC_FIX|KNTWR_MOUNTED_OFFICER|KNTWR_MOUNTED_OFFICER_WIDEN|KNTWR_ENGAGE_CENSUS|KNTWR_FORMATION_CENSUS|KNTWR_VA_FLOOR_MASK|KNTWR_VA_HOLE_MASK) && KNTWR_FORMATION_CENSUS==0x100000u && KNTWR_ARMY_STORM_CENSUS==2u && KNTWR_ARMY_STORM_SAMPLE_MASK==0xFF00u && KNTWR_TICK_PCORE==4u && KNTWR_TICK_CORE_AB==8u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARMY_SOLVER_SHADOW==0x20u && KNTWR_ALLOC_CENSUS==0x40u && KNTWR_ARENA_RELEASE==0x80u && KNTWR_HEAP_OPTIMIZE==0x10000u && KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u && offsetof(kntwr_config,collide_lod_m)==32 && offsetof(kntwr_config,loco_flags)==36 &&
               offsetof(kntwr_config,collide_flags)==44 && KNTWR_COLLIDE_CONTACT_SHADOW==1u && KNTWR_COLLIDE_CONTACT_WORKERS==2u &&
               KNTWR_COLLIDE_FLAGS_VALID==3u &&
@@ -1523,6 +1536,8 @@ static int LocoOwnedActivationRefusalFixture(kntwr_start_fn start,kntwr_stop_fn 
     printf("native host lifecycle (owned activation refusal): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
+struct BattleNativeViewProof;
+static bool ObserveOwnedEmptyBirth(volatile kntwr_status* state,BattleNativeViewProof* proof=nullptr);
 static int BattleOwnedLifecycleFixture(kntwr_start_fn start,kntwr_stop_fn stop,
                                        volatile kntwr_status* state,kntwr_config config) {
     root[0x2829c]=1;
@@ -1553,8 +1568,13 @@ static int BattleOwnedLifecycleFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     const U workerCounts[]={0u,2u,0u};
     for(U workers:workerCounts) {
         config.workers=workers;
+        const U worldIdentity=*reinterpret_cast<U*>(model);
+        Put(model,0,0); // keep the monitor at WAITING_BATTLE until the authoritative empty birth is observed
         const U startResult=start(&config);
-        const bool admitted=startResult==0 && WaitActive(state,KNTWR_LOCO);
+        const bool birthed=startResult==0 && ObserveOwnedEmptyBirth(state);
+        Put(model,0,worldIdentity);
+        Check(birthed,"selected owned battle observes its authoritative empty SYSTEM birth");
+        const bool admitted=birthed && WaitActive(state,KNTWR_LOCO);
         if(!admitted) {
             const bool readable=ReadState(state,snapshot);
             fprintf(stderr,"owned Start workers=%u result=%u readable=%u phase=%u error=%u detail=%08X mask=%08X receipt=%u/%u arena=%u\n",
@@ -1585,8 +1605,13 @@ static int BattleOwnedLifecycleFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     config.scheduling_flags=KNTWR_BATTLE_DOD;
     config.workers=0;
     const U priorGeneration=snapshot.generation;
+    const U freshWorldIdentity=*reinterpret_cast<U*>(model);
+    Put(model,0,0);
     const U freshStart=start(&config);
-    const bool freshActive=freshStart==0 && WaitActive(state,KNTWR_LOCO);
+    const bool freshBirth=freshStart==0 && ObserveOwnedEmptyBirth(state);
+    Put(model,0,freshWorldIdentity);
+    Check(freshBirth,"selected restart observes a fresh authoritative empty SYSTEM birth");
+    const bool freshActive=freshBirth && WaitActive(state,KNTWR_LOCO);
     const bool freshRead=freshActive && ReadState(state,snapshot);
     const bool freshProof=freshRead && !snapshot.error &&
         snapshot.battle_words[0]==KNTWR_BATTLE_VERSION && snapshot.battle_words[21]==1 &&
@@ -1725,6 +1750,7 @@ static int VisualArenaFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile k
 struct AiFakeUnit { U* vtable; void* owner; };
 struct AiFakePlanner { AiFakeUnit* units[2]; U count, delayMs, calls, dispatches, flags, thread; };
 static volatile LONG aiFakeStale;
+static HANDLE aiTimerEntered,aiTimerRelease;
 static void __fastcall AiFakeLive(AiFakeUnit* unit,void*) {
     if(!unit->owner) { InterlockedIncrement(&aiFakeStale); return; }
     ++static_cast<AiFakePlanner*>(unit->owner)->dispatches;
@@ -1735,10 +1761,588 @@ static void __fastcall AiFakeThink(AiFakePlanner* planner,void*,U flag) {
     const U count=planner->count;
     planner->flags=(planner->flags<<1)|(flag&1u);
     planner->thread=GetCurrentThreadId();
+    if(aiTimerEntered) {
+        SetEvent(aiTimerEntered);
+        if(aiTimerRelease) WaitForSingleObject(aiTimerRelease,10000);
+    }
     Sleep(planner->delayMs);
     for(U i=0;i<count;++i)
         reinterpret_cast<void (__fastcall*)(AiFakeUnit*,void*)>(cached[i]->vtable[10])(cached[i],nullptr);
     ++planner->calls;
+}
+struct AiBoundaryCall { kntwr_ai_boundary_fn boundary; void* model; AiFakePlanner* planner; U flag,result; };
+static DWORD WINAPI AiBoundaryThread(void* value) {
+    auto call=static_cast<AiBoundaryCall*>(value);
+    call->result=call->boundary(call->model,call->planner,call->flag);
+    return 0;
+}
+using kntwr_timer_installed_dispatch_probe_fn=U (__stdcall*)(void*,void*,U);
+using kntwr_timer_worker_pre_observation_probe_fn=void (__stdcall*)(HANDLE,HANDLE);
+using kntwr_timer_worker_admission_pause_probe_fn=void (__stdcall*)(HANDLE,HANDLE);
+using kntwr_timer_worker_stream_stop_probe_fn=void (__stdcall*)();
+using kntwr_timer_installed_owner_pause_probe_fn=void (__stdcall*)(HANDLE,HANDLE);
+using kntwr_timer_installed_contention_scope_probe_fn=void (__stdcall*)(HANDLE,HANDLE);
+using kntwr_timer_installed_contention_probe_fn=U (__stdcall*)(void*);
+using kntwr_timer_installed_routes_probe_fn=U (__stdcall*)(void*);
+using kntwr_timer_installed_gate_routes_probe_fn=U (__stdcall*)(void*,U);
+enum TimerGateProbe : U {
+    TimerGateCollisionNormal=1u,
+    TimerGateCollisionFallback=2u,
+    TimerGateLocoNormal=3u,
+    TimerGateLocoFallback=4u,
+    TimerGateControllerDispatch=5u,
+    TimerGateControllerRefusal=6u,
+    TimerGateCollisionMixed=7u,
+    TimerGateOwnedCollision=8u,
+    TimerGateCensus=9u,
+    TimerGateOwnedLoco=10u,
+    TimerGateBrainStage=11u,
+    TimerGateSuppressObservation=0x100u,
+    TimerGateWrongObservation=0x200u,
+    TimerGateSkipControllerFallbackTarget=0x400u,
+    TimerGateWrongControllerFallbackTarget=0x800u,
+    TimerGateBranchCollisionNormal=1u<<0,
+    TimerGateBranchCollisionFallback=1u<<1,
+    TimerGateBranchLocoNormal=1u<<2,
+    TimerGateBranchLocoFallback=1u<<3,
+    TimerGateBranchControllerDispatch=1u<<4,
+    TimerGateBranchControllerRefusal=1u<<5,
+    TimerGateBranchOwnedCollision=1u<<6,
+    TimerGateBranchOwnedLoco=1u<<7,
+    TimerGateBranchCensus=1u<<8,
+    TimerGateBranchControllerFallbackTarget=1u<<9,
+    TimerGateBranchControllerWrongTarget=1u<<10
+};
+struct AiInstalledTimerCall {
+    kntwr_timer_installed_dispatch_probe_fn boundary;
+    void* model;
+    AiFakePlanner* planner;
+    U flag,result;
+};
+static DWORD WINAPI AiInstalledTimerThread(void* value) {
+    auto call=static_cast<AiInstalledTimerCall*>(value);
+    call->result=call->boundary(call->model,call->planner,call->flag);
+    return 0;
+}
+struct AiInstalledContentionCall {
+    kntwr_timer_installed_contention_probe_fn boundary;
+    void* model;
+    U thread,result;
+};
+static DWORD WINAPI AiInstalledContentionThread(void* value) {
+    auto call=static_cast<AiInstalledContentionCall*>(value);
+    call->thread=GetCurrentThreadId();
+    call->result=call->boundary(call->model);
+    return 0;
+}
+static uint16_t TimerRead16(const uint8_t* p) { return static_cast<uint16_t>(p[0]|(p[1]<<8)); }
+static U TimerRead32(const uint8_t* p) {
+    return static_cast<U>(p[0])|(static_cast<U>(p[1])<<8)|(static_cast<U>(p[2])<<16)|(static_cast<U>(p[3])<<24);
+}
+static uint64_t TimerRead64(const uint8_t* p) {
+    return TimerRead32(p)|(static_cast<uint64_t>(TimerRead32(p+4))<<32);
+}
+static const uint8_t* TimerLaneFrame(const uint8_t* ring,U lane,uint64_t sequence) {
+    const uint8_t* base=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+    return base+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE;
+}
+static bool TimerFrameValid(const uint8_t* slot,uint64_t sequence) {
+    const uint8_t* frame=slot+16;
+    const U count=TimerRead16(frame+120);
+    const U length=KNTWR_TIMER_FRAME_HEADER_BYTES+count*KNTWR_TIMER_RECORD_BYTES;
+    return !(TimerRead32(slot)&1u) && count>=KNTWR_TIMER_RECORD_COUNT && count<=KNTWR_TIMER_RECORD_MAX_COUNT &&
+           TimerRead32(slot+4)==length && length<=KNTWR_TIMER_FRAME_MAX_BYTES &&
+           TimerRead64(slot+8)==sequence && !memcmp(frame,"KNTWTM9",7) && frame[7]==0 &&
+           TimerRead16(frame+8)==KNTWR_TIMER_STREAM_ABI_MAJOR &&
+           TimerRead16(frame+10)==(count>KNTWR_TIMER_RECORD_COUNT ? 1u : 0u) &&
+           TimerRead16(frame+12)==KNTWR_TIMER_FRAME_HEADER_BYTES &&
+           TimerRead16(frame+14)==KNTWR_TIMER_RECORD_BYTES &&
+           TimerRead32(frame+16)==length && TimerRead64(frame+24)==sequence;
+}
+static const uint8_t* TimerRow(const uint8_t* frame,U index) {
+    return frame+KNTWR_TIMER_FRAME_HEADER_BYTES+index*KNTWR_TIMER_RECORD_BYTES;
+}
+static int AiTimerStreamFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                volatile kntwr_status* state,kntwr_config config) {
+    auto boundary=reinterpret_cast<kntwr_timer_installed_dispatch_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_installed_dispatch_probe_v9"));
+    auto preObservation=reinterpret_cast<kntwr_timer_worker_pre_observation_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_worker_pre_observation_probe_v9"));
+    auto admissionPause=reinterpret_cast<kntwr_timer_worker_admission_pause_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_worker_admission_pause_probe_v9"));
+    auto streamStop=reinterpret_cast<kntwr_timer_worker_stream_stop_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_worker_stream_stop_probe_v9"));
+    auto ownerPause=reinterpret_cast<kntwr_timer_installed_owner_pause_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_installed_owner_pause_probe_v9"));
+    auto scopePause=reinterpret_cast<kntwr_timer_installed_contention_scope_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_installed_contention_scope_probe_v9"));
+    auto contention=reinterpret_cast<kntwr_timer_installed_contention_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_installed_contention_probe_v9"));
+    auto ring=reinterpret_cast<const uint8_t*>(GetProcAddress(runtimeModule,"kntwr_timers_v9"));
+    auto trace=reinterpret_cast<volatile kntwr_trace_ring*>(GetProcAddress(runtimeModule,"kntwr_trace"));
+    Check(boundary!=nullptr && preObservation!=nullptr && admissionPause!=nullptr && streamStop!=nullptr && ownerPause!=nullptr && scopePause!=nullptr && contention!=nullptr &&
+          ring!=nullptr && trace!=nullptr,"installed timer AI lifecycle exports exist");
+    root[0x2829c]=0; Put(model,0xB0,A(armyManager));
+    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_PROFILE;
+    config.scheduling_flags=KNTWR_TIMER_STREAM;
+    config.main_thread_id=GetCurrentThreadId();
+    config.workers=0;
+    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),
+          "timer AI fixture activates the installed async route");
+    Check(RedirectImage(0x7D99F0,reinterpret_cast<const void*>(&AiFakeThink)),
+          "timer AI fixture installs the owned-image synthetic planner");
+    HANDLE ownerEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HANDLE ownerRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    Check(ownerEntered && ownerRelease,"installed timer contention fixture creates owner rendezvous");
+    if(ownerPause) ownerPause(ownerEntered,ownerRelease);
+    AiInstalledTimerCall ownerCall{boundary,model,nullptr,0,0};
+    HANDLE ownerThread=boundary ? CreateThread(nullptr,0,AiInstalledTimerThread,&ownerCall,0,nullptr) : nullptr;
+    Check(ownerThread && WaitForSingleObject(ownerEntered,5000)==WAIT_OBJECT_0,
+          "installed tick owner holds production TickGate before native return");
+    HANDLE bodyDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HANDLE scopeRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    Check(bodyDone && scopeRelease,"installed contention timing fixture creates body/scope rendezvous");
+    if(scopePause) scopePause(bodyDone,scopeRelease);
+    AiInstalledContentionCall contentionCall{contention,model,0,0};
+    HANDLE contentionThread=contention ? CreateThread(nullptr,0,AiInstalledContentionThread,&contentionCall,0,nullptr) : nullptr;
+    Check(contentionThread && WaitForSingleObject(bodyDone,5000)==WAIT_OBJECT_0,
+          "foreign installed tick reaches the rejected body/scope boundary");
+    Sleep(20);
+    if(scopeRelease) SetEvent(scopeRelease);
+    Check(contentionThread && WaitForSingleObject(contentionThread,5000)==WAIT_OBJECT_0,
+          "foreign installed tick executes the production rejected-owner path");
+    bool installedContentionData=false,installedContentionBodyValid=false;
+    U rejectedBodyCap=0,rejectedBodyArm=0;
+    uint64_t rejectedBodyHits=0;
+    uint64_t rejectedBodyUs=0,rejectedScopeUs=0;
+    if(ring && contentionCall.thread) {
+        for(U lane=1;lane<KNTWR_TIMER_LANES && !installedContentionData;++lane) {
+            const uint8_t* laneBase=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+            const uint64_t published=TimerRead64(laneBase+24);
+            const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+            for(uint64_t sequence=first;sequence<=published;++sequence) {
+                const uint8_t* slot=TimerLaneFrame(ring,lane,sequence);
+                if(!TimerFrameValid(slot,sequence)) continue;
+                const uint8_t* frame=slot+16;
+                if(TimerRead16(frame+20)==KNTWR_TIMER_FRAME_DATA && TimerRead32(frame+60)==contentionCall.thread &&
+                   TimerRead64(frame+72)==0 && (TimerRead16(frame+22)&KNTWR_TIMER_FRAME_UNJOINED) &&
+                   TimerRead64(frame+112)>=1) {
+                    installedContentionData=true;
+                    const uint64_t begin=TimerRead64(frame+80),end=TimerRead64(frame+88),frequency=TimerRead64(frame+96);
+                    if(end>=begin && frequency) {
+                        const uint64_t delta=end-begin;
+                        rejectedScopeUs=(delta/frequency)*1000000ull+((delta%frequency)*1000000ull)/frequency;
+                    }
+                    const uint8_t* body=TimerRow(frame,KNTWR_TIMER_RECORD_COUNT-1);
+                    rejectedBodyUs=TimerRead64(body+32);
+                    rejectedBodyCap=TimerRead32(body+4);
+                    rejectedBodyArm=TimerRead32(body+8);
+                    rejectedBodyHits=TimerRead64(body+24);
+                    installedContentionBodyValid=(rejectedBodyCap&KNTWR_TIMER_CAP_REQUIRED)==KNTWR_TIMER_CAP_REQUIRED &&
+                        rejectedBodyArm==(KNTWR_TIMER_ARMED_AT_START|KNTWR_TIMER_ARMED_WHOLE_SCOPE) && rejectedBodyHits==1;
+                }
+            }
+        }
+    }
+    Check(installedContentionData,"installed rejected tick publishes truthful UNJOINED outer bypass");
+    Check(installedContentionBodyValid && rejectedBodyUs>=1000,
+          "rejected tick reports independently measurable body work with valid hit metadata");
+    Check(rejectedScopeUs>=rejectedBodyUs+10000,
+          "rejected tick body duration excludes the controlled post-body scope interval");
+    if(scopePause) scopePause(nullptr,nullptr);
+    SetEvent(ownerRelease);
+    if(ownerThread) Check(WaitForSingleObject(ownerThread,5000)==WAIT_OBJECT_0,
+                          "installed tick owner exits after contention witness");
+    if(ownerPause) ownerPause(nullptr,nullptr);
+    if(contentionThread) CloseHandle(contentionThread);
+    if(ownerThread) CloseHandle(ownerThread);
+    if(ownerEntered) CloseHandle(ownerEntered);
+    if(ownerRelease) CloseHandle(ownerRelease);
+    if(bodyDone) CloseHandle(bodyDone);
+    if(scopeRelease) CloseHandle(scopeRelease);
+    printf("AI installed contention witness: worker_tid=%u unjoined_bypass=%u body_cap=%u body_arm=%u body_hits=%llu body_us=%llu scope_us=%llu\n",
+           contentionCall.thread,installedContentionData ? 1u : 0u,
+           rejectedBodyCap,rejectedBodyArm,static_cast<unsigned long long>(rejectedBodyHits),
+           static_cast<unsigned long long>(rejectedBodyUs),static_cast<unsigned long long>(rejectedScopeUs));
+    AiFakePlanner planner={}; planner.delayMs=5;
+    Check(boundary && boundary(model,&planner,1)==1 && planner.calls==1 && planner.thread!=GetCurrentThreadId(),
+          "normal installed async planner completes on production AiWorkerMain");
+    const LONG normalCalls=planner.calls;
+    bool opaqueWorkerData=false,opaqueDescendantsUnavailable=false;
+    if(ring && !memcmp(ring,"KNTWTR9",7) && TimerRead16(ring+8)==KNTWR_TIMER_STREAM_ABI_MAJOR) {
+        for(U lane=0;lane<KNTWR_TIMER_LANES;++lane) {
+            const uint8_t* laneBase=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+            const uint64_t published=TimerRead64(laneBase+24);
+            const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+            for(uint64_t sequence=first;sequence<=published;++sequence) {
+                const uint8_t* slot=TimerLaneFrame(ring,lane,sequence);
+                if(!TimerFrameValid(slot,sequence)) continue;
+                const uint8_t* frame=slot+16;
+                const uint16_t type=TimerRead16(frame+20),flags=TimerRead16(frame+22);
+                if(lane==0 && type==KNTWR_TIMER_FRAME_STATUS) {
+                    bool unavailable=true;
+                    for(U site=40;site<=45;++site) {
+                        const uint8_t* row=TimerRow(frame,site);
+                        unavailable=unavailable && !TimerRead32(row+4) && !TimerRead32(row+8) && !TimerRead32(row+20);
+                    }
+                    opaqueDescendantsUnavailable=opaqueDescendantsUnavailable || unavailable;
+                }
+                if(type==KNTWR_TIMER_FRAME_DATA && (flags&KNTWR_TIMER_FRAME_UNJOINED) &&
+                   TimerRead32(frame+60)==planner.thread && !TimerRead64(frame+72) &&
+                   TimerRead64(frame+112)>=1) opaqueWorkerData=true;
+            }
+        }
+    }
+    Check(opaqueWorkerData && opaqueDescendantsUnavailable,
+          "normal opaque async completion counts its known outer bypass while descendants stay unavailable");
+    printf("AI opaque timer witness: worker_tid=%u unassigned_bypass=%u descendants_40_45_unavailable=%u\n",
+           planner.thread,opaqueWorkerData ? 1u : 0u,opaqueDescendantsUnavailable ? 1u : 0u);
+    HANDLE preEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HANDLE preRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    Check(preEntered && preRelease,"timer AI fixture creates pre-observation rendezvous");
+    if(preObservation) preObservation(preEntered,preRelease);
+    AiInstalledTimerCall call={boundary,model,&planner,1,0};
+    HANDLE owner=CreateThread(nullptr,0,AiInstalledTimerThread,&call,0,nullptr);
+    const DWORD ownerTid=owner ? GetThreadId(owner) : 0;
+    Check(owner && WaitForSingleObject(preEntered,5000)==WAIT_OBJECT_0 && planner.calls==normalCalls,
+          "production AiWorkerMain is claimed and paused before timer observation admission");
+    StopCall stopping={stop,0xffffffffu};
+    HANDLE stopper=CreateThread(nullptr,0,ConcurrentStop,&stopping,0,nullptr);
+    Check(stopper!=nullptr,"timer AI fixture starts concurrent runtime Stop");
+    kntwr_status restoring={};
+    bool sawRestoring=false;
+    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(1))
+        if(ReadState(state,restoring) && restoring.phase==KNTWR_RESTORING) { sawRestoring=true; break; }
+    Check(sawRestoring && stopper && WaitForSingleObject(stopper,0)==WAIT_TIMEOUT,
+          "Stop disarms the timer stream but waits for claimed pre-observation work");
+    if(preRelease) SetEvent(preRelease);
+    Check(owner && WaitForSingleObject(owner,5000)==WAIT_OBJECT_0 && call.result==1 && planner.calls==normalCalls+1,
+          "TickGateBody -> SiteCall34 -> installed planner route returns after the real worker completes");
+    Check(stopper && WaitForSingleObject(stopper,5000)==WAIT_OBJECT_0 && stopping.result==0,
+          "runtime Stop joins the worker and completes without abandoning open timer work");
+
+    bool startStatus=false,stopStatus=false,installedData=false;
+    uint64_t entryEpoch=0,dataEpoch=0,stopEpoch=0,ownerInstance=0,ownerInvocation=0,siteHits=0,siteUs=0;
+    if(ring && !memcmp(ring,"KNTWTR9",7) && TimerRead16(ring+8)==KNTWR_TIMER_STREAM_ABI_MAJOR) {
+        for(U lane=0;lane<KNTWR_TIMER_LANES;++lane) {
+            const uint8_t* laneBase=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+            const uint64_t published=TimerRead64(laneBase+24);
+            const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+            for(uint64_t sequence=first;sequence<=published;++sequence) {
+                const uint8_t* slot=TimerLaneFrame(ring,lane,sequence);
+                if(!TimerFrameValid(slot,sequence)) continue;
+                const uint8_t* frame=slot+16;
+                const uint16_t type=TimerRead16(frame+20),flags=TimerRead16(frame+22);
+                const uint64_t epoch=TimerRead64(frame+48);
+                const uint8_t* route34=TimerRow(frame,34);
+                if(lane==0 && type==KNTWR_TIMER_FRAME_STATUS) {
+                    if(TimerRead32(route34+20)==13u && TimerRead32(route34+8)==KNTWR_TIMER_ARMED_AT_START) {
+                        startStatus=true; entryEpoch=epoch;
+                    } else if(startStatus && epoch==entryEpoch+1 && !TimerRead32(route34+4) &&
+                              !TimerRead32(route34+8) && !TimerRead32(route34+20)) {
+                        stopStatus=true; stopEpoch=epoch;
+                    }
+                }
+                if(type!=KNTWR_TIMER_FRAME_DATA || (flags&KNTWR_TIMER_FRAME_UNJOINED) ||
+                   TimerRead32(frame+60)!=ownerTid || TimerRead64(frame+72)==0 ||
+                   TimerRead32(route34+20)!=13u) continue;
+                siteHits=TimerRead64(route34+24); siteUs=TimerRead64(route34+32);
+                if(!siteHits || !siteUs) continue;
+                installedData=true; dataEpoch=epoch; ownerInstance=TimerRead64(frame+64);
+                ownerInvocation=TimerRead64(frame+72);
+            }
+        }
+    }
+    Check(startStatus && entryEpoch,"STATUS declares installed route 13 before use");
+    Check(stopStatus && stopEpoch==entryEpoch+1,"Stop publishes the next disarmed STATUS epoch");
+    Check(installedData && ownerInstance && ownerInvocation && dataEpoch==entryEpoch,
+          "installed TickGateBody/SiteCall34 DATA retains entry epoch, identity, hit and duration");
+    Check(planner.thread && planner.thread!=ownerTid,"production AiWorkerMain executes the installed planner callee");
+    Check(TimerRead32(ring+64)>=1 && (TimerRead32(ring+68)&1u),
+          "claimed-before-observation worker crossing Stop is explicit unknown loss, never silent completeness");
+    printf("AI installed timer fixture: owner_tid=%u worker_tid=%u owner_instance=%llu invocation=%llu entry_epoch=%llu stop_epoch=%llu route34=13 hits=%llu us=%llu pre_observation_loss=%u open_stop=%u\n",
+           ownerTid,planner.thread,static_cast<unsigned long long>(ownerInstance),static_cast<unsigned long long>(ownerInvocation),static_cast<unsigned long long>(entryEpoch),
+           static_cast<unsigned long long>(stopEpoch),static_cast<unsigned long long>(siteHits),
+           static_cast<unsigned long long>(siteUs),TimerRead32(ring+64),sawRestoring ? 1u : 0u);
+    if(preObservation) preObservation(nullptr,nullptr);
+
+    // Exercise the later Stop race: the worker has passed its initial Armed
+    // check and is paused inside capture_observation. The failed admission and
+    // caller-owned timer expectation are one omitted observation, not two.
+    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),
+          "timer AI fixture restarts for inside-admission Stop accounting");
+    HANDLE admissionEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HANDLE admissionRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    Check(admissionEntered && admissionRelease,"inside-admission Stop fixture creates rendezvous");
+    if(admissionPause) admissionPause(admissionEntered,admissionRelease);
+    const U admissionLossBefore=ring ? TimerRead32(ring+64) : 0;
+    AiInstalledTimerCall admissionCall={boundary,model,&planner,1,0};
+    HANDLE admissionOwner=CreateThread(nullptr,0,AiInstalledTimerThread,&admissionCall,0,nullptr);
+    Check(admissionOwner && WaitForSingleObject(admissionEntered,5000)==WAIT_OBJECT_0,
+          "production AiWorkerMain pauses inside timer observation admission");
+    if(streamStop) streamStop();
+    if(admissionRelease) SetEvent(admissionRelease);
+    Check(admissionOwner && WaitForSingleObject(admissionOwner,5000)==WAIT_OBJECT_0 && admissionCall.result==1,
+          "inside-admission worker returns after failed timer admission");
+    const U admissionLossAfter=ring ? TimerRead32(ring+64) : UINT32_MAX;
+    Check(admissionLossAfter==admissionLossBefore+1,
+          "inside-admission Stop charges one omitted worker observation exactly once");
+    printf("AI worker admission Stop witness: loss_before=%u loss_after=%u omitted=1\n",
+           admissionLossBefore,admissionLossAfter);
+    if(admissionPause) admissionPause(nullptr,nullptr);
+    if(admissionOwner) CloseHandle(admissionOwner);
+    if(admissionEntered) CloseHandle(admissionEntered);
+    if(admissionRelease) CloseHandle(admissionRelease);
+    Check(stop(nullptr)==0,"inside-admission fixture completes full runtime Stop after worker return");
+
+    config.scheduling_flags=0;
+    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),
+          "timer opt-out fixture restarts PROFILE with the same installed async route");
+    HANDLE disabledOwnerEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HANDLE disabledOwnerRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    Check(disabledOwnerEntered && disabledOwnerRelease,
+          "timer opt-out contention fixture creates owner rendezvous");
+    if(ownerPause) ownerPause(disabledOwnerEntered,disabledOwnerRelease);
+    AiInstalledTimerCall disabledOwnerCall{boundary,model,nullptr,0,0};
+    HANDLE disabledOwner=boundary ? CreateThread(nullptr,0,AiInstalledTimerThread,&disabledOwnerCall,0,nullptr) : nullptr;
+    Check(disabledOwner && WaitForSingleObject(disabledOwnerEntered,5000)==WAIT_OBJECT_0,
+          "timer opt-out owner holds production TickGate");
+    const U disabledLossBefore=ring ? TimerRead32(ring+64) : 0;
+    AiInstalledContentionCall disabledContentionCall{contention,model,0,0};
+    HANDLE disabledContention=contention ? CreateThread(nullptr,0,AiInstalledContentionThread,&disabledContentionCall,0,nullptr) : nullptr;
+    Check(disabledContention && WaitForSingleObject(disabledContention,5000)==WAIT_OBJECT_0,
+          "timer opt-out foreign tick executes the contended production path");
+    const U disabledLossAfter=ring ? TimerRead32(ring+64) : UINT32_MAX;
+    Check(disabledLossAfter==disabledLossBefore,
+          "TIMER_STREAM-disabled contention does not mutate timer loss state");
+    if(disabledOwnerRelease) SetEvent(disabledOwnerRelease);
+    if(disabledOwner) Check(WaitForSingleObject(disabledOwner,5000)==WAIT_OBJECT_0,
+                            "timer opt-out owner exits after contention discriminator");
+    if(ownerPause) ownerPause(nullptr,nullptr);
+    printf("AI timer opt-out contention witness: loss_before=%u loss_after=%u delta=%u\n",
+           disabledLossBefore,disabledLossAfter,disabledLossAfter-disabledLossBefore);
+    if(disabledContention) CloseHandle(disabledContention);
+    if(disabledOwner) CloseHandle(disabledOwner);
+    if(disabledOwnerEntered) CloseHandle(disabledOwnerEntered);
+    if(disabledOwnerRelease) CloseHandle(disabledOwnerRelease);
+    const U writtenBefore=trace ? trace->written : 0;
+    Check(boundary && boundary(model,&planner,1)==1,
+          "timer opt-out first PROFILE tick executes installed SiteCall34");
+    Check(boundary && boundary(model,nullptr,0)==0,
+          "timer opt-out second PROFILE tick executes no timed site");
+    bool resetAcrossTicks=false;
+    if(trace && trace->written>=writtenBefore+2) {
+        const U secondIndex=(trace->head+KNTWR_TRACE_ENTRIES-1)%KNTWR_TRACE_ENTRIES;
+        const U firstIndex=(trace->head+KNTWR_TRACE_ENTRIES-2)%KNTWR_TRACE_ENTRIES;
+        resetAcrossTicks=trace->ring[firstIndex].site_calls[34]>=1 && trace->ring[secondIndex].site_calls[34]==0 &&
+                         trace->ring[secondIndex].site_us[34]==0;
+    }
+    Check(resetAcrossTicks,
+          "two PROFILE ticks with TIMER_STREAM opted out reset ordinary site counters between ticks");
+    printf("AI timer opt-out witness: first_site34_calls=%u second_site34_calls=%u second_site34_us=%u reset=%u\n",
+           trace && trace->written>=writtenBefore+2 ? trace->ring[(trace->head+KNTWR_TRACE_ENTRIES-2)%KNTWR_TRACE_ENTRIES].site_calls[34] : 0u,
+           trace && trace->written>=writtenBefore+2 ? trace->ring[(trace->head+KNTWR_TRACE_ENTRIES-1)%KNTWR_TRACE_ENTRIES].site_calls[34] : UINT32_MAX,
+           trace && trace->written>=writtenBefore+2 ? trace->ring[(trace->head+KNTWR_TRACE_ENTRIES-1)%KNTWR_TRACE_ENTRIES].site_us[34] : UINT32_MAX,
+           resetAcrossTicks ? 1u : 0u);
+    Check(stop(nullptr)==0,"timer opt-out fixture stops after the two-tick reset witness");
+    if(owner) CloseHandle(owner);
+    if(stopper) CloseHandle(stopper);
+    if(preEntered) CloseHandle(preEntered);
+    if(preRelease) CloseHandle(preRelease);
+    return failures ? 1 : 0;
+}
+static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                            volatile kntwr_status* state,kntwr_config config) {
+    auto probe=reinterpret_cast<kntwr_timer_installed_gate_routes_probe_fn>(
+        GetProcAddress(runtimeModule,"kntwr_timer_installed_gate_routes_probe_v9"));
+    auto ring=reinterpret_cast<const uint8_t*>(GetProcAddress(runtimeModule,"kntwr_timers_v9"));
+    Check(probe!=nullptr && ring!=nullptr,"branch-sensitive installed gate-route probe and ABI9 ring exports exist");
+    root[0x2829c]=1; BindLocoScene(true); Put(armyManager,8,A(model)); Put(model,0xB0,A(armyManager));
+    config.main_thread_id=GetCurrentThreadId();
+    config.workers=0;
+    const U tid=GetCurrentThreadId();
+    char rawPath[2048]={};
+    const DWORD rawPathBytes=GetEnvironmentVariableA("KNTWR_TIMER_ROUTE_MATRIX_RAW",rawPath,sizeof(rawPath));
+    const bool rawRequested=rawPathBytes && rawPathBytes<sizeof(rawPath);
+    uint8_t* rawCopies=rawRequested ? static_cast<uint8_t*>(VirtualAlloc(nullptr,
+        24u*KNTWR_TIMER_FRAME_MAX_BYTES,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)) : nullptr;
+    U rawCopyBytes[24]{},rawCopyCount=0;
+    struct Witness {
+        bool status=false,data=false;
+        uint64_t epoch=0,invocation=0,hits5=0,hits13=0,hits33=0,hits106=0;
+        U route5=0,route13=0,route33=0,route106=0,quality5=0,branches=0;
+        U status5=0,status13=0,status33=0,status106=0,caps106=0,arming106=0;
+        const uint8_t* statusFrame=nullptr; const uint8_t* dataFrame=nullptr;
+        U statusBytes=0,dataBytes=0;
+    };
+    const auto latest=[&]() {
+        Witness witness{};
+        if(ring && !memcmp(ring,"KNTWTR9",7) && TimerRead16(ring+8)==KNTWR_TIMER_STREAM_ABI_MAJOR) {
+            for(U lane=0;lane<KNTWR_TIMER_LANES;++lane) {
+                const uint8_t* laneBase=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+                const uint64_t published=TimerRead64(laneBase+24);
+                const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+                for(uint64_t sequence=first;sequence<=published;++sequence) {
+                    const uint8_t* slot=TimerLaneFrame(ring,lane,sequence);
+                    if(!TimerFrameValid(slot,sequence)) continue;
+                    const uint8_t* frame=slot+16;
+                    const uint16_t type=TimerRead16(frame+20);
+                    const uint64_t epoch=TimerRead64(frame+48);
+                    if(lane==0 && type==KNTWR_TIMER_FRAME_STATUS && epoch>=witness.epoch) {
+                        const uint8_t* row5=TimerRow(frame,5); const uint8_t* row13=TimerRow(frame,13);
+                        const uint8_t* row33=TimerRow(frame,33); const uint8_t* row106=TimerRow(frame,106);
+                        witness={}; witness.status=true; witness.epoch=epoch;
+                        witness.statusFrame=frame; witness.statusBytes=TimerRead32(slot+4);
+                        witness.status5=TimerRead32(row5+20); witness.status13=TimerRead32(row13+20);
+                        witness.status33=TimerRead32(row33+20); witness.status106=TimerRead32(row106+20);
+                        witness.caps106=TimerRead32(row106+4); witness.arming106=TimerRead32(row106+8);
+                    }
+                }
+            }
+            for(U lane=1;lane<KNTWR_TIMER_LANES;++lane) {
+                const uint8_t* laneBase=ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+                const uint64_t published=TimerRead64(laneBase+24);
+                const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+                for(uint64_t sequence=first;sequence<=published;++sequence) {
+                    const uint8_t* slot=TimerLaneFrame(ring,lane,sequence);
+                    if(!TimerFrameValid(slot,sequence)) continue;
+                    const uint8_t* frame=slot+16;
+                    if(TimerRead16(frame+20)!=KNTWR_TIMER_FRAME_DATA || TimerRead64(frame+48)!=witness.epoch ||
+                       TimerRead32(frame+60)!=tid || !TimerRead64(frame+72)) continue;
+                    const uint8_t* row5=TimerRow(frame,5); const uint8_t* row13=TimerRow(frame,13);
+                    const uint8_t* row33=TimerRow(frame,33); const uint8_t* row106=TimerRow(frame,106);
+                    witness.data=true; witness.invocation=TimerRead64(frame+72);
+                    witness.dataFrame=frame; witness.dataBytes=TimerRead32(slot+4);
+                    witness.route5=TimerRead32(row5+20); witness.route13=TimerRead32(row13+20);
+                    witness.route33=TimerRead32(row33+20); witness.route106=TimerRead32(row106+20);
+                    witness.hits5=TimerRead64(row5+24); witness.hits13=TimerRead64(row13+24);
+                    witness.hits33=TimerRead64(row33+24); witness.hits106=TimerRead64(row106+24);
+                    witness.quality5=TimerRead32(row5+12);
+                }
+            }
+        }
+        return witness;
+    };
+    U positiveCount=0;
+    const auto run=[&](const char* label,U enabled,U scheduling,U collideLod,U scenario,U branchMask,
+                       U site,U expectedRoute,uint64_t expectedHits,bool record=true) {
+        kntwr_config next=config;
+        next.enabled_mask=enabled; next.scheduling_flags=KNTWR_TIMER_STREAM|scheduling;
+        next.collide_lod_m=collideLod; next.main_thread_id=tid; next.workers=0;
+        const U startResult=start(&next);
+        const bool active=startResult==0 && WaitActive(state,next.enabled_mask);
+        Check(active,label);
+        const U branches=active && probe ? probe(model,scenario) : 0;
+        Check((branches&branchMask)==branchMask,"production gate branch evidence matches the requested route scenario");
+        Witness witness=latest();
+        witness.branches=branches;
+        Check(witness.status && witness.data && witness.epoch && witness.invocation,
+              "STATUS precedes branch-sensitive installed-gate DATA");
+        U route=0; uint64_t hits=0;
+        if(site==5) { route=witness.route5; hits=witness.hits5; }
+        else if(site==13) { route=witness.route13; hits=witness.hits13; }
+        else if(site==33) { route=witness.route33; hits=witness.hits33; }
+        else { route=witness.route106; hits=witness.hits106; }
+        Check(route==expectedRoute && hits==expectedHits,
+              "DATA route and hit count agree with the independently recorded production gate branch");
+        if(record && rawCopies && rawCopyCount+2<=sizeof(rawCopyBytes)/sizeof(rawCopyBytes[0]) &&
+           witness.statusFrame && witness.dataFrame && witness.statusBytes<=KNTWR_TIMER_FRAME_MAX_BYTES &&
+           witness.dataBytes<=KNTWR_TIMER_FRAME_MAX_BYTES) {
+            memcpy(rawCopies+rawCopyCount*KNTWR_TIMER_FRAME_MAX_BYTES,witness.statusFrame,witness.statusBytes);
+            rawCopyBytes[rawCopyCount++]=witness.statusBytes;
+            memcpy(rawCopies+rawCopyCount*KNTWR_TIMER_FRAME_MAX_BYTES,witness.dataFrame,witness.dataBytes);
+            rawCopyBytes[rawCopyCount++]=witness.dataBytes;
+        }
+        Check(stop(nullptr)==0,"branch-sensitive installed route generation stops cleanly");
+        if(record) ++positiveCount;
+        return witness;
+    };
+    const Witness collision=run("collision normal gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+        TimerGateCollisionNormal,TimerGateBranchCollisionNormal,5,5u,1);
+    const Witness collisionFallback=run("collision fallback gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+        TimerGateCollisionFallback,TimerGateBranchCollisionFallback,5,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
+    const Witness loco=run("LOCO normal gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
+        TimerGateLocoNormal,TimerGateBranchLocoNormal,13,7u,1);
+    const Witness locoFallback=run("LOCO fallback gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
+        TimerGateLocoFallback,TimerGateBranchLocoFallback,13,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
+    const Witness controller=run("controller dispatch gate activates",KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,0,0,
+        TimerGateControllerDispatch,TimerGateBranchControllerDispatch,33,10u,1);
+    const Witness controllerRefusal=run("controller refusal gate activates",KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,0,0,
+        TimerGateControllerRefusal,TimerGateBranchControllerRefusal|TimerGateBranchControllerFallbackTarget,
+        33,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
+    const Witness mixed=run("collision mixed-route gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+        TimerGateCollisionMixed,TimerGateBranchCollisionNormal|TimerGateBranchCollisionFallback,5,UINT32_MAX,2);
+    Check((mixed.quality5&(KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN))==
+          (KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN),
+          "mixed installed collision routes retain partial/coverage-unknown quality");
+    const Witness owned=run("owned BATTLE_DOD collision gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+        TimerGateOwnedCollision,TimerGateBranchOwnedCollision,5,6u,1);
+    const Witness ownedLoco=run("owned BATTLE_DOD movement gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
+        TimerGateOwnedLoco,TimerGateBranchOwnedLoco,13,8u,1);
+    const Witness censusDisabled=run("requested collision census with COLLIDE activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,
+        KNTWR_COLLIDE_CENSUS,TimerGateCensus,TimerGateBranchCensus,106,0u,0);
+    Check(!censusDisabled.status106 && !censusDisabled.caps106 && !censusDisabled.arming106,
+          "requested-but-COLLIDE-disabled census remains unavailable rather than measured zero");
+    const Witness censusEnabled=run("requested collision census without COLLIDE activates",KNTWR_PROFILE,0,
+        KNTWR_COLLIDE_CENSUS,TimerGateCensus,TimerGateBranchCensus,106,1u,1);
+    Check(censusEnabled.status106==1u && (censusEnabled.caps106&KNTWR_TIMER_CAP_REQUIRED)==KNTWR_TIMER_CAP_REQUIRED &&
+          censusEnabled.arming106==KNTWR_TIMER_ARMED_AT_START,
+          "requested census positive control is declared, armed and observed");
+    const auto negative=[&](U mutation,const char* label) {
+        kntwr_config next=config; next.enabled_mask=KNTWR_PROFILE|KNTWR_COLLIDE;
+        next.scheduling_flags=KNTWR_TIMER_STREAM; next.main_thread_id=tid; next.workers=0;
+        Check(start(&next)==0 && WaitActive(state,next.enabled_mask),label);
+        const U branches=probe ? probe(model,TimerGateCollisionFallback|mutation) : 0;
+        const Witness witness=latest();
+        Check((branches&TimerGateBranchCollisionFallback)!=0 && witness.status && witness.data,
+              "negative control still executes the collision fallback decision branch");
+        Check(witness.route5!=(1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED),
+              "wrong or missing route observation is rejected by the branch-sensitive witness");
+        Check(stop(nullptr)==0,"negative branch-sensitivity generation stops cleanly");
+    };
+    negative(TimerGateSuppressObservation,"missing-observation negative control activates");
+    negative(TimerGateWrongObservation,"wrong-observation negative control activates");
+    const auto controllerTransferNegative=[&](U mutation,U expectedDestination,const char* label) {
+        kntwr_config next=config; next.enabled_mask=KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL;
+        next.scheduling_flags=KNTWR_TIMER_STREAM; next.main_thread_id=tid; next.workers=0;
+        Check(start(&next)==0 && WaitActive(state,next.enabled_mask),label);
+        const U branches=probe ? probe(model,TimerGateControllerRefusal|mutation) : 0;
+        Check((branches&TimerGateBranchControllerRefusal)!=0,
+              "controller transfer negative still executes the refusal observation branch");
+        Check((branches&TimerGateBranchControllerFallbackTarget)==0 &&
+              (branches&TimerGateBranchControllerWrongTarget)==expectedDestination,
+              "controller transfer witness rejects a skipped or wrong downstream destination");
+        Check(stop(nullptr)==0,"controller transfer negative generation stops cleanly");
+        return branches;
+    };
+    const U skippedControllerTarget=controllerTransferNegative(TimerGateSkipControllerFallbackTarget,0,
+        "skipped controller fallback destination negative activates");
+    const U wrongControllerTarget=controllerTransferNegative(TimerGateWrongControllerFallbackTarget,TimerGateBranchControllerWrongTarget,
+        "wrong controller fallback destination negative activates");
+    if(rawRequested) {
+        printf("installed gate route raw frames: copied=%u expected=%u\n",rawCopyCount,positiveCount*2);
+        HANDLE raw=CreateFileA(rawPath,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        bool written=raw!=INVALID_HANDLE_VALUE && rawCopies && rawCopyCount==positiveCount*2;
+        for(U i=0;written && i<rawCopyCount;++i) {
+            DWORD bytes=0;
+            const uint8_t* frame=rawCopies+i*KNTWR_TIMER_FRAME_MAX_BYTES;
+            written=WriteFile(raw,frame,rawCopyBytes[i],&bytes,nullptr) && bytes==rawCopyBytes[i];
+        }
+        if(raw!=INVALID_HANDLE_VALUE) CloseHandle(raw);
+        Check(written,"raw branch-sensitive route witness persists every positive STATUS/DATA prefix without claiming completeness");
+    }
+    if(rawCopies) VirtualFree(rawCopies,0,MEM_RELEASE);
+    printf("installed gate route matrix: tid=%u collision(epoch=%llu invocation=%llu normal=%u fallback=%u) loco(epoch=%llu invocation=%llu normal=%u fallback=%u) controller=%u refusal=%u controller_target=%u skipped_target=%u wrong_target=%u mixed=%u owned=%u/%u census=%u/%u positives=%u\n",
+           tid,static_cast<unsigned long long>(collision.epoch),static_cast<unsigned long long>(collision.invocation),
+           collision.route5,collisionFallback.route5,static_cast<unsigned long long>(loco.epoch),
+           static_cast<unsigned long long>(loco.invocation),loco.route13,locoFallback.route13,
+           controller.route33,controllerRefusal.route33,
+           (controllerRefusal.branches&TimerGateBranchControllerFallbackTarget)!=0,
+           (skippedControllerTarget&TimerGateBranchControllerFallbackTarget)!=0,
+           (wrongControllerTarget&TimerGateBranchControllerWrongTarget)!=0,
+           mixed.route5,owned.route5,ownedLoco.route13,
+           censusDisabled.route106,censusEnabled.route106,positiveCount);
+    return failures ? 1 : 0;
 }
 static int AiCompletionFixture(bool controller,kntwr_start_fn start,kntwr_stop_fn stop,
                                volatile kntwr_status* state,kntwr_config config) {
@@ -4200,7 +4804,15 @@ static int BattleOwnedTransitionFixture(U mode,kntwr_start_fn start,kntwr_stop_f
         if(activationRendezvous.release) CloseHandle(activationRendezvous.release);
         activationRendezvous={};
     };
-    Check(start(&config)==0,"accept selected native transition activation");
+    const U worldIdentity=*reinterpret_cast<U*>(model);
+    Put(model,0,0); // prevent activation from outrunning the test-owned empty-birth observer
+    const U started=start(&config);
+    Check(started==0,"accept selected native transition activation");
+    // Every fresh selected generation needs the authoritative constructor-owned empty
+    // SYSTEM birth (installed 0x593DBC observer) before owned activation can bind.
+    const bool birthed=started==0 && ObserveOwnedEmptyBirth(state);
+    Put(model,0,worldIdentity);
+    Check(birthed,"selected owned transition observes its authoritative empty SYSTEM birth");
     kntwr_status snapshot{};
     unsigned char frame[0x100]{};
     DWORD previous=0;
@@ -4237,6 +4849,12 @@ static int BattleOwnedTransitionFixture(U mode,kntwr_start_fn start,kntwr_stop_f
               "first activation invocation keeps a real epoch through nonempty native formation publication");
     }
     active=SyncWaitActive(state,KNTWR_LOCO,model);
+    if(!active) {
+        const bool readable=ReadState(state,snapshot);
+        fprintf(stderr,"owned transition mode=%u readable=%u phase=%u error=%u detail=%08X mask=%08X receipt=%u/%u\n",
+                mode,readable?1u:0u,snapshot.phase,snapshot.error,snapshot.error_detail,
+                snapshot.active_mask,snapshot.battle_words[0],snapshot.battle_words[21]);
+    }
     Check(active && activationBoundaries==capturesBefore,
           "selected admission uses real native ticks, never an exported activation boundary");
     if(active && conflict) {
@@ -4377,9 +4995,106 @@ static int BattleOwnedTransitionFixture(U mode,kntwr_start_fn start,kntwr_stop_f
 }
 // Terminal children observe real refusal paths. Their IAT seams forward every
 // OS call; they never supply an owner, epoch, completion or successful restore.
+struct NativeViewAllocationProof {
+    NativeViewAllocationProof* next;
+    uint64_t bytes;
+};
+struct NativeViewProofView {
+    U system, model, outer, context;
+    uint64_t systemGeneration, generation;
+};
+struct NativeViewRecordProof {
+    NativeViewRecordProof *next, *parent, *gate, *contexts, *current;
+    NativeViewProofView view;
+    volatile LONG readers, references, state;
+    U writer, writerDepth;
+    LONG resumeState;
+    bool retiring, ended;
+};
+static_assert(sizeof(NativeViewAllocationProof)==16 && sizeof(NativeViewRecordProof)==88,
+              "native-view proof mirrors the pinned Win32 allocation and record layouts");
+struct BattleNativeViewProof {
+    NativeViewAllocationProof* blocks[2];
+    NativeViewRecordProof *system, *observation;
+    HANDLE heaps[2];
+    DWORD flags[2];
+    SIZE_T requested[2];
+    U count;
+    bool overflow, valid;
+    uint64_t systemGeneration, observationGeneration, bytes;
+};
+using NativeViewHeapAlloc=LPVOID (WINAPI*)(HANDLE,DWORD,SIZE_T);
+static NativeViewHeapAlloc nativeViewHeapAllocOriginal;
+static BattleNativeViewProof* nativeViewBirthCapture;
+static DWORD nativeViewBirthThread;
+static LPVOID WINAPI CaptureNativeViewHeapAlloc(HANDLE heap,DWORD flags,SIZE_T bytes) {
+    LPVOID result=nativeViewHeapAllocOriginal(heap,flags,bytes);
+    auto* proof=nativeViewBirthCapture;
+    if(proof && GetCurrentThreadId()==nativeViewBirthThread) {
+        const U index=proof->count++;
+        if(index<2) {
+            proof->blocks[index]=static_cast<NativeViewAllocationProof*>(result);
+            proof->heaps[index]=heap; proof->flags[index]=flags; proof->requested[index]=bytes;
+        } else proof->overflow=true;
+    }
+    return result;
+}
+static LONG NativeViewLoad(const volatile LONG& value) {
+    return InterlockedCompareExchange(const_cast<volatile LONG*>(&value),0,0);
+}
+static bool NativeViewProofLive(const BattleNativeViewProof& proof) {
+    if(!proof.valid || proof.count!=2 || proof.overflow || !proof.system || !proof.observation) return false;
+    const HANDLE heap=GetProcessHeap();
+    SIZE_T sizes[2]{};
+    for(U i=0;i<2;++i) {
+        if(!proof.blocks[i] || proof.heaps[i]!=heap || proof.flags[i]!=HEAP_ZERO_MEMORY ||
+           proof.requested[i]!=sizeof(NativeViewAllocationProof)+sizeof(NativeViewRecordProof) ||
+           !HeapValidate(heap,0,proof.blocks[i])) return false;
+        sizes[i]=HeapSize(heap,0,proof.blocks[i]);
+        if(sizes[i]==static_cast<SIZE_T>(-1) || proof.blocks[i]->bytes!=sizes[i]) return false;
+    }
+    const auto* systemBlock=proof.blocks[0]; const auto* observationBlock=proof.blocks[1];
+    const auto* system=proof.system; const auto* observation=proof.observation;
+    return proof.bytes==static_cast<uint64_t>(sizes[0])+sizes[1] &&
+        systemBlock->next==nullptr && observationBlock->next==systemBlock &&
+        system==reinterpret_cast<const NativeViewRecordProof*>(systemBlock+1) &&
+        observation==reinterpret_cast<const NativeViewRecordProof*>(observationBlock+1) &&
+        system->next==nullptr && !system->parent && system->gate==system &&
+        system->contexts==observation && system->current==observation &&
+        system->view.system==A(root) && system->view.model==A(model) &&
+        !system->view.outer && !system->view.context &&
+        system->view.systemGeneration==proof.systemGeneration && !system->view.generation &&
+        !NativeViewLoad(system->readers) && !NativeViewLoad(system->references) &&
+        NativeViewLoad(system->state)==2 && !system->writer && !system->writerDepth &&
+        !system->resumeState && !system->retiring && !system->ended &&
+        !observation->next && observation->parent==system && observation->gate==observation &&
+        !observation->contexts && !observation->current &&
+        observation->view.system==A(root) && observation->view.model==A(model) &&
+        !observation->view.outer && !observation->view.context &&
+        observation->view.systemGeneration==proof.systemGeneration &&
+        observation->view.generation==proof.observationGeneration &&
+        proof.observationGeneration>proof.systemGeneration &&
+        !NativeViewLoad(observation->readers) && !NativeViewLoad(observation->references) &&
+        NativeViewLoad(observation->state)==2 && !observation->writer && !observation->writerDepth &&
+        !observation->resumeState && !observation->retiring && !observation->ended;
+}
+static bool SealNativeViewProof(BattleNativeViewProof& proof) {
+    if(proof.count!=2 || proof.overflow || !proof.blocks[0] || !proof.blocks[1]) return false;
+    proof.system=reinterpret_cast<NativeViewRecordProof*>(proof.blocks[0]+1);
+    proof.observation=reinterpret_cast<NativeViewRecordProof*>(proof.blocks[1]+1);
+    const SIZE_T systemBytes=HeapSize(GetProcessHeap(),0,proof.blocks[0]);
+    const SIZE_T observationBytes=HeapSize(GetProcessHeap(),0,proof.blocks[1]);
+    if(systemBytes==static_cast<SIZE_T>(-1) || observationBytes==static_cast<SIZE_T>(-1)) return false;
+    proof.systemGeneration=proof.system->view.systemGeneration;
+    proof.observationGeneration=proof.observation->view.generation;
+    proof.bytes=static_cast<uint64_t>(systemBytes)+observationBytes;
+    proof.valid=true;
+    if(!NativeViewProofLive(proof)) proof.valid=false;
+    return proof.valid;
+}
 struct BattleTerminalRendezvous {
     volatile kntwr_status* state;
-    U monitor, mode, taskForeign, raiseOriginal;
+    U monitor, generation, mode, taskOriginal, taskForeign, raiseOriginal;
     volatile LONG stage, injected, parked, entrant, errors, removalCalls, cleanupComplete;
     uintptr_t removalCaller, ordinaryCaller;
     HANDLE proof, startEntrant, parkedEntrant;
@@ -4388,9 +5103,26 @@ struct BattleTerminalRendezvous {
     unsigned char* output;
     U savedRoute;
     kntwr_status active;
+    BattleNativeViewProof nativeView;
     bool releasedAtReturn;
 };
 static BattleTerminalRendezvous battleTerminal;
+static bool BattleOrdinaryRemoval(const BattleTerminalRendezvous& context,const kntwr_status& snapshot) {
+    const uint64_t clone=snapshot.memory_words[KNTWR_MEM_CLONE_BYTES];
+    return context.generation && snapshot.generation==context.generation &&
+        snapshot.monitor_thread==context.monitor && !snapshot.root && !snapshot.model && !snapshot.active_mask &&
+        NativeViewProofLive(context.nativeView) && context.nativeView.bytes<=UINT32_MAX &&
+        snapshot.storage_bytes==context.nativeView.bytes &&
+        snapshot.memory_words[KNTWR_MEM_OTHER_BYTES]==context.nativeView.bytes && clone &&
+        static_cast<uint64_t>(snapshot.retained_bytes)==clone+context.nativeView.bytes &&
+        !snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] &&
+        !snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES] &&
+        !snapshot.memory_words[KNTWR_MEM_POOL_STACK_BYTES] && !snapshot.battle_words[21] &&
+        *context.taskSlot==context.taskOriginal && ReadOnly(context.taskSlot) &&
+        !memcmp(At(0x555CEB),context.ordinaryOriginal,8) &&
+        !memcmp(At(0x539CA5),context.cacheOriginal,8) &&
+        !memcmp(At(0x57DF40),context.routeOwned,8);
+}
 static __declspec(noinline) ULONGLONG WINAPI BattleTerminalClock() {
     const uintptr_t caller=reinterpret_cast<uintptr_t>(_ReturnAddress());
     const ULONGLONG result=GetTickCount64();
@@ -4401,16 +5133,18 @@ static __declspec(noinline) ULONGLONG WINAPI BattleTerminalClock() {
     if(context.mode==0 && InterlockedCompareExchange(&context.stage,2,1)==1) {
         if(Replace(context.taskSlot,context.taskForeign)) InterlockedExchange(&context.injected,1);
         else InterlockedIncrement(&context.errors);
-    } else if(context.mode==1 && !snapshot.root && !snapshot.model && !snapshot.active_mask &&
-              BattleTransitionReleased(snapshot)) {
+    } else if(context.mode==1 && !snapshot.root && !snapshot.model && !snapshot.active_mask) {
         const LONG stage=InterlockedCompareExchange(&context.stage,0,0);
-        if(stage==0) {
+        const bool released=BattleTransitionReleased(snapshot);
+        const bool ordinary=(stage==-1 || (stage==1 && !context.injected)) &&
+            BattleOrdinaryRemoval(context,snapshot);
+        if(stage==0 && released) {
             // Learn the last real deadline during an actual terminal Stop.
             context.removalCaller=caller;
-        } else if(stage==-1) {
+        } else if(stage==-1 && ordinary) {
             // The first such caller during actual world loss is ordinary removal.
             if(!context.ordinaryCaller) context.ordinaryCaller=caller;
-        } else if(stage==1 && !context.injected && caller==context.ordinaryCaller) {
+        } else if(stage==1 && !context.injected && ordinary && caller==context.ordinaryCaller) {
             InterlockedIncrement(&context.removalCalls);
             if(CavalryPatchBytes(0x57DF40,context.routeForeign,8))
                 InterlockedExchange(&context.injected,1);
@@ -4418,7 +5152,7 @@ static __declspec(noinline) ULONGLONG WINAPI BattleTerminalClock() {
             SetEvent(context.startEntrant);
             if(WaitForSingleObject(context.parkedEntrant,3000)!=WAIT_OBJECT_0)
                 InterlockedIncrement(&context.errors);
-        } else if(stage==1 && context.injected && caller==context.removalCaller) {
+        } else if(stage==1 && context.injected && released && caller==context.removalCaller) {
             InterlockedIncrement(&context.removalCalls);
             InterlockedExchange(&context.cleanupComplete,1);
         }
@@ -4505,6 +5239,7 @@ static int BattleOwnedTerminalFixture(bool fatal,HANDLE proof,kntwr_start_fn sta
     auto& context=battleTerminal;
     context={}; context.state=state; context.mode=fatal?0u:1u; context.proof=proof;
     context.taskSlot=At(0x132E954); const U originalTask=*context.taskSlot;
+    context.taskOriginal=originalTask;
     context.taskForeign=A(reinterpret_cast<void*>(&ForeignWorker));
     memcpy(context.ordinaryOriginal,At(0x555CEB),8); memcpy(context.cacheOriginal,At(0x539CA5),8);
     unsigned char continuation[5]{}, resume[5]={0xE9};
@@ -4541,8 +5276,22 @@ static int BattleOwnedTerminalFixture(bool fatal,HANDLE proof,kntwr_start_fn sta
     kntwr_status snapshot{}; U frame[2]{}; DWORD previous=0;
     const auto activate=[&] {
         Put(model,0x58,777);
+        const U worldIdentity=*reinterpret_cast<U*>(model);
+        Put(model,0,0);
         const U result=start(&config);
-        const bool admitted=result==0 && SyncWaitActive(state,KNTWR_LOCO,model);
+        // Each fresh selected generation is born through the installed 0x593DBC
+        // empty SYSTEM observer before owned activation may bind its model.
+        const bool birthed=result==0 && ObserveOwnedEmptyBirth(state,&context.nativeView);
+        Put(model,0,worldIdentity);
+        Check(birthed,"terminal fixture generation observes its authoritative empty SYSTEM birth");
+        bool admitted=birthed && SyncWaitActive(state,KNTWR_LOCO,model);
+        if(admitted) {
+            admitted=ReadState(state,snapshot);
+            if(admitted) {
+                context.generation=snapshot.generation;
+                memcpy(context.routeOwned,At(0x57DF40),8);
+            }
+        }
         Check(admitted,"terminal fixture admits through the real native synchronous tick");
         if(!admitted) {
             const bool readable=ReadState(state,snapshot);
@@ -4569,12 +5318,14 @@ static int BattleOwnedTerminalFixture(bool fatal,HANDLE proof,kntwr_start_fn sta
             const bool waiting=WaitFor(state,snapshot,[](const kntwr_status& value) {
                 return value.phase==KNTWR_WAITING_BATTLE || value.phase==KNTWR_FAILED;
             }) && snapshot.phase==KNTWR_WAITING_BATTLE;
+            const bool learned=waiting && context.ordinaryCaller;
+            InterlockedExchange(&context.stage,-2); // public Stop cannot supply a missing ordinary deadline
             const U ordinaryStop=stop(nullptr);
             Put(engine,0xF8,savedRoot);
             Check(waiting && ordinaryStop==0 && ReadState(state,snapshot) &&
-                  snapshot.phase==KNTWR_STOPPED && BattleTransitionReleased(snapshot) && context.ordinaryCaller,
+                  snapshot.phase==KNTWR_STOPPED && BattleTransitionReleased(snapshot) && learned,
                   "learn ordinary removal from genuine world loss independently of terminal compiler inlining");
-            active=waiting && ordinaryStop==0 && context.ordinaryCaller && activate();
+            active=waiting && ordinaryStop==0 && learned && activate();
         }
     }
     if(active) {
@@ -4597,7 +5348,6 @@ static int BattleOwnedTerminalFixture(bool fatal,HANDLE proof,kntwr_start_fn sta
             stop(nullptr);
             Check(false,"genuine post-pair cleanup failure must terminate, not return or park");
         } else {
-            memcpy(context.routeOwned,At(0x57DF40),8);
             memcpy(context.routeForeign,context.routeOwned,8); context.routeForeign[7]^=0x40;
             int32_t displacement=0; memcpy(&displacement,context.routeOwned+1,4);
             context.savedRoute=A(At(0x57DF40))+5+displacement;
@@ -4857,6 +5607,55 @@ static __declspec(naked) void BirthEmptyResume() {
         popfd
         ret 4
     }
+}
+static bool ObserveOwnedEmptyBirth(volatile kntwr_status* state,BattleNativeViewProof* proof) {
+    // Deterministic lifecycle discriminator: a delayed observer must still see the
+    // authoritative WAITING_BATTLE boundary when the fixture withholds world identity.
+    // This is test-only and inert unless the environment variable is set explicitly.
+    wchar_t delayText[16]{};
+    const DWORD delayChars=GetEnvironmentVariableW(L"KNTWR_TEST_LATE_BIRTH_HELPER_MS",delayText,
+                                                     static_cast<DWORD>(sizeof delayText/sizeof delayText[0]));
+    if(delayChars && delayChars<sizeof delayText/sizeof delayText[0]) {
+        unsigned delay=0;
+        bool digits=true;
+        for(DWORD i=0;i<delayChars;++i) {
+            if(delayText[i]<L'0' || delayText[i]>L'9') { digits=false; break; }
+            delay=delay*10u+static_cast<unsigned>(delayText[i]-L'0');
+        }
+        if(digits && delay && delay<=5000) Sleep(delay);
+    }
+    kntwr_status waiting{};
+    bool reached=false;
+    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(1)) {
+        if(!ReadState(state,waiting)) continue;
+        if(waiting.phase==KNTWR_WAITING_BATTLE || waiting.phase==KNTWR_FAILED) { reached=true; break; }
+    }
+    if(!reached || waiting.phase!=KNTWR_WAITING_BATTLE || waiting.error ||
+       *reinterpret_cast<uint8_t*>(At(0x593DBC))!=0xE9) return false;
+    uint8_t resumeStock[5];
+    memcpy(resumeStock,At(0x593DC6),sizeof(resumeStock));
+    if(!RedirectImage(0x593DC6,reinterpret_cast<void*>(&BirthEmptyResume))) return false;
+    U* heapAllocCell=proof ? ModuleImport(runtimeModule,"HeapAlloc") : nullptr;
+    const U heapAllocOriginal=heapAllocCell ? *heapAllocCell : 0;
+    bool captureInstalled=!proof;
+    if(proof) {
+        *proof={};
+        nativeViewHeapAllocOriginal=reinterpret_cast<NativeViewHeapAlloc>(static_cast<uintptr_t>(heapAllocOriginal));
+        nativeViewBirthCapture=proof; nativeViewBirthThread=GetCurrentThreadId();
+        captureInstalled=heapAllocCell && nativeViewHeapAllocOriginal &&
+            Replace(heapAllocCell,A(reinterpret_cast<void*>(&CaptureNativeViewHeapAlloc)));
+        if(!captureInstalled) nativeViewBirthCapture=nullptr;
+    }
+    if(!captureInstalled) {
+        CavalryPatchBytes(0x593DC6,resumeStock,sizeof(resumeStock));
+        return false;
+    }
+    birthEmptyEntry=A(At(0x593DBC));
+    BirthEmptyCall(root);
+    nativeViewBirthCapture=nullptr;
+    const bool captureRestored=!proof || Replace(heapAllocCell,heapAllocOriginal);
+    const bool resumeRestored=CavalryPatchBytes(0x593DC6,resumeStock,sizeof(resumeStock));
+    return captureRestored && resumeRestored && (!proof || SealNativeViewProof(*proof));
 }
 static __declspec(naked) void __stdcall BirthDisplayCall(void*,void*,void*) {
     __asm {
@@ -5605,11 +6404,11 @@ static int EntryFreezeFixture() {
     return failures ? 1 : 0;
 }
 
-static bool RunChild(const char* image,const char* dllPath,const char* mode,DWORD expectedCode=0,HANDLE fatalProof=nullptr) {
+static bool RunChild(const char* imagePath,const char* dllPath,const char* mode,DWORD expectedCode=0,HANDLE fatalProof=nullptr) {
     char self[MAX_PATH];
     if(!GetModuleFileNameA(nullptr,self,MAX_PATH)) return false;
     char command[3*MAX_PATH+64];
-    if(snprintf(command,sizeof(command),"\"%s\" \"%s\" \"%s\" %s",self,image,dllPath,mode)<=0) return false;
+    if(snprintf(command,sizeof(command),"\"%s\" \"%s\" \"%s\" %s",self,imagePath,dllPath,mode)<=0) return false;
     STARTUPINFOA si={}; si.cb=sizeof(si);
     si.dwFlags=STARTF_USESTDHANDLES;
     si.hStdInput=GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError=GetStdHandle(STD_ERROR_HANDLE);
@@ -5628,17 +6427,1114 @@ static bool RunChild(const char* image,const char* dllPath,const char* mode,DWOR
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return ok;
 }
-static int BattleCleanupFatalChild(const char* image,const char* dllPath) {
+// Independent native entry pins: a missing root or a swapped clone id in the
+// runtime table must not change the oracle's expected jump destinations.
+struct NeighborPin { U va,clone,span; uint8_t stock[14]; };
+#define NEIGHBOR_PIN(va,span) {0x##va##u,KNTWR_CLONE_NEIGHBOR_##va,span,{}}
+static NeighborPin neighborPins[]={
+    NEIGHBOR_PIN(513760,8), NEIGHBOR_PIN(51DDB0,8), NEIGHBOR_PIN(51FC30,8), NEIGHBOR_PIN(53B970,8),
+    NEIGHBOR_PIN(53CBD0,9), NEIGHBOR_PIN(5428A0,14),NEIGHBOR_PIN(54C2B0,8), NEIGHBOR_PIN(54C9D0,9),
+    NEIGHBOR_PIN(554600,8), NEIGHBOR_PIN(554E40,8), NEIGHBOR_PIN(55C500,8), NEIGHBOR_PIN(5622E0,12),
+    NEIGHBOR_PIN(563AB0,9), NEIGHBOR_PIN(5819D0,9), NEIGHBOR_PIN(585EC0,8), NEIGHBOR_PIN(601500,8),
+    NEIGHBOR_PIN(643270,9), NEIGHBOR_PIN(6562E0,13),NEIGHBOR_PIN(65B230,9), NEIGHBOR_PIN(790C70,8),
+    NEIGHBOR_PIN(799B90,14),NEIGHBOR_PIN(7CFA50,14),NEIGHBOR_PIN(7D23E0,14),NEIGHBOR_PIN(7D2CF0,14),
+    NEIGHBOR_PIN(835870,8), NEIGHBOR_PIN(837900,9), NEIGHBOR_PIN(839B90,8), NEIGHBOR_PIN(83D060,8),
+    NEIGHBOR_PIN(83D9F0,8), NEIGHBOR_PIN(83E660,8), NEIGHBOR_PIN(83F060,14),NEIGHBOR_PIN(841FB0,8),
+    NEIGHBOR_PIN(842990,9), NEIGHBOR_PIN(843AD0,8), NEIGHBOR_PIN(844B20,9), NEIGHBOR_PIN(84B400,14),
+    NEIGHBOR_PIN(84BE30,9), NEIGHBOR_PIN(84EC60,9)
+};
+#undef NEIGHBOR_PIN
+static constexpr U kNeighborPinCount=sizeof(neighborPins)/sizeof(neighborPins[0]);
+static_assert(kNeighborPinCount==38);
+static kntwr_site_callee_fn neighborCallee;
+static U NeighborBase() { return neighborCallee(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES); }
+static bool NeighborEntries(U base) {
+    if(base && ((base&0xFFFu) || neighborCallee(18)!=base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE))) return false;
+    for(const auto& pin:neighborPins) {
+        const auto* bytes=reinterpret_cast<const uint8_t*>(At(pin.va));
+        MEMORY_BASIC_INFORMATION page{};
+        U target=0,skip=base ? 5u : 0u;
+        if(!VirtualQuery(bytes,&page,sizeof(page)) || page.Protect!=PAGE_EXECUTE_READ ||
+           (base && (!CloneBranch(A(bytes),0,0xE9,target) || target!=base+SystemCloneOffset(pin.clone))) ||
+           memcmp(bytes+skip,pin.stock+skip,pin.span-skip)) return false;
+    }
+    return true;
+}
+// Resolve the resident DLL binding from the emitted call, not a second copy linked into the harness.
+static U ResidentBinding(U base,U clone,U binding) {
+    const auto& spec=kntwr_specs[clone];
+    for(U i=0;i<spec.operation_count;++i) {
+        const auto& op=spec.operations[i];
+        if(op.source!=KNTWR_TARGET_BINDING || op.offset!=binding ||
+           op.kind!=KNTWR_RELATIVE || !op.destination) continue;
+        U target=0;
+        if(CloneBranch(base+SystemCloneOffset(clone),op.destination-1,0xE8,target) && InRuntime(target))
+            return target;
+    }
+    return 0;
+}
+// Keep the native 506C00 prologue (ECX -> ESI), 507485 allocator/clear/publication,
+// both manager argument and publication sequences, and callee cleanup. Skip unrelated
+// construction and string tracing. Restore every fixture splice before a lifetime boundary.
+static uint8_t bitmapCombat[0x10C],bitmapAvoid[0x100];
+static U bitmapClearCount,bitmapClearAddress,bitmapRequested;
+static HANDLE bitmapEntered,bitmapRelease;
+static U bitmapResume,bitmapReturn;
+static bool bitmapParkAfter,bitmapFailManager;
+static constexpr DWORD kBitmapManagerFault=0xE0421501u;
+static void BitmapPark() {
+    SetEvent(bitmapEntered);
+    if(WaitForSingleObject(bitmapRelease,10000)!=WAIT_OBJECT_0) ExitProcess(1);
+}
+static __declspec(naked) void BitmapBefore() {
+    __asm {
+        call BitmapPark
+        jmp dword ptr [bitmapResume]
+    }
+}
+static __declspec(naked) void BitmapAfter() {
+    __asm {
+        add esp,8 // 5074C7 tracing call, including its one argument
+        jmp dword ptr [bitmapReturn]
+    }
+}
+static void* __cdecl BitmapAllocate(U bytes) {
+    if(bytes==sizeof(bitmapCombat)) return bitmapCombat;
+    if(bytes==sizeof(bitmapAvoid)) return bitmapAvoid;
+    bitmapRequested=bytes;
+    return TestCapacityAllocate(bytes);
+}
+static void* __fastcall BitmapManager(uint8_t* self,void*,U context,U bits) {
+    if(context!=A(root) || bits!=*reinterpret_cast<U*>(model+0xC4)) ExitProcess(1);
+    // Fixture injection at 5074FD, after publication and before either manager
+    // exists. This tests unwind through the mapped constructor, not 61C760's internals.
+    if(bitmapFailManager && self==bitmapCombat)
+        RaiseException(kBitmapManagerFault,EXCEPTION_NONCONTINUABLE,0,nullptr);
+    Put(self,0x90,bits);
+    return self;
+}
+static void* __cdecl BitmapClear(void* block,int value,U bytes) {
+    if(value || bytes!=0x8004 || *reinterpret_cast<U*>(model+0xC4)) ExitProcess(1);
+    bitmapClearAddress=A(block); ++bitmapClearCount;
+    if(bitmapParkAfter) BitmapPark();
+    return memset(block,value,bytes);
+}
+static void __cdecl BitmapRelease(void* block) {
+    if(InRuntime(A(block))) ExitProcess(1);
+    TestCapacityFree(block,0);
+}
+static void BitmapJump(U from,U to,bool discardArgument=false) {
+    uint8_t jump[6]={0x59,0xE9}; // pop ecx when skipping the one-argument trace
+    const U rel=to-from-5-static_cast<U>(discardArgument);
+    memcpy(jump+2,&rel,4);
+    if(!SystemPatchRaw(reinterpret_cast<void*>(from),jump+!discardArgument,5+discardArgument)) ExitProcess(1);
+}
+static DWORD WINAPI BitmapConstruct(void* entry) {
+    using Constructor=U(__fastcall*)(void*,void*,void*,U,U,U,U);
+    if(reinterpret_cast<Constructor>(entry)(model,nullptr,root,0,0,0,0)!=A(model)) ExitProcess(1);
+    return 0;
+}
+static bool BitmapUnwinds(U entry) {
+    __try { BitmapConstruct(reinterpret_cast<void*>(entry)); }
+    __except(GetExceptionCode()==kBitmapManagerFault ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+    return false;
+}
+static U BitmapBirth(U ctor,U entry,bool failManager=false) {
+    for(U field:{0xC4u,0xC8u,0xCCu}) Put(model,field,0);
+    const U offsets[]={0xE,0x8C7,0x910,0x967};
+    uint8_t saved[4][6];
+    for(U i=0;i<4;++i) memcpy(saved[i],reinterpret_cast<void*>(ctor+offsets[i]),6);
+    BitmapJump(ctor+0xE,ctor+0x885);
+    BitmapJump(ctor+0x8C7,ctor+0x8E3,true);
+    BitmapJump(ctor+0x910,ctor+0x93A);
+    BitmapJump(ctor+0x967,ctor+0xDA7);
+    const U clears=bitmapClearCount;
+    bitmapFailManager=failManager;
+    const bool unwound=BitmapUnwinds(entry);
+    bitmapFailManager=false;
+    for(U i=0;i<4;++i)
+        if(!SystemPatchRaw(reinterpret_cast<void*>(ctor+offsets[i]),saved[i],6)) ExitProcess(1);
+    const U bits=*reinterpret_cast<U*>(model+0xC4);
+    Check(bits && bitmapClearCount==clears+1 && bitmapClearAddress==bits && unwound==failManager,
+          "native constructor clears before publication and only the injected failure unwinds");
+    if(failManager) {
+        Check(InRuntime(bits) && !*reinterpret_cast<U*>(model+0xC8) && !*reinterpret_cast<U*>(model+0xCC) &&
+              !capacityFrees,"manager fault strands the published private bitmap without a native free");
+        return bits;
+    }
+    Check(*reinterpret_cast<U*>(model+0xC8)==A(bitmapCombat) && *reinterpret_cast<U*>(model+0xCC)==A(bitmapAvoid) &&
+          *reinterpret_cast<U*>(bitmapCombat+0x90)==bits && *reinterpret_cast<U*>(bitmapAvoid+0x90)==bits &&
+          !*reinterpret_cast<U*>(bits+0x8000),"native constructor passes both managers the same cleared bitmap");
+    return bits;
+}
+static void BitmapDestroy(U bits) {
+    // Empty model as in CapacityPrepareDestruction: run the entire original
+    // entry through its 51F40E binding, without synthetic manager destructors.
+    alignas(4) static uint8_t shell[0x144];
+    memset(shell,0,sizeof(shell)); Put(shell,0,A(root)); Put(shell,0xC4,bits);
+    reinterpret_cast<void(__fastcall*)(void*)>(At(0x51F150))(shell);
+}
+static FARPROC WINAPI MissingFormationBinding(HMODULE module,LPCSTR name) {
+    if(module==runtimeModule && !IS_INTRESOURCE(name) && !strcmp(name,"nfr_assign_hook")) return nullptr;
+    return GetProcAddress(module,name);
+}
+static int BitmapFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,
+                         volatile kntwr_status* state,kntwr_config config) {
+    const U engineAddress=*At(0x14A418C),original=A(At(0x506C00)),destructor=A(At(0x51F150));
+    *At(0x14A418C)=0;
+    root[0x2829C]=1;
+    config={KNTWR_ABI,sizeof(config),KNTWR_AI_ASYNC,0,A(image),10,0,0,0};
+    kntwr_status snapshot{};
+    const auto begin=[&] {
+        return start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s) {
+            return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED;
+        }) && snapshot.phase==KNTWR_WAITING_BATTLE;
+    };
+    auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    if(!strcmp(mode,"--bitmap-required-binding")) {
+        // The ordinary case below admits a zero legacy allocator slot. Suppress
+        // one still-referenced export instead, before any clone can be published.
+        U* lookup=ModuleImport(runtimeModule,"GetProcAddress");
+        if(!lookup || !Replace(lookup,A(reinterpret_cast<void*>(&MissingFormationBinding)))) return 1;
+        Check(start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s) {
+                  return s.phase==KNTWR_FAILED || s.phase==KNTWR_WAITING_BATTLE;
+              }) && snapshot.phase==KNTWR_FAILED && snapshot.error==4 && // CloneError
+              (snapshot.error_detail&0xFFFFu)==KNTWR_CLONE_FORM_ASSIGN &&
+              *At(0x506C00)==0x5678EC83 && *At(0x51F150)==0x530CEC83 && stop(nullptr)==0,
+              "missing live export refuses its clone before hooks are installed");
+        return failures ? 1 : 0;
+    }
+    const bool ordinary=!strcmp(mode,"--bitmap-ordinary");
+    if(!ordinary) {
+        config.gameplay_flags=KNTWR_LARGE_BATTLE;
+        if(BootstrapLargeRender()!=0) return 1;
+    }
+    if(!site || !begin()) return 1;
+    const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+    const U ctor=base+SystemCloneOffset(KNTWR_CLONE_AVOID_506C00);
+    const U dtor=base+SystemCloneOffset(KNTWR_CLONE_AVOID_51F150);
+    U target=0,privateCtor=0;
+    const auto routed=[&] { return CloneBranch(destructor,0,0xE9,target) && target==dtor; };
+    Check(CloneBranch(base+SystemCloneOffset(KNTWR_CLONE_AVOID_593BD0),0xF2A,0xE8,privateCtor) && privateCtor==ctor &&
+          ResidentBinding(base,KNTWR_CLONE_AVOID_506C00,KNTWR_BIND_AVOID_MODEL_ALLOC) &&
+          ResidentBinding(base,KNTWR_CLONE_AVOID_51F150,KNTWR_BIND_AVOID_FREE),
+          "real constructor and destructor calls resolve to the resident runtime bindings");
+    Check(ordinary ? (*At(0x506C00)==0x5678EC83 && *At(0x51F150)==0x530CEC83) :
+          (routed() && CloneBranch(original,0,0xE9,target) && target==ctor),
+          "only large mode routes the original model entries");
+    if(failures) return 1;
+    if(!strcmp(mode,"--bitmap-foreign")) {
+        const uint8_t changed=static_cast<uint8_t>(reinterpret_cast<uint8_t*>(destructor)[7]^1);
+        Check(SystemPatchRaw(reinterpret_cast<void*>(destructor+7),&changed,1) && stop(nullptr)!=0 &&
+              ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED && snapshot.error==kSlotConflict &&
+              snapshot.error_detail==destructor && reinterpret_cast<uint8_t*>(destructor)[7]==changed,
+              "foreign destructor tail refuses Stop without overwriting the conflicting byte");
+        return failures ? 1 : 0;
+    }
+    if(!strcmp(mode,"--bitmap-binding")) {
+        auto* binding=reinterpret_cast<uint8_t*>(dtor+0x2BF);
+        const uint8_t changed=*binding^1;
+        Check(stop(nullptr)==0 && routed() && SystemPatchRaw(binding,&changed,1) &&
+              start(&config)==kSlotConflict && *binding==changed && stop(nullptr)!=0,
+              "a zero-issue Stop preserves the route and restart rejects a foreign free binding");
+        return failures ? 1 : 0;
+    }
+    uint8_t nativeFree[5]; memcpy(nativeFree,At(0x126E016),5);
+    if(!CapacityPrepareDestruction(false) ||
+       !SystemPatchRaw(At(0x126E016),nativeFree,5) ||
+       !RedirectImage(0x10D3180,reinterpret_cast<void*>(&BitmapRelease)) ||
+       !RedirectImage(0x10D3140,reinterpret_cast<void*>(&BitmapAllocate)) ||
+       !RedirectImage(0x12A3320,reinterpret_cast<void*>(&BitmapClear)) ||
+       !RedirectImage(0x61C760,reinterpret_cast<void*>(&BitmapManager)) ||
+       !RedirectImage(0x61A9C0,reinterpret_cast<void*>(&BitmapManager))) return 1;
+    if(ordinary) {
+        const U bits=BitmapBirth(ctor,privateCtor);
+        Check(!InRuntime(bits) && bitmapRequested==0x8014 && capacityAllocations==1,
+              "ordinary private constructor still uses the authenticated native-backed allocation");
+        BitmapDestroy(bits);
+        Check(capacityFrees==1 && stop(nullptr)==0 && *At(0x51F150)==0x530CEC83,
+              "ordinary mode needs no permanent destructor");
+        return failures ? 1 : 0;
+    }
+    if(!strncmp(mode,"--bitmap-park-",14)) {
+        bitmapParkAfter=!strcmp(mode,"--bitmap-park-after");
+        bitmapEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        bitmapRelease=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        bitmapResume=ctor+0x885; bitmapReturn=ctor+0xDA7;
+        if(!bitmapEntered || !bitmapRelease || !RedirectImage(0x4F5500,reinterpret_cast<void*>(&BitmapAfter))) return 1;
+        uint8_t saved[5]; memcpy(saved,reinterpret_cast<void*>(ctor+0xE),5);
+        BitmapJump(ctor+0xE,bitmapParkAfter ? bitmapResume : A(reinterpret_cast<void*>(&BitmapBefore)));
+        HANDLE thread=CreateThread(nullptr,0,&BitmapConstruct,At(0x506C00),0,nullptr);
+        if(!thread || WaitForSingleObject(bitmapEntered,3000)!=WAIT_OBJECT_0 ||
+           !SystemPatchRaw(reinterpret_cast<void*>(ctor+0xE),saved,5)) ExitProcess(1);
+        Check(!*reinterpret_cast<U*>(model+0xC4) && bitmapClearCount==static_cast<U>(bitmapParkAfter) &&
+              stop(nullptr)==0 && routed() && *At(0x506C00)==0x5678EC83,
+              "Stop before publication restores constructor only, with or without an outstanding reservation");
+        SetEvent(bitmapRelease);
+        if(WaitForSingleObject(thread,3000)!=WAIT_OBJECT_0) ExitProcess(1);
+        CloseHandle(thread); CloseHandle(bitmapEntered); CloseHandle(bitmapRelease);
+        const U bits=*reinterpret_cast<U*>(model+0xC4);
+        Check(bits && bits==bitmapClearAddress && InRuntime(bits)==bitmapParkAfter &&
+              (bitmapParkAfter || bitmapRequested==0x8004),"parked constructor samples permission at the allocation call");
+        BitmapDestroy(bits);
+        if(bitmapParkAfter) BitmapDestroy(bits);
+        Check(capacityFrees==(bitmapParkAfter ? 0 : 1),"post-Stop destructor swallows private addresses and forwards native storage once");
+        return failures ? 1 : 0;
+    }
+    const U first=BitmapBirth(ctor,original,!strcmp(mode,"--bitmap-restart"));
+    Check(InRuntime(first) && !capacityAllocations,"large native entry issues a resident bitmap");
+    if(!strcmp(mode,"--bitmap-system")) {
+        root[0x2829C]=1; BindLocoScene(true);
+        *At(0x14A418C)=engineAddress;
+        Check(WaitActive(state,config.enabled_mask) && *reinterpret_cast<U*>(model+0xC4)==first &&
+              !capacityAllocations && !capacityFrees,"activation authenticates the actual ESI model without copying");
+        if(failures) return 1;
+        capacityExpectedFrees=0;
+        if(CapacityDestructionFixture(stop,state,false)) return 1;
+        Check(routed() && *At(0x506C00)==0x5678EC83,"SYSTEM teardown preserves only the private free route");
+        return failures ? 1 : 0;
+    }
+    Check(stop(nullptr)==0 && routed() && *At(0x506C00)==0x5678EC83 && !capacityFrees &&
+          *reinterpret_cast<U*>(model+0xC4)==first,"Stop after constructor unwind preserves the pending block and free route");
+    config.gameplay_flags=0;
+    Check(start(&config)!=0 && routed(),"ordinary restart cannot acquire the pinned large image");
+    config.gameplay_flags=KNTWR_LARGE_BATTLE;
+    if(!begin() || !routed()) return 1;
+    for(U i=1;i<16;++i) {
+        const U bits=BitmapBirth(ctor,i&1 ? privateCtor : original);
+        Check(bits==first+i*0x8004 && InRuntime(bits),"same-address construction never recycles a retired or stranded slot");
+        BitmapDestroy(bits);
+    }
+    const U fallback=BitmapBirth(ctor,privateCtor);
+    Check(!InRuntime(fallback) && bitmapRequested==0x8014 && capacityAllocations==1 && !capacityFrees &&
+          HeapSize(GetProcessHeap(),0,reinterpret_cast<void*>(fallback))>=0x8014,
+          "pool exhaustion uses the full native-backed bitmap and trailer");
+    Check(stop(nullptr)==0 && routed(),"large restart and second Stop preserve the same destructor clone");
+    BitmapDestroy(first); BitmapDestroy(fallback);
+    Check(capacityFrees==1,"after Stop only the foreign allocation reaches native 126E016");
+    return failures ? 1 : 0;
+}
+// Keep TASK, the owner epoch, both timed calls, the prep gate and the actual prefix. Shorten
+// each unit body to its preparation call and count the native scan before the unrelated tail.
+static U (__fastcall* boundsSites[2])(void*);
+static U boundsUnit[0x1000/4], boundsBegins, boundsScans;
+static U regroupBodies, regroupOriginals;
+static void __fastcall RegroupBody(void* unit) {
+    if(unit!=boundsUnit) ExitProcess(1);
+    ++regroupBodies;
+}
+static void __fastcall RegroupOriginal(void* unit) {
+    if(unit!=boundsUnit) ExitProcess(1);
+    ++regroupOriginals;
+}
+static __declspec(naked) void AfterRegroup() {
+    __asm {
+        inc dword ptr [boundsBegins]
+        ret 4
+    }
+}
+static void __fastcall BoundsBegin(void* unit,void*,U arg) {
+    if(unit!=boundsUnit || arg) ExitProcess(1);
+    ++boundsBegins;
+}
+static void __fastcall BoundsScan(void* unit) {
+    if(unit!=boundsUnit) ExitProcess(1);
+    ++boundsScans;
+}
+static __declspec(naked) void BoundsTail() {
+    __asm {
+        mov eax,ebx
+        pop esi
+        pop ebp
+        pop ebx
+        add esp,8
+        ret
+    }
+}
+static U __fastcall BoundsTick(void* current,void*,U out,U) {
+    if(current!=model) ExitProcess(1);
+    unsigned short cw=0x027F;
+    __asm fldcw cw
+    _mm_setcsr(0x1F80);
+    for(auto call:boundsSites) {
+        boundsUnit[0xAA0/4]=1;
+        if(call(boundsUnit)!=A(boundsUnit)) ExitProcess(1);
+        boundsUnit[0xAA0/4]=0;
+        if(call(boundsUnit)!=A(boundsUnit)) ExitProcess(1);
+    }
+    memset(reinterpret_cast<void*>(out),0,3);
+    return out;
+}
+static int ArmyBoundsFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    const auto ring=reinterpret_cast<const uint8_t*>(GetProcAddress(runtimeModule,"kntwr_timers_v9"));
+    if(!site || !ring) return 1;
+    root[0x2829C]=1;
+    Put(armyManager,8,A(model));
+    config.main_thread_id=GetCurrentThreadId();
+    config.scheduling_flags=KNTWR_TIMER_STREAM;
+    config.workers=0;
+    U member=A(boundsUnit);
+    boundsUnit[0x14/4]=boundsUnit[0xC00/4]=A(root);
+    boundsUnit[0x2C8/4]=boundsUnit[0x2CC/4]=1;
+    boundsUnit[0x2D0/4]=A(&member);
+    const U stock=A(At(0x581F30));
+    for(U pass:{0u,1u,2u,3u}) {
+        const bool selected=pass==1;
+        config.enabled_mask=KNTWR_PROFILE|(pass ? KNTWR_COLLIDE : 0);
+        config.va_watch_flags=pass==2 ? KNTWR_ARMY_SOLVER_SHADOW : pass==3 ? 0 : KNTWR_ARMY_SOLVER_MEMO;
+        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"army bounds lifecycle activation");
+        if(failures) return 1;
+        const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+        const U prep=ResidentBinding(base,KNTWR_CLONE_ARMY_UNIT,KNTWR_BIND_ARMY_PREP);
+        for(U i=0;i<2;++i) {
+            boundsSites[i]=reinterpret_cast<U (__fastcall*)(void*)>(
+                ResidentBinding(base,KNTWR_CLONE_ARMY_UPDATE,KNTWR_BIND_SITE_CALL_101+2*i));
+            Check(boundsSites[i] && (selected ? InRuntime(site(101+2*i)) : site(101+2*i)==stock),
+                  "only simulation memo installs the ordinary unit gate");
+        }
+        const auto regroup=reinterpret_cast<void (__fastcall*)(void*)>(
+            ResidentBinding(base,KNTWR_CLONE_ARMY_PREP_REGROUP,KNTWR_BIND_ARMY_REGROUP));
+        const U prelude=base+SystemCloneOffset(KNTWR_CLONE_ARMY_PREP_REGROUP);
+        const auto& spec=kntwr_specs[KNTWR_CLONE_ARMY_PREP_REGROUP];
+        U regroupCall=0;
+        for(U i=0;i<spec.operation_count;++i) {
+            const auto& op=spec.operations[i];
+            if(op.kind==KNTWR_RELATIVE && op.source==KNTWR_TARGET_BINDING && op.offset==KNTWR_BIND_ARMY_REGROUP)
+                regroupCall=prelude+op.destination-1;
+        }
+        Check(regroup && regroupCall && ResidentBinding(base,KNTWR_CLONE_ARMY_REGROUP,KNTWR_BIND_ARMY_REGROUP_DISCOVERY),
+              "both private regroup bindings resolve inside the resident DLL");
+        if(!prep || failures) return 1;
+        for(auto word:state->army_regroup_words) Check(!word,"fresh activation resets previous regroup counts");
+        // Shorten the cloned prelude to its real emitted regroup call. Preserve ECX
+        // and RET 4; the regroup oracle exercises the full clone and native heap.
+        const U entries[]={base+SystemCloneOffset(KNTWR_CLONE_TICK),base+SystemCloneOffset(KNTWR_CLONE_ARMY_UNIT),
+                           stock,A(At(0x56CBF0)),A(At(0x5857A0)),A(At(0x57F086)),prelude,regroupCall+5,
+                           base+SystemCloneOffset(KNTWR_CLONE_ARMY_REGROUP),A(At(0x57B0E0))};
+        const U targets[]={A(reinterpret_cast<void*>(&BoundsTick)),prep,A(At(0x57F070)),
+                           A(reinterpret_cast<void*>(&BoundsBegin)),A(reinterpret_cast<void*>(&BoundsScan)),
+                           A(reinterpret_cast<void*>(&BoundsTail)),regroupCall,A(reinterpret_cast<void*>(&AfterRegroup)),
+                           A(reinterpret_cast<void*>(&RegroupBody)),A(reinterpret_cast<void*>(&RegroupOriginal))};
+        constexpr U entryCount=sizeof(entries)/sizeof(entries[0]);
+        uint8_t saved[entryCount][5];
+        for(U i=0;i<entryCount;++i) {
+            uint8_t jump[5]={0xE9};
+            Put(jump,1,targets[i]-entries[i]-5);
+            memcpy(saved[i],reinterpret_cast<void*>(entries[i]),5);
+            if(!SystemPatchRaw(reinterpret_cast<void*>(entries[i]),jump,5)) return 1;
+        }
+        boundsBegins=boundsScans=regroupBodies=regroupOriginals=0;
+        regroup(boundsUnit);
+        Check(regroupOriginals==1 && !regroupBodies,"outside the owner epoch regroup stays native");
+        boundsUnit[0xAA0/4]=1;
+        const auto installed=reinterpret_cast<U (__fastcall*)(void*)>(site(101));
+        Check(installed(boundsUnit)==A(boundsUnit) && boundsScans==1,"outside the owner epoch the installed gate stays native");
+        uint8_t output[3]{};
+        Check(SyncTaskCall(model,output)==0 && boundsBegins==5 && boundsScans==(selected ? 3u : 5u),
+              "each owner site skips only eligible scans, preserving rejected scans");
+        bool observed=false;
+        for(U lane=1;lane<KNTWR_TIMER_LANES;++lane) {
+            const auto sequence=TimerRead64(ring+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE+24);
+            if(!sequence) continue;
+            const auto slot=TimerLaneFrame(ring,lane,sequence);
+            const auto frame=slot+16;
+            if(!TimerFrameValid(slot,sequence) || TimerRead16(frame+20)!=KNTWR_TIMER_FRAME_DATA ||
+               TimerRead32(frame+60)!=GetCurrentThreadId()) continue;
+            observed=true;
+            for(U id:{101u,103u}) {
+                const auto row=TimerRow(frame,id);
+                Check(TimerRead32(row+20)==(selected ? 23u : 1u) && TimerRead64(row+24)==2,
+                      "timed owner calls identify the installed unit route and both occurrences");
+            }
+        }
+        Check(observed,"published owner DATA for unit calls");
+        Check(stop(nullptr)==0 && site(101)==stock && site(103)==stock,"stop restores both native unit routes");
+        const auto* row=state->army_regroup_words;
+        Check(regroupBodies==(selected ? 4u : 0u) && regroupOriginals==1 && row[0]==regroupBodies && !row[1] && !row[2] && !row[3],
+              "only owner memo prep invokes regroup; stopped status retains actual calls without fictitious seeds");
+        regroup(boundsUnit);
+        Check(regroupOriginals==2 && row[0]==regroupBodies,"retained regroup binding runs native after stop");
+        Check(installed(boundsUnit)==A(boundsUnit) && boundsScans==(selected ? 4u : 6u),
+              "a retained gate forwards natively after stop");
+        for(U i=0;i<entryCount;++i) if(!SystemPatchRaw(reinterpret_cast<void*>(entries[i]),saved[i],5)) return 1;
+        if(failures) return 1;
+    }
+    printf("native army bounds lifecycle: checks=%u failures=%u\n",checks,failures);
+    return failures ? 1 : 0;
+}
+// Keep TASK, TickGateBody, the resident ARMY call target and the real sampler. Only the private
+// tick and army simulation bodies are replaced, so the fixture can hold a known site open.
+static U (__fastcall* armySampleSite)(void*);
+static U __fastcall ArmySampleTick(void* current,void*,U out,U) {
+    if(current!=model || armySampleSite(armyManager)!=1) ExitProcess(1);
+    memset(reinterpret_cast<void*>(out),0,3);
+    return out;
+}
+static U __fastcall ArmySampleBody(void* current) {
+    Sleep(400);
+    return current==armyManager;
+}
+static int ArmySiteSamplingFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    auto profile=reinterpret_cast<volatile kntwr_profile_status*>(GetProcAddress(runtimeModule,"kntwr_profile"));
+    auto stream=reinterpret_cast<volatile U*>(GetProcAddress(runtimeModule,"kntwr_samples_v1"));
+    if(!site || !profile || !stream) return 1;
+    root[0x2829C]=1;
+    config.enabled_mask=KNTWR_PROFILE;
+    config.scheduling_flags=KNTWR_SAMPLE_STREAM;
+    config.workers=0;
+    kntwr_status snapshot{};
+    for(U selection:{7u,19u}) {
+        config.profile_site=selection;
+        config.va_watch_flags=KNTWR_ARMY_STORM_SAMPLE_MASK; // 255 ms
+        Put(model,0,0);
+        Check(start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s){ return s.phase==KNTWR_WAITING_BATTLE; }),
+              "profile waits for a battle with census off");
+        if(failures) return 1;
+        const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+        if(!base || (base&0xFFFu) || site(18)!=base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE)) return 1;
+        armySampleSite=reinterpret_cast<decltype(armySampleSite)>(ResidentBinding(base,KNTWR_CLONE_ARMY,KNTWR_BIND_SITE_CALL_18));
+        if(!armySampleSite) return 1;
+        const U entries[]={base+SystemCloneOffset(KNTWR_CLONE_TICK),site(18)};
+        const U bodies[]={A(reinterpret_cast<void*>(&ArmySampleTick)),A(reinterpret_cast<void*>(&ArmySampleBody))};
+        uint8_t saved[2][5];
+        for(U i=0;i<2;++i) {
+            uint8_t jump[5]={0xE9};
+            Put(jump,1,bodies[i]-entries[i]-5);
+            memcpy(saved[i],reinterpret_cast<void*>(entries[i]),5);
+            if(!SystemPatchRaw(reinterpret_cast<void*>(entries[i]),jump,5)) return 1;
+        }
+        if(selection==19) Check(armySampleSite(armyManager)==1 && !profile->rounds && !profile->samples,
+                                "inactive battle pauses the sampler even inside site 18");
+        Put(model,0,A(root));
+        Check(WaitActive(state,config.enabled_mask),"census-free profile activates");
+        if(failures) return 1;
+        uint8_t output[3]{};
+        LARGE_INTEGER before{},frequency{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&before);
+        Check(SyncTaskCall(model,output)==0,"installed task completes the site 18 tick");
+        Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.sim_words[15]!=0; }) &&
+              snapshot.sim_words[13]==GetCurrentThreadId() && !snapshot.army_storm_words[1],
+              "real tick owner ran without the storm census");
+        if(selection==19) {
+            const U count=stream[KNTWR_NTS1_H_WRITE_SEQ];
+            bool early=false,late=false;
+            const U owner=GetCurrentThreadId();
+            const U required=KNTWR_NTS1_CONTEXT_OK|KNTWR_NTS1_RESUME_OK|KNTWR_NTS1_OWNER;
+            for(U i=0;i<count && i<KNTWR_NTS1_CAPACITY;++i) {
+                const volatile U* row=stream+KNTWR_NTS1_RECORDS_OFFSET/4+i*KNTWR_NTS1_RECORD_WORDS;
+                const U flags=row[KNTWR_NTS1_R_FLAGS];
+                if((flags&required)!=required || !row[KNTWR_NTS1_R_EIP] || row[KNTWR_NTS1_R_TID]!=owner ||
+                   row[KNTWR_NTS1_R_ACTUAL_GATE]!=owner || row[KNTWR_NTS1_R_SELECTED_GATE]!=owner) continue;
+                const uint64_t qpc=(uint64_t(row[KNTWR_NTS1_R_QPC_HI])<<32)|row[KNTWR_NTS1_R_QPC_LO];
+                if(qpc<uint64_t(before.QuadPart+frequency.QuadPart*255/1000)) {
+                    Check(!(flags&KNTWR_NTS1_SELECTED),"no owner IP is selected before 255 ms");
+                    early=true;
+                } else if(flags&KNTWR_NTS1_SELECTED) late=true;
+            }
+            Check(early && late && profile->tick_samples && profile->tick_thread_id==owner,
+                  "site 18 rejects early observations and admits owner IPs past the threshold");
+        } else Check(profile->rounds && !profile->samples && !stream[KNTWR_NTS1_H_WRITE_SEQ],
+                     "site 6 selection ignores the entire site 18 call");
+        const U rounds=profile->rounds, observed=profile->samples;
+        Sleep(120);
+        Check(profile->rounds>rounds && profile->samples==observed,"leaving site 18 closes the gate");
+        for(U i=0;i<2;++i) if(!SystemPatchRaw(reinterpret_cast<void*>(entries[i]),saved[i],5)) return 1;
+        Check(stop(nullptr)==0 && !profile->tick_hist_va,"stop disables sampling and releases histograms");
+        if(failures) return 1;
+    }
+    const U stopped=profile->rounds;
+    config.enabled_mask=KNTWR_BATCH64;
+    config.scheduling_flags=config.va_watch_flags=0;
+    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"site selection alone does not enable profiling");
+    Sleep(120);
+    Check(!profile->hist_va && profile->rounds==stopped,"disabled generation leaves the sampler stopped");
+    Check(stop(nullptr)==0,"disabled generation shuts down");
+    return failures ? 1 : 0;
+}
+
+// Keep the installed TASK -> TickRoute -> TickGateBody and ACTIVE's actual S5 thunk.
+// Only the private tick's unrelated simulation is replaced by a controlled stage call.
+static const char* capacityJoinMode;
+static HANDLE capacityJoinEntered;
+static U (__fastcall* capacityJoinStage)(void*,void*);
+static U capacityJoinOwner,capacityJoinContacts;
+static uint8_t capacityJoinRecords[2][0x140];
+static void __fastcall CapacityJoinContact(void* receiver,void*,void* argument) {
+    if(receiver!=capacityJoinRecords[1] || argument!=capacityJoinRecords[0] ||
+       GetCurrentThreadId()!=capacityJoinOwner || capacityFrees!=1 || capacityDtorStaticFrees ||
+       syncPendingTask->destroys || capacityDtorReturns) ExitProcess(1);
+    if(syncPendingTask->waits==1 && !*At(0x14A418C)) ++capacityJoinContacts;
+}
+static VOID WINAPI CapacityJoinFatal(PEXCEPTION_RECORD record,PCONTEXT registers,DWORD flags) {
+    // A later solver/layout failure must not count as an identity/serial rejection.
+    if(failures || !record || record->ExceptionCode!=KNTWR_CAPACITY_FATAL_EXCEPTION ||
+       record->NumberParameters!=5 || record->ExceptionInformation[0]!=0xCA110001u) ExitProcess(1);
+    RaiseFailFastException(record,registers,flags);
+}
+static void __fastcall CapacityWrongOwner(void*,void*,U,U) {
+    capacityJoinStage(armyManager,nullptr);
+    ExitProcess(1);
+}
+static U __fastcall CapacityJoinedTick(void* current,void*,U out,U) {
+    if(current!=model || !*At(0x14A418C)) ExitProcess(1);
+    capacityJoinOwner=GetCurrentThreadId();
+    if(strcmp(capacityJoinMode,"cold")) {
+        if(capacityJoinStage(armyManager,nullptr)!=0 || armyManager[0x268]) ExitProcess(1);
+        for(auto& record:capacityJoinRecords) record[0x40]=0;
+        armyManager[0x268]=1;
+    }
+    SetEvent(capacityJoinEntered);
+    if(WaitForSingleObject(syncPendingTask->waiting,5000)!=WAIT_OBJECT_0 ||
+       *At(0x14A418C) || syncPendingTask->waits!=1) ExitProcess(1);
+    uint8_t foreign[sizeof(armyManager)];
+    void* manager=armyManager;
+    if(!strcmp(capacityJoinMode,"manager")) {
+        memcpy(foreign,armyManager,sizeof(foreign));
+        manager=foreign;
+    }
+    if(!strcmp(capacityJoinMode,"model")) Put(model,0,0);
+    if(!strcmp(capacityJoinMode,"serial")) Put(armyManager,0x1F0,262177);
+    if(capacityJoinStage(manager,nullptr)!=0 || armyManager[0x268] || capacityJoinContacts!=1)
+        ExitProcess(1);
+    Put(model,0xA4,0); Put(model,0xCC,0); // remove the static grid and bitmap alias before native frees
+    memset(reinterpret_cast<void*>(out),0,3);
+    return out;
+}
+static int CapacityJoinFixture(const char* mode,kntwr_site_callee_fn site,kntwr_stop_fn stop,
+                               volatile kntwr_status* state) {
+    capacityJoinMode=mode+16;
+    const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+    const U tick=base+SystemCloneOffset(KNTWR_CLONE_TICK);
+    const auto installedGate=reinterpret_cast<decltype(capacityJoinStage)>(site(5));
+    capacityJoinStage=reinterpret_cast<decltype(capacityJoinStage)>(
+        ResidentBinding(base,KNTWR_CLONE_ACTIVE,KNTWR_BIND_SITE_CALL_0+5));
+    const U avoid=*reinterpret_cast<U*>(model+0xCC);
+    U* raise=ModuleImport(runtimeModule,"RaiseFailFastException");
+    if(failures || !capacityJoinStage || !raise || !CapacityPrepareDestruction(false) ||
+       !Replace(raise,A(reinterpret_cast<void*>(&CapacityJoinFatal))) ||
+       !RedirectImage(0x12A7A1B,reinterpret_cast<void*>(&SyncPendingDestroy))) return 1;
+    Put(model,0xA4,A(locoGrid)); Put(model,0xCC,avoid);
+    // Two real grid insertions, one overlapping pair with distinct full-width serials.
+    U vtable[18]={},registry[2]={},work[2]={},nodes[2][4][7]={};
+    vtable[17]=A(reinterpret_cast<void*>(&CapacityJoinContact));
+    for(U i=0;i<2;++i) {
+        auto* record=capacityJoinRecords[i];
+        const U serial=i ? 65537u : 1u;
+        registry[i]=A(record);
+        Put(record,0,A(vtable)); Put(record,0x28,A(root)); Put(record,0x2C,serial);
+        Put(record,0x30,1); Put(record,0x38,1); Put(record,0x3C,UINT32_MAX); Put(record,0x44,1);
+        const float fields[]={i ? 0.75f : 0.f,0.f,i ? 0.25f : 0.f,3.f,1.f};
+        memcpy(record+0x48,fields,sizeof(fields));
+        Put(record,0x68,0x3F800000); Put(record,0x6C,0x3F800000);
+        Put(record,0xA8,A(nodes[i])); Put(record,0xB0,4);
+        for(auto& node:nodes[i]) {
+            node[0]=8; node[1]=serial; node[2]=A(record+0x30); node[3]=A(record);
+        }
+        reinterpret_cast<void(__fastcall*)(void*)>(At(0x7EFA80))(record);
+    }
+    Put(armyManager,0x1F0,127713); Put(armyManager,0x24C,2); Put(armyManager,0x250,A(registry));
+    Put(armyManager,0x25C,2); Put(armyManager,0x260,2); Put(armyManager,0x264,A(work));
+    armyManager[0x268]=1;
+    uint8_t stock[5],jump[5]={0xE9};
+    const U relative=A(reinterpret_cast<void*>(&CapacityJoinedTick))-tick-5;
+    memcpy(jump+1,&relative,4); memcpy(stock,reinterpret_cast<void*>(tick),5);
+    if(!SystemPatchRaw(reinterpret_cast<void*>(tick),jump,5)) return 1;
+    SyncPendingTask task{};
+    syncPendingTask=&task; task.currentModel=model;
+    task.waitVtable[1]=A(reinterpret_cast<void*>(!strcmp(capacityJoinMode,"owner") ?
+        &CapacityWrongOwner : &SyncPendingWait));
+    task.scheduler=A(task.waitVtable); task.parentStorage[0]=A(&task.scheduler); task.parentStorage[7]=2;
+    Put(root,0x282A0,SyncParent(task)); root[0x2829C]=1;
+    capacityJoinEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    task.waiting=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    task.release=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+    if(!capacityJoinEntered || !task.waiting || !task.release) return 1;
+    task.worker=CreateThread(nullptr,0,&SyncPendingWorker,&task,0,nullptr);
+    if(!task.worker || WaitForSingleObject(capacityJoinEntered,5000)!=WAIT_OBJECT_0) ExitProcess(1);
+    *At(0x14A418C)=0;
+    CapacityDestructionThread(nullptr);
+    if(WaitForSingleObject(task.worker,0)!=WAIT_OBJECT_0) ExitProcess(1);
+    Check(!task.errors && task.waits==1 && task.destroys==1 && !*reinterpret_cast<U*>(root+0x282A0) &&
+          capacityJoinContacts==1 && capacityNativeCalls==1 && !capacityDtorErrors &&
+          capacityDtorReturns==1 && capacityDtorStaticFrees==3 && capacityFrees==2,
+          "admitted S5 commits one high-serial contact inside the native pending join before destruction");
+    CloseHandle(task.worker); CloseHandle(task.waiting); CloseHandle(task.release); CloseHandle(capacityJoinEntered);
+    syncPendingTask=nullptr;
+    if(!SystemPatchRaw(reinterpret_cast<void*>(tick),stock,5)) return 1;
+    kntwr_status snapshot{};
+    Check(WaitFor(state,snapshot,[](const kntwr_status& s){
+        return s.phase==KNTWR_WAITING_BATTLE && !s.active_mask && !s.model && !s.error;
+    }),"joined outer return retires the admitted tick generation");
+    if(!strcmp(capacityJoinMode,"retired")) {
+        installedGate(armyManager,nullptr); // the live site has already reverted to its stock target
+        return 1;
+    }
+    Check(stop(nullptr)==0,"joined capacity generation restores cleanly");
+    return failures ? 1 : 0;
+}
+using NeighborRetain=U* (__cdecl*)(U,U*,U);
+static NeighborRetain NeighborBinding(U base,U clone) {
+    return reinterpret_cast<NeighborRetain>(ResidentBinding(base,clone,KNTWR_BIND_NEIGHBOR_RETAIN));
+}
+constexpr U kNeighborLateSlot=0x132E740;
+static U neighborFault;
+static bool neighborPublished;
+static BOOL WINAPI NeighborProtect(void* address,SIZE_T size,DWORD protection,DWORD* old) {
+    const BOOL ok=VirtualProtect(address,size,protection,old);
+    if(ok && neighborFault && address==At(neighborFault)) {
+        if(neighborFault==kNeighborLateSlot && size==4 && protection==PAGE_READWRITE) {
+            neighborPublished=NeighborEntries(NeighborBase());
+            *static_cast<U*>(address)=A(reinterpret_cast<void*>(&ForeignWorker));
+            neighborFault=0;
+        } else if(size==8 && protection==PAGE_EXECUTE_READWRITE) {
+            // Peers are frozen. Change the last root AFTER preflight but BEFORE
+            // CMPXCHG8B, forcing the real transaction to unwind earlier stores.
+            static_cast<uint8_t*>(address)[7]^=1;
+            neighborFault=0;
+        }
+    }
+    return ok;
+}
+static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,
+                           volatile kntwr_status* state,kntwr_config config) {
+    neighborCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    if(!neighborCallee) return 1;
+    for(auto& pin:neighborPins) memcpy(pin.stock,At(pin.va),pin.span);
+    if(!strcmp(mode,"--neighbor-live")) {
+        if(CapacityLifecycleFixture("--capacity-large-prefix-stop",start,stop,state,config)) return 1;
+        Check(NeighborBase() && NeighborEntries(NeighborBase()),"live large world retains all neighbor guards even below the serial threshold");
+        return failures ? 1 : 0;
+    }
+    *At(0x14A418C)=0; // exercise pre-world installation and teardown independently of active-world refusal
+    config={KNTWR_ABI,sizeof(config),KNTWR_AI_ASYNC,0,A(image),10,0,0,0};
+    kntwr_status snapshot{};
+    const auto begin=[&] {
+        return start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s) {
+            return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED;
+        });
+    };
+    const bool clean=!strcmp(mode,"--neighbor-clean"), cas=!strcmp(mode,"--neighbor-cas"),
+               late=!strcmp(mode,"--neighbor-late"), foreign=!strcmp(mode,"--neighbor-foreign");
+    if(!clean && !cas && !late && !foreign && strcmp(mode,"--neighbor-retained")) return 2;
+    if(clean) {
+        Check(begin() && snapshot.phase==KNTWR_WAITING_BATTLE && *At(0x1320E60)!=A(At(0x5472C0)) &&
+              NeighborEntries(0),"ordinary guard installation leaves every high-only neighbor span stock");
+        Check(stop(nullptr)==0 && NeighborEntries(0),"ordinary stop leaves neighbor entries unchanged");
+        if(failures) return 1;
+    }
+    config.gameplay_flags=KNTWR_LARGE_BATTLE;
+    Check(BootstrapLargeRender()==0,"bootstrap the large renderer before neighbor installation");
+    if(failures) return 1;
+    auto& last=neighborPins[kNeighborPinCount-1];
+    if(cas || late) {
+        U* cell=ModuleImport(runtimeModule,"VirtualProtect");
+        const U fault=late ? kNeighborLateSlot : last.va;
+        neighborFault=fault;
+        if(!cell || !Replace(cell,A(reinterpret_cast<void*>(&NeighborProtect)))) return 1;
+        Check(begin() && snapshot.phase==KNTWR_FAILED && snapshot.error==kSlotConflict &&
+              snapshot.error_detail==A(At(fault)),"install refusal identifies the exact foreign word");
+        Check(stop(nullptr)==0 && !neighborFault,"failed installation joins cleanly after the real write conflict");
+        if(cas) {
+            last.stock[7]^=1;
+            Check(*At(0x51F150)==0x530CEC83 && *At(0x506C00)==0x5678EC83,
+                  "an aborted entry transaction never enables issuance and rolls both entries back");
+        } else {
+            U target=0;
+            Check(neighborPublished && *At(fault)==A(reinterpret_cast<void*>(&ForeignWorker)) && ReadOnly(At(fault)),
+                  "all 38 jumps were live before the later provider conflict; its foreign slot survives");
+            Check(*At(0x506C00)==0x5678EC83 && CloneBranch(A(At(0x51F150)),0,0xE9,target) &&
+                  target==NeighborBase()+SystemCloneOffset(KNTWR_CLONE_AVOID_51F150),
+                  "late startup failure retains the free route even with zero issued bitmaps");
+        }
+        Check(NeighborEntries(0) && *At(0x1320E60)==A(At(0x5472C0)) && ReadOnly(At(0x1320E60)),
+              "rollback restores earlier guards and page protections without clobbering foreign bytes");
+        return failures ? 1 : 0;
+    }
+    Check(begin() && snapshot.phase==KNTWR_WAITING_BATTLE,"large neighbor schema installs before the first world");
+    const U base=NeighborBase();
+    Check(base && NeighborEntries(base),"all 38 relocated entries jump to their exact clones with intact instruction tails and RX pages");
+    if(failures) return 1;
+    if(foreign) {
+        last.stock[7]^=1;
+        Check(CavalryPatchBytes(last.va+7,last.stock+7,1),"replace one owned jump-tail byte");
+        Check(stop(nullptr)!=0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
+              snapshot.error==kSlotConflict && snapshot.error_detail==A(At(last.va)) && NeighborEntries(base),
+              "foreign-byte stop leaves the conflicting byte and the complete resident guard set intact");
+    } else {
+        const auto retain=NeighborBinding(base,KNTWR_CLONE_NEIGHBOR_585EC0);
+        Check(retain && retain==NeighborBinding(base,KNTWR_CLONE_NEIGHBOR_5428A0) &&
+              retain==NeighborBinding(base,KNTWR_CLONE_NEIGHBOR_563AB0) &&
+              retain==NeighborBinding(base,KNTWR_CLONE_NEIGHBOR_513760) &&
+              retain==NeighborBinding(base,KNTWR_CLONE_NEIGHBOR_51FC30),
+              "writer, readers, constructor and destructor share the installed DLL owner binding");
+        if(failures) return 1;
+        static U owner[0x24C/4], source[KNTWR_NEIGHBOR_CAPACITY+1];
+        for(U i=0;i<101;++i) source[i]=A(source+i);
+        source[KNTWR_NEIGHBOR_CAPACITY]=101;
+        U* list=retain(A(owner),source,1);
+        Check(list && list!=source && list[KNTWR_NEIGHBOR_CAPACITY]==101 &&
+              !memcmp(list,source,101*sizeof(U)) && owner[0x248/4]<=100,"publish 101 ordered pointers before any world has activated");
+        if(clean) {
+            retain(A(owner),nullptr,2);
+            Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
+                  NeighborEntries(0),"last owner release permits clean restoration of every original span");
+            return failures ? 1 : 0;
+        }
+        Check(stop(nullptr)!=0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
+              snapshot.error==KNTWR_ERROR_CAPACITY && snapshot.error_detail==0xCA140001u &&
+              NeighborEntries(base) && *At(0x1320E60)!=A(At(0x5472C0)),
+              "a retained owner alone prevents stock reader restoration and provider withdrawal");
+        if(!failures) Check(retain(A(owner),nullptr,0)==list && list[KNTWR_NEIGHBOR_CAPACITY]==101 &&
+                            !memcmp(list,source,101*sizeof(U)),"failed stop preserves the same backing and all 101 entries");
+    }
+    Check(start(&config)!=0 && NeighborEntries(base),"a refused stop cannot be bypassed by restarting the generation");
+    return failures ? 1 : 0;
+}
+
+// Run only the mapped per-entry loop head and its installed gate. The private
+// image returns in place of the following MOV EDI,[EDI]; no renderer is needed.
+static __declspec(naked) void __fastcall VisitRenderEntry(U,const U*) {
+    __asm {
+        push esi
+        mov esi, edx
+        sub esp, 24h
+        mov dword ptr [esp+20h], 1
+        call ecx
+        add esp, 24h
+        pop esi
+        ret
+    }
+}
+static int RenderDiagnosticsFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                    volatile kntwr_status* state,kntwr_config config) {
+    constexpr U entry=0x1194700, draw=0x12000FE, single=21+3*16;
+    static_assert(KNTWR_RENDER_DIAGNOSTIC_WORDS==213);
+    const auto byte=[](U va) { return *reinterpret_cast<uint8_t*>(At(va)); };
+    const uint8_t next=byte(entry+5), ret=0xC3, foreign=0xCC;
+    *At(0x14A418C)=0; // menu: no world, tick, or GPU
+    config.enabled_mask=KNTWR_AI_ASYNC;
+    kntwr_status snapshot{};
+    const U* w=snapshot.render_diagnostic_words;
+    const auto begin=[&](U flags) {
+        config.scheduling_flags=flags;
+        return start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s) {
+            return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED;
+        });
+    };
+    const auto empty=[&](U first) {
+        for(U i=first;i<KNTWR_RENDER_DIAGNOSTIC_WORDS;++i) if(w[i]) return false;
+        return true;
+    };
+    Check(begin(0) && snapshot.phase==KNTWR_WAITING_BATTLE && empty(0) && byte(entry)==0x83 &&
+          byte(draw)==0xFF && stop(nullptr)==0,"menu leaves diagnostics and render sites untouched by default");
+    if(failures) return 1;
+    Check(begin(KNTWR_RENDER_DIAGNOSTICS) && snapshot.phase==KNTWR_WAITING_BATTLE &&
+          w[0]==1 && w[1]==1 && empty(2) && byte(entry)==0xE9 && byte(draw)==0xE9 &&
+          next==0x8B && CavalryPatchBytes(entry+5,&ret,1),"menu publishes installed diagnostics before any world");
+    if(failures) return 1;
+    const U renderer=A(At(0x142D6EC));
+    VisitRenderEntry(A(At(entry)),&renderer);
+    Check(CavalryPatchBytes(entry+5,&next,1) && WaitFor(state,snapshot,[](const kntwr_status& s) {
+        return s.render_diagnostic_words[single]==1;
+    }) && w[1] && w[single+1]==1 && w[single+2]==1,"poll publishes one weighted single entry from the real gate");
+    Check(stop(nullptr)==0 && ReadState(state,snapshot) && !w[1] && !w[2] && w[single+1]==1 &&
+          byte(entry)==0x83 && byte(draw)==0xFF,"stop restores mapped sites and retains final counts");
+    if(failures) return 1;
+    Check(CavalryPatchBytes(draw,&foreign,1) && begin(KNTWR_RENDER_DIAGNOSTICS) &&
+          snapshot.phase==KNTWR_FAILED && snapshot.error==kSlotConflict && snapshot.error_detail==draw &&
+          w[0]==1 && !w[1] && w[2]==draw && empty(3) && byte(entry)==0x83 && byte(draw)==foreign,
+          "refused restart publishes a fresh empty generation and leaves the foreign draw intact");
+    Check(stop(nullptr)==0 && ReadState(state,snapshot) && w[2]==draw && empty(3),
+          "joining failed monitor preserves the refusal, not the prior counters");
+    return failures ? 1 : 0;
+}
+
+static int WeightedRenderFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                 volatile kntwr_status* state,kntwr_config config) {
+    constexpr U factory=0x1167370, schedulerSlot=0x182EB24, variant=0x1251E67;
+    uint8_t stock[8],owned[8];
+    memcpy(stock,At(factory),8);
+    *At(0x14A418C)=0;
+    config.enabled_mask=KNTWR_AI_ASYNC;
+    kntwr_status snapshot{};
+    const auto begin=[&] {
+        return start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s) {
+            return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED;
+        }) && snapshot.phase==KNTWR_WAITING_BATTLE;
+    };
+    Check(begin() && !memcmp(At(factory),stock,8) && stop(nullptr)==0 && !memcmp(At(factory),stock,8),
+          "ordinary monitoring never replaces the weighted factory");
+    if(failures) return 1;
+    config.gameplay_flags=KNTWR_LARGE_BATTLE;
+    Check(start(&config)==KNTWR_ERROR_CAPACITY && !memcmp(At(factory),stock,8),
+          "large monitoring cannot install a late factory in lieu of early bootstrap");
+    U scheduler[0x6C/4]{},lists[3]{},owners[1]{};
+    uint8_t flags[3]{};
+    scheduler[0x28/4]=A(flags); scheduler[0x58/4]=A(lists);
+    scheduler[0x40/4]=1; scheduler[0x48/4]=A(owners);
+    *At(schedulerSlot)=A(scheduler);
+    Check(BootstrapLargeRender()!=0 && !memcmp(At(factory),stock,8),
+          "first bootstrap refuses an already published render scheduler");
+    *At(schedulerSlot)=0;
+    U* protection=ModuleImport(runtimeModule,"VirtualProtect");
+    if(!protection) return 1;
+    const U realProtection=*protection;
+    neighborFault=factory;
+    Check(Replace(protection,A(reinterpret_cast<void*>(&NeighborProtect))) &&
+          BootstrapLargeRender()!=0 && !neighborFault && Replace(protection,realProtection),
+          "factory CAS refuses an intervening owner");
+    uint8_t foreign[8];
+    memcpy(foreign,stock,8); foreign[7]^=1;
+    Check(!memcmp(At(factory),foreign,8) && *reinterpret_cast<uint8_t*>(At(variant))==0x66,
+          "foreign factory tail survives and the variant schema stays stock");
+    const uint8_t bad=0xCC,original=0x66;
+    MEMORY_BASIC_INFORMATION region{};
+    Check(CavalryPatchBytes(factory,stock,8) && CavalryPatchBytes(variant,&bad,1) &&
+          BootstrapLargeRender()!=0 && !memcmp(At(factory),stock,8) &&
+          *reinterpret_cast<uint8_t*>(At(variant))==bad &&
+          VirtualQuery(At(factory),&region,sizeof(region)) && region.Protect==PAGE_EXECUTE_READ &&
+          CavalryPatchBytes(variant,&original,1),
+          "later variant conflict rolls back only the owned factory and restores RX");
+    if(failures) return 1;
+    Check(RedirectImage(0x10D3140,reinterpret_cast<const void*>(&TestCapacityAllocate)) &&
+          RedirectImage(0x126E016,reinterpret_cast<const void*>(&TestCapacityFree)) &&
+          BootstrapLargeRender()==0,"bootstrap at the real factory with owned heap leaves");
+    memcpy(owned,At(factory),8);
+    Check(owned[0]==0xE9 && !memcmp(owned+5,stock+5,3) &&
+          *reinterpret_cast<uint8_t*>(At(variant))==0x8B,"large render routes commit together");
+    if(failures) return 1;
+    *At(schedulerSlot)=A(scheduler);
+    const LONG allocated=capacityAllocations,freed=capacityFrees;
+    const U result=reinterpret_cast<U(__stdcall*)(U)>(At(0x1167430))(2);
+    auto* list=reinterpret_cast<void*>(lists[2]);
+    Check(list && result==A(list) && flags[2]==1 && !flags[0] && !flags[1] && !lists[0] && !lists[1] &&
+          scheduler[0x44/4]==1 && owners[0]==A(list),
+          "native singleton wrapper registers the new list through the real ownership append before Start");
+    if(failures) return 1;
+    const auto methods=*reinterpret_cast<const U* const*>(list);
+    Check(InRuntime(A(methods)) && InRuntime(methods[0]) && InRuntime(methods[2]) &&
+          BootstrapLargeRender()==0 && begin(),"same bootstrap and first Start retain the published custom list");
+    if(failures) return 1;
+    const auto add=reinterpret_cast<void(__thiscall*)(void*,U,U,U)>(methods[2]);
+    const auto next=reinterpret_cast<bool(__thiscall*)(void*)>(methods[3]);
+    const auto packet=reinterpret_cast<U(__thiscall*)(void*)>(methods[4]);
+    const auto first=reinterpret_cast<const U*(__thiscall*)(void*)>(methods[5]);
+    const auto end=reinterpret_cast<const U*(__thiscall*)(void*)>(methods[6]);
+    const auto mask=reinterpret_cast<U(__thiscall*)(void*)>(methods[7]);
+    add(list,0x1234,0x5678,7);
+    Check(stop(nullptr)==0 && !memcmp(At(factory),owned,8),"monitor Stop leaves the render owner and factory resident");
+    config.gameplay_flags=0;
+    Check(start(&config)!=0,"ordinary restart cannot reinterpret resident large-mode lists");
+    config.gameplay_flags=KNTWR_LARGE_BATTLE;
+    memcpy(foreign,owned,8); foreign[7]^=1;
+    Check(CavalryPatchBytes(factory,foreign,8) && BootstrapLargeRender()!=0 && start(&config)!=0 &&
+          !memcmp(At(factory),foreign,8) && CavalryPatchBytes(factory,owned,8),
+          "neither bootstrap nor restart overwrites a displaced resident factory");
+    if(failures) return 1;
+    add(list,0x1234,0x789A,0);
+    Check(next(list) && packet(list)==0x1234 && mask(list)==7 && end(list)==first(list)+2 &&
+          first(list)[0]==0x5678 && first(list)[1]==0x789A,
+          "stopped monitor leaves the original group usable by renderer submissions and iteration");
+    if(failures) return 1;
+    const U* retained=first(list);
+    Check(begin() && first(list)==retained && retained[1]==0x789A && stop(nullptr)==0,
+          "same-mode restart preserves the list cursor and item span");
+    Check(FreeLibrary(runtimeModule) && InRuntime(A(methods)) && InRuntime(methods[0]),
+          "the DLL remains pinned after releasing its explicit loader reference");
+    if(failures) return 1;
+    reinterpret_cast<void(__thiscall*)(void*)>(methods[1])(list);
+    Check(!next(list),"the resident reset and iterator survive monitor teardown");
+    reinterpret_cast<U(__thiscall*)(void*,U)>(methods[0])(list,1);
+    *At(schedulerSlot)=0;
+    Check(capacityAllocations>allocated && capacityAllocations-allocated==capacityFrees-freed,
+          "native scalar deletion releases the list and all its backing on the original heap");
+    return failures ? 1 : 0;
+}
+
+static int BattleCleanupFatalChild(const char* imagePath,const char* dllPath) {
     SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,TRUE};
     HANDLE proof=CreateEventW(&attributes,TRUE,FALSE,nullptr);
     Check(proof!=nullptr,"allocate inherited observation of actual pre-fatal state");
     if(!proof) return 1;
     char mode[80]{};
     snprintf(mode,sizeof(mode),"--battle-owned-cleanup-fatal=%08X",A(proof));
-    const bool passed=RunChild(image,dllPath,mode,0,proof);
+    const bool passed=RunChild(imagePath,dllPath,mode,0,proof);
     CloseHandle(proof);
     Check(passed,"actual post-pair cleanup refusal publishes live FAILED state and genuinely terminates");
     return failures?1:0;
+}
+
+// Configuration-only selector stays before the owned-image import fixture and never activates a native scene.
+static int LocoSpatialConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                    volatile kntwr_status* state,kntwr_config config) {
+    const U owned=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES;
+    const U census=KNTWR_LOCO_SPATIAL_CENSUS;
+    config.enabled_mask=KNTWR_LOCO; config.workers=2; config.main_thread_id=GetCurrentThreadId();
+    config.loco_flags=census;
+    Check(start(&config)==1,"spatial census without owned services is refused");
+    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|census;
+    Check(start(&config)==1,"spatial census does not bypass owned-service requirement");
+    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_OWNED_SERVICES|census;
+    Check(start(&config)==1,"spatial census does not bypass parallel requirement");
+    config.loco_flags=KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|census;
+    Check(start(&config)==1,"spatial census does not bypass clone requirement");
+    config.enabled_mask=KNTWR_BATCH64; config.loco_flags=owned|census;
+    Check(start(&config)==1,"spatial census without loco is refused");
+    config.enabled_mask=KNTWR_LOCO; config.loco_flags=owned|census|0x4000u;
+    Check(start(&config)==1,"spatial census does not accept unknown loco bits");
+    config.loco_flags=owned|census; config.scheduling_flags=KNTWR_BATTLE_DOD;
+    Check(start(&config)==1,"spatial census with battle-dod is refused without an owned replay seam");
+    config.loco_flags=owned;
+    Check(start(&config)==2,"owned battle-dod without spatial census reaches the existing foreign-image identity refusal");
+    config.scheduling_flags=0;
+    const U shipping=owned|KNTWR_LOCO_QUIET|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL|KNTWR_LOCO_CW_WORKERS;
+    Check(shipping==0x113Bu && (shipping|census)==0x313Bu,"explicit census adds only bit 0x2000 to the shipping loco bundle");
+    const U accepted[]={owned,owned|census,owned|KNTWR_LOCO_QUIET|census,shipping,shipping|census};
+    for(U flags:accepted) {
+        config.loco_flags=flags;
+        const kntwr_config original=config;
+        Check(start(&config)==2,"valid spatial census/off configuration reaches unchanged foreign-image identity refusal");
+        Check(!memcmp(&config,&original,sizeof(config)),"runtime validation leaves configuration bytes unchanged");
+    }
+    kntwr_status snapshot={};
+    bool cleared=ReadState(state,snapshot);
+    for(U word:snapshot.loco_spatial_words) cleared=cleared && word==0;
+    Check(cleared && snapshot.abi==KNTWR_ABI && snapshot.size==sizeof(snapshot),
+          "configuration refusal leaves the exact-sized spatial status tail disabled and zero");
+    Check(stop(nullptr)==0,"spatial configuration-only fixture stops without activation");
+    printf("native host lifecycle (spatial configuration): checks=%u failures=%u\n",checks,failures);
+    return failures ? 1 : 0;
+}
+
+// Config/schema only: return before native-image fixtures, constructors or scene activation.
+static int FormationRankConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
+                                      volatile kntwr_status* state,kntwr_config config) {
+    const U rankFlags[]={KNTWR_EXPERIMENTAL_FORMATION_RANK,KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED};
+    Check(stop(nullptr)==0,"rank config stop before start");
+    for(U rank:rankFlags) for(U census:{0u,KNTWR_FORMATION_RANK_ADMISSION_CENSUS}) {
+        config.army_solver_flags=rank|census; config.enabled_mask=KNTWR_PROFILE;
+        config.main_thread_id=GetCurrentThreadId();
+        const kntwr_config valid=config;
+        Check(start(&config)==2,"standalone rank config reaches existing foreign-main-image refusal, not BadConfig");
+        Check(!memcmp(&config,&valid,sizeof(config)),"rank validation does not mutate caller config");
+        config.enabled_mask=KNTWR_BATCH64;
+        Check(start(&config)==1,"rank requires manager-routed tick");
+        config=valid; config.main_thread_id=0;
+        Check(start(&config)==1,"rank requires main thread identity");
+        for(U flags:{KNTWR_ARMY_SOLVER_MEMO,KNTWR_ARMY_SOLVER_SHADOW}) {
+            config=valid; config.va_watch_flags=flags;
+            Check(start(&config)==1,"rank excludes memo and shadow");
+        }
+        config=valid; config.workers=1; config.army_solver_flags|=KNTWR_ARMY_SOLVER_WORKERS;
+        Check(start(&config)==1,"rank excludes solver workers even with pool");
+        for(U flags:{KNTWR_BATTLE_DOD,KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL}) {
+            config=valid; config.scheduling_flags=flags;
+            Check(start(&config)==1,"rank excludes battle-dod and army-parallel");
+        }
+        config=valid; config.enabled_mask|=KNTWR_FORMATION;
+        Check(start(&config)==1,"rank excludes FORMATION authority");
+        config=valid; config.army_solver_flags=KNTWR_FORMATION_RANK_FLAGS|census;
+        Check(start(&config)==1,"rank policies are mutually exclusive with census off or on");
+        config=valid; config.army_solver_flags|=0x10u;
+        Check(start(&config)==1,"rank does not admit unknown solver flag");
+        config=valid; config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS;
+        Check(start(&config)==2,"rank beside read-only storm census reaches image refusal");
+        Check(stop(nullptr)==0,"rank config stop after refusal");
+        config=valid;
+        Check(start(&config)==2,"rank config retry after stop preserves image checks");
+        Check(stop(nullptr)==0,"rank config repeated stop");
+    }
+    for(U mode:{0u,KNTWR_ARMY_SOLVER_WORKERS}) {
+        config.army_solver_flags=mode|KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
+        config.workers=1;
+        Check(start(&config)==1,"census without rank is refused even with solver workers");
+    }
+    config.army_solver_flags=KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
+    for(U flags:{KNTWR_ARMY_SOLVER_MEMO,KNTWR_ARMY_SOLVER_SHADOW}) {
+        config.va_watch_flags=flags;
+        Check(start(&config)==1,"memo/shadow do not qualify as a rank policy for census");
+    }
+    config.va_watch_flags=0;
+    config.army_solver_flags=0;
+    Check(start(&config)==2,"control without either rank option retains image checks");
+    Check(stop(nullptr)==0,"control config stop after refusal");
+    U words[KNTWR_ARMY_SOLVER_WORDS]={};
+    Check(kntwr_formation_rank_active_matches(words,0),"native control has no effective rank");
+    Check(!kntwr_formation_rank_active_matches(words,KNTWR_FORMATION_RANK_ADMISSION_CENSUS),
+          "census request without a policy is never ACTIVE evidence");
+    words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE]=1;
+    Check(!kntwr_formation_rank_active_matches(words,0),"unrequested census cannot be effective in native control");
+    words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE]=0;
+    for(U mode:{1u,2u,3u}) {
+        words[1]=mode;
+        Check(kntwr_formation_rank_active_matches(words,0),"non-rank solver control modes remain accepted");
+    }
+    memset(words,0,sizeof(words));
+    for(U policy=1;policy<=2;++policy) {
+        const U rank=rankFlags[policy-1],otherRank=rankFlags[2-policy];
+        Check(!kntwr_formation_rank_active_matches(words,rank),"pre-Start row is not effective rank activation");
+        words[0]=3; words[1]=policy==1 ? 4u : 5u; words[2]=1;
+        U* row=words+KNTWR_FORMATION_RANK_BASE;
+        row[KNTWR_RANK_VERSION]=1; row[KNTWR_RANK_POLICY_VERSION]=policy; row[KNTWR_RANK_EFFECTIVE]=1;
+        Check(kntwr_formation_rank_active_matches(words,rank),"schema1 selected mode and independent policy match request");
+        U* census=words+KNTWR_RANK_CENSUS_BASE;
+        const U observed=rank|KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
+        Check(!kntwr_formation_rank_active_matches(words,observed),"requested census rejects a missing schema/effective row");
+        census[KNTWR_RANK_CENSUS_SCHEMA]=KNTWR_RANK_CENSUS_VERSION;
+        Check(kntwr_formation_rank_active_matches(words,rank),"versioned but disabled census preserves ordinary rank activation");
+        Check(!kntwr_formation_rank_active_matches(words,observed),"requested census must be effective");
+        census[KNTWR_RANK_CENSUS_EFFECTIVE]=1;
+        Check(kntwr_formation_rank_active_matches(words,observed),"census schema/effective match both requested rank policies");
+        Check(!kntwr_formation_rank_active_matches(words,rank),"unrequested effective census is rejected");
+        Check(!kntwr_formation_rank_active_matches(words,0),"unrequested census and rank cannot become native control");
+        for(U stale:{0u,2u}) {
+            census[KNTWR_RANK_CENSUS_SCHEMA]=stale;
+            Check(!kntwr_formation_rank_active_matches(words,observed),"missing or stale census schema is rejected");
+            census[KNTWR_RANK_CENSUS_EFFECTIVE]=0;
+            Check(kntwr_formation_rank_active_matches(words,rank)==(stale==0u),"OFF allows absent census schema but rejects a stale nonzero schema");
+            census[KNTWR_RANK_CENSUS_EFFECTIVE]=1;
+        }
+        census[KNTWR_RANK_CENSUS_SCHEMA]=KNTWR_RANK_CENSUS_VERSION;
+        census[KNTWR_RANK_CENSUS_EFFECTIVE]=2;
+        Check(!kntwr_formation_rank_active_matches(words,observed),"nonboolean census effective word is rejected");
+        census[KNTWR_RANK_CENSUS_EFFECTIVE]=0;
+        Check(!kntwr_formation_rank_active_matches(words,otherRank),"other rank policy request is refused");
+        Check(!kntwr_formation_rank_active_matches(words,KNTWR_FORMATION_RANK_FLAGS),"both requested rank policies are refused");
+        Check(!kntwr_formation_rank_active_matches(words,0),"unrequested effective rank is refused");
+        row[KNTWR_RANK_POLICY_VERSION]=3-policy;
+        Check(!kntwr_formation_rank_active_matches(words,rank),"valid schema does not mask wrong policy version");
+        row[KNTWR_RANK_POLICY_VERSION]=policy;
+        row[KNTWR_RANK_VERSION]=2;
+        Check(!kntwr_formation_rank_active_matches(words,rank),"policy2 still requires schema1, not schema2");
+        row[KNTWR_RANK_VERSION]=1;
+        words[1]=policy==1 ? 5u : 4u;
+        Check(!kntwr_formation_rank_active_matches(words,rank),"valid schema and policy do not mask wrong selected mode");
+        words[1]=policy==1 ? 4u : 5u;
+        const U changed[]={0,1,2,KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_VERSION,
+            KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_POLICY_VERSION,KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_EFFECTIVE};
+        for(U index:changed) {
+            const U saved=words[index]; words[index]=0;
+            Check(!kntwr_formation_rank_active_matches(words,rank),"version/mode/started/schema/policy/effective mismatch is refused");
+            words[index]=saved;
+        }
+        row[KNTWR_RANK_EFFECTIVE]=0; words[2]=0;
+        Check(!kntwr_formation_rank_active_matches(words,rank),"stopped policy snapshot is not active evidence");
+        Check(!kntwr_formation_rank_active_matches(words,0),"control refuses either rank mode even after Stop");
+        memset(words,0,sizeof(words));
+    }
+    kntwr_status snapshot={};
+    Check(ReadState(state,snapshot) && snapshot.abi==KNTWR_ABI && snapshot.size==sizeof(snapshot) &&
+          !snapshot.army_solver_words[KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_EFFECTIVE] &&
+          !snapshot.army_solver_words[KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_PENDING] &&
+          !snapshot.army_solver_words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE],
+          "configuration-only refusal never claims effective policy, census or pending work");
+    printf("native host lifecycle (formation rank configuration): checks=%u failures=%u\n",checks,failures);
+    return failures ? 1 : 0;
 }
 
 static int AiCtrlStatusFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,
@@ -5868,6 +7764,8 @@ int main(int argc,char** argv) {
     activationBoundary=reinterpret_cast<kntwr_activation_boundary_fn>(GetProcAddress(dll,"kntwr_activation_boundary"));
     if(!start || !stop || !state || !activationBoundary) return 2;
     kntwr_config config={KNTWR_ABI,sizeof(config),KNTWR_BATCH64,0,A(image),10,0,0,0};
+    if(child && !strcmp(argv[3],"--loco-spatial-config")) return LocoSpatialConfigFixture(start,stop,state,config);
+    if(child && !strcmp(argv[3],"--formation-rank-config")) return FormationRankConfigFixture(start,stop,state,config);
     U* import=ModuleImport(dll,"GetModuleHandleW");
     if(!import) { fprintf(stderr,"main-module identity import not found\n"); return 2; }
     const U originalImport=*import;
@@ -6331,6 +8229,9 @@ int main(int argc,char** argv) {
         if(!strcmp(argv[3],"--sync-native")) return SyncNativeFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-completion")) return AiCompletionFixture(false,start,stop,state,config);
         if(!strcmp(argv[3],"--ai-completion-controller")) return AiCompletionFixture(true,start,stop,state,config);
+        if(!strcmp(argv[3],"--ai-timer-stream")) return AiTimerStreamFixture(start,stop,state,config);
+        if(!strcmp(argv[3],"--timer-installed-route-matrix"))
+            return InstalledTimerRouteMatrixFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-census")) return AiCensusFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-prepass")) return AiPrepassFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-async2")) return AiAsync2Fixture(start,stop,state,config);
@@ -6362,6 +8263,7 @@ int main(int argc,char** argv) {
         return !strcmp(argv[3],"--install-conflict") ? InstallConflict(start,stop,state,config) : VisualFixture(argv[3],start,stop,state,config);
     }
     if(!failures) Check(RunChild(argv[1],argv[2],"--profile-selection"),"default-off and explicit-on profiling lifecycle child passed");
+    if(!failures) Check(RunChild(argv[1],argv[2],"--loco-spatial-config"),"spatial census explicit configuration child passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--grid-census"),"census-first lifecycle child passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--grid-census-late-enable"),"late census admission refusal child passed");
     U* slot=At(0x1345374);

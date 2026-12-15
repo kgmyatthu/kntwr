@@ -9,6 +9,7 @@
 #include <intrin.h>
 #include <xmmintrin.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <wchar.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include "kntwr_runtime.h"
 #include "clones/kntwr_clones.h"
 #include "profile/kntwr_profile.h"
+#include "profile/timer_stream.h"
 #include "ai/kntwr_ai_census.h"
 #include "ai/kntwr_ai_async2.h"
 #include "ai/kntwr_ai_ctrl_batch.h"
@@ -44,6 +46,7 @@
 #include "army/native_formation_residual.h"
 #include "army/native_army_solver.h"
 #include "army/native_army_solver_workers.h"
+#include <atomic>
 #include "army/native_cavalry_runtime.h"
 #include "army/kntwr_cavalry_intent_hook.h"
 #include "formation/native_formation_solver.h"
@@ -114,6 +117,7 @@ __declspec(dllexport) kntwr_trace_ring kntwr_trace = {KNTWR_TRACE_ABI, sizeof(kn
 U __stdcall kntwr_start(void*);
 U __stdcall kntwr_stop(void*);
 U __stdcall kntwr_variant_bootstrap(void* imageBase);
+U __stdcall kntwr_timer_site_thunk_probe_v9();
 U __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 U __stdcall ntw_pool_shutdown(ntw_pool*);
 U __stdcall ntw_pool_worker_start(void*);
@@ -534,6 +538,8 @@ constexpr U kNativeTickEntry=0x57df40u;
 constexpr unsigned char kNativeTickStock[8]={0x8b,0x44,0x24,0x08,0x83,0xec,0x14,0x53};
 constexpr unsigned char kTickRouteTail[8]={0x43,0xd7,0x8a,0x91,0x6e,0x25,0xb0,0xfc};
 volatile LONG tickRouteDepth, tickRouteInstalled;
+volatile LONG timerInstalledContentionProbe;
+HANDLE timerInstalledContentionBodyDone,timerInstalledContentionScopeRelease;
 U nativeTickResume, nativeTickOriginalTarget;
 unsigned char tickRoutePatch[8];
 constexpr U kRouted = kSimulation | KNTWR_PROFILE; // the clone route is also taken for profiling (sub-phase timing)
@@ -541,16 +547,140 @@ constexpr U kRouted = kSimulation | KNTWR_PROFILE; // the clone route is also ta
 // bound in the TICK clone). Every other routed feature must take the clone, or its site gates are never reached.
 static_assert(kManagerRouted == (kRouted & ~(KNTWR_FORMATION | KNTWR_PATH | KNTWR_BALLISTICS)),
               "every routed feature except formation/path/ballistics takes the MANAGER clone");
-volatile U phaseUs[3];       // manager, ballistics, path: accumulated inside the current tick (single executor, depth <= 1)
-// One tick executor at a time (gate depth <= 1); site calls nest because site 2
-// encloses the ARMY sites. Host storage never changes any game's object layout.
-struct SiteFrame { U site, returnAddress, outputList, family, brainAgent, brainState, brainUnit, brainActive; LARGE_INTEGER start; };
-SiteFrame siteStack[64];
-U siteDepth, siteUs[KNTWR_TRACE_SITES], siteCalls[KNTWR_TRACE_SITES], siteThis[KNTWR_TRACE_SITES];
-// Per-tick duration of the last completed call of a site (used to attribute the AI planner's round-robin think).
-U siteLastUs[KNTWR_TRACE_SITES];
+__declspec(thread) uint64_t phaseUs[3]; // manager, ballistics, path: current executing thread/invocation
+__declspec(thread) uint64_t phaseHits[3];
+__declspec(thread) U phaseQuality[3];
+// Timer returns and accumulators are thread-owned. Worker calls may overlap the tick owner;
+// they must never share a return stack or race the owner's reset/publication.
+struct SiteFrame {
+    U site, returnAddress, outputList, family, brainAgent, brainState, brainUnit, brainActive, recursive;
+    uint16_t treeNode, treeParent;
+    LARGE_INTEGER start;
+};
+static_assert(sizeof(SiteFrame)==48 && offsetof(SiteFrame,start)==40,"site thunk frame layout");
+struct TimerCallTreeState {
+    kntwr_timer_call_node_v9 nodes[KNTWR_TIMER_CALL_NODE_MAX_COUNT];
+    uint64_t ticks[KNTWR_TIMER_CALL_NODE_MAX_COUNT];
+    uint16_t lookup[1024], count, current, depth, refusedDepth;
+    bool active, rootMeasured;
+};
+static_assert(sizeof(kntwr_timer_call_node_v9)==16,"packed timer call node");
+constexpr uint16_t kTimerCallDepthSkipped=0xfffeu;
+__declspec(thread) TimerCallTreeState timerTree{};
+struct SiteTimerState {
+    SiteFrame stack[64];
+    U depth, self[KNTWR_TRACE_SITES], lastUs[KNTWR_TRACE_SITES], quality[KNTWR_TRACE_SITES];
+    uint64_t us[KNTWR_TRACE_SITES], calls[KNTWR_TRACE_SITES];
+    uint64_t bypass[KNTWR_TRACE_SITES], recursive[KNTWR_TRACE_SITES];
+    U observedRoute[KNTWR_TIMED_SITES];
+};
+__declspec(thread) SiteTimerState siteTimer{};
+__declspec(thread) bool timerWorkerObservation=false;
+__declspec(thread) uint64_t timerBodyUs64=0;
+__declspec(thread) U timerBodyQuality=0;
+__declspec(thread) bool timerBodyMeasurementValid=false;
+#define siteStack (siteTimer.stack)
+#define siteDepth (siteTimer.depth)
+#define siteUs (siteTimer.us)
+#define siteCalls (siteTimer.calls)
+#define siteThis (siteTimer.self)
+#define siteBypass (siteTimer.bypass)
+#define siteRecursive (siteTimer.recursive)
+#define siteLastUs (siteTimer.lastUs)
+#define siteQuality (siteTimer.quality)
+#define siteObservedRoute (siteTimer.observedRoute)
+bool TimerMetricsActive() { return kntwr_timer_stream::ObservationActive(); }
+void ObserveTimerRoute(U site,U route) {
+    if(!TimerMetricsActive() || site>=KNTWR_TIMED_SITES || !route) return;
+    U& observed=siteObservedRoute[site];
+    if(!observed) observed=route;
+    else if(observed!=route) observed=UINT32_MAX;
+}
+bool TimerSaturatingAdd(uint64_t& target,uint64_t value) {
+    if(UINT64_MAX-target<value) { target=UINT64_MAX; return false; }
+    target+=value;
+    return true;
+}
+bool TimerSaturatingIncrement(uint64_t& target) {
+    if(target==UINT64_MAX) return false;
+    ++target;
+    return true;
+}
+U TimerNarrow(uint64_t value) { return value>UINT32_MAX ? UINT32_MAX : static_cast<U>(value); }
+void BeginTimerCallTree() {
+    std::memset(&timerTree,0,sizeof timerTree);
+    timerTree.count=1;
+    timerTree.nodes[0].parent=KNTWR_TIMER_CALL_NODE_NONE;
+    timerTree.nodes[0].site=0xff;
+    timerTree.active=true;
+}
+void IncrementTimerCallValue(uint32_t& value,kntwr_timer_call_node_v9& node) {
+    if(value==UINT32_MAX) node.flags|=KNTWR_TIMER_CALL_NODE_SATURATED;
+    else ++value;
+}
+void EnterTimerCallNode(U site,uint16_t& index,uint16_t& parent) {
+    index=parent=KNTWR_TIMER_CALL_NODE_NONE;
+    if(!timerTree.active) return;
+    parent=timerTree.current;
+    if(timerTree.depth==64) {
+        timerTree.nodes[parent].flags|=KNTWR_TIMER_CALL_NODE_UNTIMED_BELOW;
+        index=kTimerCallDepthSkipped;
+        return;
+    }
+    ++timerTree.depth;
+    if(timerTree.refusedDepth) {
+        ++timerTree.refusedDepth;
+        return; // Remain inside the refused subtree until its outer frame leaves.
+    }
+    U slot=((parent*113u+site)*2654435761u)&1023u;
+    while(timerTree.lookup[slot]) {
+        const uint16_t found=timerTree.lookup[slot];
+        if(timerTree.nodes[found].parent==parent && timerTree.nodes[found].site==site) {
+            index=timerTree.current=found;
+            timerTree.nodes[index].flags|=KNTWR_TIMER_CALL_NODE_OPEN;
+            return;
+        }
+        slot=(slot+1)&1023u;
+    }
+    if(timerTree.count==KNTWR_TIMER_CALL_NODE_MAX_COUNT) {
+        auto& node=timerTree.nodes[parent];
+        IncrementTimerCallValue(node.refused_direct_entries,node);
+        node.flags|=KNTWR_TIMER_CALL_NODE_OPEN_UNRECORDED;
+        timerTree.refusedDepth=1;
+        return;
+    }
+    index=timerTree.current=timerTree.count++;
+    timerTree.lookup[slot]=index;
+    timerTree.nodes[index].parent=parent;
+    timerTree.nodes[index].site=static_cast<uint8_t>(site);
+    timerTree.nodes[index].flags=KNTWR_TIMER_CALL_NODE_OPEN;
+}
+void LeaveTimerCallNode(uint16_t index,uint16_t parent,LONGLONG start,LONGLONG end) {
+    if(!timerTree.active || parent>=timerTree.count || index==kTimerCallDepthSkipped) return;
+    --timerTree.depth;
+    if(index>=timerTree.count) {
+        if(!--timerTree.refusedDepth) timerTree.nodes[parent].flags&=~KNTWR_TIMER_CALL_NODE_OPEN_UNRECORDED;
+        return;
+    }
+    timerTree.current=parent;
+    auto& node=timerTree.nodes[index];
+    node.flags&=~KNTWR_TIMER_CALL_NODE_OPEN;
+    IncrementTimerCallValue(node.hits,node);
+    if(start<0 || end<start) node.flags|=KNTWR_TIMER_CALL_NODE_CLOCK_INVALID;
+    else if(!TimerSaturatingAdd(timerTree.ticks[index],static_cast<uint64_t>(end)-static_cast<uint64_t>(start)))
+        node.flags|=KNTWR_TIMER_CALL_NODE_SATURATED;
+}
+void SetTimerCallRoot(LONGLONG start,LONGLONG end,bool completed) {
+    if(!timerTree.active) return;
+    auto& root=timerTree.nodes[0];
+    timerTree.rootMeasured=true;
+    root.hits=completed ? 1u : 0u;
+    if(!completed) root.flags|=KNTWR_TIMER_CALL_NODE_OPEN;
+    if(start<0 || end<start) root.flags|=KNTWR_TIMER_CALL_NODE_CLOCK_INVALID;
+    else if(completed) timerTree.ticks[0]=static_cast<uint64_t>(end)-static_cast<uint64_t>(start);
+}
 // Sampler gate for --profile-site: the executing thread id while the selected site (index+1) is active, else 0.
-volatile U siteInProgress; U siteGateIndex; U siteGateDepth;
+volatile U siteInProgress; U siteGateIndex; __declspec(thread) U siteGateDepth;
 volatile U brainScopeTid; // --brain-target-cull* / --brain-retarget-jitter: the tick thread's id while it executes site 6 (the soldier-brain stage), else 0
 U siteCallees[KNTWR_TIMED_SITES];
 // Tick core census + placement (trace flags bits 3..31; KNTWR_TICK_PCORE / KNTWR_TICK_CORE_AB). The topology is read once per start
@@ -636,7 +766,7 @@ static_assert(sizeof(siteCalleeVas)/sizeof(siteCalleeVas[0])==KNTWR_TIMED_SITES,
 // whose entry site encloses them (brainFamily, saved and restored by the entry frames).
 constexpr U kBrainFirst=KNTWR_BRAIN_SITE_FIRST, kBrainEntries=KNTWR_BRAIN_FAMILIES, kNoFamily=0xffffffffu;
 volatile U brainWords[KNTWR_BRAIN_WORDS];
-U brainFamily=kNoFamily;
+__declspec(thread) U brainFamily=kNoFamily;
 volatile U brainStateWords[KNTWR_BRAIN_STATE_WORDS];
 // Common battles use the inline table. Grow only when a new unit exceeds half capacity;
 // retain the high-water allocation across ticks/activations. No locks or game allocations.
@@ -791,8 +921,12 @@ __declspec(naked) void WalkStateGate() {
     __asm ret
 }
 U Micro(LONGLONG a, LONGLONG b);
+uint64_t TimerMicro(LONGLONG a,LONGLONG b,U& quality);
 void SiteExit();
 bool Epoch(U feature);
+extern "C" U __stdcall AiPlannerGate(U planner,U flag);
+extern "C" U __stdcall AiControllerGate(U controller);
+extern HANDLE aiThread;
 // Pair-level collision census requires explicit --collide-census plus the PROFILE tick epoch.
 // Accumulate raw QPC ticks before converting: per-contact durations are commonly below one microsecond.
 volatile U collisionWords[KNTWR_COLLISION_WORDS];
@@ -885,18 +1019,66 @@ COLLISION_FP_MARKER(CollisionNumericBeginGate, CollisionNumericBegin)
 COLLISION_FP_MARKER(CollisionNumericEndGate, CollisionNumericEnd)
 #undef COLLISION_FP_MARKER
 void CollideLodPrepare(void* manager);
+enum TimerInstalledGateProbe : U {
+    TimerInstalledGateCollisionNormal=1u,
+    TimerInstalledGateCollisionFallback=2u,
+    TimerInstalledGateLocoNormal=3u,
+    TimerInstalledGateLocoFallback=4u,
+    TimerInstalledGateControllerDispatch=5u,
+    TimerInstalledGateControllerRefusal=6u,
+    TimerInstalledGateCollisionMixed=7u,
+    TimerInstalledGateOwnedCollision=8u,
+    TimerInstalledGateCensus=9u,
+    TimerInstalledGateOwnedLoco=10u,
     TimerInstalledGateBrainStage=11u,
+    TimerInstalledGateBaseMask=0xffu,
+    TimerInstalledGateSuppressObservation=0x100u,
+    TimerInstalledGateWrongObservation=0x200u,
+    TimerInstalledGateSkipControllerFallbackTarget=0x400u,
+    TimerInstalledGateWrongControllerFallbackTarget=0x800u,
+    TimerInstalledGateBranchCollisionNormal=1u<<0,
+    TimerInstalledGateBranchCollisionFallback=1u<<1,
+    TimerInstalledGateBranchLocoNormal=1u<<2,
+    TimerInstalledGateBranchLocoFallback=1u<<3,
+    TimerInstalledGateBranchControllerDispatch=1u<<4,
+    TimerInstalledGateBranchControllerRefusal=1u<<5,
+    TimerInstalledGateBranchOwnedCollision=1u<<6,
+    TimerInstalledGateBranchOwnedLoco=1u<<7,
+    TimerInstalledGateBranchCensus=1u<<8,
+    TimerInstalledGateBranchControllerFallbackTarget=1u<<9,
+    TimerInstalledGateBranchControllerWrongTarget=1u<<10
+};
+__declspec(thread) U timerInstalledGateProbeMode;
+__declspec(thread) U timerInstalledGateProbeBranches;
+bool TimerInstalledGateProbeActive() { return (timerInstalledGateProbeMode&TimerInstalledGateBaseMask)!=0; }
+void ObserveInstalledGateTimerRoute(U site,U route,U branch) {
+    if(TimerInstalledGateProbeActive()) {
+        timerInstalledGateProbeBranches|=branch;
+        if(timerInstalledGateProbeMode&TimerInstalledGateSuppressObservation) return;
+        if(timerInstalledGateProbeMode&TimerInstalledGateWrongObservation) route=7u;
+    }
+    ObserveTimerRoute(site,route);
+}
 U __fastcall CollisionStageGate(void* manager) {
     if(BattleDod()) {
+        ObserveInstalledGateTimerRoute(5,6u,TimerInstalledGateBranchOwnedCollision);
+        if(TimerInstalledGateProbeActive()) return 0;
         if(!Epoch(kManagerRouted) || !kntwr_battle::Collision()) BattleFail(0xD0D00005u);
         BattleCanonicalFp();
         return 0;
     }
     collisionAttemptFlags=0;
     collisionGrowthKinds=0;
-    SampleCapacity(Address(manager));
-    if(!EnsureCollisionCapacity(manager)) FailCollisionCapacity(memoryWords[KNTWR_MEM_ERROR]);
-    if (Epoch(KNTWR_COLLIDE) && !(static_cast<U>(Load(&budgetDisabledMask))&KNTWR_COLLIDE)) {
+    if(!TimerInstalledGateProbeActive()) {
+        SampleCapacity(Address(manager));
+        if(!EnsureCollisionCapacity(manager)) FailCollisionCapacity(memoryWords[KNTWR_MEM_ERROR]);
+    }
+    const bool collideRequested=Epoch(KNTWR_COLLIDE);
+    const bool collideFallback=collideRequested &&
+                               (static_cast<U>(Load(&budgetDisabledMask))&KNTWR_COLLIDE)!=0;
+    if (collideRequested && !collideFallback) {
+        ObserveInstalledGateTimerRoute(5,5u,TimerInstalledGateBranchCollisionNormal);
+        if(TimerInstalledGateProbeActive()) return 1;
         const U before=kntwr_collide::RebuildGuards();
         U result=kntwr_collide::Stage(manager);
         collisionWords[27]+=kntwr_collide::RebuildGuards()-before;
@@ -913,7 +1095,11 @@ U __fastcall CollisionStageGate(void* manager) {
         if(result==UINT32_MAX) FailCollisionCapacity(0xCA120001u);
         return result;
     }
-    if (Epoch(KNTWR_COLLIDE_LOD)) CollideLodPrepare(manager);
+    const bool collideLod=Epoch(KNTWR_COLLIDE_LOD);
+    if (collideLod && !TimerInstalledGateProbeActive()) CollideLodPrepare(manager);
+    ObserveInstalledGateTimerRoute(5,1u|(collideLod ? KNTWR_TIMER_ROUTE_COLLISION_LOD : 0u)|
+        (collideFallback ? KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED : 0u),TimerInstalledGateBranchCollisionFallback);
+    if(TimerInstalledGateProbeActive()) return 1;
     const U target=(Epoch(KNTWR_PROFILE) || Epoch(KNTWR_COLLIDE_LOD)) ? clones.entries[KNTWR_CLONE_SOFT_ACTIVE] : V(0x57dc30);
     U result=kntwr_collide::GuardedStage(manager,target,V(0x81a790),V(0xff7ef0),&collisionWords[27]);
     if(result==UINT32_MAX && GrowCollisionCapacity(manager)) {
@@ -931,12 +1117,23 @@ U __fastcall CollisionStageGate(void* manager) {
 // Only the tick-owner thread inside a LOCO epoch enters the module; every other caller, tick or generation runs the original loop.
 U __fastcall LocoMoveGate(void* manager) {
     if(BattleDod()) {
+        ObserveInstalledGateTimerRoute(13,8u,TimerInstalledGateBranchOwnedLoco);
+        if(TimerInstalledGateProbeActive()) return 0;
         if(!Epoch(kManagerRouted) || !kntwr_battle::Movement()) BattleFail(0xD0D00006u);
         BattleCanonicalFp();
         return 0;
     }
-    if (Epoch(KNTWR_LOCO) && !(static_cast<U>(Load(&budgetDisabledMask))&KNTWR_LOCO))
+    const bool locoRequested=Epoch(KNTWR_LOCO);
+    const bool locoFallback=locoRequested &&
+                            (static_cast<U>(Load(&budgetDisabledMask))&KNTWR_LOCO)!=0;
+    if (locoRequested && !locoFallback) {
+        ObserveInstalledGateTimerRoute(13,7u,TimerInstalledGateBranchLocoNormal);
+        if(TimerInstalledGateProbeActive()) return 1;
         return kntwr_loco::Stage(manager);
+    }
+    ObserveInstalledGateTimerRoute(13,1u|(locoFallback ? KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED : 0u),
+        TimerInstalledGateBranchLocoFallback);
+    if(TimerInstalledGateProbeActive()) return 1;
     return reinterpret_cast<Manager>(V(0x531af0))(manager);
 }
 static_assert(kntwr_army_unit::kWords==KNTWR_ARMY_UNIT_WORDS, "army unit status word contract");
@@ -945,24 +1142,52 @@ static_assert(kntwr_army_storm::kWords==KNTWR_ARMY_STORM_WORDS, "army storm stat
 static_assert(kntwr_army_solver::kWords==KNTWR_ARMY_SOLVER_WORDS, "army solver status word contract");
 static_assert(kntwr_army_solver::kWorkerWords==KNTWR_ARMY_SOLVER_WORKER_WORDS && KNTWR_ARMY_SOLVER_WORKER_BASE==524,
               "army solver worker telemetry appends after the solve table");
+static_assert(kntwr_army_solver::kRankBase==KNTWR_FORMATION_RANK_BASE &&
+              kntwr_army_solver::kRankWords==KNTWR_FORMATION_RANK_WORDS,
+              "rank telemetry appends after the unchanged worker row");
+static_assert(kntwr_army_solver::kVersion==3u && kntwr_army_solver::ModeRank==4u &&
+              kntwr_army_solver::ModeRankLimited==5u && kntwr_army_solver::kRankVersion==KNTWR_FORMATION_RANK_VERSION,
+              "activation and launcher agree on solver/rank schema and selected mode");
+static_assert(kntwr_army_solver::kCensusBase==KNTWR_RANK_CENSUS_BASE &&
+              kntwr_army_solver::kCensusHeaderWords==KNTWR_RANK_CENSUS_HEADER_WORDS &&
+              kntwr_army_solver::kCensusFpModes==KNTWR_RANK_CENSUS_FP_MODES &&
+              kntwr_army_solver::kCensusFpWords==KNTWR_RANK_CENSUS_FP_WORDS &&
+              kntwr_army_solver::kCensusTuples==KNTWR_RANK_CENSUS_TUPLES &&
+              kntwr_army_solver::kCensusTupleWords==KNTWR_RANK_CENSUS_TUPLE_WORDS &&
+              kntwr_army_solver::kCensusWords==KNTWR_RANK_CENSUS_WORDS &&
+              kntwr_army_solver::kCensusVersion==KNTWR_RANK_CENSUS_VERSION,
+              "admission census appends to the same coherent owner snapshot");
+static_assert(std::atomic<U>::is_always_lock_free, "rank snapshot uses plain x86 word loads/stores");
+std::atomic<U> rankSnapshotSequence{0};
+std::atomic<U> rankSnapshot[KNTWR_ARMY_SOLVER_WORDS]{};
+// Single writer: activation, then tick owner, then drained teardown. No live module reads by the monitor.
+void CaptureRankSnapshot() {
+    U words[KNTWR_ARMY_SOLVER_WORDS];
+    kntwr_army_solver::Snapshot(words);
+    const U sequence=rankSnapshotSequence.load(std::memory_order_relaxed);
+    rankSnapshotSequence.store(sequence+1u,std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    for(U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) rankSnapshot[i].store(words[i],std::memory_order_relaxed);
+    rankSnapshotSequence.store(sequence+2u,std::memory_order_release);
+}
 using FormationAssignCall=U(__fastcall*)(void*,void*,U,U,U,U);
 using FormationCacheCall=U(__fastcall*)(void*,void*,U,U,U);
 FormationAssignCall legacyFormationAssign=nullptr;
 FormationCacheCall legacyFormationCacheAssign=nullptr;
-U __fastcall FormationAssignmentRoute(void* receiver,void* edx,U slots,U flag,U entries,U layout) {
+U __fastcall FormationAssignmentRoute(void* receiver,void* edx,U assignmentSlots,U flag,U entries,U layout) {
     if(BattleDod() && kntwr_battle::Active()) {
-        kntwr_battle::FormationAssignGate(receiver,edx,slots,flag,entries,layout);
+        kntwr_battle::FormationAssignGate(receiver,edx,assignmentSlots,flag,entries,layout);
         return 0; // the native assignment call's continuation does not consume EAX
     }
-    return legacyFormationAssign(receiver,edx,slots,flag,entries,layout);
+    return legacyFormationAssign(receiver,edx,assignmentSlots,flag,entries,layout);
 }
-U __fastcall FormationCacheAssignmentRoute(void* cache,void* edx,U slots,U flag,U entries) {
+U __fastcall FormationCacheAssignmentRoute(void* cache,void* edx,U assignmentSlots,U flag,U entries) {
     if(BattleDod() && kntwr_battle::Active()) {
         // This binding replaces the THREE-argument wrapper, not its assignment call.
         // Retain 4B4A50 and the -1 layout argument; 539CA5 inside it is owned.
-        return reinterpret_cast<FormationCacheCall>(V(0x539C90))(cache,edx,slots,flag,entries);
+        return reinterpret_cast<FormationCacheCall>(V(0x539C90))(cache,edx,assignmentSlots,flag,entries);
     }
-    return legacyFormationCacheAssign(cache,edx,slots,flag,entries);
+    return legacyFormationCacheAssign(cache,edx,assignmentSlots,flag,entries);
 }
 // --army-storm-census gate: the tick owner inside a routed epoch with the census bit (the bit is feature-independent, so it is not
 // part of epochMask).
@@ -981,6 +1206,7 @@ U __fastcall ArmyBoundsUnitGate(void* unit) {
 }
 // Workers opt into R2 only; keeping this separate prevents combined census+workers flags from rerouting R1.
 bool WorkerRoute2Epoch() { return (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0 && kntwr_army_solver::Started() && Epoch(kRouted); }
+bool RankRoute2Epoch() { return (config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)!=0 && kntwr_army_solver::Started() && Epoch(kRouted); }
 static_assert(kntwr_brain_s0::kWords==KNTWR_BRAIN_S0_WORDS, "brain S0 status word contract");
 static_assert(kntwr_brain_locality::kWords==KNTWR_BRAIN_S0_WORDS && KNTWR_BRAIN_LOC_WORDS==KNTWR_BRAIN_S0_WORDS,
               "brain locality census reuses the S0 status row");
@@ -1062,19 +1288,26 @@ U __fastcall ArmyFormationGate(void* unit) {
 // of the original (same ABI), so its flag=1 solves reach kntwr_army_solver::SolveGate; the census (when also on) brackets whichever target runs.
 U __fastcall StormRoute2Gate(void* command) {
     const bool workerScope=WorkerRoute2Epoch();
-    const bool solver=SolverEpoch() || workerScope;
+    const bool rankScope=RankRoute2Epoch();
+    const bool solver=SolverEpoch() || workerScope || rankScope;
     if (workerScope) {
-        void* formation=nullptr;
+        void* commandFormation=nullptr;
         // formation-command-executes.asm 00581AF6 `mov ecx,esi`; 00581AF8 `call 0x4b4a50`: resolve the command itself.
         // The byte-[cmd+0x3C]==0 branch (00581AF0/00581AF4) needs no formation for its short-circuit eligibility.
         if (*reinterpret_cast<volatile unsigned char*>(reinterpret_cast<U>(command)+0x3c)!=0)
-            formation=reinterpret_cast<void*(__thiscall*)(void*)>(V(0x4b4a50))(command);
-        kntwr_army_solver_workers::Route2Begin(command,formation);
+            commandFormation=reinterpret_cast<void*(__thiscall*)(void*)>(V(0x4b4a50))(command);
+        kntwr_army_solver_workers::Route2Begin(command,commandFormation);
     }
     const auto native=reinterpret_cast<kntwr_army_storm::Native>(solver ? clones.entries[KNTWR_CLONE_SOLVER_581AE0] : V(0x581ae0));
     if (solver) kntwr_army_solver::NoteRoute(kntwr_army_solver::RouteR2);
-    const U result=StormEpoch() ? kntwr_army_storm::Route2(command,native) : native(command);
-    if (workerScope) kntwr_army_solver_workers::Route2End();
+    U result=0;
+    if(rankScope) kntwr_army_solver::RankRoute2Enter();
+    __try {
+        result=StormEpoch() ? kntwr_army_storm::Route2(command,native) : native(command);
+    } __finally {
+        if(rankScope) kntwr_army_solver::RankRoute2Leave();
+        if(workerScope) kntwr_army_solver_workers::Route2End();
+    }
     return result;
 }
 U __fastcall StormRoute1Gate(void* state, void* edx, U arg) {
@@ -1106,17 +1339,24 @@ extern "C" __declspec(noinline) void __stdcall EnterSite(U site, U* returnSlot, 
     if(site>=KNTWR_TIMED_SITES) return;
     // Brain sites live in clones/slots that also run on ticks and threads this runtime does not own: untimed pass-through there.
     if (site>=kBrainFirst && site<kBrainFirst+KNTWR_BRAIN_SITES && !Epoch(KNTWR_BRAIN)) return;
+    if (site>=106 && site<=109 && TimerInstalledGateProbeActive())
+        timerInstalledGateProbeBranches|=TimerInstalledGateBranchCensus;
     if (site>=106 && site<=109 && !CollisionCensus()) return;
     if (site==40) { ++plannerWalkWords[1]; ++walksInScope; }
     if (siteDepth==64) {
         if(timerTree.active) timerTree.nodes[timerTree.current].flags|=KNTWR_TIMER_CALL_NODE_UNTIMED_BELOW;
+        if (TimerMetricsActive() && site<KNTWR_TIMED_SITES && !TimerSaturatingIncrement(siteBypass[site]))
+            siteQuality[site]|=KNTWR_TIMER_QUALITY_OVERFLOW;
         if (site>=106 && site<=109) ++collisionWords[23];
         return; // Plain tail jump, no matching exit; census explicitly reports this gap.
     }
     if (site==34) BeginWalkScope(ecx);
+    U recursive=0;
+    if(TimerMetricsActive()) for (U i=0;i<siteDepth;++i) if (siteStack[i].site==site) { recursive=1; break; }
     SiteFrame& frame=siteStack[siteDepth++];
     frame.site=site;
     EnterTimerCallNode(site,frame.treeNode,frame.treeParent);
+    frame.recursive=recursive;
     frame.returnAddress=*returnSlot;
     frame.outputList=(site==41 || site==44 || site==106) ? returnSlot[1] : 0; // 44: the polygon argument of the 0x80DCF0 predicate (census V)
     siteThis[site]=ecx;
@@ -1159,9 +1399,13 @@ extern "C" __declspec(noinline) U __stdcall LeaveSite(U eax) { // EAX of the exi
     if (frame.site==6) { coreCensus.inSite6=false; brainScopeTid=0; }
     if ((config.enabled_mask&(KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) || (config.loco_flags&KNTWR_LOCO_GRID_PROBATION))
         kntwr_grid_census_site=siteDepth ? siteStack[siteDepth-1].site+1 : 0;
-    const U us=Micro(frame.start.QuadPart,end.QuadPart);
+    U timerQuality=0;
+    const uint64_t timerUs=TimerMicro(frame.start.QuadPart,end.QuadPart,timerQuality);
+    const U us=TimerNarrow(timerUs);
     if (BrainCoreSite(frame.site)) BrainStateLeave(frame);
-    siteUs[frame.site]+=us; siteLastUs[frame.site]=us;
+    if(!TimerSaturatingAdd(siteUs[frame.site],timerUs) && TimerMetricsActive()) timerQuality|=KNTWR_TIMER_QUALITY_OVERFLOW;
+    if(TimerMetricsActive()) siteQuality[frame.site]|=timerQuality;
+    siteLastUs[frame.site]=us;
     const LONGLONG elapsed=end.QuadPart-frame.start.QuadPart;
     if (frame.site==5 && CollisionCensus() && !Epoch(KNTWR_COLLIDE)) {
         collisionQpc[0]+=elapsed;
@@ -1180,7 +1424,9 @@ extern "C" __declspec(noinline) U __stdcall LeaveSite(U eax) { // EAX of the exi
     if (frame.site==107) { ++collisionWords[5]; collisionQpc[4]+=elapsed; }
     if (frame.site==108) { ++collisionWords[26]; collisionQpc[5]+=elapsed; }
     if (frame.site==109) collisionQpc[2]+=elapsed;
-    ++siteCalls[frame.site];
+    if(!TimerSaturatingIncrement(siteCalls[frame.site]) && TimerMetricsActive()) siteQuality[frame.site]|=KNTWR_TIMER_QUALITY_OVERFLOW;
+    if (TimerMetricsActive() && frame.recursive && frame.site<KNTWR_TIMED_SITES && !TimerSaturatingIncrement(siteRecursive[frame.site]))
+        siteQuality[frame.site]|=KNTWR_TIMER_QUALITY_OVERFLOW;
     if (frame.site>=kBrainFirst && frame.site<kBrainFirst+KNTWR_BRAIN_SITES) {
         const U family=BrainOwner(frame.site);
         if (family<kBrainEntries) {
@@ -1368,6 +1614,201 @@ SITE_THUNK(107, 428)
 SITE_THUNK(108, 432)
 SITE_THUNK(109, 436)
 #undef SITE_THUNK
+
+struct TimerThunkProbeRegisters {
+    U edi, esi, ebp, esp, ebx, edx, ecx, eax, eflags;
+};
+TimerThunkProbeRegisters timerProbeTargetRegisters{}, timerProbeReturnedRegisters{};
+alignas(16) unsigned char timerProbeInputFx[512]{}, timerProbeOutputFx[512]{},
+    timerProbeTargetFx[512]{}, timerProbeReturnedFx[512]{}, timerProbeSavedFx[512]{};
+U timerProbeSavedEsp=0, timerProbeCallEsp=0, timerProbeTargetEsp=0, timerProbeReturnedEsp=0;
+bool AcquireTickOwnerTimerState(U tid,uint64_t& invocation,bool* rejectedObservation=nullptr);
+volatile LONG timerProbeExerciseRejectedReentry=0;
+volatile LONG timerProbeStopRejectedReentry=0;
+U timerProbeRejectedReentryFailures=0;
+bool timerProbeTreeEntered=false;
+alignas(16) const U timerProbeInputXmm[8]={
+    0x10213243u,0x54657687u,0x98A9BACBu,0xDCEDFE0Fu,
+    0x89ABCDEFu,0x76543210u,0x0F1E2D3Cu,0x4B5A6978u};
+alignas(16) const U timerProbeOutputXmm[8]={
+    0xFFEEDDCCu,0xBBAA9988u,0x77665544u,0x33221100u,
+    0x13579BDFu,0x2468ACE0u,0x55AA55AAu,0xAA55AA55u};
+
+void PrepareTimerProbeFx(unsigned char* image, U control, U mxcsr, const U* xmm, bool pi) {
+    alignas(16) unsigned char saved[512];
+    __asm {
+        fxsave [saved]
+        fninit
+        fldcw control
+        ldmxcsr mxcsr
+        mov eax,xmm
+        movups xmm0,[eax]
+        movups xmm1,[eax+16]
+    }
+    if(pi) { __asm fldpi }
+    else { __asm fld1 }
+    __asm {
+        mov eax,image
+        fxsave [eax]
+        fxrstor [saved]
+    }
+}
+
+bool SameTimerProbeFx(const unsigned char* a,const unsigned char* b) {
+    // FIP/FDP depend on the save site. Compare control/status/tag, MXCSR,
+    // the complete x87 register image and the first eight XMM registers.
+    return !std::memcmp(a,b,8) && !std::memcmp(a+24,b+24,264);
+}
+
+void __cdecl TimerThunkProbeRejectedReentry() {
+    timerProbeTreeEntered=timerTree.active && timerTree.count==2 && timerTree.depth==1 &&
+        timerTree.current==1 && timerTree.nodes[1].parent==0 && timerTree.nodes[1].site==0 &&
+        (timerTree.nodes[1].flags&KNTWR_TIMER_CALL_NODE_OPEN) && siteStack[0].treeNode==1;
+    if(!Load(&timerProbeExerciseRejectedReentry)) return;
+    const U depth=siteDepth;
+    const uint64_t us=siteUs[0],calls=siteCalls[0],phase=phaseUs[0];
+    const bool observation=kntwr_timer_stream::ObservationActive();
+    uint64_t nestedInvocation=UINT64_MAX;
+    if(AcquireTickOwnerTimerState(GetCurrentThreadId(),nestedInvocation)) timerProbeRejectedReentryFailures|=1u;
+    if(nestedInvocation!=0) timerProbeRejectedReentryFailures|=2u;
+    if(siteDepth!=depth || siteUs[0]!=us || siteCalls[0]!=calls || phaseUs[0]!=phase)
+        timerProbeRejectedReentryFailures|=4u;
+    if(!observation || !kntwr_timer_stream::ObservationActive()) timerProbeRejectedReentryFailures|=8u;
+
+    // Reproduce the ownership-transition composition: the prior owner has
+    // released tickOwner while this thread still owns a real open SiteCall0
+    // frame and its outer UNJOINED observation. The nested acquisition must be
+    // rejected without consuming/resetting either lifetime.
+    const SiteTimerState savedSite=siteTimer;
+    uint64_t savedPhaseUs[3],savedPhaseHits[3];
+    U savedPhaseQuality[3];
+    std::memcpy(savedPhaseUs,phaseUs,sizeof savedPhaseUs);
+    std::memcpy(savedPhaseHits,phaseHits,sizeof savedPhaseHits);
+    std::memcpy(savedPhaseQuality,phaseQuality,sizeof savedPhaseQuality);
+    const U savedBrainFamily=brainFamily,savedBrainScopeTid=brainScopeTid;
+    _InterlockedExchange(&tickOwner,0);
+    nestedInvocation=UINT64_MAX;
+    const bool nestedOwned=AcquireTickOwnerTimerState(GetCurrentThreadId(),nestedInvocation);
+    if(nestedOwned) timerProbeRejectedReentryFailures|=16u;
+    if(nestedInvocation!=0) timerProbeRejectedReentryFailures|=32u;
+    if(std::memcmp(&siteTimer,&savedSite,sizeof siteTimer) ||
+       std::memcmp(phaseUs,savedPhaseUs,sizeof savedPhaseUs) ||
+       std::memcmp(phaseHits,savedPhaseHits,sizeof savedPhaseHits) ||
+       std::memcmp(phaseQuality,savedPhaseQuality,sizeof savedPhaseQuality) ||
+       brainFamily!=savedBrainFamily || brainScopeTid!=savedBrainScopeTid)
+        timerProbeRejectedReentryFailures|=64u;
+    if(!kntwr_timer_stream::ObservationActive()) timerProbeRejectedReentryFailures|=128u;
+    // Restore only to keep this RED discriminator safe against the old defect;
+    // the GREEN path is already byte-identical and needs no repair.
+    siteTimer=savedSite;
+    std::memcpy(phaseUs,savedPhaseUs,sizeof savedPhaseUs);
+    std::memcpy(phaseHits,savedPhaseHits,sizeof savedPhaseHits);
+    std::memcpy(phaseQuality,savedPhaseQuality,sizeof savedPhaseQuality);
+    brainFamily=savedBrainFamily; brainScopeTid=savedBrainScopeTid;
+    _InterlockedExchange(&tickOwner,static_cast<LONG>(GetCurrentThreadId()));
+    if(Load(&timerProbeStopRejectedReentry)) kntwr_timer_stream::Stop();
+}
+
+__declspec(naked) void TimerThunkProbeTarget() {
+    __asm {
+        mov [timerProbeTargetEsp],esp
+        fxsave [timerProbeTargetFx]
+        pushfd
+        pushad
+        cld
+        mov esi,esp
+        lea edi,timerProbeTargetRegisters
+        mov ecx,9
+        rep movsd
+        add esp,36
+        call TimerThunkProbeRejectedReentry
+        fxrstor [timerProbeOutputFx]
+        push 0446h
+        popfd
+        mov ebx,0BBBBBBB1h
+        mov ebp,0DDDDDDD3h
+        mov esi,0EEEEEEE4h
+        mov edi,0FFFFFFF5h
+        mov ecx,0AAAAAAA0h
+        mov edx,0CCCCCCC2h
+        mov eax,09999999Fh
+        ret
+    }
+}
+
+__declspec(naked) void InvokeTimerThunkProbe() {
+    __asm {
+        pushfd
+        pushad
+        mov [timerProbeSavedEsp],esp
+        fxsave [timerProbeSavedFx]
+        fxrstor [timerProbeInputFx]
+        mov [timerProbeCallEsp],esp
+        push 0C97h
+        popfd
+        mov ebx,044444444h
+        mov ebp,055555555h
+        mov esi,066666666h
+        mov edi,077777777h
+        mov ecx,022222222h
+        mov edx,033333333h
+        mov eax,011111111h
+        call SiteCall0
+        mov [timerProbeReturnedEsp],esp
+        fxsave [timerProbeReturnedFx]
+        pushfd
+        pushad
+        cld
+        mov esi,esp
+        lea edi,timerProbeReturnedRegisters
+        mov ecx,9
+        rep movsd
+        mov esp,[timerProbeSavedEsp]
+        fxrstor [timerProbeSavedFx]
+        popad
+        popfd
+        ret
+    }
+}
+
+U TimerSiteThunkProbe(bool activeTree) {
+    const U savedCallee=siteCallees[0];
+    siteCallees[0]=Address(TimerThunkProbeTarget);
+    siteDepth=0;
+    if(!activeTree) timerTree.active=false;
+    siteUs[0]=0; siteTimer.self[0]=0; siteCalls[0]=0; siteBypass[0]=0; siteRecursive[0]=0;
+    timerProbeTreeEntered=false;
+    PrepareTimerProbeFx(timerProbeInputFx,0x007Fu,0x1F80u,timerProbeInputXmm,false);
+    PrepareTimerProbeFx(timerProbeOutputFx,0x037Fu,0x3F80u,timerProbeOutputXmm,true);
+    std::memset(&timerProbeTargetRegisters,0,sizeof timerProbeTargetRegisters);
+    std::memset(&timerProbeReturnedRegisters,0,sizeof timerProbeReturnedRegisters);
+    InvokeTimerThunkProbe();
+    siteCallees[0]=savedCallee;
+    const U flagsMask=0xCD5u;
+    U failures=0;
+    if(timerProbeTargetRegisters.eax!=0x11111111u || timerProbeTargetRegisters.ecx!=0x22222222u ||
+       timerProbeTargetRegisters.edx!=0x33333333u || timerProbeTargetRegisters.ebx!=0x44444444u ||
+       timerProbeTargetRegisters.ebp!=0x55555555u || timerProbeTargetRegisters.esi!=0x66666666u ||
+       timerProbeTargetRegisters.edi!=0x77777777u || timerProbeTargetEsp!=timerProbeCallEsp-4 ||
+       (timerProbeTargetRegisters.eflags&flagsMask)!=(0xC97u&flagsMask)) failures|=1;
+    if(timerProbeReturnedRegisters.eax!=0x9999999Fu || timerProbeReturnedRegisters.ecx!=0xAAAAAAA0u ||
+       timerProbeReturnedRegisters.edx!=0xCCCCCCC2u || timerProbeReturnedRegisters.ebx!=0xBBBBBBB1u ||
+       timerProbeReturnedRegisters.ebp!=0xDDDDDDD3u || timerProbeReturnedRegisters.esi!=0xEEEEEEE4u ||
+       timerProbeReturnedRegisters.edi!=0xFFFFFFF5u || timerProbeReturnedEsp!=timerProbeCallEsp ||
+       (timerProbeReturnedRegisters.eflags&flagsMask)!=(0x446u&flagsMask)) failures|=2;
+    if(!SameTimerProbeFx(timerProbeTargetFx,timerProbeInputFx)) failures|=4;
+    if(!SameTimerProbeFx(timerProbeReturnedFx,timerProbeOutputFx)) failures|=8;
+    if(siteDepth || siteCalls[0]!=1) failures|=16;
+    if(activeTree && (!kntwr_timer_stream::ObservationActive() || !timerProbeTreeEntered ||
+       !timerTree.active || timerTree.count!=2 || timerTree.depth || timerTree.current ||
+       timerTree.nodes[1].parent!=0 || timerTree.nodes[1].site!=0 ||
+       timerTree.nodes[1].hits!=1 || timerTree.nodes[1].flags)) failures|=32;
+    return failures;
+}
+extern "C" U __stdcall kntwr_timer_site_thunk_probe_v9() {
+    return TimerSiteThunkProbe(false);
+}
+
 // The brain clone replaces `mov ecx,edi; call [eax+disp]` by `mov ecx,edi; call SiteCall; nop`. The site's callee is one of these
 // trampolines: it loads the entity's vtable from ECX and tail-jumps through the same slot, so the callee sees the original
 // register/stack state (ECX = entity, stack arguments and return address untouched; EAX is a scratch the callee ignores).
@@ -1380,6 +1821,41 @@ __declspec(naked) void VirtualSlot108() {
     __asm jmp dword ptr [eax + 0x108]
 }
 LONGLONG qpcFreq;
+uint64_t TimerRemainderMicros(uint64_t remainder,uint64_t frequency) {
+    uint64_t quotient=0, carried=0;
+    for(uint32_t bit=1u<<19;bit;bit>>=1) {
+        quotient*=2;
+        if(carried>=frequency-carried) { carried-=frequency-carried; ++quotient; }
+        else carried+=carried;
+        if(1000000u&bit) {
+            if(carried>=frequency-remainder) { carried-=frequency-remainder; ++quotient; }
+            else carried+=remainder;
+        }
+    }
+    return quotient;
+}
+uint64_t TimerMicroFromFrequency(LONGLONG a,LONGLONG b,LONGLONG frequency,U& quality) {
+    if(frequency<=0 || b<a) { quality|=KNTWR_TIMER_QUALITY_CLOCK_INVALID; return 0; }
+    const uint64_t delta=static_cast<uint64_t>(b)-static_cast<uint64_t>(a);
+    const uint64_t divisor=static_cast<uint64_t>(frequency);
+    const uint64_t seconds=delta/divisor;
+    if(seconds>UINT64_MAX/1000000u) { quality|=KNTWR_TIMER_QUALITY_OVERFLOW; return UINT64_MAX; }
+    const uint64_t whole=seconds*1000000u;
+    const uint64_t fractional=TimerRemainderMicros(delta%divisor,divisor);
+    if(UINT64_MAX-whole<fractional) { quality|=KNTWR_TIMER_QUALITY_OVERFLOW; return UINT64_MAX; }
+    return whole+fractional;
+}
+uint64_t TimerMicro(LONGLONG a,LONGLONG b,U& quality) {
+    if(qpcFreq<=0) {
+        LARGE_INTEGER f{};
+        if(!QueryPerformanceFrequency(&f) || f.QuadPart<=0) {
+            quality|=KNTWR_TIMER_QUALITY_CLOCK_INVALID;
+            return 0;
+        }
+        qpcFreq=f.QuadPart;
+    }
+    return TimerMicroFromFrequency(a,b,qpcFreq,quality);
+}
 void FinishTimerCallTree(kntwr_timer_snapshot_v9& snapshot,LONGLONG start,LONGLONG end,bool completed,bool worker) {
     if(!timerTree.active) return;
     if(worker) SetTimerCallRoot(start,end,completed);
@@ -1406,10 +1882,15 @@ void FinishTimerCallTree(kntwr_timer_snapshot_v9& snapshot,LONGLONG start,LONGLO
     snapshot.call_nodes=timerTree.nodes;
     snapshot.call_node_count=timerTree.count;
 }
+void SetTimerBodyMeasurement(LONGLONG start,LONGLONG end,bool completed) {
+    timerBodyQuality=0;
+    timerBodyUs64=completed ? TimerMicro(start,end,timerBodyQuality) : 0;
+    timerBodyMeasurementValid=completed;
     SetTimerCallRoot(start,end,completed);
+}
 U Micro(LONGLONG a, LONGLONG b) {
-    if (!qpcFreq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); qpcFreq=f.QuadPart; }
-    return static_cast<U>((b-a)*1000000/qpcFreq);
+    U quality=0;
+    return TimerNarrow(TimerMicro(a,b,quality));
 }
 // AI planner attribution: site 34 (0x7D99F0) runs cheap passes over every planner object then ONE round-robin heavy
 // think ([this+0xB8] % [this+0x9C] after the increment). Attribute the site's duration to that object's vtable.
@@ -1432,13 +1913,15 @@ void AttributePlanner() {
     }
 }
 void TraceTick(kntwr_trace_entry& e, U tick, U tid, U duration, U interval, bool routed, LONGLONG start) {
-    e.tick=tick; e.duration_us=duration; e.interval_us=interval; e.manager_us=phaseUs[0]; e.ballistics_us=phaseUs[1];
-    e.path_us=phaseUs[2]; e.thread_id=tid; e.flags=routed ? 3u : 0u;
+    e.tick=tick; e.duration_us=duration; e.interval_us=interval;
+    e.manager_us=routed ? TimerNarrow(phaseUs[0]) : 0u;
+    e.ballistics_us=routed ? TimerNarrow(phaseUs[1]) : 0u;
+    e.path_us=routed ? TimerNarrow(phaseUs[2]) : 0u; e.thread_id=tid; e.flags=routed ? 3u : 0u;
     e.qpc_start_lo=static_cast<U>(start); e.qpc_start_hi=static_cast<U>(static_cast<uint64_t>(start)>>32);
     e.qpc_end_lo=e.qpc_end_hi=0;
     for (U i=0;i<KNTWR_TRACE_SITES;++i) {
-        e.site_us[i]=routed ? siteUs[i] : 0;
-        e.site_calls[i]=routed ? siteCalls[i] : 0;
+        e.site_us[i]=routed ? TimerNarrow(siteUs[i]) : 0;
+        e.site_calls[i]=routed ? TimerNarrow(siteCalls[i]) : 0;
         if (e.site_calls[i]) e.flags|=4u;
     }
     if (routed && (config.enabled_mask & KNTWR_BRAIN)) {
@@ -1449,11 +1932,13 @@ void TraceTick(kntwr_trace_entry& e, U tick, U tid, U duration, U interval, bool
     if (routed && (config.va_watch_flags & KNTWR_ARMY_STORM_CENSUS)) { // slots 110/111 are not timed sites: four census words
         U census[4];
         bool stormTick=false;
-        kntwr_army_storm::TickEnd(e.tick,siteUs[18],siteUs[34],census,&stormTick);
+        kntwr_army_storm::TickEnd(e.tick,TimerNarrow(siteUs[18]),TimerNarrow(siteUs[34]),census,&stormTick);
         e.site_us[110]=census[0]; e.site_calls[110]=census[1]; e.site_us[111]=census[2]; e.site_calls[111]=census[3];
-        kntwr_form_residual::TickEnd(e.tick,siteUs[18],stormTick,static_cast<unsigned long long>(start),duration); // same classification: the residual row's top ticks are the census's; start = this invocation's QPC identity
+        kntwr_form_residual::TickEnd(e.tick,TimerNarrow(siteUs[18]),stormTick,static_cast<unsigned long long>(start),duration); // same classification: the residual row's top ticks are the census's; start = this invocation's QPC identity
     }
-    if (routed && (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) kntwr_army_solver::TickEnd(e.tick); // closes the solver's per-tick table with the same tick id
+    if (routed && ((config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) ||
+                  (config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)))
+        kntwr_army_solver::TickEnd(e.tick); // same tick id for legacy and rank accounting
     if (routed) kntwr_army_solver_workers::TickEnd(); // non-routed contention paths may run while the tick owner still has a live batch
 }
 void PublishTrace(kntwr_trace_entry& e, LONGLONG end) {
@@ -1465,6 +1950,699 @@ void PublishTrace(kntwr_trace_entry& e, LONGLONG end) {
     kntwr_trace.head=(kntwr_trace.head+1)%KNTWR_TRACE_ENTRIES;
     ++kntwr_trace.written;
 }
+extern "C" __declspec(noinline) void __cdecl kntwr_publish_timers_impl(uint64_t invocation,U tid,LONGLONG start,LONGLONG end,U bodyUs,bool bodyCompleted,bool incomplete,bool unassignedBypass) {
+    (void)bodyUs;
+    const bool unjoined=invocation==0;
+    const bool worker=timerWorkerObservation;
+    kntwr_timer_snapshot_v9 s{};
+    s.invocation_id=invocation; s.thread_id=tid;
+    s.scope_start_qpc=static_cast<uint64_t>(start); s.scope_end_qpc=static_cast<uint64_t>(end);
+    s.frame_flags=(incomplete ? KNTWR_TIMER_FRAME_INCOMPLETE : 0u) |
+                  (unjoined ? KNTWR_TIMER_FRAME_UNJOINED : 0u);
+    s.unassigned_bypass_total=unassignedBypass ? 1u : 0u;
+    if(!unjoined || worker) {
+        for(U i=0;i<KNTWR_TIMED_SITES;++i) {
+            s.site_hits[i]=siteCalls[i]; s.site_us[i]=siteUs[i]; s.site_bypass[i]=siteBypass[i]; s.site_recursive[i]=siteRecursive[i];
+            s.site_quality[i]=siteQuality[i];
+            s.site_route[i]=siteObservedRoute[i];
+        }
+        if(!bodyCompleted) {
+            for(U i=0;i<siteDepth;++i) if(siteStack[i].site<KNTWR_TIMED_SITES) ++s.site_lost[siteStack[i].site];
+        }
+        if(!worker) for(U i=0;i<3;++i) {
+            s.phase_hits[i]=phaseHits[i]; s.phase_us[i]=phaseUs[i]; s.phase_quality[i]=phaseQuality[i];
+        }
+    }
+    if(!worker) {
+        if(bodyCompleted) {
+            U quality=0;
+            const uint64_t measured=timerBodyMeasurementValid ? timerBodyUs64 : TimerMicro(start,end,quality);
+            s.tick_body_completed=1;
+            s.tick_body_us=measured;
+            s.tick_body_quality=timerBodyMeasurementValid ? timerBodyQuality : quality;
+        } else {
+            s.tick_body_lost=1;
+            s.tick_body_quality=KNTWR_TIMER_QUALITY_PARTIAL;
+        }
+        timerBodyMeasurementValid=false;
+    }
+    s.executing_worker=worker ? 1u : 0u;
+    if(!unjoined || worker) FinishTimerCallTree(s,start,end,bodyCompleted,worker);
+    kntwr_timer_stream::PublishOwner(s);
+    timerTree.active=false;
+}
+__declspec(naked) void __cdecl PublishTimers(uint64_t,U,LONGLONG,LONGLONG,U,bool,bool,bool) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 528
+        and esp, -16
+        fxsave [esp]
+        push dword ptr [ebp + 48]
+        push dword ptr [ebp + 44]
+        push dword ptr [ebp + 40]
+        push dword ptr [ebp + 36]
+        push dword ptr [ebp + 32]
+        push dword ptr [ebp + 28]
+        push dword ptr [ebp + 24]
+        push dword ptr [ebp + 20]
+        push dword ptr [ebp + 16]
+        push dword ptr [ebp + 12]
+        push dword ptr [ebp + 8]
+        call kntwr_publish_timers_impl
+        add esp, 44
+        fxrstor [esp]
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+void ResetTimerThreadObservation() {
+    siteDepth=0;
+    timerTree.active=false;
+    timerBodyMeasurementValid=false;
+    std::memset(siteUs,0,sizeof siteUs);
+    std::memset(siteCalls,0,sizeof siteCalls);
+    std::memset(siteBypass,0,sizeof siteBypass);
+    std::memset(siteRecursive,0,sizeof siteRecursive);
+    std::memset(siteQuality,0,sizeof siteQuality);
+    std::memset(siteObservedRoute,0,sizeof siteObservedRoute);
+}
+bool AcquireTickOwnerTimerState(U tid,uint64_t& invocation,bool* rejectedObservation) {
+    invocation=0;
+    if(rejectedObservation) *rejectedObservation=false;
+    if(_InterlockedCompareExchange(&tickOwner,static_cast<LONG>(tid),0)!=0) {
+        // The outer gate is opaque at this point: preserve its open TLS frames
+        // and account the known forwarded tick without inventing descendants.
+        if(rejectedObservation && kntwr_timer_stream::Armed() &&
+           !kntwr_timer_stream::ObservationActive()) {
+            *rejectedObservation=kntwr_timer_stream::BeginUnjoinedObservation();
+            if(!*rejectedObservation) {
+                kntwr_timer_stream::ReportLostObservation();
+                return false;
+            }
+        }
+        kntwr_timer_stream::NoteUnassignedBypass();
+        return false;
+    }
+    if(kntwr_timer_stream::ObservationActive()) {
+        // This thread is still inside an earlier rejected/worker observation.
+        // Even if the process-wide owner became free meanwhile, admitting a
+        // nested owner would reset/consume the outer TLS return stack and
+        // observation. Release native ownership and keep the nested work as a
+        // bypass in the outer lifetime instead.
+        _InterlockedExchange(&tickOwner,0);
+        kntwr_timer_stream::NoteUnassignedBypass();
+        return false;
+    }
+    // Phase totals predate ABI9 and feed the ordinary tick trace.  Reset them
+    // for every owned tick. siteUs/siteCalls/siteDepth are the same pre-ABI9
+    // accumulators consumed by TraceTick, so they must also reset on opt-out.
+    phaseUs[0]=phaseUs[1]=phaseUs[2]=0;
+    siteDepth=0; timerTree.active=false; timerBodyMeasurementValid=false; brainFamily=kNoFamily; brainScopeTid=0;
+    std::memset(siteUs,0,sizeof siteUs);
+    std::memset(siteCalls,0,sizeof siteCalls);
+    if(!kntwr_timer_stream::Armed()) return true;
+    invocation=kntwr_timer_stream::BeginInvocation();
+    if(invocation) {
+        phaseHits[0]=phaseHits[1]=phaseHits[2]=0;
+        phaseQuality[0]=phaseQuality[1]=phaseQuality[2]=0;
+    }
+    if(invocation) {
+        BeginTimerCallTree();
+        std::memset(siteBypass,0,sizeof siteBypass);
+        std::memset(siteRecursive,0,sizeof siteRecursive);
+        std::memset(siteQuality,0,sizeof siteQuality);
+        std::memset(siteObservedRoute,0,sizeof siteObservedRoute);
+    }
+    return true;
+}
+uint64_t BeginWorkerTimerObservation() {
+    if(!kntwr_timer_stream::BeginUnjoinedObservation()) return 0;
+    ResetTimerThreadObservation();
+    timerWorkerObservation=true;
+    BeginTimerCallTree();
+    return 1;
+}
+void EndWorkerTimerObservation(uint64_t token,LONGLONG start,LONGLONG end,bool completed=true,bool clockValid=true) {
+    if(!token) return;
+    U quality=clockValid ? 0u : KNTWR_TIMER_QUALITY_CLOCK_INVALID;
+    TimerMicro(start,end,quality);
+    if(quality) {
+        if(timerTree.active) {
+            if(quality&KNTWR_TIMER_QUALITY_CLOCK_INVALID) timerTree.nodes[0].flags|=KNTWR_TIMER_CALL_NODE_CLOCK_INVALID;
+            if(quality&KNTWR_TIMER_QUALITY_OVERFLOW) timerTree.nodes[0].flags|=KNTWR_TIMER_CALL_NODE_SATURATED;
+        }
+        for(U site=0;site<KNTWR_TIMED_SITES;++site)
+            if(siteCalls[site] || siteBypass[site] || siteRecursive[site]) siteQuality[site]|=quality;
+    }
+    kntwr_publish_timers_impl(0,GetCurrentThreadId(),start,end,0,completed,!completed,false);
+    timerWorkerObservation=false;
+}
+uint64_t TimerProbeU64(const unsigned char* p) {
+    uint64_t value=0;
+    std::memcpy(&value,p,sizeof value);
+    return value;
+}
+bool TimerProbeHasInvocation(uint64_t invocation) {
+    for(U lane=1;lane<KNTWR_TIMER_LANES;++lane) {
+        const unsigned char* base=kntwr_timers_v9+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+        const uint64_t published=TimerProbeU64(base+24);
+        const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+        for(uint64_t sequence=first;sequence<=published;++sequence) {
+            const unsigned char* frame=base+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE+16;
+            kntwr_timer_frame_view_v9 view{};
+            if(kntwr_timer_validate_frame_v9(frame,KNTWR_TIMER_FRAME_MAX_BYTES,&view)==KNTWR_TIMER_OK &&
+               view.frame_type==KNTWR_TIMER_FRAME_DATA && view.invocation_id==invocation) return true;
+        }
+    }
+    return false;
+}
+const unsigned char* TimerProbeFindInvocation(uint64_t invocation,kntwr_timer_frame_view_v9& out);
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_stop_publish_probe_v9() {
+    U failures=0;
+    kntwr_timer_stream::Stop();
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=1;
+    const uint64_t stoppedInvocation=kntwr_timer_stream::BeginInvocation();
+    if(!stoppedInvocation) failures|=2;
+    kntwr_timer_stream::Stop();
+    kntwr_publish_timers_impl(stoppedInvocation,GetCurrentThreadId(),100,200,10,true,false,false);
+    if(stoppedInvocation && !TimerProbeHasInvocation(stoppedInvocation)) failures|=4;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=8;
+    const uint64_t restartedInvocation=kntwr_timer_stream::BeginInvocation();
+    if(!restartedInvocation) failures|=16;
+    kntwr_publish_timers_impl(restartedInvocation,GetCurrentThreadId(),300,400,10,true,false,false);
+    if(restartedInvocation && !TimerProbeHasInvocation(restartedInvocation)) failures|=32;
+    kntwr_timer_stream::Stop();
+    return failures;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_arithmetic_probe_v9() {
+    U failures=0,quality=0;
+    if(TimerMicroFromFrequency(0,10000000,10000000,quality)!=1000000 || quality) failures|=1;
+    quality=0;
+    if(TimerMicroFromFrequency(0,1,3,quality)!=333333 || quality) failures|=2;
+    quality=0;
+    if(TimerMicroFromFrequency(2,1,1,quality)!=0 || !(quality&KNTWR_TIMER_QUALITY_CLOCK_INVALID)) failures|=4;
+    quality=0;
+    if(TimerMicroFromFrequency(0,1,0,quality)!=0 || !(quality&KNTWR_TIMER_QUALITY_CLOCK_INVALID)) failures|=8;
+    quality=0;
+    if(TimerMicroFromFrequency(LLONG_MIN,LLONG_MAX,1,quality)!=UINT64_MAX ||
+       !(quality&KNTWR_TIMER_QUALITY_OVERFLOW)) failures|=16;
+    const uint64_t savedUs=siteUs[0],savedCalls=siteCalls[0];
+    siteUs[0]=UINT64_MAX-1;
+    if(TimerSaturatingAdd(siteUs[0],2) || siteUs[0]!=UINT64_MAX) failures|=32;
+    siteCalls[0]=UINT64_MAX;
+    if(TimerSaturatingIncrement(siteCalls[0]) || siteCalls[0]!=UINT64_MAX) failures|=64;
+    siteUs[0]=savedUs; siteCalls[0]=savedCalls;
+    kntwr_timer_snapshot_v9 snapshot{};
+    snapshot.producer_epoch=1; snapshot.qpc_frequency=1; snapshot.thread_id=1; snapshot.thread_instance=1;
+    snapshot.invocation_id=1; snapshot.scope_start_qpc=1; snapshot.scope_end_qpc=2;
+    snapshot.enabled_mask=KNTWR_PROFILE; snapshot.scheduling_flags=KNTWR_TIMER_STREAM;
+    snapshot.route_state_valid=1; snapshot.site_route[0]=1; snapshot.tick_body_route=1;
+    snapshot.site_quality[0]=KNTWR_TIMER_QUALITY_OVERFLOW|KNTWR_TIMER_QUALITY_CLOCK_INVALID;
+    unsigned char frame[KNTWR_TIMER_FRAME_MAX_BYTES]{};
+    const size_t length=kntwr_timer_encode_data_v9(&snapshot,frame,sizeof frame);
+    U encodedQuality=0;
+    if(length>=KNTWR_TIMER_FRAME_HEADER_BYTES+16) std::memcpy(&encodedQuality,frame+KNTWR_TIMER_FRAME_HEADER_BYTES+12,sizeof encodedQuality);
+    if(!length || (encodedQuality&snapshot.site_quality[0])!=snapshot.site_quality[0]) failures|=128;
+
+    kntwr_timer_stream::Stop();
+    U routes[110]{},phases[3]={20,22,21};
+    for(U i=0;i<110;++i) routes[i]=1;
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,1);
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=256;
+    ResetTimerThreadObservation();
+    const uint64_t invocation=kntwr_timer_stream::BeginInvocation();
+    const LONGLONG savedFrequency=qpcFreq;
+    qpcFreq=1;
+    SetTimerBodyMeasurement(0,LLONG_MAX,true);
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),0,LLONG_MAX,0,true,false,false);
+    qpcFreq=savedFrequency;
+    kntwr_timer_frame_view_v9 bodyView{};
+    const unsigned char* bodyFrame=TimerProbeFindInvocation(invocation,bodyView);
+    if(!bodyFrame) failures|=512;
+    else {
+        const unsigned char* body=bodyFrame+KNTWR_TIMER_FRAME_HEADER_BYTES+113*KNTWR_TIMER_RECORD_BYTES;
+        uint64_t bodyUs=0; U bodyQuality=0;
+        std::memcpy(&bodyUs,body+32,sizeof bodyUs);
+        std::memcpy(&bodyQuality,body+12,sizeof bodyQuality);
+        if(bodyUs!=UINT64_MAX || !(bodyQuality&KNTWR_TIMER_QUALITY_OVERFLOW)) failures|=1024;
+    }
+    kntwr_timer_stream::Stop();
+    return failures;
+}
+U TimerProbeU32(const unsigned char* p) {
+    U value=0;
+    std::memcpy(&value,p,sizeof value);
+    return value;
+}
+const unsigned char* TimerProbeFindInvocation(uint64_t invocation,kntwr_timer_frame_view_v9& out) {
+    for(U lane=1;lane<KNTWR_TIMER_LANES;++lane) {
+        const unsigned char* base=kntwr_timers_v9+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+        const uint64_t published=TimerProbeU64(base+24);
+        const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+        for(uint64_t sequence=first;sequence<=published;++sequence) {
+            const unsigned char* frame=base+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE+16;
+            if(kntwr_timer_validate_frame_v9(frame,KNTWR_TIMER_FRAME_MAX_BYTES,&out)==KNTWR_TIMER_OK &&
+               out.frame_type==KNTWR_TIMER_FRAME_DATA && out.invocation_id==invocation) return frame;
+        }
+    }
+    return nullptr;
+}
+const unsigned char* TimerProbeFindWorker(U tid,kntwr_timer_frame_view_v9& out);
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_reentry_probe_v9() {
+    U failures=0;
+    kntwr_timer_stream::Stop();
+    U routes[110]{},phases[3]={20,22,21};
+    for(U i=0;i<110;++i) routes[i]=1;
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,1);
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=1u;
+    ResetTimerThreadObservation();
+    if(!kntwr_timer_stream::BeginUnjoinedObservation()) failures|=2u;
+    kntwr_timer_stream::NoteUnassignedBypass();
+    LARGE_INTEGER begin{},end{};
+    QueryPerformanceCounter(&begin);
+    timerProbeRejectedReentryFailures=0;
+    _InterlockedExchange(&timerProbeExerciseRejectedReentry,1);
+    _InterlockedExchange(&timerProbeStopRejectedReentry,1);
+    _InterlockedExchange(&tickOwner,static_cast<LONG>(GetCurrentThreadId()));
+    const U thunkFailures=kntwr_timer_site_thunk_probe_v9();
+    _InterlockedExchange(&tickOwner,0);
+    _InterlockedExchange(&timerProbeStopRejectedReentry,0);
+    _InterlockedExchange(&timerProbeExerciseRejectedReentry,0);
+    QueryPerformanceCounter(&end);
+    if(thunkFailures) failures|=4u;
+    if(timerProbeRejectedReentryFailures) failures|=8u;
+    if(!kntwr_timer_stream::ObservationActive() || siteDepth || siteCalls[0]!=1) failures|=16u;
+    kntwr_publish_timers_impl(0,GetCurrentThreadId(),begin.QuadPart,end.QuadPart,0,true,false,false);
+    kntwr_timer_frame_view_v9 view{};
+    const unsigned char* frame=TimerProbeFindWorker(GetCurrentThreadId(),view);
+    if(!frame) failures|=32u;
+    else {
+        const unsigned char* row=frame+KNTWR_TIMER_FRAME_HEADER_BYTES;
+        uint64_t stopEpoch=0;
+        const unsigned char* control=kntwr_timers_v9+KNTWR_TIMER_DIRECTORY_BYTES;
+        const uint64_t published=TimerProbeU64(control+24);
+        const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+        for(uint64_t sequence=first;sequence<=published;++sequence) {
+            const unsigned char* status=control+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE+16;
+            kntwr_timer_frame_view_v9 statusView{};
+            if(kntwr_timer_validate_frame_v9(status,KNTWR_TIMER_FRAME_MAX_BYTES,&statusView)==KNTWR_TIMER_OK &&
+               statusView.frame_type==KNTWR_TIMER_FRAME_STATUS)
+                stopEpoch=statusView.producer_epoch;
+        }
+        if(view.invocation_id!=0 || !(view.frame_flags&KNTWR_TIMER_FRAME_UNJOINED)) failures|=0x10000u;
+        if(TimerProbeU64(frame+112)!=3) failures|=0x20000u;
+        if(TimerProbeU64(row+24)!=0) failures|=0x40000u; // opaque UNJOINED rows do not invent descendant hits
+        if(stopEpoch!=view.producer_epoch+1) failures|=0x80000u;
+    }
+    kntwr_timer_stream::Stop();
+
+    // Repeat the ownership-transition rejection without an open site and stop
+    // the stream after nested completion but before the outer observation
+    // returns. The retained DATA must keep its entry epoch and precede the
+    // disarmed Stop STATUS.
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=512u;
+    ResetTimerThreadObservation();
+    if(!kntwr_timer_stream::BeginUnjoinedObservation()) failures|=1024u;
+    kntwr_timer_stream::NoteUnassignedBypass();
+    uint64_t nestedInvocation=UINT64_MAX;
+    const bool nestedOwned=AcquireTickOwnerTimerState(GetCurrentThreadId(),nestedInvocation);
+    if(nestedOwned || nestedInvocation!=0) failures|=2048u;
+    _InterlockedExchange(&tickOwner,0); // RED-path cleanup; GREEN already released it.
+    if(!kntwr_timer_stream::ObservationActive()) failures|=4096u;
+    kntwr_timer_stream::Stop();
+    if(!kntwr_timer_stream::ObservationActive()) failures|=8192u;
+    kntwr_publish_timers_impl(0,GetCurrentThreadId(),100,200,0,true,false,false);
+    uint64_t nestedEpoch=0,stopEpoch=0,nestedBypass=0;
+    for(U lane=0;lane<KNTWR_TIMER_LANES;++lane) {
+        const unsigned char* base=kntwr_timers_v9+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+        const uint64_t published=TimerProbeU64(base+24);
+        const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+        for(uint64_t sequence=first;sequence<=published;++sequence) {
+            const unsigned char* frame=base+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE+16;
+            kntwr_timer_frame_view_v9 nestedView{};
+            if(kntwr_timer_validate_frame_v9(frame,KNTWR_TIMER_FRAME_MAX_BYTES,&nestedView)!=KNTWR_TIMER_OK) continue;
+            if(lane==0 && nestedView.frame_type==KNTWR_TIMER_FRAME_STATUS)
+                stopEpoch=nestedView.producer_epoch;
+            if(lane && nestedView.frame_type==KNTWR_TIMER_FRAME_DATA && nestedView.thread_id==GetCurrentThreadId() &&
+               nestedView.invocation_id==0 && (nestedView.frame_flags&KNTWR_TIMER_FRAME_UNJOINED)) {
+                nestedEpoch=nestedView.producer_epoch;
+                nestedBypass=TimerProbeU64(frame+112);
+            }
+        }
+    }
+    if(!nestedEpoch || stopEpoch!=nestedEpoch+1 || nestedBypass!=2 || kntwr_timer_stream::ObservationActive())
+        failures|=16384u;
+
+    ResetTimerThreadObservation();
+    siteDepth=7; siteCalls[0]=11; siteUs[0]=13; phaseUs[0]=17;
+    siteBypass[0]=19; siteRecursive[0]=23;
+    siteQuality[0]=KNTWR_TIMER_QUALITY_PARTIAL; siteObservedRoute[0]=29;
+    uint64_t disabledInvocation=UINT64_MAX;
+    if(!AcquireTickOwnerTimerState(GetCurrentThreadId(),disabledInvocation)) failures|=128u;
+    // Existing per-tick trace accumulators reset even when ABI9 is opted out;
+    // only new ABI9 bypass/quality/route bookkeeping remains untouched.
+    if(disabledInvocation!=0 || siteDepth || siteCalls[0] || siteUs[0] || phaseUs[0]!=0 ||
+       siteBypass[0]!=19 || siteRecursive[0]!=23 || siteQuality[0]!=KNTWR_TIMER_QUALITY_PARTIAL ||
+       siteObservedRoute[0]!=29)
+        failures|=256u;
+    _InterlockedExchange(&tickOwner,0);
+    ResetTimerThreadObservation();
+    return failures;
+}
+const unsigned char* TimerProbeFindWorker(U tid,kntwr_timer_frame_view_v9& out) {
+    const unsigned char* found=nullptr;
+    uint64_t bestEpoch=0,bestSequence=0;
+    for(U lane=1;lane<KNTWR_TIMER_LANES;++lane) {
+        const unsigned char* base=kntwr_timers_v9+KNTWR_TIMER_DIRECTORY_BYTES+lane*KNTWR_TIMER_LANE_STRIDE;
+        const uint64_t published=TimerProbeU64(base+24);
+        const uint64_t first=published>KNTWR_TIMER_SLOTS_PER_LANE ? published-KNTWR_TIMER_SLOTS_PER_LANE+1 : 1;
+        for(uint64_t sequence=first;sequence<=published;++sequence) {
+            const unsigned char* frame=base+64+((sequence-1)%KNTWR_TIMER_SLOTS_PER_LANE)*KNTWR_TIMER_SLOT_STRIDE+16;
+            kntwr_timer_frame_view_v9 candidate{};
+            if(kntwr_timer_validate_frame_v9(frame,KNTWR_TIMER_FRAME_MAX_BYTES,&candidate)==KNTWR_TIMER_OK &&
+               candidate.frame_type==KNTWR_TIMER_FRAME_DATA && candidate.thread_id==tid && candidate.invocation_id==0 &&
+               (candidate.frame_flags&KNTWR_TIMER_FRAME_UNJOINED)!=0 &&
+               (!found || candidate.producer_epoch>bestEpoch ||
+                (candidate.producer_epoch==bestEpoch && candidate.sequence>bestSequence))) {
+                found=frame;
+                out=candidate;
+                bestEpoch=candidate.producer_epoch;
+                bestSequence=candidate.sequence;
+            }
+        }
+    }
+    return found;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_route_observation_probe_v9() {
+    U failures=0;
+    kntwr_timer_stream::Stop();
+    U routes[110]{},phases[3]={20,22,21};
+    for(U i=0;i<110;++i) routes[i]=1;
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,1);
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=1;
+    ResetTimerThreadObservation();
+    const uint64_t invocation=kntwr_timer_stream::BeginInvocation();
+    if(!invocation) failures|=2;
+    const U savedEpochMask=epochMask;
+    HANDLE savedAiThread=aiThread;
+    const LONG savedTickOwner=Load(&tickOwner);
+    epochMask=KNTWR_AI_ASYNC|KNTWR_AI_CTRL;
+    aiThread=nullptr;
+    _InterlockedExchange(&tickOwner,static_cast<LONG>(GetCurrentThreadId()));
+    AiControllerGate(0);
+    AiPlannerGate(0,0);
+    _InterlockedExchange(&tickOwner,savedTickOwner);
+    aiThread=savedAiThread;
+    epochMask=savedEpochMask;
+    siteCalls[5]=2; siteUs[5]=9;
+    ObserveTimerRoute(5,5u);
+    ObserveTimerRoute(5,1u);
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),100,200,10,true,false,false);
+    kntwr_timer_frame_view_v9 view{};
+    const unsigned char* frame=TimerProbeFindInvocation(invocation,view);
+    if(!frame) failures|=4;
+    else {
+        const unsigned char* row=frame+KNTWR_TIMER_FRAME_HEADER_BYTES+5*KNTWR_TIMER_RECORD_BYTES;
+        const U quality=TimerProbeU32(row+12),route=TimerProbeU32(row+20);
+        if(route!=UINT32_MAX || (quality&(KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN))!=
+           (KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN)) failures|=8;
+        const unsigned char* controller=frame+KNTWR_TIMER_FRAME_HEADER_BYTES+33*KNTWR_TIMER_RECORD_BYTES;
+        const unsigned char* planner=frame+KNTWR_TIMER_FRAME_HEADER_BYTES+34*KNTWR_TIMER_RECORD_BYTES;
+        if(TimerProbeU32(controller+20)!=(1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED)) failures|=16;
+        if(TimerProbeU32(planner+20)!=(12u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED)) failures|=32;
+    }
+    kntwr_timer_stream::Stop();
+    return failures;
+}
+struct TimerWorkerProbeContext { uint64_t invocation; U tid; HANDLE begun; HANDLE release; };
+DWORD WINAPI TimerWorkerProbeThread(void* raw) {
+    auto* context=static_cast<TimerWorkerProbeContext*>(raw);
+    LARGE_INTEGER begin{},end{};
+    context->tid=GetCurrentThreadId();
+    context->invocation=BeginWorkerTimerObservation();
+    QueryPerformanceCounter(&begin);
+    U slot[2]={0x12345678u,0};
+    EnterSite(0,slot,0);
+    LeaveSite(0);
+    if(context->begun) SetEvent(context->begun);
+    if(context->release) WaitForSingleObject(context->release,5000);
+    QueryPerformanceCounter(&end);
+    EndWorkerTimerObservation(context->invocation,begin.QuadPart,end.QuadPart);
+    kntwr_timer_stream::RetireThread();
+    return 0;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_worker_publish_probe_v9() {
+    U failures=0;
+    U routes[110]{},phases[3]={20,22,21};
+    for(U i=0;i<110;++i) routes[i]=1;
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,1);
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE|KNTWR_AI_ASYNC;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=1;
+    TimerWorkerProbeContext worker{};
+    worker.begun=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    worker.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!worker.begun || !worker.release) failures|=2;
+    HANDLE thread=CreateThread(nullptr,0,&TimerWorkerProbeThread,&worker,0,nullptr);
+    if(!thread || WaitForSingleObject(worker.begun,5000)!=WAIT_OBJECT_0) failures|=2;
+    kntwr_timer_stream::Stop();
+    if(worker.release) SetEvent(worker.release);
+    if(thread && WaitForSingleObject(thread,5000)!=WAIT_OBJECT_0) failures|=2;
+    if(thread) CloseHandle(thread);
+    if(worker.begun) CloseHandle(worker.begun);
+    if(worker.release) CloseHandle(worker.release);
+    if(!worker.invocation) failures|=4;
+    kntwr_timer_frame_view_v9 workerView{};
+    const unsigned char* workerFrame=TimerProbeFindWorker(worker.tid,workerView);
+    if(!workerFrame || workerView.thread_id!=worker.tid || !workerView.thread_instance ||
+       workerView.invocation_id!=0 || !(workerView.frame_flags&KNTWR_TIMER_FRAME_UNJOINED)) failures|=8;
+    if(workerFrame) {
+        const unsigned char* row=workerFrame+KNTWR_TIMER_FRAME_HEADER_BYTES;
+        const U route=TimerProbeU32(row+20);
+        if(TimerProbeU64(row+24)!=1 || route!=(0x100u|1u)) failures|=16;
+        for(U index=110;index<KNTWR_TIMER_RECORD_COUNT;++index) {
+            const unsigned char* ownerOnly=workerFrame+KNTWR_TIMER_FRAME_HEADER_BYTES+index*KNTWR_TIMER_RECORD_BYTES;
+            if(TimerProbeU32(ownerOnly+4) || TimerProbeU32(ownerOnly+8) ||
+               TimerProbeU64(ownerOnly+24) || TimerProbeU64(ownerOnly+32)) failures|=128;
+        }
+    }
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=32;
+    ResetTimerThreadObservation();
+    const uint64_t ownerInvocation=kntwr_timer_stream::BeginInvocation();
+    siteCalls[40]=1; siteUs[40]=3;
+    kntwr_publish_timers_impl(ownerInvocation,GetCurrentThreadId(),100,200,1,true,false,false);
+    kntwr_timer_frame_view_v9 ownerView{};
+    const unsigned char* ownerFrame=TimerProbeFindInvocation(ownerInvocation,ownerView);
+    if(!ownerFrame) failures|=32;
+    else {
+        const unsigned char* row=ownerFrame+KNTWR_TIMER_FRAME_HEADER_BYTES+40*KNTWR_TIMER_RECORD_BYTES;
+        if(TimerProbeU32(row+20)!=1u || TimerProbeU64(row+24)!=1u) failures|=64;
+    }
+    kntwr_timer_stream::Stop();
+    return failures;
+}
+void TimerCallTreeProbeEnter(U site) {
+    U slot[2]={0x12345678u,0};
+    EnterSite(site,slot,0);
+}
+DWORD WINAPI TimerCallTreeProbeWorker(void* raw) {
+    auto* context=static_cast<TimerWorkerProbeContext*>(raw);
+    context->tid=GetCurrentThreadId();
+    context->invocation=BeginWorkerTimerObservation();
+    LARGE_INTEGER begin{},end{};
+    QueryPerformanceCounter(&begin);
+    TimerCallTreeProbeEnter(0);
+    TimerCallTreeProbeEnter(1);
+    LeaveSite(0);
+    LeaveSite(0);
+    QueryPerformanceCounter(&end);
+    EndWorkerTimerObservation(context->invocation,begin.QuadPart,end.QuadPart);
+    kntwr_timer_stream::RetireThread();
+    return 0;
+}
+U TimerCallTreePhaseProbe();
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_call_tree_probe_v9() {
+    U failures=0;
+    const LONG savedOwner=Load(&tickOwner);
+    const LONGLONG savedFrequency=qpcFreq;
+    kntwr_timer_stream::Stop();
+    U routes[110]{},phases[3]={20,22,21};
+    for(U i=0;i<110;++i) routes[i]=1;
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,1);
+    kntwr_config timerConfig{};
+    timerConfig.enabled_mask=KNTWR_PROFILE;
+    timerConfig.scheduling_flags=KNTWR_TIMER_STREAM;
+    if(!kntwr_timer_stream::Start(timerConfig)) failures|=1;
+    _InterlockedExchange(&tickOwner,0);
+    uint64_t invocation=0;
+    if(!AcquireTickOwnerTimerState(GetCurrentThreadId(),invocation) || !invocation || !timerTree.active) failures|=2;
+    TimerCallTreeProbeEnter(0);
+    TimerCallTreeProbeEnter(1);
+    TimerCallTreeProbeEnter(0);
+    LeaveSite(0); LeaveSite(0); LeaveSite(0);
+    TimerCallTreeProbeEnter(2);
+    TimerCallTreeProbeEnter(1);
+    LeaveSite(0); LeaveSite(0);
+    TimerCallTreeProbeEnter(0); LeaveSite(0);
+    if(timerTree.count!=6 || timerTree.nodes[1].parent!=0 || timerTree.nodes[2].parent!=1 ||
+       timerTree.nodes[3].parent!=2 || timerTree.nodes[3].site!=0 ||
+       timerTree.nodes[4].parent!=0 || timerTree.nodes[5].parent!=4 || timerTree.nodes[5].site!=1 ||
+       timerTree.nodes[1].hits!=2 || siteCalls[0]!=3 || siteRecursive[0]!=1) failures|=4;
+    U untouched[2]={0x12345678u,0};
+    EnterSite(0x10000u,untouched,0);
+    if(untouched[0]!=0x12345678u || siteDepth || timerTree.count!=6) failures|=8;
+    uint64_t rejected=1;
+    bool rejectedObservation=true;
+    if(AcquireTickOwnerTimerState(GetCurrentThreadId(),rejected,&rejectedObservation) ||
+       rejected || rejectedObservation || !timerTree.active || timerTree.count!=6) failures|=16;
+    // Concurrent worker TLS must not reset or append the owner's paths.
+    TimerWorkerProbeContext worker{};
+    HANDLE thread=CreateThread(nullptr,0,TimerCallTreeProbeWorker,&worker,0,nullptr);
+    if(!thread || WaitForSingleObject(thread,5000)!=WAIT_OBJECT_0) failures|=32;
+    if(thread) CloseHandle(thread);
+    kntwr_timer_frame_view_v9 workerView{};
+    const unsigned char* workerFrame=TimerProbeFindWorker(worker.tid,workerView);
+    if(!worker.invocation || !workerFrame || workerView.minor!=1 || workerView.invocation_id ||
+       !(workerView.frame_flags&KNTWR_TIMER_FRAME_UNJOINED) || timerTree.count!=6 ||
+       timerTree.nodes[1].hits!=2) failures|=32;
+    if(workerFrame) {
+        const unsigned char* packed=workerFrame+KNTWR_TIMER_FRAME_CURRENT_BYTES;
+        const unsigned char* site=workerFrame+KNTWR_TIMER_FRAME_HEADER_BYTES;
+        if(packed[3]!=3 || packed[11] || packed[26]!=0 || packed[42]!=1 ||
+           TimerProbeU32(site+20)!=(KNTWR_TIMER_ROUTE_ASYNC_OBSERVED|1u)) failures|=32;
+    }
+    SetTimerBodyMeasurement(100,200,true);
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),100,200,0,true,false,false);
+    kntwr_timer_frame_view_v9 view{};
+    const unsigned char* frame=TimerProbeFindInvocation(invocation,view);
+    if(!frame || view.minor!=1 || view.record_count!=116 || timerTree.active) failures|=64;
+    if(frame) {
+        const unsigned char* packed=frame+KNTWR_TIMER_FRAME_CURRENT_BYTES;
+        if(packed[3]!=4 || TimerProbeU32(packed+28)!=2 || TimerProbeU32(packed+60)!=1 ||
+           packed[80+3]!=2) failures|=64;
+    }
+    // A rejected gate following a reset must never publish stale paths.
+    ResetTimerThreadObservation();
+    if(AcquireTickOwnerTimerState(GetCurrentThreadId(),rejected,&rejectedObservation) ||
+       !rejectedObservation || timerTree.active) failures|=128;
+    TimerCallTreeProbeEnter(0);
+    if(siteStack[0].treeNode!=KNTWR_TIMER_CALL_NODE_NONE || siteStack[0].treeParent!=KNTWR_TIMER_CALL_NODE_NONE) failures|=128;
+    LeaveSite(0);
+    kntwr_publish_timers_impl(0,GetCurrentThreadId(),100,200,0,true,false,false);
+    frame=TimerProbeFindWorker(GetCurrentThreadId(),view);
+    if(!frame || view.minor || view.record_count!=114) failures|=128;
+    _InterlockedExchange(&tickOwner,0);
+    AcquireTickOwnerTimerState(GetCurrentThreadId(),invocation);
+    // Binary paths exceed capacity using safe real hooks, independent of optional routes.
+    for(U path=0;path<128;++path) {
+        for(U depth=0;depth<8;++depth) TimerCallTreeProbeEnter((path>>depth)&1u);
+        for(U depth=0;depth<8;++depth) LeaveSite(0);
+    }
+    if(timerTree.count!=KNTWR_TIMER_CALL_NODE_MAX_COUNT) failures|=256;
+    const U rootRefused=timerTree.nodes[0].refused_direct_entries;
+    TimerCallTreeProbeEnter(2);
+    TimerCallTreeProbeEnter(3);
+    if(siteStack[0].treeNode!=KNTWR_TIMER_CALL_NODE_NONE || siteStack[1].treeNode!=KNTWR_TIMER_CALL_NODE_NONE ||
+       timerTree.nodes[0].refused_direct_entries!=rootRefused+1) failures|=256;
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),100,200,0,true,false,false);
+    frame=TimerProbeFindInvocation(invocation,view);
+    if(!frame || view.record_count!=203 || (view.frame_flags&KNTWR_TIMER_FRAME_INCOMPLETE) ||
+       !(timerTree.nodes[0].flags&KNTWR_TIMER_CALL_NODE_OPEN_UNRECORDED)) failures|=512;
+    LeaveSite(0); LeaveSite(0);
+    if(siteQuality[0] || siteQuality[1]) failures|=512;
+    _InterlockedExchange(&tickOwner,0);
+    AcquireTickOwnerTimerState(GetCurrentThreadId(),invocation);
+    for(U i=0;i<64;++i) TimerCallTreeProbeEnter(0);
+    U depthSlot[2]={0x12345678u,0};
+    EnterSite(1,depthSlot,0);
+    if(siteDepth!=64 || depthSlot[0]!=0x12345678u || siteBypass[1]!=1 ||
+       !(timerTree.nodes[64].flags&KNTWR_TIMER_CALL_NODE_UNTIMED_BELOW)) failures|=1024;
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),100,200,0,false,true,false);
+    if(!(timerTree.nodes[1].flags&KNTWR_TIMER_CALL_NODE_OPEN) ||
+       !(timerTree.nodes[64].flags&KNTWR_TIMER_CALL_NODE_OPEN)) failures|=1024;
+    for(U i=0;i<64;++i) LeaveSite(0);
+    _InterlockedExchange(&tickOwner,0);
+    AcquireTickOwnerTimerState(GetCurrentThreadId(),invocation);
+    TimerCallTreeProbeEnter(0);
+    siteStack[0].start.QuadPart=LLONG_MAX;
+    LeaveSite(0);
+    TimerCallTreeProbeEnter(1);
+    const uint16_t saturated=siteStack[0].treeNode;
+    timerTree.ticks[saturated]=UINT64_MAX;
+    timerTree.nodes[saturated].hits=UINT32_MAX;
+    siteStack[0].start.QuadPart=0;
+    LeaveSite(0);
+    TimerCallTreeProbeEnter(2); LeaveSite(0);
+    timerTree.ticks[3]=19;
+    qpcFreq=10000000;
+    SetTimerBodyMeasurement(0,100,true);
+    kntwr_publish_timers_impl(invocation,GetCurrentThreadId(),0,100,0,true,false,false);
+    if(!(timerTree.nodes[1].flags&KNTWR_TIMER_CALL_NODE_CLOCK_INVALID) ||
+       !(timerTree.nodes[saturated].flags&KNTWR_TIMER_CALL_NODE_SATURATED) ||
+       timerTree.nodes[saturated].hits!=UINT32_MAX || timerTree.ticks[saturated]!=UINT64_MAX ||
+       timerTree.nodes[3].inclusive_wall_us!=1) failures|=2048;
+    _InterlockedExchange(&tickOwner,0);
+    const uint64_t workerToken=BeginWorkerTimerObservation();
+    TimerCallTreeProbeEnter(0); LeaveSite(0);
+    qpcFreq=1;
+    EndWorkerTimerObservation(workerToken,0,LLONG_MAX);
+    frame=TimerProbeFindWorker(GetCurrentThreadId(),view);
+    if(!frame || !(frame[KNTWR_TIMER_FRAME_CURRENT_BYTES+11]&KNTWR_TIMER_CALL_NODE_SATURATED)) failures|=4096;
+    const uint64_t invalidClockToken=BeginWorkerTimerObservation();
+    TimerCallTreeProbeEnter(0); LeaveSite(0);
+    EndWorkerTimerObservation(invalidClockToken,100,200,true,false);
+    frame=TimerProbeFindWorker(GetCurrentThreadId(),view);
+    if(!frame || !(frame[KNTWR_TIMER_FRAME_CURRENT_BYTES+11]&KNTWR_TIMER_CALL_NODE_CLOCK_INVALID) ||
+       !(siteQuality[0]&KNTWR_TIMER_QUALITY_CLOCK_INVALID)) failures|=16384;
+    const uint64_t badToken=BeginWorkerTimerObservation();
+    const uint64_t lastWorkerSequence=view.sequence;
+    EndWorkerTimerObservation(badToken,200,100);
+    frame=TimerProbeFindWorker(GetCurrentThreadId(),view);
+    if(!(timerTree.nodes[0].flags&KNTWR_TIMER_CALL_NODE_CLOCK_INVALID) ||
+       !frame || view.sequence!=lastWorkerSequence ||
+       !(TimerProbeU32(kntwr_timers_v9+68)&KNTWR_TIMER_DIRECTORY_INCOMPLETE) ||
+       kntwr_timer_stream::ObservationActive()) failures|=8192;
+    qpcFreq=savedFrequency;
+    // Exercise the real SiteCall/EnterSite/SiteExit/LeaveSite path with an armed tree and live FP values.
+    uint64_t fpInvocation=0;
+    if(!AcquireTickOwnerTimerState(GetCurrentThreadId(),fpInvocation) || !fpInvocation || !timerTree.active)
+        failures|=32768;
+    LARGE_INTEGER fpBegin{},fpEnd{};
+    QueryPerformanceCounter(&fpBegin);
+    if(TimerSiteThunkProbe(true)) failures|=32768;
+    QueryPerformanceCounter(&fpEnd);
+    SetTimerBodyMeasurement(fpBegin.QuadPart,fpEnd.QuadPart,true);
+    kntwr_publish_timers_impl(fpInvocation,GetCurrentThreadId(),fpBegin.QuadPart,fpEnd.QuadPart,0,true,false,false);
+    frame=TimerProbeFindInvocation(fpInvocation,view);
+    if(!frame || view.minor!=1 || view.record_count!=115 || timerTree.active) failures|=32768;
+    if(frame) {
+        const unsigned char* packed=frame+KNTWR_TIMER_FRAME_CURRENT_BYTES;
+        if(packed[3]!=2 || packed[26]!=0 || packed[27] || TimerProbeU32(packed+28)!=1 ||
+           TimerProbeU64(frame+KNTWR_TIMER_FRAME_HEADER_BYTES+24)!=1) failures|=32768;
+    }
+    _InterlockedExchange(&tickOwner,0);
+    failures|=TimerCallTreePhaseProbe();
+    kntwr_timer_stream::Stop();
+    ResetTimerThreadObservation();
+    qpcFreq=savedFrequency;
+    _InterlockedExchange(&tickOwner,savedOwner);
+    return failures;
+}
 bool Epoch(U feature);
 // ===================================================================================================================
 // A single event-driven AI job belongs to the CURRENT tick. Native frames are never suspended,
@@ -1472,7 +2650,7 @@ bool Epoch(U feature);
 // The engine's flag is a full-walk boolean, not a time budget; its round-robin node can take arbitrarily
 // long. No copied subordinate graph or top-level pointer check can make a suspended native stack safe.
 enum AiJobKind : U { AiPlanner, AiController, AiPlannerAsync };
-struct AiJob { U planner, method, flag, fpuControl, mxcsr, tlsEpoch, tlsValid, kind; };
+struct AiJob { U planner, method, flag, fpuControl, mxcsr, tlsEpoch, tlsValid, kind, timerExpected; };
 volatile U aiWords[16], aiExtra[32], aiCtrlWords[16], aiParkWords[8], aiValidationWords[8];
 enum AiSliceWord : U { AsSlices, AsUs, AsTimeouts, AsSpanning, AsMaxSlices, AsCancelled, AsParked, AsThread };
 volatile U aiSliceWords[8], aiSliceSiteWords[2], aiBudgetWords[KNTWR_AI_SLICE_BUDGET_WORDS];
@@ -1488,6 +2666,7 @@ HANDLE aiThread, aiWake, aiDone;
 AiJob aiJob;
 bool aiPending; // tick-owner only: a published job has not yet been joined, even if it already completed
 U aiPlannerClone, aiControllerOriginal;
+HANDLE aiTimerPreObservationEntered,aiTimerPreObservationRelease;
 
 U AiFpuControl() {
     unsigned short control=0;
@@ -1587,6 +2766,7 @@ void Ai2DeferEnter() {
 }
 void Ai2DeferLeave() { _InterlockedExchange(&aiInThink,0); Ai2NoteScratch(); }
 DWORD WINAPI AiWorkerMain(void*) {
+    struct TimerRetirement { ~TimerRetirement() { kntwr_timer_stream::RetireThread(); } } timerRetirement;
     aiThreadId=GetCurrentThreadId();
     const U startup=WorkerAllocatorInit(0,kAiAllocatorRow);
     SetEvent(aiDone);
@@ -1595,18 +2775,29 @@ DWORD WINAPI AiWorkerMain(void*) {
         if (WaitForSingleObject(aiWake,INFINITE)!=WAIT_OBJECT_0) return GetLastError();
         if (Load(&aiStop)) return 0;
         if (Load(&ai2Armed) && kntwr_ai_async2::Deferred()) { // deferred schedule: run the open count-budgeted slice
+            const uint64_t timerInvocation=BeginWorkerTimerObservation();
+            LARGE_INTEGER timerBegin{},timerEnd{};
+            const bool timerBeginValid=timerInvocation && QueryPerformanceCounter(&timerBegin);
             while (kntwr_ai_async2::WorkerSlice(&Ai2DeferEnter,&Ai2DeferLeave)) {}
+            if(timerInvocation) {
+                const bool timerEndValid=QueryPerformanceCounter(&timerEnd)!=0;
+                EndWorkerTimerObservation(timerInvocation,timerBegin.QuadPart,timerEnd.QuadPart,true,timerBeginValid && timerEndValid);
+            }
         } else if (Load(&ai2Armed)) { // KNTWR_AI_ASYNC2 boundary schedule: run every published whole call in FIFO order
             U planner=0, flag=0;
             while (kntwr_ai_async2::WorkerNext(&planner,&flag)) {
-                AiJob next={planner,V(0x7D99F0),flag,AiFpuControl(),_mm_getcsr(),0,0,AiPlannerAsync};
+                AiJob next={planner,V(0x7D99F0),flag,AiFpuControl(),_mm_getcsr(),0,0,AiPlannerAsync,
+                            kntwr_timer_stream::Armed() ? 1u : 0u};
                 const U tls=AiTlsSlot();
                 next.tlsValid=tls && Word(tls,next.tlsEpoch) ? 1u : 0u;
                 kntwr_ai_async2::WorkerBegin();
                 LARGE_INTEGER begin{}, finish{};
+                const uint64_t timerInvocation=BeginWorkerTimerObservation();
+                if(!timerInvocation && next.timerExpected) kntwr_timer_stream::ReportLostObservation();
                 const bool beginValid=QueryPerformanceCounter(&begin)!=0;
                 AiRunThink(next);
-                QueryPerformanceCounter(&finish);
+                const bool finishValid=QueryPerformanceCounter(&finish)!=0;
+                EndWorkerTimerObservation(timerInvocation,begin.QuadPart,finish.QuadPart,true,beginValid && finishValid);
                 Ai2NoteScratch();
                 kntwr_ai_async2::WorkerEnd(Micro(begin.QuadPart,finish.QuadPart));
             }
@@ -1616,10 +2807,20 @@ DWORD WINAPI AiWorkerMain(void*) {
         if (_InterlockedCompareExchange(&aiBusy,AiSlotClaimed,AiSlotPublished)!=AiSlotPublished) continue;
         const AiJob job=aiJob;
         _InterlockedExchange(&aiRunning,1);
+        const HANDLE timerEntered=aiTimerPreObservationEntered;
+        const HANDLE timerRelease=aiTimerPreObservationRelease;
+        if(timerEntered) {
+            SetEvent(timerEntered);
+            if(timerRelease) WaitForSingleObject(timerRelease,10000);
+        }
         LARGE_INTEGER begin{}, finish{};
+        const uint64_t timerInvocation=BeginWorkerTimerObservation();
+        if(!timerInvocation && job.timerExpected) kntwr_timer_stream::ReportLostObservation();
+        if(timerInvocation && job.kind==AiPlanner) kntwr_timer_stream::NoteUnassignedBypass();
         const bool beginValid=QueryPerformanceCounter(&begin)!=0;
         AiRunThink(job);
-        QueryPerformanceCounter(&finish);
+        const bool finishValid=QueryPerformanceCounter(&finish)!=0;
+        EndWorkerTimerObservation(timerInvocation,begin.QuadPart,finish.QuadPart,true,beginValid && finishValid);
         const U us=Micro(begin.QuadPart,finish.QuadPart);
         if (job.kind==AiController) {
             ++aiCtrlWords[1]; aiCtrlWords[4]+=us;
@@ -1657,7 +2858,8 @@ void AiBarrier() {
 }
 bool AiDispatch(U object, U method, U flag, U kind) {
     AiBarrier(); // one slot; never replace, replay, or drop a previous native call
-    aiJob={object,method,flag,AiFpuControl(),_mm_getcsr(),0,0,kind};
+    aiJob={object,method,flag,AiFpuControl(),_mm_getcsr(),0,0,kind,
+           kntwr_timer_stream::Armed() ? 1u : 0u};
     const U tls=AiTlsSlot();
     aiJob.tlsValid=tls && Word(tls,aiJob.tlsEpoch) ? 1u : 0u;
     if (!ResetEvent(aiDone)) { ++aiWords[10]; return false; }
@@ -1683,8 +2885,15 @@ bool AiDispatch(U object, U method, U flag, U kind) {
     return true;
 }
 extern "C" __declspec(noinline) U __stdcall AiPlannerGate(U planner, U flag) {
-    if (!aiThread || !Epoch(KNTWR_AI_ASYNC)) return 0;
-    if (!AiDispatch(planner,V(0x7D99F0),flag,AiPlanner)) return 0;
+    const bool requested=Epoch(KNTWR_AI_ASYNC);
+    if (!aiThread || !requested) {
+        ObserveTimerRoute(34,12u|((requested && !aiThread) ? KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED : 0u));
+        return 0;
+    }
+    if (!AiDispatch(planner,V(0x7D99F0),flag,AiPlanner)) {
+        ObserveTimerRoute(34,12u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED); return 0;
+    }
+    ObserveTimerRoute(34,13u);
     // Site 35 immediately follows and invokes unit virtual/event callbacks whose
     // destruction closure is not proven. Join before ANY subsequent native phase.
     AiBarrier();
@@ -1705,9 +2914,22 @@ __declspec(naked) void PlannerGate() {
     }
 }
 extern "C" __declspec(noinline) U __stdcall AiControllerGate(U controller) {
-    if (!aiThread || !Epoch(KNTWR_AI_CTRL)) return 0;
-    if (!AiDispatch(controller,aiControllerOriginal,0,AiController)) return 0;
-    AiBarrier(); // controller rebuilds the planner arrays: join before the following planner call
+    const bool requested=Epoch(KNTWR_AI_CTRL);
+    if (!aiThread || !requested) {
+        ObserveInstalledGateTimerRoute(33,1u|((requested && !aiThread) ? KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED : 0u),
+            (requested && !aiThread) ? TimerInstalledGateBranchControllerRefusal : 0u);
+        return 0;
+    }
+    const U gateScenario=timerInstalledGateProbeMode&TimerInstalledGateBaseMask;
+    const bool dispatched=TimerInstalledGateProbeActive() ? gateScenario==TimerInstalledGateControllerDispatch :
+        AiDispatch(controller,aiControllerOriginal,0,AiController);
+    if (!dispatched) {
+        ObserveInstalledGateTimerRoute(33,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,
+            TimerInstalledGateBranchControllerRefusal);
+        return 0;
+    }
+    ObserveInstalledGateTimerRoute(33,10u,TimerInstalledGateBranchControllerDispatch);
+    if(!TimerInstalledGateProbeActive()) AiBarrier(); // controller rebuilds the planner arrays: join before the following planner call
     return 1;
 }
 __declspec(naked) void ControllerGate() {
@@ -1924,8 +3146,11 @@ __declspec(naked) void Ai2RootInterest() {
 }
 extern "C" __declspec(noinline) U __stdcall Ai2PlannerGate(U planner, U flag) {
     if (!aiThread || !Epoch(KNTWR_AI_ASYNC2)) return 0;
-    if (kntwr_ai_async2::Admit(planner,flag)==kntwr_ai_async2::Synchronous)
+    if (kntwr_ai_async2::Admit(planner,flag)==kntwr_ai_async2::Synchronous) {
+        ObserveTimerRoute(34,14u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED);
         return AiPlannerGate(planner,flag); // sticky watchdog fallback: the same-call AI_ASYNC barrier
+    }
+    ObserveTimerRoute(34,14u);
     return 1; // queued (a delayed think) or a deferred-schedule busy refusal: the native call is skipped
 }
 __declspec(naked) void Planner2Gate() {
@@ -2824,10 +4049,35 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     }
     const U tid=GetCurrentThreadId();
     LARGE_INTEGER start, end;
-    kntwr_trace_entry trace;
+    kntwr_trace_entry trace{};
     QueryPerformanceCounter(&start);
+    uint64_t timerInvocation=0;
+    bool rejectedTimerObservation=false;
+    if(!AcquireTickOwnerTimerState(tid,timerInvocation,&rejectedTimerObservation)) {
+        if(BattleDod()) BattleFail(0xD0D00002u);
+        const U modelTick=WordOrZero(Address(model)+0x58);
+        const U interval=tickLastStart ? Micro(tickLastStart,start.QuadPart) : 0;
+        const U r=Load(&timerInstalledContentionProbe)
+            ? reinterpret_cast<Tick>(privateTick)(model,edx,a,b)
+            : NativeTickOriginal(model,edx,a,b);
+        QueryPerformanceCounter(&end);
+        if(rejectedTimerObservation) SetTimerBodyMeasurement(start.QuadPart,end.QuadPart,true);
+        if(rejectedTimerObservation && timerInstalledContentionBodyDone) {
+            SetEvent(timerInstalledContentionBodyDone);
+            if(timerInstalledContentionScopeRelease)
+                WaitForSingleObject(timerInstalledContentionScopeRelease,10000);
+        }
+        SimRecord(start.QuadPart,end.QuadPart,tid,false);
+        TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
+        _InterlockedDecrement(&gateDepth);
+        QueryPerformanceCounter(&end);
+        PublishTrace(trace,end.QuadPart);
+        if(rejectedTimerObservation)
+            PublishTimers(0,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,false,false);
+        return r;
+    }
     if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_start(start.QuadPart);
-    tickInProgress=tid; // nonzero while the tick executes; identifies the executing thread for the profiler
+    tickInProgress=tid; // nonzero while the owned tick executes; rejected reentry preserves the outer value
     {   // Diagnostic: how many threads execute the hooked task entry concurrently (expected: one, the tick).
         // Depth was acquired before the activation boundary.
         if (static_cast<U>(depth)>cadence.words[13]) cadence.words[13]=static_cast<U>(depth);
@@ -2835,38 +4085,25 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     }
     const U modelTick=WordOrZero(Address(model)+0x58);
     const U interval=tickLastStart ? Micro(tickLastStart,start.QuadPart) : 0;
-    phaseUs[0]=phaseUs[1]=phaseUs[2]=0;
-    siteDepth=0; brainFamily=kNoFamily; brainScopeTid=0;
-    memset(siteUs,0,sizeof(siteUs));
-    memset(siteCalls,0,sizeof(siteCalls));
-    if (_InterlockedCompareExchange(&tickOwner,static_cast<LONG>(tid),0)!=0) {
-        if(BattleDod()) BattleFail(0xD0D00002u);
-        const U r=NativeTickOriginal(model,edx,a,b);
-        QueryPerformanceCounter(&end);
-        SimRecord(start.QuadPart,end.QuadPart,tid,false);
-        TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
-        _InterlockedDecrement(&gateDepth);
-        QueryPerformanceCounter(&end);
-        if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
-        PublishTrace(trace,end.QuadPart);
-        tickInProgress=0;
-        return r;
-    }
     const U currentMask=static_cast<U>(Load(&enabled));
     if (!(currentMask&kRouted) || !BoundModel(Address(model))) {
         if(BattleDod() && currentMask) BattleFail(0xD0D00003u);
         _InterlockedExchange(&tickOwner,0);
         const U r=NativeTickOriginal(model,edx,a,b);
         QueryPerformanceCounter(&end);
+        if(timerInvocation || kntwr_timer_stream::Armed()) SetTimerBodyMeasurement(start.QuadPart,end.QuadPart,true);
         SimRecord(start.QuadPart,end.QuadPart,tid,false);
         TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
         _InterlockedDecrement(&gateDepth);
         QueryPerformanceCounter(&end);
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
         PublishTrace(trace,end.QuadPart);
+        if(timerInvocation || kntwr_timer_stream::Armed())
+            PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,true,true);
         tickInProgress=0;
         return r;
     }
+
     epochMask=currentMask;
     tickGeneration=generation;
     kntwr_grid_census_site=0;
@@ -2907,7 +4144,15 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
             BattleCanonicalFp();
         }
         QueryPerformanceCounter(&end);
-        const U bodyUs=Micro(start.QuadPart,end.QuadPart);
+        U bodyQuality=0;
+        const uint64_t bodyTimerUs=TimerMicro(start.QuadPart,end.QuadPart,bodyQuality);
+        if(timerInvocation) {
+            timerBodyUs64=bodyTimerUs;
+            timerBodyQuality=bodyQuality;
+            timerBodyMeasurementValid=true;
+            SetTimerCallRoot(start.QuadPart,end.QuadPart,true);
+        }
+        const U bodyUs=TimerNarrow(bodyTimerUs);
         SimRecord(start.QuadPart,end.QuadPart,tid,true);
         TraceTick(trace,modelTick,tid,bodyUs,interval,true,start.QuadPart);
         if (census && Load(&worldDestruction)==WorldIntact) { CoreSample(end.QuadPart); trace.flags|=CoreFlags(entryE,placed); }
@@ -2924,6 +4169,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         if (!traced && (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)) kntwr_form_residual::TickAbort(); // TraceTick never closed this invocation: discard + account its limited/formation work before the next owner can begin
         if (!traced) kntwr_army_solver_workers::TickAbort();
         if (config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::EndTick();
+        if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) CaptureRankSnapshot();
         tickGeneration=0;
         epochMask=0; _InterlockedExchange(&tickOwner,0);
         if(Load(&budgetReleasePending)) {
@@ -2937,6 +4183,8 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
         kntwr_grid_census_site=0;
         if (traced) PublishTrace(trace,end.QuadPart);
+        if(timerInvocation || kntwr_timer_stream::Armed())
+            PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,traced ? trace.duration_us : 0u,traced,!traced,!traced);
         tickInProgress=0;
     }
     return result;
@@ -2954,6 +4202,67 @@ U __fastcall TickGate(void* model, void* edx, U a, U b) {
     __finally {
         if(spin) kntwr_tick_spin::TickEnd();
         if(owned) { __asm { fxrstor fp } }
+    }
+    return result;
+}
+
+volatile LONG timerInstalledDispatchProbeBusy;
+U timerInstalledDispatchProbePlanner,timerInstalledDispatchProbeFlag;
+HANDLE timerInstalledOwnerProbeEntered,timerInstalledOwnerProbeRelease;
+volatile LONG timerInstalledOwnerProbeClaimed;
+U __fastcall TimerInstalledDispatchProbeTick(void*,void*,U,U) {
+    if(timerInstalledOwnerProbeEntered &&
+       _InterlockedCompareExchange(&timerInstalledOwnerProbeClaimed,1,0)==0) {
+        SetEvent(timerInstalledOwnerProbeEntered);
+        if(timerInstalledOwnerProbeRelease) WaitForSingleObject(timerInstalledOwnerProbeRelease,10000);
+    }
+    // Measurable body work for the explicit installed-contention oracle only;
+    // normal runtime ticks never arm timerInstalledContentionProbe.
+    if(Load(&timerInstalledContentionProbe)) Sleep(5);
+    if(!timerInstalledDispatchProbePlanner) return 0;
+    using PlannerSite=U (__thiscall*)(void*,U);
+    return reinterpret_cast<PlannerSite>(&SiteCall34)(reinterpret_cast<void*>(timerInstalledDispatchProbePlanner),
+                                                       timerInstalledDispatchProbeFlag);
+}
+extern "C" __declspec(dllexport) void __stdcall kntwr_timer_worker_pre_observation_probe_v9(HANDLE entered,HANDLE release) {
+    aiTimerPreObservationEntered=entered;
+    aiTimerPreObservationRelease=release;
+}
+extern "C" __declspec(dllexport) void __stdcall kntwr_timer_worker_admission_pause_probe_v9(HANDLE entered,HANDLE release) {
+    kntwr_timer_stream::TestSetSnapshotPause(entered,release);
+}
+extern "C" __declspec(dllexport) void __stdcall kntwr_timer_worker_stream_stop_probe_v9() {
+    kntwr_timer_stream::Stop();
+}
+extern "C" __declspec(dllexport) void __stdcall kntwr_timer_installed_owner_pause_probe_v9(HANDLE entered,HANDLE release) {
+    timerInstalledOwnerProbeEntered=entered;
+    timerInstalledOwnerProbeRelease=release;
+    _InterlockedExchange(&timerInstalledOwnerProbeClaimed,0);
+}
+extern "C" __declspec(dllexport) void __stdcall kntwr_timer_installed_contention_scope_probe_v9(HANDLE bodyDone,HANDLE scopeRelease) {
+    timerInstalledContentionBodyDone=bodyDone;
+    timerInstalledContentionScopeRelease=scopeRelease;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_installed_contention_probe_v9(void* model) {
+    if(!model) return 0;
+    _InterlockedIncrement(&timerInstalledContentionProbe);
+    U result=0;
+    __try { result=TickGateBody(model,nullptr,0,0); }
+    __finally { _InterlockedDecrement(&timerInstalledContentionProbe); }
+    return result;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_installed_dispatch_probe_v9(void* model,void* planner,U flag) {
+    if(_InterlockedCompareExchange(&timerInstalledDispatchProbeBusy,1,0)!=0 || !model) return 0;
+    const U savedPrivateTick=privateTick;
+    timerInstalledDispatchProbePlanner=Address(planner);
+    timerInstalledDispatchProbeFlag=flag;
+    privateTick=FnAddress(&TimerInstalledDispatchProbeTick);
+    U result=0;
+    __try { result=TickGateBody(model,nullptr,0,0); }
+    __finally {
+        privateTick=savedPrivateTick;
+        timerInstalledDispatchProbePlanner=timerInstalledDispatchProbeFlag=0;
+        _InterlockedExchange(&timerInstalledDispatchProbeBusy,0);
     }
     return result;
 }
@@ -3016,8 +4325,122 @@ __declspec(naked) U __fastcall TickRoute(void*, void*, U, U) {
         _emit 0xfc
     }
 }
+volatile LONG timerInstalledRoutesProbeBusy=0;
+volatile LONG timerInstalledRoutesProbeCalls=0;
+volatile LONG timerInstalledControllerFallbackCalls=0;
+volatile LONG timerInstalledControllerWrongTargetCalls=0;
+__declspec(naked) void TimerInstalledRoutesProbeTarget() {
+    __asm {
+        lock inc dword ptr [timerInstalledRoutesProbeCalls]
+        mov eax,1
+        ret
+    }
+}
+U __fastcall TimerInstalledControllerFallbackTarget(void*) {
+    _InterlockedIncrement(&timerInstalledControllerFallbackCalls);
+    return 1;
+}
+U __fastcall TimerInstalledControllerWrongTarget(void*) {
+    _InterlockedIncrement(&timerInstalledControllerWrongTargetCalls);
+    return 1;
+}
+__declspec(naked) U __fastcall TimerInstalledGateProbeSite5(void*) { __asm jmp SiteCall5 }
+__declspec(naked) U __fastcall TimerInstalledGateProbeSite13(void*) { __asm jmp SiteCall13 }
+__declspec(naked) U __fastcall TimerInstalledGateProbeSite33(void*) { __asm jmp SiteCall33 }
+__declspec(naked) U __fastcall TimerInstalledGateProbeSite106(void*) {
+    __asm push 0
+    __asm call SiteCall106
+    __asm add esp,4
+    __asm ret
+}
+U __fastcall TimerInstalledGateRoutesProbeTick(void* manager,void*,U,U) {
+    const U scenario=timerInstalledGateProbeMode&TimerInstalledGateBaseMask;
+    const LONG savedBudget=Load(&budgetDisabledMask);
+    const HANDLE savedAiThread=aiThread;
+    const U savedAiControllerOriginal=aiControllerOriginal;
+    const U savedScheduling=config.scheduling_flags;
+    const U saved106=siteCallees[106];
+    __try {
+        if(scenario==TimerInstalledGateCollisionFallback || scenario==TimerInstalledGateLocoFallback)
+            _InterlockedOr(&budgetDisabledMask,scenario==TimerInstalledGateCollisionFallback ? KNTWR_COLLIDE : KNTWR_LOCO);
+        if(scenario==TimerInstalledGateControllerDispatch || scenario==TimerInstalledGateControllerRefusal)
+            aiThread=reinterpret_cast<HANDLE>(1);
+        if(scenario==TimerInstalledGateControllerRefusal) {
+            aiControllerOriginal=(timerInstalledGateProbeMode&TimerInstalledGateWrongControllerFallbackTarget) ?
+                FnAddress(&TimerInstalledControllerWrongTarget) :
+                (timerInstalledGateProbeMode&TimerInstalledGateSkipControllerFallbackTarget) ?
+                    FnAddress(&TimerInstalledRoutesProbeTarget) : FnAddress(&TimerInstalledControllerFallbackTarget);
+        }
+        if(scenario==TimerInstalledGateOwnedCollision || scenario==TimerInstalledGateOwnedLoco)
+            config.scheduling_flags|=KNTWR_BATTLE_DOD;
+        if(scenario==TimerInstalledGateCensus) siteCallees[106]=FnAddress(&TimerInstalledRoutesProbeTarget);
+        switch(scenario) {
+        case TimerInstalledGateCollisionNormal:
+        case TimerInstalledGateCollisionFallback:
+            TimerInstalledGateProbeSite5(manager); break;
+        case TimerInstalledGateLocoNormal:
+        case TimerInstalledGateLocoFallback:
+            TimerInstalledGateProbeSite13(manager); break;
+        case TimerInstalledGateControllerDispatch:
+        case TimerInstalledGateControllerRefusal:
+            TimerInstalledGateProbeSite33(manager); break;
+        case TimerInstalledGateCollisionMixed:
+            _InterlockedAnd(&budgetDisabledMask,~static_cast<LONG>(KNTWR_COLLIDE));
+            TimerInstalledGateProbeSite5(manager);
+            _InterlockedOr(&budgetDisabledMask,KNTWR_COLLIDE);
+            TimerInstalledGateProbeSite5(manager);
+            break;
+        case TimerInstalledGateOwnedCollision:
+            config.scheduling_flags|=KNTWR_BATTLE_DOD;
+            TimerInstalledGateProbeSite5(manager);
+            break;
+        case TimerInstalledGateOwnedLoco:
+            config.scheduling_flags|=KNTWR_BATTLE_DOD;
+            TimerInstalledGateProbeSite13(manager);
+            break;
+        case TimerInstalledGateCensus:
+            TimerInstalledGateProbeSite106(manager); break;
         case TimerInstalledGateBrainStage:
             reinterpret_cast<void(__thiscall*)(U)>(&SiteCall6)(world.army); break;
+        default: break;
+        }
+    } __finally {
+        siteCallees[106]=saved106;
+        config.scheduling_flags=savedScheduling;
+        aiThread=savedAiThread;
+        aiControllerOriginal=savedAiControllerOriginal;
+        _InterlockedExchange(&budgetDisabledMask,savedBudget);
+    }
+    return timerInstalledGateProbeBranches;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_installed_gate_routes_probe_v9(void* model,U scenario) {
+    if(!model || _InterlockedCompareExchange(&timerInstalledRoutesProbeBusy,1,0)!=0 || !Load(&tickRouteInstalled)) return 0;
+    const U savedPrivateTick=privateTick;
+    const U savedMode=timerInstalledGateProbeMode;
+    const U savedBranches=timerInstalledGateProbeBranches;
+    _InterlockedExchange(&timerInstalledRoutesProbeCalls,0);
+    _InterlockedExchange(&timerInstalledControllerFallbackCalls,0);
+    _InterlockedExchange(&timerInstalledControllerWrongTargetCalls,0);
+    timerInstalledGateProbeMode=scenario;
+    timerInstalledGateProbeBranches=0;
+    privateTick=FnAddress(&TimerInstalledGateRoutesProbeTick);
+    U result=0;
+    __try {
+        result=TickRoute(model,nullptr,0,0);
+        if(Load(&timerInstalledControllerFallbackCalls)) result|=TimerInstalledGateBranchControllerFallbackTarget;
+        if(Load(&timerInstalledControllerWrongTargetCalls)) result|=TimerInstalledGateBranchControllerWrongTarget;
+    }
+    __finally {
+        privateTick=savedPrivateTick;
+        timerInstalledGateProbeMode=savedMode;
+        timerInstalledGateProbeBranches=savedBranches;
+        _InterlockedExchange(&timerInstalledRoutesProbeBusy,0);
+    }
+    return result;
+}
+extern "C" __declspec(dllexport) U __stdcall kntwr_timer_installed_routes_probe_v9(void* model) {
+    return kntwr_timer_installed_gate_routes_probe_v9(model,TimerInstalledGateCollisionNormal);
+}
 bool TickRouteRange(U& begin,U& end) {
     U entry=FnAddress(&TickRoute);
     // Follow a linker incremental-jump thunk, if present; never infer a function
@@ -3487,9 +4910,31 @@ void __cdecl CapacitySchema(U manager) {
 }
 bool Epoch(U feature) { return static_cast<U>(Load(&tickOwner))==GetCurrentThreadId() && (epochMask & feature)!=0; }
 struct PhaseTimer {
-    U index; LARGE_INTEGER begin;
-    explicit PhaseTimer(U i) : index(i) { QueryPerformanceCounter(&begin); }
-    ~PhaseTimer() { LARGE_INTEGER now; QueryPerformanceCounter(&now); phaseUs[index]+=Micro(begin.QuadPart,now.QuadPart); }
+    U index, quality; LARGE_INTEGER begin; bool metrics;
+    uint16_t treeNode, treeParent;
+    explicit PhaseTimer(U i) : index(i), quality(0), begin{}, metrics(TimerMetricsActive()) {
+        EnterTimerCallNode(110+i,treeNode,treeParent);
+        if(!QueryPerformanceCounter(&begin)) {
+            begin.QuadPart=-1;
+            if(metrics) quality|=KNTWR_TIMER_QUALITY_CLOCK_INVALID;
+        }
+    }
+    ~PhaseTimer() {
+        LARGE_INTEGER now{};
+        if(!QueryPerformanceCounter(&now)) {
+            now.QuadPart=-1;
+            if(metrics) quality|=KNTWR_TIMER_QUALITY_CLOCK_INVALID;
+        }
+        LeaveTimerCallNode(treeNode,treeParent,begin.QuadPart,now.QuadPart);
+        U conversionQuality=0;
+        const uint64_t us=TimerMicro(begin.QuadPart,now.QuadPart,conversionQuality);
+        if(!TimerSaturatingAdd(phaseUs[index],us) && metrics) quality|=KNTWR_TIMER_QUALITY_OVERFLOW;
+        if(metrics) {
+            quality|=conversionQuality;
+            if(!TimerSaturatingIncrement(phaseHits[index])) quality|=KNTWR_TIMER_QUALITY_OVERFLOW;
+            phaseQuality[index]|=quality;
+        }
+    }
 };
 U TimerCallTreePhaseProbe() {
     U failures=0;
@@ -3620,8 +5065,16 @@ void SnapshotArmySolver() {
     static_assert(kntwr_army_regroup::kWords==KNTWR_ARMY_REGROUP_WORDS);
     kntwr_army_regroup::Snapshot(kntwr_state.army_regroup_words);
     U words[KNTWR_ARMY_SOLVER_WORDS];
-    kntwr_army_solver::Snapshot(words);
-    kntwr_army_solver_workers::Snapshot(words+KNTWR_ARMY_SOLVER_WORKER_BASE);
+    if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) {
+        const U sequence=rankSnapshotSequence.load(std::memory_order_acquire);
+        if(sequence&1u) return; // retain the last complete status row during publication
+        for(U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) words[i]=rankSnapshot[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if(sequence!=rankSnapshotSequence.load(std::memory_order_relaxed)) return;
+    } else {
+        kntwr_army_solver::Snapshot(words);
+        kntwr_army_solver_workers::Snapshot(words+KNTWR_ARMY_SOLVER_WORKER_BASE);
+    }
     for (U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) kntwr_state.army_solver_words[i]=words[i];
 }
 // --army-storm-census: the formation residual row (all zero without the census; kntwr_form_residual::Snapshot is a memcpy).
@@ -4268,6 +5721,9 @@ void RetireBudgetOwned() {
     memoryWords[KNTWR_MEM_RELEASED_COLLIDE_BYTES]=0;
     if(collideSafetyReady) kntwr_collide::RetireToOwnerAudit();
     if((stopped&KNTWR_LOCO) && locoRunning) {
+        StateBegin();
+        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
+        StateEnd();
         kntwr_loco::Stop(); locoRunning=false; locoSampleReady=false;
         ProbationStop(); // the native stage now relinks every tick: the detector has no owner window left
     }
@@ -4286,6 +5742,7 @@ bool StartModules() {
     const bool brainUnit=(mask&KNTWR_BRAIN2) && (config.brain_flags&KNTWR_BRAIN_UNIT_SHADOW);
     const bool brainUnitPool=brainUnit && config.workers;
     const bool solverWorkers=!BattleDod() && (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0;
+    const bool formationRank=(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)!=0;
     const bool snapshotWorkers=(config.scheduling_flags&KNTWR_SNAPSHOT_WORKERS)!=0;
     const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
     const U poolMask=KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO;
@@ -4344,18 +5801,27 @@ bool StartModules() {
     if (!BattleDod() && (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) { // legacy-only private workspace
         if (!VirtualBudget(ntw_solver::WorkspaceBytes())) return false; // the additional owner workspace is allocated by Start below
     }
-    if (!BattleDod() && ((config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) || solverWorkers)) {
-        const kntwr_army_solver::Mode mode=(config.va_watch_flags&KNTWR_ARMY_SOLVER_SHADOW) ? kntwr_army_solver::ModeShadow :
+    if (!BattleDod() && ((config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) || solverWorkers || formationRank)) {
+        const kntwr_army_solver::Mode mode=(config.army_solver_flags&KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED) ? kntwr_army_solver::ModeRankLimited :
+            formationRank ? kntwr_army_solver::ModeRank :
+            (config.va_watch_flags&KNTWR_ARMY_SOLVER_SHADOW) ? kntwr_army_solver::ModeShadow :
             (config.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO) ? kntwr_army_solver::ModeMemo : kntwr_army_solver::ModeForward;
         const kntwr_army_solver::Binding binding={delta,mode,
                                                  clones.entries[KNTWR_CLONE_SOLVER_18F0A00],clones.entries[KNTWR_CLONE_SOLVER_5373F0],
                                                  (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) ? &kntwr_form_residual::NoteLimitedSolve : nullptr,
-                                                 clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted};
+                                                 formationRank ? 0u : clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted,
+                                                 (config.army_solver_flags&KNTWR_FORMATION_RANK_ADMISSION_CENSUS) ? 1u : 0u};
         if (!kntwr_army_solver::Start(binding)) {
             const U solverFlag = config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW);
             RecordError(ModuleError,solverFlag ? solverFlag : config.army_solver_flags);
             return false;
         }
+        U words[KNTWR_ARMY_SOLVER_WORDS];
+        kntwr_army_solver::Snapshot(words);
+        if(!kntwr_formation_rank_active_matches(words,config.army_solver_flags)) {
+            RecordError(ModuleError,config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS); return false;
+        }
+        if(formationRank) CaptureRankSnapshot();
     }
     if (config.va_watch_flags & (KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
         const U mode=allocCensusRequestedMode ? allocCensusRequestedMode : kntwr_alloc_census::kModeCensus;
@@ -4401,6 +5867,7 @@ bool StartModules() {
         binding.use_relink_workers=(config.loco_flags&KNTWR_LOCO_RELINK_WORKERS)!=0;
         binding.use_cw_shadow=(config.loco_flags&KNTWR_LOCO_CW_SHADOW)!=0;
         binding.use_cw_workers=(config.loco_flags&KNTWR_LOCO_CW_WORKERS)!=0;
+        binding.use_spatial_census=(config.loco_flags&KNTWR_LOCO_SPATIAL_CENSUS)!=0;
         binding.dispatch=&ntw_pool_dispatch;
         binding.pool=Address(&pool);
         binding.workers=config.workers;
@@ -4516,8 +5983,8 @@ bool BuildSlots() {
     if (config.va_watch_flags & (KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) {
         AddSlot(0x1325474,0x581ae0,FnAddress(&StormRoute2Gate));
         AddSlot(0x1331e74,0x617510,FnAddress(&StormRoute1Gate));
-    } else if (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) {
-        AddSlot(0x1325474,0x581ae0,FnAddress(&StormRoute2Gate)); // R2 only; workers do not broaden into R1 state-enter
+    } else if (config.army_solver_flags&(KNTWR_ARMY_SOLVER_WORKERS|KNTWR_FORMATION_RANK_FLAGS)) {
+        AddSlot(0x1325474,0x581ae0,FnAddress(&StormRoute2Gate)); // R2 only; no R1 state-enter clone for rank/workers
     }
     // --army-solver-memo/-shadow (and --army-storm-census, which times the entry): the second R1 state-enter (0x1332110 = 0x611CF0), entered
     // through SolverRoute1bGate (SOLVER_65D7D0 clone chain with a solver bit, the original with census only).
@@ -4765,6 +6232,7 @@ void SampleCounters() {
         U locoRelinkWords[KNTWR_LOCO_RELINK_WORDS]={};
         U locoCwWords[KNTWR_LOCO_CW_WORDS]={};
         U locoGridBuildWords[KNTWR_LOCO_GRID_BUILD_WORDS]={};
+        static_assert(kntwr_loco::SpatialWordCount==KNTWR_LOCO_SPATIAL_WORDS, "loco spatial census status word contract");
         static_assert(kntwr_loco::GridBuildWordCount==KNTWR_LOCO_GRID_BUILD_WORDS, "loco grid build status word contract");
         static_assert(kntwr_loco::WordCount==KNTWR_LOCO_WORDS, "loco status word contract");
         static_assert(kntwr_loco::GateWordCount==KNTWR_LOCO_GATE_WORDS, "loco all-gates status word contract");
@@ -4790,6 +6258,8 @@ void SampleCounters() {
             kntwr_loco::SampleRelink(locoRelinkWords);
             kntwr_loco::SampleClassWrapper(locoCwWords);
             kntwr_loco::SampleGridBuild(locoGridBuildWords);
+            // Direct destination preserves the last complete row if another reader holds the try-gate.
+            kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
             kntwr_loco::SampleParallel(locoParallelWords);
             kntwr_sweep::Sample(sweepWords);
             kntwr_resolve::Sample(resolveWords);
@@ -4906,6 +6376,7 @@ bool StopModules() {
         kntwr_arena_release::Stop(!worldAlive ? kntwr_arena_release::StopMode::Release :
                                  arenaKeepHooks ? kntwr_arena_release::StopMode::KeepHooks : kntwr_arena_release::StopMode::Detach);
     }
+    if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) CaptureRankSnapshot();
     SampleCounters();
     PublishSnapshotWorkers();
     kntwr_snapshot_workers::Stop(); // tick and visual owners drained; final counters remain published
@@ -4936,6 +6407,10 @@ bool StopModules() {
     if (config.va_watch_flags&KNTWR_FORMATION_CENSUS) kntwr_formation_census::Stop(); // tick owner drained: flush the buffered rows, rewrite the summary
     if (!kntwr_army_solver::Stop()) { RecordError(SlotConflict,0x57b021u); all=false; } // same drain: the final counters stay published; a refused restore of the 57B000 call site fails this stop closed
     else kntwr_army_solver_workers::Stop(); // no live 555CEB consumer remains when its arena/workspaces are freed
+    if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) {
+        CaptureRankSnapshot();
+        StateBegin(); SnapshotArmySolver(); StateEnd();
+    }
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
         kntwr_alloc_census::ReclaimTick(world.model);
         kntwr_alloc_census::Stop();
@@ -5036,6 +6511,7 @@ bool Deactivate(bool terminal=false) {
     // only AFTER committing both native formation routes, with admission shut.
     const bool ai2Quiet=kntwr_ai_async2::Quiesce(500,kStopTimeoutMs,&Ai2ReceiversValid);
     _InterlockedExchange(&enabled,0);
+    kntwr_timer_stream::Stop();
     if(!dod) Phase(KNTWR_RESTORING);
     bool ok=true;
     if (!ai2Quiet) {
@@ -5105,6 +6581,42 @@ bool Deactivate(bool terminal=false) {
     }
     return ok;
 }
+void ConfigureTimerRoutes() {
+    U routes[KNTWR_TIMED_SITES]{};
+    const bool installed=Load(&tickRouteInstalled)!=0;
+    if(installed) for(U i=0;i<KNTWR_TIMED_SITES;++i) routes[i]=1;
+    const bool dod=(config.scheduling_flags&KNTWR_BATTLE_DOD)!=0;
+    const bool ai2=(config.enabled_mask&KNTWR_AI_ASYNC2)!=0;
+    const bool async=(config.enabled_mask&KNTWR_AI_ASYNC)!=0;
+    const bool poly=(config.ai_prepass_flags&(KNTWR_AI_POLY_SHADOW|KNTWR_AI_POLY))!=0;
+    const bool prepass=(config.ai_prepass_flags&KNTWR_AI_PREPASS_CENSUS)!=0;
+    if(installed) {
+        routes[2]=dod ? 2u : 1u;
+        routes[5]=dod ? 6u : (config.enabled_mask&KNTWR_COLLIDE) ? 5u : 1u;
+        routes[6]=dod ? 4u : (config.enabled_mask&KNTWR_BRAIN2) ? 3u :
+            (config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) ? kntwr_move_census::ObservedRoute : 1u;
+        routes[13]=dod ? 8u : (config.enabled_mask&KNTWR_LOCO) ? 7u : 1u;
+        routes[18]=((config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW) ||
+                    (config.scheduling_flags&KNTWR_ARMY_PARALLEL) ||
+                    (config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)) ? 9u : 1u;
+        routes[33]=(config.enabled_mask&KNTWR_AI_CTRL) ? 10u : ai2 ? 11u : 1u;
+        routes[34]=ai2 ? 14u : async ? 13u : 12u;
+        if(ai2 || (async && !prepass && !poly)) for(U i=40;i<=45;++i) routes[i]=0;
+        else { for(U i=40;i<=45;++i) routes[i]=1u; routes[44]=poly?19u:18u; }
+        if (!(config.enabled_mask&KNTWR_BRAIN) || (config.enabled_mask&KNTWR_BRAIN2) || dod)
+            for(U i=46;i<=94;++i) routes[i]=0;
+        const bool unit=(config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW)!=0;
+        const bool parallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
+        const bool storm=(config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)!=0;
+        // 23 identifies the installed bounds unit gate, not a new timer or a parent/child relation.
+        const U ordinary=ArmyBoundsRoute()?23u:1u;
+        routes[101]=unit?16u:parallel?17u:storm?15u:ordinary;
+        routes[103]=unit?16u:storm?15u:ordinary;
+        for(U i=106;i<=109;++i) routes[i]=collisionCensusEnabled ? 1u : 0u;
+    }
+    const U phases[3]={installed?20u:0u,installed?22u:0u,installed?21u:0u};
+    kntwr_timer_stream::ConfigureRoutes(routes,phases,installed?1u:0u);
+}
 void PublishActivation() {
     SampleMemoryStorage();
     const U held=ModuleStorageBytes();
@@ -5113,6 +6625,8 @@ void PublishActivation() {
         kntwr_move_census::Activate(delta,generation,{[] { return Epoch(kManagerRouted); },&BrainStageIdentity,
                                                       [](U route) { ObserveTimerRoute(6,route); }});
     _InterlockedExchange(&enabled,static_cast<LONG>(config.enabled_mask));
+    ConfigureTimerRoutes();
+    kntwr_timer_stream::Start(config);
     StateBegin(); kntwr_state.generation=generation;
     if(config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::Snapshot(kntwr_state.brain_stage_words);
     kntwr_state.active_mask=config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask));
@@ -5284,6 +6798,7 @@ bool Activate(const World& candidate) {
         kntwr_loco::SampleRelink(const_cast<U*>(kntwr_state.loco_relink_words));
         kntwr_loco::SampleClassWrapper(const_cast<U*>(kntwr_state.loco_cw_words));
         kntwr_loco::SampleGridBuild(const_cast<U*>(kntwr_state.loco_grid_build_words));
+        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
         kntwr_loco::SampleParallel(const_cast<U*>(kntwr_state.loco_parallel_words));
         kntwr_sweep::Sample(const_cast<U*>(kntwr_state.sweep_words));
         kntwr_resolve::Sample(const_cast<U*>(kntwr_state.resolve_words));
@@ -5312,6 +6827,7 @@ bool Activate(const World& candidate) {
         for (U i=0;i<KNTWR_LOCO_RELINK_WORDS;++i) kntwr_state.loco_relink_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_GRID_BUILD_WORDS;++i) kntwr_state.loco_grid_build_words[i]=0;
+        for (U i=0;i<KNTWR_LOCO_SPATIAL_WORDS;++i) kntwr_state.loco_spatial_words[i]=0;
     }
     for (U i=0;i<16;++i) kntwr_state.ai_ctrl_words[i]=0;
     for (U i=0;i<KNTWR_AI_SLICE_BUDGET_WORDS;++i) kntwr_state.ai_slice_budget_words[i]=0;
@@ -5843,7 +7359,6 @@ DWORD WINAPI Monitor(void*) {
     if(terminalDod && !clean) BattleCleanupFatal();
     if(terminalDod || LargeBattle()) PublishStorageSnapshot();
     if(terminalDod) {
-        StateBegin(); PublishMemory(); StateEnd();
         _InterlockedExchange(&tickRouteNativeOnly,1);
         if(!RemoveTickRoute()) clean=false;
         _InterlockedExchange(&tickAdmissionClosed,0);
@@ -5961,6 +7476,8 @@ static U StartImpl(void* raw) {
         // Class-wrapper phase 2 replays through the owned-service commit; shadow and live are exclusive.
         ((next.loco_flags&KNTWR_LOCO_CW_SHADOW) && (next.loco_flags&KNTWR_LOCO_CW_WORKERS)) ||
         ((next.loco_flags&(KNTWR_LOCO_CW_SHADOW|KNTWR_LOCO_CW_WORKERS)) && !(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES)) ||
+        ((next.loco_flags&KNTWR_LOCO_SPATIAL_CENSUS) &&
+         (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
         ((next.loco_flags&(KNTWR_LOCO_RELINK_SHADOW|KNTWR_LOCO_RELINK_WORKERS)) &&
          (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || !(next.loco_flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)))) ||
         // The incremental grid patches the owned grid v2 and needs it.
@@ -6000,12 +7517,25 @@ static U StartImpl(void* raw) {
         (next.gameplay_flags&~KNTWR_GAMEPLAY_FLAGS_VALID) || // --drag-ladder / --wounded: stand alone (no manager route needed: their seams are installed at monitor start)
         (next.army_solver_flags&~KNTWR_ARMY_SOLVER_FLAGS_VALID) ||
         (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
+        ((next.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) &&
+         (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || (next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2)) ||
+          next.brain_flags || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
+        ((next.scheduling_flags&(KNTWR_TIMER_STREAM|KNTWR_SAMPLE_STREAM)) && !(next.enabled_mask&KNTWR_PROFILE)) ||
         ((next.scheduling_flags&KNTWR_RECORD_ARENA_SHIFT_MASK) && !(next.scheduling_flags&KNTWR_RECORD_ARENA)) ||
         ((next.scheduling_flags&KNTWR_BATTLE_DOD) &&
             (!(next.enabled_mask&kManagerRouted) || (next.enabled_mask&KNTWR_FORMATION) || !next.main_thread_id)) ||
         ((next.scheduling_flags&KNTWR_ARMY_PARALLEL) && !(next.scheduling_flags&KNTWR_BATTLE_DOD)) ||
         ((next.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) &&
             (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || !next.workers)) ||
+        ((next.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)==KNTWR_FORMATION_RANK_FLAGS) ||
+        ((next.army_solver_flags&KNTWR_FORMATION_RANK_ADMISSION_CENSUS) &&
+            !(next.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)) ||
+        ((next.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) &&
+            (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id ||
+             (next.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) ||
+             (next.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) ||
+             (next.scheduling_flags&(KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL)) ||
+             (next.enabled_mask&KNTWR_FORMATION))) ||
         // Large-mode native query entry detours precede module admission. The
         // opt-in ballistics cache requires unchanged native query source pins.
         ((next.gameplay_flags&KNTWR_LARGE_BATTLE) &&
@@ -6181,7 +7711,11 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_ARMY_UNIT_WORDS;++i) kntwr_state.army_unit_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_B0_WORDS;++i) kntwr_state.army_b0_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_STORM_WORDS;++i) kntwr_state.army_storm_words[i]=0;
-    for (U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) kntwr_state.army_solver_words[i]=0;
+    for (U i=0;i<KNTWR_ARMY_SOLVER_WORDS;++i) {
+        kntwr_state.army_solver_words[i]=0;
+        rankSnapshot[i].store(0,std::memory_order_relaxed);
+    }
+    rankSnapshotSequence.store(0,std::memory_order_relaxed);
     for (U i=0;i<KNTWR_FORMATION_RESIDUAL_WORDS;++i) kntwr_state.army_residual_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_S0_WORDS;++i) kntwr_state.brain_s0_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_UNIT_POLICY_WORDS;++i) kntwr_state.brain_unit_policy_words[i]=0;
@@ -6247,6 +7781,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_LOCO_RELINK_WORDS;++i) kntwr_state.loco_relink_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_GRID_BUILD_WORDS;++i) kntwr_state.loco_grid_build_words[i]=0;
+    for (U i=0;i<KNTWR_LOCO_SPATIAL_WORDS;++i) kntwr_state.loco_spatial_words[i]=0;
     for (U i=0;i<16;++i) kntwr_state.ai_ctrl_words[i]=0;
     for (U i=0;i<KNTWR_AI_SLICE_BUDGET_WORDS;++i) kntwr_state.ai_slice_budget_words[i]=0;
     for (U i=0;i<8;++i) kntwr_state.ai_park_words[i]=0;

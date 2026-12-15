@@ -34,6 +34,17 @@ U g_delta;
 Binding g_binding;
 U g_words[WordCount];
 U g_gateWords[GateWordCount];
+U g_spatialWords[SpatialWordCount];
+// Front, middle and back always own distinct slots; Interlocked handoffs order every plain-word access.
+// The reader gate serializes front exchange/copy; a pinned front cannot become the producer's back.
+// Tick-owner drain serializes producer/lifecycle writes. Never reset ownership across Start/Stop.
+U g_spatialSlots[3][SpatialWordCount];
+U g_spatialFront = 0, g_spatialBack = 2;
+constexpr U kSpatialDirty = 4;
+volatile LONG g_spatialMiddle = 1, g_spatialReaderGate;
+#ifdef KNTWR_LOCO_ORACLE
+void (*g_spatialPublicationHook)(uint32_t);
+#endif
 U g_generation;
 bool g_started;
 bool g_stage;
@@ -2762,6 +2773,181 @@ void CwShadowCompare() {
     ++g_cwWords[CwShadowCompares];
     if (!same) ++g_cwWords[CwShadowMismatches];
 }
+void PublishSpatial() {
+    memcpy(g_spatialSlots[g_spatialBack], g_spatialWords, sizeof(g_spatialWords));
+#ifdef KNTWR_LOCO_ORACLE
+    if (g_spatialPublicationHook) g_spatialPublicationHook(SpatialBeforePublishExchange);
+#endif
+    g_spatialBack = static_cast<U>(_InterlockedExchange(&g_spatialMiddle,
+        static_cast<LONG>(g_spatialBack | kSpatialDirty))) & ~kSpatialDirty;
+}
+void SpatialAdd(SpatialWord word, U amount = 1) {
+    U& value = g_spatialWords[word];
+    if (amount > ~0u - value) { value = ~0u; g_spatialWords[SpatialSaturated] = 1; }
+    else value += amount;
+}
+// Every requested span is at most 64 native nodes; two VirtualQuery regions suffice even across a page boundary.
+bool SpatialReadable(U address, U bytes) {
+    if (!address || (address & 3) || !bytes || bytes > 64 * 0x1C || bytes > ~0u - address) return false;
+    uint64_t cursor = address, end = cursor + bytes;
+    for (U region = 0; region < 2 && cursor < end; ++region) {
+        MEMORY_BASIC_INFORMATION memory;
+        if (VirtualQuery(P(static_cast<U>(cursor)), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        const DWORD protection = memory.Protect & 0xFF;
+        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) ||
+            (protection != PAGE_READONLY && protection != PAGE_READWRITE && protection != PAGE_WRITECOPY &&
+             protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE &&
+             protection != PAGE_EXECUTE_WRITECOPY)) return false;
+        const uint64_t next = uint64_t(reinterpret_cast<uintptr_t>(memory.BaseAddress)) + memory.RegionSize;
+        if (next <= cursor || next > 0x100000000ull) return false;
+        cursor = (std::min)(next, end);
+    }
+    return cursor == end;
+}
+bool SpatialRead(U base, U offset, U& word) {
+    if (!base || offset > ~0u - base || !SpatialReadable(base + offset, sizeof(U))) return false;
+    word = D(base + offset); return true;
+}
+bool SpatialFinite(U bits) { return (bits & 0x7F800000u) != 0x7F800000u; }
+U SpatialArea(const CoverRect& rect) {
+    if (rect.left > rect.right || rect.top > rect.bottom) return 0;
+    const uint64_t area = uint64_t(rect.right - rect.left + 1) * (rect.bottom - rect.top + 1);
+    return area > 64 ? 65 : static_cast<U>(area);
+}
+SpatialWord SpatialClassify(const OwnedSlot& slot, U (&oldCells)[64], U& oldCount, U& newCount, bool precisionSupported) {
+    if (slot.serviceCount > 8) return SpatialUnsupportedSignature;
+    U unlinks = 0, inserts = 0, unlinkAt = 8, insertAt = 8;
+    bool supported = true, commitBeforeUnlink = false;
+    for (U i = 0; i < slot.serviceCount; ++i) {
+        const U service = (slot.services >> (4 * i)) & 15;
+        if (service == UnlinkGrid) { ++unlinks; unlinkAt = i; }
+        if (service == InsertGrid) { ++inserts; insertAt = i; }
+        if (service == InsertOwner && !unlinks) commitBeforeUnlink = true;
+        if (service >= ServiceCount) supported = false;
+    }
+    const bool pair = unlinks == 1 && inserts == 1 && unlinkAt < insertAt;
+    if (pair) {
+        SpatialAdd(SpatialCompletePairs); SpatialAdd(SpatialOrderUnknown);
+#ifdef KNTWR_LOCO_ORACLE
+        if (g_spatialPublicationHook) g_spatialPublicationHook(SpatialAfterPair);
+#endif
+    }
+    if (!unlinks && !inserts) return SpatialNoGrid;
+    if (!unlinks || !inserts) return SpatialIncomplete;
+    if (!pair || !supported || commitBeforeUnlink) return SpatialUnsupportedSignature;
+    if (slot.classWrapper) return SpatialClassWrapper;
+    // Any open batch is conservatively unknown: do not probe an unbounded record hash or inspect deferred node memory.
+    if (g_relinkWindow && MoveLogBatchOps(g_moveLog)) return SpatialRelinkPending;
+    U model, grid, heads, shift, origin, maximum, scaleBits, bumpBits;
+    const U context = GuardWord<0x28>(slot);
+    if (!context) return SpatialInvalidGeometry;
+    if (!SpatialRead(context, 8, model)) return SpatialUnreadable;
+    if (!model) return SpatialInvalidGeometry;
+    if (!SpatialRead(model, 0xA4, grid)) return SpatialUnreadable;
+    if (!grid) return SpatialInvalidGeometry;
+    if (!SpatialReadable(grid, 0x28)) return SpatialUnreadable;
+    heads = D(grid); shift = D(grid + 8); origin = D(grid + 0x10);
+    maximum = D(grid + 0x14); scaleBits = D(grid + 0x24);
+    bumpBits = D(V(0x1318038)); // Authenticated pinned image; relocation deltas intentionally use unsigned wrapping.
+    if (!heads || (heads & 3) || shift > 20 || maximum > 0xFFFEu || maximum >= (1u << shift))
+        return SpatialInvalidGeometry;
+    const uint64_t lastCell = (uint64_t(maximum) << shift) + maximum;
+    if (uint64_t(heads) + 4 * lastCell + sizeof(U) > ~0u) return SpatialInvalidGeometry;
+    const U base = GuardWord<0xA8>(slot), capacity = GuardWord<0xB0>(slot);
+    oldCount = D(slot.entity + 0xAC); // Between the existing live guard reads at +A8 and +B0.
+    if (oldCount > capacity || (capacity && (!base || (base & 3))) ||
+        uint64_t(base) + uint64_t(capacity) * 0x1C > ~0u) return SpatialInvalidNodes;
+    if (oldCount > 64) return SpatialOverLimit;
+    if (oldCount && !SpatialReadable(base, oldCount * 0x1C)) return SpatialUnreadable;
+    if (slot.entity > ~0u - 0x30) return SpatialInvalidNodes;
+    const U serial = GuardWord<0x2C>(slot), xMask = (1u << shift) - 1;
+    for (U i = 0; i < oldCount; ++i) {
+        const U node = base + i * 0x1C, cell = D(node + 0x18);
+        if (D(node) != 8 || D(node + 4) != serial || D(node + 8) != slot.entity + 0x30 ||
+            D(node + 0xC) != slot.entity || cell < heads || ((cell - heads) & 3)) return SpatialInvalidNodes;
+        const U index = (cell - heads) / 4;
+        if ((index & xMask) > maximum || (index >> shift) > maximum) return SpatialInvalidNodes;
+        oldCells[i] = index;
+    }
+    CoverRect oldRect{};
+    if (oldCount) {
+        oldRect = {oldCells[0] & xMask, oldCells[oldCount - 1] & xMask,
+            oldCells[0] >> shift, oldCells[oldCount - 1] >> shift};
+        if (SpatialArea(oldRect) != oldCount) return SpatialInvalidNodes;
+        const U width = oldRect.right - oldRect.left + 1;
+        for (U i = 0; i < oldCount; ++i)
+            if (oldCells[i] != ((oldRect.top + i / width) << shift) + oldRect.left + i % width)
+                return SpatialInvalidNodes;
+    }
+    const U xBits = OutputWord<0x48>(slot), zBits = OutputWord<0x50>(slot), radiusBits = GuardWord<0x58>(slot);
+    if (!precisionSupported || !SpatialFinite(scaleBits) || !SpatialFinite(bumpBits) || !SpatialFinite(xBits) ||
+        !SpatialFinite(zBits) || !SpatialFinite(radiusBits)) return SpatialFpUnsupported;
+    const CoverGeometry geometry{Raw<float>(reinterpret_cast<const unsigned char*>(&scaleBits)),
+        Raw<float>(reinterpret_cast<const unsigned char*>(&bumpBits)), origin, maximum};
+    const CoverRect next = CoverRecord(Raw<float>(reinterpret_cast<const unsigned char*>(&xBits)),
+        Raw<float>(reinterpret_cast<const unsigned char*>(&zBits)), Raw<float>(reinterpret_cast<const unsigned char*>(&radiusBits)),
+        GuardByte<0x5C>(slot) == 1, geometry);
+    unsigned short status;
+    __asm { fnstsw status }
+    if ((status | _mm_getcsr()) & 0x1F) return SpatialFpUnsupported; // inexact is expected; invalid/conversion/overflow is not.
+    if (next.left > maximum || next.right > maximum || next.top > maximum || next.bottom > maximum)
+        return SpatialFpUnsupported;
+    newCount = SpatialArea(next);
+    if (newCount > capacity) return SpatialInvalidNodes;
+    if (newCount > 64) return SpatialOverLimit;
+    const bool same = oldCount == newCount && (!oldCount ||
+        (oldRect.left == next.left && oldRect.right == next.right && oldRect.top == next.top && oldRect.bottom == next.bottom));
+    if (!oldCount || !newCount) SpatialAdd(SpatialEmptyFootprint);
+    if (oldCount > 1 || newCount > 1) SpatialAdd(SpatialMultiNode);
+    SpatialAdd(SpatialOldNodes, oldCount); SpatialAdd(SpatialNewNodes, newCount);
+    if (!same) return SpatialChangedFootprint;
+    const bool poseSame = GuardWord<0x48>(slot) == xBits && GuardWord<0x4C>(slot) == OutputWord<0x4C>(slot) &&
+        GuardWord<0x50>(slot) == zBits && GuardWord<0x64>(slot) == OutputWord<0x64>(slot);
+    return poseSame ? SpatialUnchangedPose : SpatialSameFootprintMover;
+}
+struct alignas(16) SpatialScratch { unsigned char fp[512]; U cells[64]; };
+static_assert(sizeof(SpatialScratch) == 768, "spatial observation has fixed scratch, no entity storage");
+#ifdef KNTWR_LOCO_ORACLE
+bool g_spatialFaultForTest;
+#endif
+// Mask before compiler EH-entry WAITs; never synchronize the restored caller state on exit.
+#pragma float_control(except, off, push)
+__declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefused = false) {
+    SpatialScratch scratch;
+    _fxsave(scratch.fp);
+    const unsigned short savedControl = Raw<unsigned short>(scratch.fp);
+    const unsigned short control = savedControl | 0x3F;
+    const U mxcsr = (Raw<U>(scratch.fp + 24) | 0x1F80u) & ~0x3Fu;
+    __asm { fninit }
+    __asm { fldcw control }
+    _mm_setcsr(mxcsr);
+    const DWORD lastError = GetLastError();
+    // SEH transfer can clobber the aligned argument-frame register; the handler must use a forced frame-local flag.
+    volatile bool attempted = false;
+    __try {
+        __try {
+            if (guardRefused) {
+                U activity;
+                if (SpatialRead(slot.entity, 0x30, activity) && (activity & 0xFF) == 1) SpatialAdd(SpatialGuardRefused);
+            } else {
+                SpatialAdd(SpatialAttempts);
+                attempted = true;
+#ifdef KNTWR_LOCO_ORACLE
+                if (g_spatialFaultForTest) {
+                    g_spatialFaultForTest = false;
+                    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+                }
+#endif
+                U oldCount = 0, newCount = 0;
+                const SpatialWord reason = SpatialClassify(slot, scratch.cells, oldCount, newCount, (savedControl & 0x300) != 0x100);
+                SpatialAdd(reason);
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            if (attempted) SpatialAdd(SpatialUnreadable);
+        }
+    } __finally { SetLastError(lastError); _fxrstor(scratch.fp); }
+}
+#pragma float_control(pop)
 bool CommitOwned(U manager, U cursor) {
     if (!g_owned || g_parallelWords[ParallelSticky]) return false;
     OwnedArena& arena = *g_owned;
@@ -2809,6 +2995,7 @@ bool CommitOwned(U manager, U cursor) {
         ++g_ownedWords[OwnedNeedsUnit]; ++g_ownedWords[OwnedDuplicateRefusals];
         ++g_ownedPhase[OwnedPhaseValidationRefusals]; ++g_parallelWords[ParallelInvalidated];
         if (guardOk && cwInfo) ++g_cwWords[CwRecheckFallbacks];
+        if (g_binding.use_spatial_census) ObserveSpatial(slot, true);
         return false;
     }
     if (cwInfo) {
@@ -2816,6 +3003,7 @@ bool CommitOwned(U manager, U cursor) {
         // Shadow: the owner runs this wrapper natively (stage loop fallback), then CwShadowCompare checks the worker result.
         if (g_cwMode == 1) { --g_ownedReplaySeq; g_cwShadowIndex = index; return false; } // not a replay: keep the 1/16 sample cadence
     }
+    if (g_binding.use_spatial_census) ObserveSpatial(slot);
     if (g_quiet) CountCommitted(slot); else CountEntity(slot.entity);
     if (!g_quiet) ResetServiceTrace();
     // Unlinks see the native pre-step receiver and live chain links. The result footprint is installed only
@@ -2922,6 +3110,7 @@ bool Start(const Binding& binding) {
     if (binding.use_shadow && !binding.use_clone) return false;
     if (binding.use_owned_services && !binding.use_parallel && !binding.use_battle_dod) return false;
     if (binding.use_quiet && !binding.use_owned_services) return false;
+    if (binding.use_spatial_census && (!binding.use_owned_services || binding.use_battle_dod)) return false;
     if (binding.use_relink_shadow && binding.use_relink_workers) return false;
     if ((binding.use_cw_shadow && binding.use_cw_workers) ||
         ((binding.use_cw_shadow || binding.use_cw_workers) && !binding.use_owned_services)) return false;
@@ -2971,6 +3160,8 @@ bool Start(const Binding& binding) {
     g_binding.grid_incremental = binding.grid_incremental && g_binding.use_grid;
     memset(g_relinkWords, 0, sizeof(g_relinkWords));
     memset(g_cwWords, 0, sizeof(g_cwWords)); g_cwWords[CwVersion] = 2;
+    memset(g_spatialWords, 0, sizeof(g_spatialWords));
+    g_spatialWords[SpatialVersion] = binding.use_spatial_census ? 1u : 0u;
     g_cwMode = binding.use_cw_workers ? 2u : binding.use_cw_shadow ? 1u : 0u;
     g_cwWords[CwMode] = g_cwMode; g_cwShadowIndex = ~0u;
     g_relinkMode = binding.use_relink_workers ? 2u : binding.use_relink_shadow ? 1u : 0u;
@@ -3030,6 +3221,7 @@ bool Start(const Binding& binding) {
     }
     g_started = true;
     g_storageBytes = ComputeStorage();
+    PublishSpatial();
     return true;
 }
 bool ActivateOwned(void* model, const kntwr_workload::Capacity& capacity) {
@@ -3136,6 +3328,7 @@ void Stop() {
     if (!g_started) return;
     // Runtime drains the owner before stopping; never clean a published call
     // while it is running, nor rerun it after an exception.
+    if (g_binding.use_spatial_census) PublishSpatial();
     FreeScratch(g_scratchFirst, true);
     FreeScratch(g_scratchSecond, false);
     FreeScratch(g_scratchThird, false);
@@ -3148,6 +3341,7 @@ void Stop() {
     if (g_workers) VirtualFree(g_workers, 0, MEM_RELEASE);
     g_workers = nullptr;
     g_storageBytes = 0; memset(g_storageWords, 0, sizeof(g_storageWords)); memset(g_catalogStorage, 0, sizeof(g_catalogStorage));
+    memset(g_spatialWords, 0, sizeof(g_spatialWords));
     g_started = false;
     g_timingEnabled = false; // retain the published generation's metadata/counters
 }
@@ -3211,6 +3405,7 @@ U __fastcall Stage(void* manager) {
             g_stageEntity = a; g_stageOrdinal = (cursor - D(m + 0x264)) / 4;
             if (B(a + 0x30) == 1) {
                 ++entities;
+                if (g_binding.use_spatial_census) SpatialAdd(SpatialNativeFallback);
                 const U reason = CountEntity(a);
                 const bool selector = Candidate(D(a));
                 if (g_binding.use_parallel) {
@@ -3280,6 +3475,7 @@ U __fastcall Stage(void* manager) {
         }
         if (g_binding.use_grid) CaptureGrid(manager); // one end-of-site-13 publication for following collision
     } __finally {
+        if (g_binding.use_spatial_census) PublishSpatial();
         if (g_relinkWindow) RelinkAbortStage();
         // Probation: the owner's relink window closes after replay and grid publication; this re-arms the heads.
         if (g_binding.grid_window) g_binding.grid_window(manager, 0);
@@ -3309,6 +3505,18 @@ void DebugGrid(long long* out) { for (int i = 0; i < 8; ++i) { out[i] = g_dbg[i]
 void SampleParallel(U words[ParallelWordCount]) { memcpy(words, g_parallelWords, sizeof(g_parallelWords)); }
 void SampleRelink(U words[RelinkWordCount]) { memcpy(words, g_relinkWords, sizeof(g_relinkWords)); }
 void SampleClassWrapper(U words[CwWordCount]) { memcpy(words, g_cwWords, sizeof(g_cwWords)); }
+bool SampleSpatial(U words[SpatialWordCount]) {
+    if (_InterlockedCompareExchange(&g_spatialReaderGate, 1, 0)) return false;
+    if (static_cast<U>(_InterlockedCompareExchange(&g_spatialMiddle, 0, 0)) & kSpatialDirty)
+        g_spatialFront = static_cast<U>(_InterlockedExchange(&g_spatialMiddle,
+            static_cast<LONG>(g_spatialFront))) & ~kSpatialDirty;
+#ifdef KNTWR_LOCO_ORACLE
+    if (g_spatialPublicationHook) g_spatialPublicationHook(SpatialReadPinned);
+#endif
+    memcpy(words, g_spatialSlots[g_spatialFront], sizeof(g_spatialWords));
+    _InterlockedExchange(&g_spatialReaderGate, 0);
+    return true;
+}
 void SampleOwned(U words[OwnedWordCount]) { memcpy(words, g_ownedWords, sizeof(g_ownedWords)); }
 void SampleOwnedDetails(U words[OwnedDetailWordCount]) { memcpy(words, g_ownedDetails, sizeof(g_ownedDetails)); }
 void SampleOwnedPhase(U words[OwnedPhaseWordCount]) { memcpy(words, g_ownedPhase, sizeof(g_ownedPhase)); }
@@ -3864,6 +4072,26 @@ void RelinkWindowForTest(bool open) {
 OwnedServiceObserverForTest SetOwnedServiceObserverForTest(OwnedServiceObserverForTest observer) {
     if (g_stage || g_runDepth || g_parallelInFlight) return g_ownedObserver;
     const auto previous = g_ownedObserver; g_ownedObserver = observer; return previous;
+}
+#pragma float_control(except, off, push)
+void ObserveSpatialForTest(U entity, const void* nativeShapedPost, U services, U serviceCount) {
+    OwnedSlot slot;
+    slot.entity = entity; slot.services = services;
+    slot.serviceCount = static_cast<unsigned char>(serviceCount > 8 ? 9 : serviceCount);
+    slot.classWrapper = D(entity) == V(0x132BA04);
+    GatherGuard(slot, static_cast<const unsigned char*>(P(entity)));
+    GatherOutput(slot, static_cast<const unsigned char*>(nativeShapedPost));
+    ObserveSpatial(slot);
+}
+#pragma float_control(pop)
+void SetSpatialCounterForTest(SpatialWord word, U value) {
+    if (word < SpatialWordCount) g_spatialWords[word] = value;
+}
+void FaultNextSpatialObservationForTest() { g_spatialFaultForTest = true; }
+void SetSpatialPublicationHookForTest(void (*hook)(uint32_t)) { g_spatialPublicationHook = hook; }
+void PublishSpatialForTest() { PublishSpatial(); }
+U SetSpatialImageDeltaForTest(U delta) {
+    const U previous = g_delta; g_delta = delta; return previous;
 }
 #endif
 } // namespace kntwr_loco

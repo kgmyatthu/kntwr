@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <xmmintrin.h>
+#include <intrin.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -28,6 +29,7 @@
 #include <initializer_list>
 #include <vector>
 #include "native_image_relocation.h"
+#include "../include/kntwr_runtime.h"
 #include "clones/kntwr_clones.h"
 #include "native_loco.h"
 #include "native_move_delta.h"
@@ -2513,8 +2515,48 @@ static U OwnedPhaseIndex(loco::OwnedTestPhase phase) {
     }
     return 3;
 }
+struct OwnedSpatialSample {
+    std::array<U, loco::SpatialWordCount> words{};
+    std::array<U, 3> incomingFp{}, outgoingFp{};
+    std::array<U, 4> beforePose{}, afterPose{};
+    std::vector<U> beforeCells, afterCells, callbacks, replay;
+};
+static OwnedSpatialSample* ownedSpatialSample;
+static std::array<U, 3> SpatialFp() {
+    unsigned short cw, sw;
+    __asm fnstcw word ptr [cw]
+    __asm fnstsw word ptr [sw]
+    return {cw, sw, _mm_getcsr()};
+}
+static void SeedSpatialFp() {
+    B environment[28];
+    __asm fnstenv [environment]
+    Put<uint16_t>(environment, 4, Get<uint16_t>(environment, 4) | uint16_t(0x21));
+    __asm fldenv [environment]
+    _mm_setcsr(_mm_getcsr() | 0x21u);
+}
+static std::array<U, 4> SpatialPose(const World& w) {
+    const B* p = w.agents[0]->b.p();
+    return {Get<U>(p, 0x48), Get<U>(p, 0x4c), Get<U>(p, 0x50), Get<uint16_t>(p, 0x64)};
+}
 static std::vector<U> SpatialCells(const World& w) {
     const Agent& agent = *w.agents[0]; const B* p = agent.b.p();
+    const U count = Get<U>(p, 0xac);
+    Require(Get<U>(p, 0xa8) == A(agent.nodes.p()) && count <= Get<U>(p, 0xb0) && count <= 256,
+        "spatial fixture owns the complete native node extent");
+    std::vector<U> cells;
+    for (U i = 0; i < count; ++i) {
+        const B* node = agent.nodes.p() + i * 0x1c;
+        EqU("spatial fixture node type", Get<U>(node, 0), 8);
+        EqU("spatial fixture node incarnation", Get<U>(node, 4), Get<U>(p, 0x2c));
+        EqU("spatial fixture node payload", Get<U>(node, 8), A(p + 0x30));
+        EqU("spatial fixture node receiver", Get<U>(node, 0xc), A(p));
+        const U cell = Get<U>(node, 0x18) - A(w.softCells.p());
+        Require(cell < w.softCells.size() && !(cell & 3), "spatial fixture cell belongs to native head array");
+        cells.push_back(cell / 4);
+    }
+    return cells;
+}
 static void ObserveOwned(U original, loco::Service service, U ordinal, loco::OwnedTestPhase phase) {
     const U p = OwnedPhaseIndex(phase);
     const U serial = Get<U>(reinterpret_cast<const void*>(static_cast<uintptr_t>(original)), 0x2c);
@@ -2524,6 +2566,11 @@ static void ObserveOwned(U original, loco::Service service, U ordinal, loco::Own
     unsigned short cw;
     __asm fnstcw word ptr [cw]
     log.rec[slot][log.count[slot]++] = {static_cast<U>(service), ordinal, GetCurrentThreadId(), cw, _mm_getcsr()};
+    if (p == 2 && ownedSpatialSample) {
+        const auto fp = SpatialFp();
+        ownedSpatialSample->replay.insert(ownedSpatialSample->replay.end(),
+            {static_cast<U>(service), ordinal, fp[0], fp[1], fp[2]});
+    }
     if (p != 1 && (log.order.empty() || log.order.back() != serial)) log.order.push_back(serial); // owner thread only
     // Fault injection happens at the real port entry, before the port computes or commits anything.
     if (p == 1 && ownedFaultOn && serial == ownedFaultSerial && static_cast<U>(service) == ownedFaultService &&
@@ -2589,11 +2636,11 @@ static Scenario OwnedScenario(U count, bool wrapper) {
     }
     return sc;
 }
-static std::vector<U> OwnedExpected(const Spec& s) {
+static std::vector<U> OwnedExpected(const Spec& s, bool allMovingServices = true) {
     // Unsupported class callbacks and parked alternate selectors execute untouched native entries, not service taps.
     if (s.vt == VtStage || s.b628) return {};
     const auto v = ExpectedServices(s, Predict(s), s.ec == 1);
-    if (!s.oob)
+    if (!s.oob && allMovingServices)
         for (U service : {loco::UnlinkGrid, loco::UnlinkOwner, loco::Sweep, loco::Resolve, loco::HeightOwner, loco::InsertOwner,
                           loco::InsertGrid})
             Require(std::find(v.begin(), v.end(), service) != v.end(), "active fixture reaches every B2 service");
@@ -2604,25 +2651,28 @@ struct OwnedPlan {
     U envRefusals = 0;                     // occurrences refused as env_untested (OwnedNeedsEnv == this)
     std::array<bool, kOwnedSlots> owner{}; // only this occurrence stays on the serial owner path
     U foreignTransforms = 0;
-    bool quiet = false, grid = false;
+    bool quiet = false, grid = false, spatial = false;
     U relink = 0, relinkMin = 1; // 0 off / 1 shadow / 2 live; parallel-apply threshold in cell operations
     U stagingRefusals = 0, classRefusals = 0, alternateRefusals = 0, unitRefusals = 0;
     U cw = 0;                              // class-wrapper phase 2: 0 off / 1 shadow / 2 live
     U cwAdmitted = 0, cwEvents = 0, cwRefusedClass = 0, cwRefusedGate = 0;
     std::array<bool, kOwnedSlots> attempted{}; // this occurrence entered private ports before refusing
     std::array<U, loco::OwnedDetailWordCount> details{};
+    void (*prepareSpatial)(World&) = nullptr; // mutate after native membership construction, before capture
 };
-static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) {
+static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, OwnedSpatialSample* spatialSample = nullptr) {
     const U n = static_cast<U>(sc.list.size());
     Require(n <= kOwnedSlots && sc.agents.size() == n, "owned fixture fits per-entity observer slots");
     for (U i = 0; i < n; ++i) EqU("owned worklist is the identity order without duplicates", sc.list[i], i);
-    U ownerCount = 0, workerDirect = 0, workerBattle = 0;
+    U ownerCount = 0, workerDirect = 0, workerBattle = 0, workerInactive = 0;
     U activeCandidates = 0, stagingCalls = 0, clampCalls = 0;
     auto expectedDetails = plan.details;
     expectedDetails[loco::OwnedDetailVersion] = 1;
     expectedDetails[loco::OwnedDetailQuiet] = plan.quiet ? 1u : 0u;
     for (U i = 0; i < n; ++i) {
-        if (plan.owner[i]) ++ownerCount; else (sc.agents[i].ec == 1 ? workerBattle : workerDirect)++;
+        if (plan.owner[i]) ++ownerCount;
+        else if (spatialSample && !sc.agents[i].a1) ++workerInactive;
+        else (sc.agents[i].ec == 1 ? workerBattle : workerDirect)++;
         const Spec& s = sc.agents[i];
         if (s.vt == VtGenuine || s.vt == VtClass) {
             activeCandidates += s.a1 != 0;
@@ -2649,6 +2699,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
         for (auto& agent : w->agents) NativeGridCall(*agent, false);
         for (auto& agent : w->agents) NativeGridCall(*agent, true);
     }
+    if (plan.prepareSpatial) for (World* w : {&original, &serial, &owned}) plan.prepareSpatial(*w);
     ResetFp();
     Same(original, serial, "identical owned pre-run graphs"); Same(original, owned, "identical owned pre-run graphs");
     const U ownerThread = GetCurrentThreadId();
@@ -2673,7 +2724,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
     std::vector<std::vector<U>> baseline(n);
     for (U i = 0; i < n; ++i) {
         baseline[i] = OwnedSeq(0, i);
-        Require(baseline[i] == OwnedExpected(sc.agents[i]), "serial service sequence equals the recovered mover order");
+        Require(baseline[i] == OwnedExpected(sc.agents[i], spatialSample == nullptr), "serial service sequence equals the recovered mover order");
         OwnedOrdinals(0, i, i, "serial ordinal is the absolute Stage ordinal");
         if (!baseline[i].empty()) EqU("serial sequence is replay-safe owner-thread data", ownedLogs[0].rec[i][0].thread, ownerThread);
     }
@@ -2688,6 +2739,8 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = plan.lanes - 1;
     binding.use_relink_shadow = plan.relink == 1; binding.use_relink_workers = plan.relink == 2;
     binding.use_cw_shadow = plan.cw == 1; binding.use_cw_workers = plan.cw == 2;
+    static_assert(KNTWR_LOCO_SPATIAL_WORDS == 24 && loco::SpatialWordCount == 24, "spatial census contract");
+    binding.use_spatial_census = plan.spatial;
     reverseChunks = plan.reversed; dispatchLanes = plan.lanes; dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
     concurrentChunks = plan.concurrent;
     Require(loco::Start(binding), "owned-services oracle starts through public binding");
@@ -2715,8 +2768,17 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
     loco::SampleGates(gatesBefore.data());
     OwnedClear();
     Require(loco::SetOwnedServiceObserverForTest(&ObserveOwned) == nullptr, "owned observer installs");
+    if (spatialSample) {
+        *spatialSample = {};
+        spatialSample->beforePose = SpatialPose(owned); spatialSample->beforeCells = SpatialCells(owned);
+    }
+    ownedSpatialSample = spatialSample;
     PrepareStagingFixture(); cur = &owned; vlog = &owned.log; SetOwnerFp(plan.rounding, plan.precision, plan.ftzDaz);
-    const U ownedEnd = CallStageModule(owned.mgr.p()); FpOkRounded(plan.rounding, plan.precision, plan.ftzDaz); ResetFp();
+    if (spatialSample) { SeedSpatialFp(); spatialSample->incomingFp = SpatialFp(); }
+    const U ownedEnd = CallStageModule(owned.mgr.p());
+    if (spatialSample) spatialSample->outgoingFp = SpatialFp();
+    FpOkRounded(plan.rounding, plan.precision, plan.ftzDaz); ResetFp();
+    ownedSpatialSample = nullptr;
     loco::SetOwnedServiceObserverForTest(nullptr);
     EqU("owned Stage returns exact native end pointer", ownedEnd - A(owned.list.data()), originalEnd - A(original.list.data()));
     Same(original, owned, "owned services bit-exact native state including private-prefix copyback");
@@ -2781,7 +2843,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
     EqU("only individually refused occurrences stay on owner", ps[loco::ParallelOwnerEntities], ownerCount);
     EqU("active direct workers", os[loco::OwnedWorkerDirect], workerDirect);
     EqU("active battle workers", os[loco::OwnedWorkerBattle], workerBattle);
-    EqU("no inactive occurrence in the active cohort", os[loco::OwnedWorkerInactive], 0);
+    EqU("inactive workers match the explicit spatial fixture (otherwise zero)", os[loco::OwnedWorkerInactive], workerInactive);
     EqU("active-share denominator counts actual active candidates", os[loco::OwnedActiveEntities], activeCandidates);
     EqU("owner fallback share remains visible", os[loco::OwnedFallbackEntities], ownerCount);
     if (!plan.envRefusals)
@@ -2857,6 +2919,11 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
     Require(ps[loco::ParallelReplayedServices] != 0 || n == ownerCount, "workers replay owner services");
     if (plan.concurrent && plan.lanes > 1 && !ownerCount)
         Require(foreignThreads != 0, "owned ports execute on real non-owner threads");
+    if (spatialSample) {
+        spatialSample->afterPose = SpatialPose(owned); spatialSample->afterCells = SpatialCells(owned);
+        spatialSample->callbacks = CanonLog(owned);
+        Require(loco::SampleSpatial(spatialSample->words.data()), "completed owned Stage spatial sample is available");
+    }
     auto result = Canon(owned);
     if (plan.grid) {
         const auto v2 = GridV2Status();
@@ -2867,7 +2934,14 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan) 
         const auto csr = GridCanonical(owned, *loco::ReadGrid(), false);
         result.insert(result.end(), csr.begin(), csr.end());
     }
+    std::array<U, loco::SpatialWordCount> completedSpatial{};
+    Require(loco::SampleSpatial(completedSpatial.data()), "final owner-drain spatial sample is available");
     CallStop(); Require(loco::ReadGrid() == nullptr, "owned Stop invalidates view");
+    {
+        std::array<U, loco::SpatialWordCount> stopped{};
+        Require(loco::SampleSpatial(stopped.data()), "stopped spatial sample remains available");
+        for (U i = 0; i < loco::SpatialWordCount; ++i) EqU("Stop retains completed spatial census including metadata", stopped[i], completedSpatial[i]);
+    }
     {
         std::array<U, loco::CatalogStorageWordCount> released{}; loco::SampleCatalogStorage(released.data());
         for (U word : released) EqU("Stop clears the cached catalog breakdown", word, 0);
@@ -4196,6 +4270,8 @@ static void ServiceAbiCases() {
 #include "native_loco_grid_bulk.h"
 #include "native_loco_relink_cases.h"
 #include "native_loco_classwrap_cases.h"
+#include "native_loco_spatial_cases.h"
+#include "native_loco_spatial_publication_cases.h"
 
 // The captured 120k-field-entity workload rounds to 129792 primary slots and 146432 merged records.
 // Exercise actual records, native memberships and both grid layouts, not just admission of a larger constant.
@@ -5290,11 +5366,54 @@ static void Cases() {
 }
 } // namespace braink0
 
+#pragma float_control(except, off, push)
+static LONG ReportSpatialFault(EXCEPTION_POINTERS* info) {
+    __asm fninit
+    _mm_setcsr(0x1f80);
+    const U base = A(GetModuleHandleW(nullptr));
+    std::fprintf(stderr, "SPATIAL MODULE: oracle_base=%08X exception_rva=%08X exception_parameters=%lu\n",
+        base, A(info->ExceptionRecord->ExceptionAddress) - base, info->ExceptionRecord->NumberParameters);
+    std::fflush(stderr);
+    return ReportFault(info, "spatial census selector");
+}
+#pragma float_control(pop)
+static int SpatialCensusCasesGuarded(bool faultOnly) {
+    __try { if (faultOnly) spatialcase::FaultCase(); else spatialcase::Cases(); return 0; }
+    __except (ReportSpatialFault(GetExceptionInformation())) { return 3; }
+}
+static int SpatialPublicationCasesGuarded() {
+    __try { spatialpublication::Cases(); return 0; }
+    __except (ReportSpatialFault(GetExceptionInformation())) { return 3; }
+}
+
+
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
     if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --relink-cases | --owned-service-cases | --spatial-census-cases | --spatial-census-fault-case | --spatial-publication-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
     Map(argv[1]); InstallHostSlots();
+    if (argc == 3 && !std::strcmp(argv[2], "--relink-cases")) {
+        relinkcase::KernelCases(6, 63, 16); // Full existing matrix/assertions on a small input; no production-shape sweep.
+        relinkcase::NetEffectCases(); relinkcase::ShadowDetectionCases();
+        relinkcase::RelinkStubAbiCase(); relinkcase::OwnedRelinkCases();
+        std::printf("PASS focused relink cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && !std::strcmp(argv[2], "--owned-service-cases")) {
         OwnedServiceCases(); OwnedValidationCases(); OwnedActivationCases(); OwnedFaultCases();
+        std::printf("PASS owned service cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && (!std::strcmp(argv[2], "--spatial-census-cases") || !std::strcmp(argv[2], "--spatial-census-fault-case"))) {
+        const int result = SpatialCensusCasesGuarded(!std::strcmp(argv[2], "--spatial-census-fault-case"));
+        if (result) return result;
+        std::printf("PASS spatial census cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && !std::strcmp(argv[2], "--spatial-publication-cases")) {
+        const int result = SpatialPublicationCasesGuarded();
+        if (result) return result;
+        std::printf("PASS spatial publication cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
     if (argc == 3 && !std::strcmp(argv[2], "--brain-k0-cases")) {
         braink0::Cases();
         std::printf("PASS brain K0 cases=%u checks=%u\n", cases, checks);

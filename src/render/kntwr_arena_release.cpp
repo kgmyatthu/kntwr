@@ -24,6 +24,9 @@ using RenderRootDtorFn = void* (__fastcall *)(void*, void*, U);
 
 // Proven Napoleon.exe (preferred base 0x400000) VAs:
 constexpr U kPreferredBase             = 0x00400000u;
+// Pinned by tools/generate_clone_specs.py as AVOID_5A8A60_BODY.
+constexpr U kSystemBodyEndVa           = 0x005A8D97u;
+constexpr U kMaxSystemStackScanBytes   = 16u * 1024u * 1024u;
 constexpr U kEngineFreeVa              = 0x00FF7EF0u; // cdecl free(ptr)
 constexpr U kSceneSingletonPtrVa       = 0x0182EB14u; // global render device singleton; [mgr + 0x18] = scene
 constexpr U kProviderVtableVa          = 0x013EDE38u; // Provider[0..3] vtable; [provider + 8] = HANDLE
@@ -735,6 +738,127 @@ bool BirthPeersQuiet(const kntwr_entry_patch::FrozenThreads& peers) {
     return true;
 }
 
+struct ThreadBasicInformation {
+    LONG exit_status;
+    void* teb;
+    HANDLE process_id;
+    HANDLE thread_id;
+    ULONG_PTR affinity;
+    LONG priority;
+    LONG base_priority;
+};
+using QueryThreadInformation = LONG (NTAPI*)(HANDLE,ULONG,void*,ULONG,ULONG*);
+struct NativeSystemRanges {
+    U body_begin, body_end;
+    U join_begin, join_end;
+    bool join_active;
+};
+struct NativeStackScan {
+    U words[256];
+};
+
+bool ExecutableRange(U image_base,U preferred_begin,U preferred_end,U& begin,U& end) {
+    if(preferred_begin<kPreferredBase || preferred_end<=preferred_begin) return false;
+    const uint64_t rebased_begin=static_cast<uint64_t>(image_base)+preferred_begin-kPreferredBase;
+    const uint64_t rebased_end=static_cast<uint64_t>(image_base)+preferred_end-kPreferredBase;
+    if(rebased_end>UINT32_MAX || rebased_begin>=rebased_end) return false;
+    begin=static_cast<U>(rebased_begin);end=static_cast<U>(rebased_end);
+    uintptr_t cursor=begin;
+    while(cursor<end) {
+        MEMORY_BASIC_INFORMATION region{};
+        if(!VirtualQuery(reinterpret_cast<const void*>(cursor),&region,sizeof(region)) ||
+           region.State!=MEM_COMMIT ||
+           region.AllocationBase!=reinterpret_cast<void*>(static_cast<uintptr_t>(image_base)) ||
+           (region.Type!=MEM_IMAGE && region.Type!=MEM_PRIVATE) ||
+           (region.Protect&(PAGE_GUARD|PAGE_NOACCESS))) return false;
+        const DWORD access=region.Protect&0xFFu;
+        if(access!=PAGE_EXECUTE && access!=PAGE_EXECUTE_READ &&
+           access!=PAGE_EXECUTE_READWRITE && access!=PAGE_EXECUTE_WRITECOPY) return false;
+        const uintptr_t region_begin=reinterpret_cast<uintptr_t>(region.BaseAddress);
+        if(region.RegionSize>UINTPTR_MAX-region_begin) return false;
+        const uintptr_t next=region_begin+region.RegionSize;
+        if(cursor<region_begin || next<=cursor) return false;
+        cursor=(std::min)(next,static_cast<uintptr_t>(end));
+    }
+    return cursor==end;
+}
+
+bool NativeSystemRangesValid(U image_base,bool native_join,NativeSystemRanges& ranges) {
+    if(!ExecutableRange(image_base,KNTWR_ROOT_BODY_VA,kSystemBodyEndVa,
+                        ranges.body_begin,ranges.body_end)) return false;
+    ranges.join_active=native_join;
+    if(!native_join) {
+        ranges.join_begin=ranges.join_end=0;
+        return true;
+    }
+    const uint64_t join_end=static_cast<uint64_t>(KNTWR_ROOT_JOIN_VA)+sizeof(kntwr_root_join);
+    return join_end<=UINT32_MAX &&
+        ExecutableRange(image_base,KNTWR_ROOT_JOIN_VA,static_cast<U>(join_end),
+                        ranges.join_begin,ranges.join_end);
+}
+
+bool NativeSystemAddress(const NativeSystemRanges& ranges,U address) {
+    return (address>=ranges.body_begin && address<ranges.body_end) ||
+        (ranges.join_active && address>=ranges.join_begin && address<ranges.join_end);
+}
+
+bool StackSystemQuiet(HANDLE thread,const CONTEXT& context,QueryThreadInformation query,
+                      const NativeSystemRanges& ranges,NativeStackScan& scan) {
+    if(!query || NativeSystemAddress(ranges,context.Eip) || (context.Esp&3u)) return false;
+    ThreadBasicInformation basic{};
+    if(query(thread,0,&basic,sizeof(basic),nullptr)<0 || !basic.teb) return false;
+    NT_TIB tib{};
+    SIZE_T copied=0;
+    if(!ReadProcessMemory(GetCurrentProcess(),basic.teb,&tib,sizeof(tib),&copied) ||
+       copied!=sizeof(tib)) return false;
+    const uintptr_t low=reinterpret_cast<uintptr_t>(tib.StackLimit);
+    const uintptr_t top=reinterpret_cast<uintptr_t>(tib.StackBase);
+    const uintptr_t esp=context.Esp;
+    if(!low || !top || low>esp || esp>=top || top-esp>kMaxSystemStackScanBytes ||
+       ((top-esp)&3u)) return false;
+    MEMORY_BASIC_INFORMATION top_region{};
+    if(!VirtualQuery(reinterpret_cast<const void*>(top-1),&top_region,sizeof(top_region)) ||
+       !top_region.AllocationBase || top_region.Type!=MEM_PRIVATE) return false;
+    const void* const allocation=top_region.AllocationBase;
+    uintptr_t cursor=esp;
+    while(cursor<top) {
+        MEMORY_BASIC_INFORMATION region{};
+        if(!VirtualQuery(reinterpret_cast<const void*>(cursor),&region,sizeof(region)) ||
+           region.State!=MEM_COMMIT || region.Type!=MEM_PRIVATE ||
+           region.AllocationBase!=allocation || (region.Protect&(PAGE_GUARD|PAGE_NOACCESS))) return false;
+        const uintptr_t region_begin=reinterpret_cast<uintptr_t>(region.BaseAddress);
+        if(region.RegionSize>UINTPTR_MAX-region_begin) return false;
+        const uintptr_t next=region_begin+region.RegionSize;
+        if(cursor<region_begin || next<=cursor || next>top) return false;
+        cursor=next;
+    }
+    cursor=esp;
+    while(cursor<top) {
+        const SIZE_T bytes=(std::min)(sizeof(scan.words),static_cast<size_t>(top-cursor));
+        copied=0;
+        if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(cursor),
+                              scan.words,bytes,&copied) || copied!=bytes) return false;
+        for(SIZE_T index=0;index<bytes/sizeof(U);++index)
+            if(NativeSystemAddress(ranges,scan.words[index])) return false;
+        cursor+=bytes;
+    }
+    return true;
+}
+
+bool NativeSystemPeersQuiet(const kntwr_entry_patch::FrozenThreads& peers,
+                            QueryThreadInformation query,const NativeSystemRanges& ranges,
+                            NativeStackScan& scan) {
+    for(U index=0;index<peers.count;++index) {
+        CONTEXT context{};context.ContextFlags=CONTEXT_CONTROL;
+        if(!GetThreadContext(peers.handles[index],&context) ||
+           !StackSystemQuiet(peers.handles[index],context,query,ranges,scan)) {
+            if(WaitForSingleObject(peers.handles[index],0)==WAIT_OBJECT_0) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
 U GetGlobalScene() {
     if (g_last_scene) {
         U vtbl = 0u;
@@ -1162,6 +1286,14 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
     g_system_resume=V(KNTWR_ROOT_BODY_VA);
     g_original_system_call=native_join ? V(KNTWR_ROOT_JOIN_VA) :
         static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemBody));
+    const HMODULE ntdll=GetModuleHandleW(L"ntdll.dll");
+    const auto query_thread=ntdll ? reinterpret_cast<QueryThreadInformation>(
+        GetProcAddress(ntdll,"NtQueryInformationThread")) : nullptr;
+    NativeSystemRanges system_ranges{};
+    NativeStackScan stack_scan{};
+    if(!NativeSystemRangesValid(image_base,native_join,system_ranges)) {
+        (void)kntwr_native_view::Stop();return false;
+    }
     g_empty_resume=V(0x593DC6u);g_display_resume=V(0x5491A1u);
     g_scalar_factory_resume=V(0x716327u);
     const U targets[4]={static_cast<U>(reinterpret_cast<uintptr_t>(&EmptyStoreHook)),
@@ -1208,7 +1340,8 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
         bool finished=false,installed=false,retained=false;
         {
             kntwr_entry_patch::FrozenThreads peers;
-            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers)) {
+            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers) &&
+               NativeSystemPeersQuiet(peers,query_thread,system_ranges,stack_scan)) {
                 finished=true;
                 bool matching=PosePinsMatch();
                 for(const auto& hook:g_birth) if(hook.address)
