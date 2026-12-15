@@ -2309,6 +2309,12 @@ static void S0Fixtures(World& world) {
     }
     Require(S0Pair(S0Row(w, s0::Target)) == count && S0Pair(S0Row(w, s0::Fatigue)) == count,
             "every fixture step reaches target acquisition 6718F0 and the fatigue selector 670F40");
+    const auto tail = [&](U lane) { return S0Row(w, lane)[s0::RowReserved]; };
+    Require(tail(0) == 1 && tail(1) == count && tail(6) == count && !tail(7) && !tail(16) &&
+            tail(2) == S0Row(w, s0::Posture)[s0::Sampled] && tail(3) == tail(2) &&
+            tail(4) == S0Row(w, s0::Posture)[s0::Descendants] &&
+            (static_cast<uint64_t>(tail(11)) << 32 | tail(10)) == S0Incl(w, s0::Posture),
+            "first-stage core posture samples pair with fatigue without double charging posture");
     S0Identities(w, "fixtures: exclusive cycles sum to step inclusive cycles");
     Require(w[s0::DepthOverflow] == 0 && w[s0::Abandoned] == 0 && w[s0::NestedRoot] == 0, "no overflow/abandon");
     // Deterministic strata: the same stage sequence samples the same occurrences.

@@ -81,6 +81,12 @@ static_assert(CalibrationSamples + 1 == kHeaderWords, "header labels");
 // timed occurrences with at least one timed call of the row; sq_* are the sums over timed occurrences of the squared
 // per-occurrence incl/excl cycle totals (IEEE double, lo/hi), for the sampling standard error; max_stage_calls is the
 // largest call count of one stage.
+// RowReserved, read down rows 0..15 (stages 1..256) and 16..31 (later stages):
+// 6 u32 = stages, timed roots, core roots with one Path and one Posture, those also
+// with one Fatigue (paired), paired Posture descendants, paired single provider-free
+// Timers. Then 5 lo/hi pairs = all occurrences, paired Path exclusive cycles, Posture
+// inclusive cycles, Fatigue cycles, provider-free Timer cycles. Raw, not calibrated;
+// these are co-occurrences, not worker admission. StepCore includes the thunk.
 enum RowWord : U {
     CallsLo, CallsHi, Sampled, HitOccurrences, Children, Descendants, InclLo, InclHi, ExclLo, ExclHi,
     SqInclLo, SqInclHi, SqExclLo, SqExclHi, MaxStageCalls, RowReserved

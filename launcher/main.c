@@ -4482,12 +4482,32 @@ static void sb_brain2(Sb *b, const Run *r)
                       "\"excl_cal_ms\": %.6f, \"incl_ms\": %.6f, \"incl_stat_ms\": %.6f, \"share\": %.6f}", k ? ", " : "",
                    rows[k], x->calls, x->sampled, x->excl_ms, x->excl_stat, x->excl_cal, x->incl_ms, x->incl_stat, x->share);
         }
+        sb_fmt(b, "}");
+        if (r->opt.brain_s0 && ok) {
+            /* Non-overlapping pieces of the same sampled core roots, not an admission test. */
+            for (k = 0; k < 2; ++k) {
+                uint32_t q[16], j;
+                double scale;
+                for (j = 0; j < 16; ++j)
+                    q[j] = s0w[KNTWR_BRAIN_S0_HEADER_WORDS + (16 * k + j + 1) * KNTWR_BRAIN_S0_ROW_WORDS - 1];
+                if (!q[0] || !q[1]) continue;
+                scale = (double)s0_u64(q + 6) / q[1] / t.cycles_per_ms / q[0];
+                sb_fmt(b, ", \"paired_core_%s\": {\"stages\": %u, \"timed_roots\": %u, \"active_paths\": %u, "
+                          "\"paired\": %u, \"quiet_timers\": %u, \"path_without_posture_ms_per_stage\": %.6f, "
+                          "\"posture_ms_per_stage\": %.6f, \"fatigue_ms_per_stage\": %.6f, \"quiet_timer_ms_per_stage\": %.6f}",
+                       k ? "after_256" : "first_256", q[0], q[1], q[2], q[3], q[5],
+                       ((double)(int64_t)s0_u64(q + 8) - q[3] * (t.o + t.c)) * scale,
+                       ((double)s0_u64(q + 10) - q[3] * t.o - q[4] * (t.o + t.c)) * scale,
+                       ((double)s0_u64(q + 12) - q[3] * t.o) * scale,
+                       ((double)s0_u64(q + 14) - q[5] * t.o) * scale);
+            }
+        }
         {
             static const char *const policy_labels[] = { KNTWR_UNIT_POLICY_HEADER_LABELS };
             static const char *const fatigue_labels[] = { KNTWR_UNIT_FATIGUE_LABELS };
             static const char *const posture_labels[] = { KNTWR_UNIT_POSTURE_ENGAGE_LABELS };
             const uint32_t *u = r->last.brain_unit_policy_words;
-            sb_fmt(b, "}}, \"requested_unit_fatigue\": %s, \"requested_unit_fatigue_shadow\": %s, \"requested_unit_posture\": %s, "
+            sb_fmt(b, "}, \"requested_unit_fatigue\": %s, \"requested_unit_fatigue_shadow\": %s, \"requested_unit_posture\": %s, "
                       "\"requested_unit_posture_shadow\": %s, \"requested_unit_engage\": %s, \"requested_unit_engage_shadow\": %s, "
                       "\"unit_policy_words\": [",
                    r->opt.brain_unit_fatigue ? "true" : "false", r->opt.brain_unit_fatigue_shadow ? "true" : "false",

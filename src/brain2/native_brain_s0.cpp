@@ -333,6 +333,14 @@ U g_delta, g_bound, g_started, g_configured, g_state, g_shift = kDefaultShift;
 U g_entries[KNTWR_CLONE_COUNT];
 U g_stage, g_stages, g_sampledOccurrences, g_unitOverflow, g_nestedRoot, g_abandoned, g_calSamples;
 U64 g_occurrences, g_site6, g_stageStart, g_tscFirst, g_tscLast;
+// The aggregate rows cannot tell whether the same core step reached both halves
+// of the proposed motion/fatigue tail. Reuse the completed sample, outside its clock.
+struct TailWindow {
+    U64 population, pathExcl, postureIncl, fatigueIncl, quietTimerIncl;
+    U stages, sampled, active, paired, next, quietTimers;
+};
+TailWindow g_tail[2];
+constexpr U kEarlyStages = 256;
 LONGLONG g_qpcFirst, g_qpcLast, g_qpcFreq;
 U g_calTscKhz, g_floorX16, g_floorSpreadX16, g_nestX16, g_nestSpreadX16, g_rootX16, g_rootSpreadX16;
 U g_passX16, g_dispatchX16, g_occurrenceX16;
@@ -486,6 +494,26 @@ U64 TimedRoot(U row, U entry, U receiver) {
     o.inclLo = static_cast<U>(incl); o.inclHi = static_cast<U>(incl >> 32);
     o.exclLo = static_cast<U>(ex); o.exclHi = static_cast<U>(ex >> 32);
     ++o.sampled; o.children += f.direct; o.desc += f.desc;
+    if (g_started && g_stage) {
+        TailWindow& t = g_tail[g_stage > kEarlyStages];
+        ++t.sampled;
+        const Occ& path = g_occ[Path], &posture = g_occ[Posture], &fatigue = g_occ[Fatigue];
+        if (row == StepCore && path.sampled == 1 && posture.sampled == 1) {
+            ++t.active;
+            if (fatigue.sampled == 1) {
+                ++t.paired;
+                t.next += posture.desc;
+                t.pathExcl += Join(path.exclLo, path.exclHi);
+                t.postureIncl += Join(posture.inclLo, posture.inclHi);
+                t.fatigueIncl += Join(fatigue.inclLo, fatigue.inclHi);
+                const Occ& timer = g_occ[Timer];
+                if (timer.sampled == 1 && !timer.children) {
+                    ++t.quietTimers;
+                    t.quietTimerIncl += Join(timer.inclLo, timer.inclHi);
+                }
+            }
+        }
+    }
     Flush();
     return d;
 }
@@ -600,6 +628,7 @@ bool Start(const U* cloneEntries, U sampleShift, const U* bindings, bool units) 
 void Stop() { g_started = 0; g_mode = 0; g_depth = 0; }
 void Reset() {
     for (Totals& t : g_rows) t = Totals{};
+    for (TailWindow& t : g_tail) t = TailWindow{};
     std::memset(g_calls, 0, sizeof(g_calls)); std::memset(g_occ, 0, sizeof(g_occ));
     std::memset(g_units, 0, sizeof(g_units));
     g_unitCount = 0; g_lastUnit = 0; g_lastSlot = ~0u; g_nullMembers = g_otherMembers = 0;
@@ -626,6 +655,9 @@ void EndStage() {
     const U64 end = Tsc();
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     g_site6 += end - g_stageStart; g_tscLast = end; g_qpcLast = q.QuadPart; ++g_stages;
+    TailWindow& t = g_tail[g_stage > kEarlyStages];
+    ++t.stages;
+    t.population += static_cast<U64>(g_calls[StepCore]) + g_calls[StepWrapper] + g_calls[StepOther];
     for (U r = 0; r < kSlots; ++r) {
         g_rows[r].calls += g_calls[r];
         if (g_calls[r] > g_rows[r].maxStage) g_rows[r].maxStage = g_calls[r];
@@ -709,6 +741,19 @@ void Snapshot(U* w) {
         std::memcpy(&bits, &t.sqExcl, 8);
         row[SqExclLo] = static_cast<U>(bits); row[SqExclHi] = static_cast<U>(bits >> 32);
         row[MaxStageCalls] = t.maxStage > g_calls[r] ? t.maxStage : g_calls[r];
+    }
+    // One spare word per S0 row; retain the frozen status size and all original metrics.
+    static_assert(2 * 16 <= RowCount, "tail windows fit S0 spare lanes");
+    for (U i = 0; i < 2; ++i) {
+        const TailWindow& t = g_tail[i];
+        const U counts[] = {t.stages, t.sampled, t.active, t.paired, t.next, t.quietTimers};
+        const U64 sums[] = {t.population, t.pathExcl, t.postureIncl, t.fatigueIncl, t.quietTimerIncl};
+        U* out = w + kHeaderWords + i * 16 * kRowWords + RowReserved;
+        for (U k = 0; k < 6; ++k) out[k * kRowWords] = counts[k];
+        for (U k = 0; k < 5; ++k) {
+            out[(6 + 2 * k) * kRowWords] = static_cast<U>(sums[k]);
+            out[(7 + 2 * k) * kRowWords] = static_cast<U>(sums[k] >> 32);
+        }
     }
 }
 } // namespace kntwr_brain_s0
