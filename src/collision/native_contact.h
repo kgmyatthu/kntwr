@@ -10,7 +10,7 @@
 // 0x7FA590 -> original leaf 0x81A670). It reads only stage-entry state and writes the Plan.
 // Every other contact (different teams, non-LAND tables, unknown virtual stubs, faults) is
 // planned as an owner-original occurrence. Shared effects are never executed by Predict:
-//   * tracker bitset/u16 append on R+0x388+0x74C and S+0x388+0x74C (owner, live state),
+//   * tracker bitset/u16 append on R+0x388+0x74C and S+0x388+0x74C (one writer per tracker),
 //   * byte writes R+0x13C / S+0x13C,
 //   * avoidance manager (model+0xCC, vtable 0x1334234) virtual +0x14 = 0x629140 -> 0x629240 (R, S):
 //     appends one pool-allocated {R, S, d2} record to the manager queue (+0x10 cap/+0x14 count/+0x18 data).
@@ -29,6 +29,7 @@
  "first_mismatch_s", "identity_refusals", "max_contacts", "callback_faults", "tracker_replays", \
  "port_callbacks", "owner_kind_callbacks"
 #ifdef __cplusplus
+namespace kntwr_query_identity { struct Bank; }
 namespace kntwr_contact {
 using U = uint32_t;
 enum Mode : U { ModeOff = 0, ModeShadow = 1, ModeWorkers = 2 };
@@ -115,6 +116,17 @@ bool Shadow(const Stage& stage, const Plan& plan, U index, void* r, void* s, Ori
 // authentication), not port effects or proven stub results. Initialized even on refusal.
 bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original original, void* context,
     U& native_callbacks);
+// Legacy solver only: admit before any effects, lend each tracker to one chunk,
+// then publish sparse byte/queue effects on the owner after the join.
+bool CanBatch(const Stage&, const Plan&, void* r, void* s);
+struct Tracker {
+    U address;
+    kntwr_query_identity::Bank* bank;
+};
+bool BindTracker(Tracker&, U address, bool full);
+bool TrackKey(const Tracker&, U serial, U& appends);
+bool ReplayRemainder(const Stage&, const Plan&, void* r, void* s);
+void CountBatch(U completed, U appends, U trackerFaults);
 void Sample(U out[WordCount]);
 // Avoidance bitset (model+0xC4, shared at combat+0x90 and avoid+0x90) enlargement hooks and counters.
 // For native-backed constructors AllocBitset requests 0x8014

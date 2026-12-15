@@ -50,6 +50,7 @@
 #include "native_image_relocation.h"
 #include "native_collision_solver.h"
 #include "native_contact.h"
+#include "native_query_identity.h"
 #include "native_worker_dispatch.h"
 #pragma fenv_access(on)
 using U = uint32_t;
@@ -961,6 +962,67 @@ static void LandPlanCases(bool framed) {
         }
         kntwr_collide::Stop();
         if (workers) Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after LAND plans");
+        ++cases;
+    }
+}
+static B* fenceTracker;
+static std::vector<U> fenceCounts;
+static void __fastcall TrackerFence(void*, void*, void*) {
+    Require(GetCurrentThreadId()==ownerThread,"opaque tracker callback stays on owner");
+    fenceCounts.push_back(Get<U>(fenceTracker,0x202c));
+    reinterpret_cast<void (__thiscall*)(void*)>(At(0x542aa0))(fenceTracker+0x20);
+}
+static void TrackerCases() {
+    currentCase="ordered pooled tracker replay with a clearing owner callback";
+    const Spec spec=ClusterWorld();
+    U foreign[18]{};
+    foreign[16]=foreign[17]=Fn(&TrackerFence);
+    struct Host { B object[0x74c+0x2034]; uint16_t keys[1024]; };
+    std::vector<U> reference;
+    for (U workers : {0u,1u,3u}) {
+        if (workers) StartPool(workers);
+        auto bind=Binding(workers); bind.contact_mode=kntwr_contact::ModeWorkers;
+        Require(kntwr_collide::Start(bind),"tracker stage starts");
+        Fixture f(spec);
+        f.avoidBits.resize(kntwr_contact::kStockAvoidBitsetBytes);
+        Put(f.avoid.data(),0x90,A(f.avoidBits.data()));
+        MakeLand(f);
+        std::vector<Host> hosts(8);
+        for (auto& host:hosts) {
+            Put(host.object,0x74c+0x2028,U(1024));
+            Put(host.object,0x74c+0x2030,A(host.keys));
+        }
+        for (U i=0;i<f.records.size();++i) {
+            B* r=f.records[i].bytes;
+            Put(r,0x388,A(hosts[(i/5)%hosts.size()].object));
+            Put(r,0x1f0,A(r));
+        }
+        Put(f.records[2].bytes,0x2c,U(65537));
+        for (auto& node:f.nodes[2]) node.serial=65537;
+        Put(f.records[320].bytes,0,A(foreign));
+        fenceTracker=hosts[0].object+0x74c; fenceCounts.clear();
+        Put(f.manager.data(),0x1f0,U(65538));
+        kntwr_query_identity::SetManager(f.manager.data());
+        ActivateFixture(f); Execute(f,false);
+        U counters[kntwr_contact::WordCount]; kntwr_contact::Sample(counters);
+        Require(counters[kntwr_contact::OwnerCallbacks]==4 && counters[kntwr_contact::Replays]==1276 &&
+            counters[kntwr_contact::PredictedWriteR] && counters[kntwr_contact::PredictedWriteS] &&
+            !counters[kntwr_contact::ReplayFaults],"pooled port replay with ordered byte effects");
+        Require(fenceCounts.size()==4 && fenceCounts.front()==40,
+            "owner sees all eight preceding clusters, including distinct serials 1 and 65537");
+        std::vector<U> snapshot=fenceCounts;
+        for (auto& host:hosts) {
+            auto* bits=reinterpret_cast<U*>(host.object+0x74c+0x20);
+            snapshot.insert(snapshot.end(),bits,bits+2048);
+            U count=Get<U>(host.object,0x74c+0x202c);
+            snapshot.push_back(count);
+            snapshot.insert(snapshot.end(),host.keys,host.keys+count);
+        }
+        for (const auto& record:f.records) snapshot.push_back(Get<B>(record.bytes,0x13c));
+        if (!workers) reference=snapshot;
+        else Require(reference==snapshot,"tracker bitmaps, ordered clear lists and owner effects match serial");
+        kntwr_collide::Stop(); kntwr_query_identity::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"tracker pool drains");
         ++cases;
     }
 }
@@ -2766,6 +2828,7 @@ int main(int argc, char** argv) {
     }
     LandPlanCases(false);
     LandPlanCases(true);
+    TrackerCases();
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);
         OwnedCases(workers);

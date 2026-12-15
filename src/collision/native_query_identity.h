@@ -12,6 +12,11 @@ void SetCapacityFailure(void (__cdecl* failure)(uint32_t));
 void Stop();
 bool FullSerials();
 
+// The owner may lend its bank to one exclusive bitmap writer until dispatch drains.
+struct Bank;
+Bank& OwnerBank(const uint32_t* native);
+uint32_t Seen(Bank& bank, uint32_t serial, bool mark);
+
 // Activation-sized, allocation-free query scratch. Slots, not identities, are
 // remembered for clearing; every uint32_t identity (including UINT32_MAX) is valid.
 class Visited {

@@ -492,18 +492,23 @@ void PredictBody(const Stage& st, Plan& p, U r, U s, bool deferFrames) {
 }
 // Native storage remains a low-u16 clear list, not a result/identity vector.
 // The same sidecar used by the original-entry clone makes the visited decision.
-bool Track(U tracker, U serial,U& native_callbacks) {
+bool TrackBound(U tracker, U serial, kntwr_query_identity::Bank* bank, U& native_callbacks) {
     const U key = static_cast<uint16_t>(serial);
     volatile U* word = reinterpret_cast<volatile U*>(tracker + 0x20 + (key >> 5) * 4);
     U bit = 1u << (key & 31);
-    if (kntwr_query_identity::FullSerials()) {
-        if (kntwr_query_seen(reinterpret_cast<const U*>(tracker + 0x20), serial, 1)) return false;
+    if (bank) {
+        if (kntwr_query_identity::Seen(*bank, serial, true)) return false;
     } else if (*word & bit) return false;
     *word = *word | bit;
     using Append = void (__thiscall*)(void*, const void*);
     ++native_callbacks;
     reinterpret_cast<Append>(Va(0x56ee80))(reinterpret_cast<void*>(tracker + 0x2024), &key);
     return true;
+}
+bool Track(U tracker, U serial, U& native_callbacks) {
+    auto* bank = kntwr_query_identity::FullSerials()
+        ? &kntwr_query_identity::OwnerBank(reinterpret_cast<const U*>(tracker + 0x20)) : nullptr;
+    return TrackBound(tracker, serial, bank, native_callbacks);
 }
 void Mismatch(U index, U kind, U r, U s) {
     Bump(Mismatches);
@@ -1091,6 +1096,48 @@ bool ReplayOwnedContinuation(const Stage& entry, U r, U s, Original original, vo
     }
 }
 }
+bool BindTracker(Tracker& t, U address, bool full) {
+    __try {
+        const U capacity = L<U>(address, 0x2028);
+        if (L<U>(address, 0x202c) > capacity || (capacity && !L<U>(address, 0x2030))) return false;
+        t.address = address;
+        t.bank = full ? &kntwr_query_identity::OwnerBank(reinterpret_cast<const U*>(address + 0x20)) : nullptr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool TrackKey(const Tracker& tracker, U serial, U& appends) {
+    __try {
+        U callbacks = 0;
+        if (TrackBound(tracker.address, serial, tracker.bank, callbacks)) ++appends;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool ReplayRemainder(const Stage& st, const Plan& p, void* r, void* s) {
+    U callbacks = 0;
+    return PublishPlan(st, p, r, s, false, callbacks);
+}
+void CountBatch(U completed, U appends, U trackerFaults) {
+    Bump(Replays, completed);
+    Bump(TrackerReplays, appends);
+    Bump(ReplayFaults, trackerFaults);
+}
+static bool AvailabilityMatches(const Stage& st, const Plan& p, U sr, U ss, U cap) {
+    const U bits = L<U>(st.avoid, 0x90);
+    return bits == st.avoidBits && ManagerBit(bits, sr, cap) == ((p.flags & FlagBitR) ? 1u : 0u) &&
+        ManagerBit(bits, ss, cap) == ((p.flags & FlagBitS) ? 1u : 0u);
+}
+bool CanBatch(const Stage& st, const Plan& p, void* rp, void* sp) {
+    if (p.kind != KindPort || st.ownedArithmetic) return false;
+    const U r = reinterpret_cast<U>(rp), s = reinterpret_cast<U>(sp);
+    if (!ContactSerialsFit(st, r, s, &p)) return false;
+    // The pinned 629140 -> 629240 queue only reads availability. Any other
+    // callback, including stale-plan recovery, must see the drained prefix.
+    __try {
+        if ((p.flags & FlagAvoid) && L<U>(L<U>(st.avoid, 0), 0x14) != Va(0x629140)) return false;
+        return !(p.flags & FlagUsedAvail) ||
+            AvailabilityMatches(st, p, L<U>(r, 0x2c), L<U>(s, 0x2c), st.avoidSerialCap);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context,U& native_callbacks) {
     native_callbacks = 0;
     if (st.ownedArithmetic && (st.callback40 != Va(0x64cad0) || st.thunk44 != Va(0x64cc70))) return false;
@@ -1105,11 +1152,10 @@ bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original origina
     // Only the unselected legacy path may reuse the old body for a stale plan.
     // Selected replay rebinds/replans before effects; no out-of-contract native write is permitted.
     if (p.flags & FlagUsedAvail) {
-        U bits = L<U>(st.avoid, 0x90), cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
+        U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
         U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
         if (sr >= cap || ss >= cap) return false;
-        if (bits != st.avoidBits || ManagerBit(bits, sr, cap) != ((p.flags & FlagBitR) ? 1u : 0u) ||
-            ManagerBit(bits, ss, cap) != ((p.flags & FlagBitS) ? 1u : 0u)) {
+        if (!AvailabilityMatches(st, p, sr, ss, cap)) {
             Bump(ReplayRevalidated);
             if (st.ownedArithmetic) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
             Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp);

@@ -8,6 +8,7 @@
 #include <string.h>
 #include "loco/native_owned_grid.h"
 #include "native_contact.h"
+#include "native_query_identity.h"
 #include "../worker/kntwr_pool_census.h"
 
 #pragma float_control(precise, on, push)
@@ -29,7 +30,7 @@ struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes; };
 struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
 enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     NativeClassifyPhase, PacketPhase, IncomingFillPhase, ReducePhase,
-    CommitPhase, LabelCommitPhase, ContactPlanPhase };
+    CommitPhase, LabelCommitPhase, ContactPlanPhase, TrackerPhase };
 struct Arena {
     B** rec;
     // Raw registry order, including nulls and duplicates; not the merged destination list.
@@ -180,6 +181,35 @@ struct Job {
     U refusalReason,refusalBound,refusalRecord,refusalDetail;
 };
 Arena* arena;
+// Bounded staging, not a workload limit: a full batch is joined before the next
+// contact. The stage owner is the only producer; no bank outlives this dispatch.
+constexpr U kBatchRows=8192, kHosts=1024;
+struct TrackerBatch {
+    struct Host { kntwr_contact::Tracker tracker; U count,first; };
+    struct Op { U host,key,row; };
+    struct Remainder { const kntwr_contact::Plan* plan; B *r,*s; U row; };
+    Host hosts[kHosts];
+    U slots[kHosts*2];
+    Op ops[2*kBatchRows],sorted[2*kBatchRows];
+    Remainder remainder[kBatchRows];
+    volatile LONG failed[kBatchRows],faults;
+    U rows,hostCount,opCount,remainderCount,chunks,appends[kChunks];
+    bool full;
+};
+TrackerBatch batch;
+void TrackChunk(U chunk) {
+    U appends=0;
+    for (U i=chunk;i<batch.hostCount;i+=batch.chunks) {
+        const auto& host=batch.hosts[i];
+        for (U n=host.first;n<host.first+host.count;++n) {
+            const auto& op=batch.sorted[n];
+            if (!kntwr_contact::TrackKey(host.tracker,op.key,appends) &&
+                !_InterlockedExchange(&batch.failed[op.row],1))
+                _InterlockedIncrement(&batch.faults);
+        }
+    }
+    batch.appends[chunk]=appends;
+}
 // The descriptor is fixed small state; all pointed-to storage belongs to one activation.
 U words[WordCount];
 U sourceWords[SourceWordCount];
@@ -613,6 +643,7 @@ void Commit(Job& j,U i,bool labels) {
 }
 void Body(Job& j,U chunk) {
     Arena& a=*arena;
+    if (j.phase==TrackerPhase) { TrackChunk(chunk); return; }
     if (j.phase==CachePhase) {
         U size=(j.view->memberships+j.chunks-1)/j.chunks;
         U first=chunk*size,last=(std::min)(first+size,j.view->memberships);
@@ -683,7 +714,7 @@ void __fastcall Chunk(void* context,U chunk) {
         if (redistribute) RedistributeAll(j);
         else {
             __try { Body(j,index); }
-            __except((j.phase==CommitPhase || j.phase==LabelCommitPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
+            __except((j.phase==CommitPhase || j.phase==LabelCommitPhase || j.phase==TrackerPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
         }
     } __finally {
         _mm_setcsr(previous);
@@ -699,7 +730,7 @@ void __fastcall Chunk(void* context,U chunk) {
 }
 void Dispatch(Job& j,U phase) {
     j.phase=phase;
-    U chunks=phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
+    U chunks=phase==TrackerPhase?batch.chunks:phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
     if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
     else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
     for (U n=0;n<chunks;++n) { j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks]; }
@@ -1107,6 +1138,70 @@ void NativeQuery(B* r) {
     arena->scratch[0x2010/4]=Address(arena->ids);
     reinterpret_cast<Query>(V(0x81a790))(r,arena->scratch);
 }
+void CallbackFailed(bool& continued) {
+    faulted=true;
+    if (!continued) {
+        continued=true; ++words[OwnerContinuations]; ++words[FallbackTicks];
+    }
+}
+void DrainTrackers(Job& j,bool& continued) {
+    if (batch.opCount) {
+        U end=0;
+        for (U i=0;i<batch.hostCount;++i) {
+            end+=batch.hosts[i].count;
+            batch.hosts[i].first=end;
+        }
+        // Reverse scatter into exclusive ends preserves R then S and contact order.
+        for (U i=batch.opCount;i;--i) {
+            const auto& op=batch.ops[i-1];
+            batch.sorted[--batch.hosts[op.host].first]=op;
+        }
+        batch.chunks=(std::min)(kChunks,batch.hostCount);
+        if (batch.opCount>=kPlanGrain && batch.chunks>1) Dispatch(j,TrackerPhase);
+        else { batch.chunks=1; TrackChunk(0); }
+    } else batch.chunks=0;
+    U appends=0,completed=batch.rows;
+    for (U n=0;n<batch.chunks;++n) appends+=batch.appends[n];
+    for (U n=0;n<batch.remainderCount;++n) {
+        const auto& item=batch.remainder[n];
+        if (batch.failed[item.row]) continue;
+        --completed; // PublishPlan accounts for this row.
+        if (!kntwr_contact::ReplayRemainder(*j.contact,*item.plan,item.r,item.s)) CallbackFailed(continued);
+    }
+    if (batch.faults) CallbackFailed(continued);
+    kntwr_contact::CountBatch(completed-batch.faults,appends,batch.faults);
+    batch.faults=0;
+    if (batch.hostCount) memset(batch.slots,0,sizeof(batch.slots));
+    batch.rows=batch.hostCount=batch.opCount=batch.remainderCount=0;
+}
+U HostIndex(U address) {
+    U slot=((address*2654435761u) >> 16)%(kHosts*2);
+    while (batch.slots[slot]) {
+        U index=batch.slots[slot]-1;
+        if (batch.hosts[index].tracker.address==address) return index;
+        slot=(slot+1)%(kHosts*2);
+    }
+    auto& host=batch.hosts[batch.hostCount];
+    if (!kntwr_contact::BindTracker(host.tracker,address,batch.full)) return kHosts;
+    host.count=0;
+    batch.slots[slot]=batch.hostCount+1;
+    return batch.hostCount++;
+}
+bool QueueTrackers(Job& j,const kntwr_contact::Plan& p,B* r,B* s,bool& continued) {
+    using namespace kntwr_contact;
+    if (batch.rows==kBatchRows || batch.hostCount>kHosts-2) DrainTrackers(j,continued);
+    if (!CanBatch(*j.contact,p,r,s)) return false;
+    if (!batch.rows) batch.full=kntwr_query_identity::FullSerials();
+    const bool first=p.trackerR && (p.flags&FlagSUnit),second=p.trackerS && (p.flags&FlagRUnit);
+    const U a=first?HostIndex(p.trackerR):0,b=second?HostIndex(p.trackerS):0;
+    if (a==kHosts || b==kHosts) return false;
+    if (first) { ++batch.hosts[a].count; batch.ops[batch.opCount++]={a,p.keyS,batch.rows}; }
+    if (second) { ++batch.hosts[b].count; batch.ops[batch.opCount++]={b,p.keyR,batch.rows}; }
+    if (p.flags&(FlagWriteR|FlagWriteS|FlagAvoid))
+        batch.remainder[batch.remainderCount++]={&p,r,s,batch.rows};
+    batch.failed[batch.rows++]=0;
+    return true;
+}
 void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
     Arena& a=*arena; B* r=a.rec[i];
     ++words[Records];
@@ -1137,17 +1232,17 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
             const kntwr_contact::Plan& plan=a.plans[a.acceptedFirst[i]+n];
             kntwr_contact::CountPlan(plan);
             std::uint32_t native_callbacks=0;
-            completed=binding.contact_mode==kntwr_contact::ModeShadow ?
-                kntwr_contact::Shadow(*j.contact,plan,contactIndex,r,s,&ContactOriginal,&j) :
-                kntwr_contact::Replay(*j.contact,plan,r,s,&ContactOriginal,&j,native_callbacks);
+            if (binding.contact_mode==kntwr_contact::ModeShadow)
+                completed=kntwr_contact::Shadow(*j.contact,plan,contactIndex,r,s,&ContactOriginal,&j);
+            else if (j.overlap && QueueTrackers(j,plan,r,s,continuedAfterFault)) completed=true;
+            else {
+                // Original callbacks can inspect, append or clear the very same tracker.
+                if (batch.rows || batch.hostCount) DrainTrackers(j,continuedAfterFault);
+                completed=kntwr_contact::Replay(*j.contact,plan,r,s,&ContactOriginal,&j,native_callbacks);
+            }
         } else completed=CallbackGuard(j,s,r);
         ++contactIndex;
-        if (!completed) {
-            faulted=true;
-            if (!continuedAfterFault) {
-                continuedAfterFault=true; ++words[OwnerContinuations]; ++words[FallbackTicks];
-            }
-        }
+        if (!completed) CallbackFailed(continuedAfterFault);
         if (j.nativeQueries) End(j,callback,CallbackUs,CallbackThreadUs);
     }
     if (j.nativeQueries) At<B>(r,0x40)=1;
@@ -1211,6 +1306,7 @@ void Apply(Job& j) {
     // conditional labels and processed bytes. Callback order itself is unchanged.
     bool continuedAfterFault=false; U contactIndex=0; Timing callbacks=Begin(j);
     for (U n=0;n<j.workCount;++n) ApplyRecord(j,a.order[n],continuedAfterFault,contactIndex);
+    if (batch.rows) DrainTrackers(j,continuedAfterFault);
     if (contactStageOpen) kntwr_contact::EndStage(contactStage,contactIndex);
     if (!j.nativeQueries) End(j,callbacks,CallbackUs,CallbackThreadUs);
     // After numeric commit, native-query fallback for a solver suffix would apply impulses twice.

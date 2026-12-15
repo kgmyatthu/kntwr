@@ -22,6 +22,7 @@
 #include <xmmintrin.h>
 #include <algorithm>
 #include <array>
+#include <thread>
 #include <atomic>
 #include <cstdarg>
 #include <cmath>
@@ -618,6 +619,33 @@ static void BuildReplayWorld(World& w, bool high) {
     const U contacts = static_cast<U>(w.contacts.size());
     Put<U>(w.avoid, 0x10, contacts); Put<U>(w.avoid, 0x18, A(w.Take(contacts * sizeof(U))));
 }
+static void SplitEffects(World& w) {
+    currentCase = "split tracker and sparse owner replay";
+    BuildReplayWorld(w, false);
+    w.snapshot.assign(w.base, w.base + w.used);
+    RunResult serial;
+    std::vector<C::Plan> plans;
+    RunPlanned(w, C::ModeWorkers, serial, &plans);
+    Require(serial.words[C::PredictedAvoid] && serial.words[C::TrackerReplays], "queue and tracker coverage");
+    Reset(w); InstallFp();
+    C::Start(delta, C::ModeWorkers);
+    C::Stage st;
+    Require(C::BeginStage(st, w.model), "split effects stage admitted");
+    U appended=0;
+    for (U i=0;i<plans.size();++i) {
+        const auto& p=plans[i];
+        Require(C::CanBatch(st,p,w.contacts[i][0],w.contacts[i][1]), "port row admits split replay");
+        C::Tracker a{},b{};
+        Require(C::BindTracker(a,p.trackerR,false) && C::BindTracker(b,p.trackerS,false) &&
+            C::TrackKey(a,p.keyS,appended) && C::TrackKey(b,p.keyR,appended),"both tracker sides complete");
+    }
+    for (U i=0;i<plans.size();++i)
+        if (plans[i].flags & (C::FlagWriteR|C::FlagWriteS|C::FlagAvoid))
+            Require(C::ReplayRemainder(st,plans[i],w.contacts[i][0],w.contacts[i][1]),"owner remainder completes");
+    C::EndStage(st,static_cast<U>(plans.size()));
+    Require(appended==serial.words[C::TrackerReplays] && State(w)==serial.state,
+        "separated tracker writes preserve all ordered avoidance records and agent bytes");
+}
 static void ReplayBenchmark(World& w) {
     currentCase = "batched same-team plan and owner replay";
     BuildReplayWorld(w, false);
@@ -1143,8 +1171,18 @@ static void HighTrackerIdentity(World& w) {
     using Clear = void (__thiscall*)(void*);
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     Require(Get<U>(tracker, 0x202c) == 0, "actual native clear drains the sidecar lifetime boundary");
+    C::Tracker bound{};
+    Require(C::CanBatch(st,plan,agents[0],agents[1]) && C::BindTracker(bound,A(tracker),true),
+        "owner lends full-serial tracker after native clear");
+    U appended=0;
+    bool ok=false;
+    std::thread([&] { ok=C::TrackKey(bound,65537,appended); }).join();
+    Require(ok && appended==1 && kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),65537,0) &&
+        !kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),1,0),
+        "owner sees only the worker's high page after an aliased low-bit reset");
     Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
-        Get<U>(tracker, 0x202c) == 2, "full identities both return after native reset");
+        Get<U>(tracker, 0x202c) == 2 && g_replayNativeCallbacks==1,
+        "serial replay appends only the remaining alias after a worker visit");
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     manager[0x1f0 / 4] = 65536;
     Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
@@ -1788,6 +1826,7 @@ int main(int argc, char** argv) {
         if (seed == 1) { StalePlans(world); ThreadDeterminism(world); }
         ++worlds;
     }
+    SplitEffects(world);
     Build(world, 101); OwnedContact(world);
     Build(world, 99); Refusals(world); DistanceEdge(world);
     HighTrackerIdentity(world);

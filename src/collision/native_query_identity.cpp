@@ -8,7 +8,6 @@
 
 namespace kntwr_query_identity {
 void* volatile manager = nullptr;
-namespace {
 struct Page {
     Page* next;
     uint32_t high;
@@ -20,6 +19,7 @@ struct Bank {
     const uint32_t* native;
     Page* pages;
 };
+namespace {
 constexpr uint32_t bankBucketCount = 256;
 SRWLOCK allocationLock = SRWLOCK_INIT;
 Bank* allBanks = nullptr;
@@ -53,7 +53,8 @@ uint32_t BankBucket(const uint32_t* native) {
     const uint32_t key = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(native));
     return (key * 2654435761u) >> 24;
 }
-Bank& FindBank(const uint32_t* native) {
+}
+Bank& OwnerBank(const uint32_t* native) {
     const LONG current = InterlockedCompareExchange(&generation, 0, 0);
     if (threadGeneration != current) {
         std::memset(threadBankBuckets, 0, sizeof(threadBankBuckets));
@@ -75,7 +76,6 @@ Bank& FindBank(const uint32_t* native) {
     allBanks = b;
     ReleaseSRWLockExclusive(&allocationLock);
     return *b;
-}
 }
 void SetManager(void* value) {
     InterlockedExchangePointer(&manager, value);
@@ -130,8 +130,8 @@ void Visited::Clear() {
 size_t Visited::HeapBytes() const {
     return (keys_.capacity() + touched_.capacity()) * sizeof(uint32_t) + occupied_.capacity();
 }
-uint32_t Seen(const uint32_t* native, uint32_t serial, bool mark) {
-    Bank& bank = FindBank(native);
+uint32_t Seen(Bank& bank, uint32_t serial, bool mark) {
+    const uint32_t* native = bank.native;
     const uint32_t word = (serial & 0xFFFFu) >> 5;
     const uint32_t bit = 1u << (serial & 31u);
     // Stock 542AA0 clears the low bit through its u16 touched list. Its first
@@ -150,5 +150,5 @@ uint32_t Seen(const uint32_t* native, uint32_t serial, bool mark) {
 }
 }
 extern "C" uint32_t __cdecl kntwr_query_seen(const uint32_t* nativeBitmap, uint32_t fullSerial, uint32_t mark) {
-    return kntwr_query_identity::Seen(nativeBitmap, fullSerial, mark != 0);
+    return kntwr_query_identity::Seen(kntwr_query_identity::OwnerBank(nativeBitmap), fullSerial, mark != 0);
 }
