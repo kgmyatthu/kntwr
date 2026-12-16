@@ -17,6 +17,7 @@ kntwr_runtime_sources(
   native_move_node.cpp
   native_node.cpp
   native_node_projection.cpp
+  native_soldier_tail.cpp
   native_unit_brain.cpp
   native_unit_fatigue.cpp
   native_unit_policy.cpp

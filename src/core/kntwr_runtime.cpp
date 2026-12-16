@@ -34,6 +34,7 @@
 #include "ballistics/native_ballistics_query_cache.h"
 #include "brain2/native_brain2.h"
 #include "brain2/native_move_census.h"
+#include "brain2/native_soldier_tail.h"
 #include "brain2/native_brain_workers.h"
 #include "brain2/native_unit_brain.h"
 #include "army/native_army_unit.h"
@@ -128,7 +129,7 @@ void __fastcall bal_worker(bal_job*, U);
 }
 
 namespace {
-constexpr U kPreferred = 0x400000, kSimulation = KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT;
+constexpr U kPreferred = 0x400000, kSimulation = KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL;
 constexpr U kProjectileCapacity = 65536, kStopTimeoutMs = 15000;
 // Activation capture waits for the first tick to run the capture task. Battle load on slow or affinity-restricted machines (6 LPs
 // observed) can delay that tick beyond kStopTimeoutMs, which permanently failed activation (StorageError); stop paths keep 15 s.
@@ -462,7 +463,7 @@ bool MainImage(U base) {
 
 U probe;
 bool Probe(U code) { probe=code; return false; }
-constexpr U kManagerRouted = KNTWR_PROFILE | KNTWR_BRAIN2 | KNTWR_AI_ASYNC | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT;
+constexpr U kManagerRouted = KNTWR_PROFILE | KNTWR_BRAIN2 | KNTWR_AI_ASYNC | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL;
 bool FindWorld(World& out, bool& asynchronous) {
     out={}; asynchronous=false;
     U engine=0, back=0;
@@ -3787,6 +3788,11 @@ void Brain2Release() {
     kntwr_unit_policy::Stop(); kntwr_unit_fatigue::Stop(); kntwr_unit_posture_engage::Stop();
     kntwr_brain_workers::Stop(); kntwr_brain2::Release();
 }
+void __fastcall SoldierTailGate(void* manager) {
+    if (Epoch(KNTWR_SOLDIER_TAIL)) kntwr_soldier_tail::Run(Address(manager),delta,Address(&pool),
+        (config.scheduling_flags&KNTWR_SOLDIER_TAIL_PROBE)!=0);
+    else reinterpret_cast<void(__fastcall*)(void*)>(V(0x585d10))(manager);
+}
 void __fastcall BrainKernelGate(void* g) {
     if(BattleDod()) {
         if(!Epoch(kManagerRouted) || !kntwr_battle::Brain()) BattleFail(0xD0D00007u);
@@ -5045,6 +5051,7 @@ bool LoadEntries() {
 }
 // The S0 row is shared with --brain-locality (mutually exclusive): the configured feature's module fills it.
 void SnapshotBrainRow() {
+    if (config.enabled_mask&KNTWR_SOLDIER_TAIL) kntwr_soldier_tail::Snapshot(kntwr_state.soldier_tail_words);
     U* row=const_cast<U*>(kntwr_state.brain_s0_words);
     if (config.brain_flags&KNTWR_BRAIN_LOCALITY) kntwr_brain_locality::Snapshot(row);
     else kntwr_brain_s0::Snapshot(row);
@@ -5751,10 +5758,11 @@ bool StartModules() {
     const bool formationRank=(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)!=0;
     const bool snapshotWorkers=(config.scheduling_flags&KNTWR_SNAPSHOT_WORKERS)!=0;
     const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
-    const U poolMask=KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO;
+    const U poolMask=KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO|KNTWR_SOLDIER_TAIL;
     const ULONGLONG stacks=(((mask&poolMask) || brainParallel || brainUnitPool || solverWorkers || snapshotWorkers || armyParallel) ? static_cast<ULONGLONG>(config.workers)*
         defaultStackBytes : 0)+((mask&KNTWR_AI_ASYNC) ? 1u<<20 : 0);
     if(!VirtualBudget(stacks)) return false;
+    if (mask&KNTWR_SOLDIER_TAIL) kntwr_soldier_tail::Reset();
     if(!BattleDod() && !CollideLodActivate()) { RecordError(StorageError,KNTWR_COLLIDE_LOD); return false; }
     if ((mask & KNTWR_AI_ASYNC) && !AiStart()) return false;
     // The unit-policy storage is allocated once and retained for the process: budget it before the first allocation.
@@ -5764,7 +5772,7 @@ bool StartModules() {
         !kntwr_brain_locality::StorageBytes() &&
         !VirtualBudget(kntwr_brain_locality::RequiredStorageBytes())) return false;
     if ((mask & KNTWR_BRAIN2) && !Brain2Start()) return false;
-    if (((mask & (KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO)) || brainParallel || brainUnitPool || solverWorkers || snapshotWorkers || armyParallel) &&
+    if (((mask & poolMask) || brainParallel || brainUnitPool || solverWorkers || snapshotWorkers || armyParallel) &&
         !StartPool()) return false;
     if (snapshotWorkers) {
         const kntwr_snapshot_workers::Binding binding={delta,&ntw_pool_dispatch,&pool,0,0};
@@ -6600,6 +6608,7 @@ void ConfigureTimerRoutes() {
         routes[2]=dod ? 2u : 1u;
         routes[5]=dod ? 6u : (config.enabled_mask&KNTWR_COLLIDE) ? 5u : 1u;
         routes[6]=dod ? 4u : (config.enabled_mask&KNTWR_BRAIN2) ? 3u :
+            (config.enabled_mask&KNTWR_SOLDIER_TAIL) ? 25u :
             (config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) ? kntwr_move_census::ObservedRoute : 1u;
         routes[13]=dod ? 8u : (config.enabled_mask&KNTWR_LOCO) ? 7u : 1u;
         routes[18]=((config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW) ||
@@ -6724,6 +6733,7 @@ bool Activate(const World& candidate) {
     // Site 6 (the ACTIVE clone's call of the entity loop 0x585D10) stays timed either way; only its callee changes with the feature.
     siteCallees[2]=BattleDod() ? FnAddress(&BattlePreparationGate) : clones.entries[KNTWR_CLONE_ARMIES];
     siteCallees[6]=(BattleDod() || (config.enabled_mask&KNTWR_BRAIN2)) ? FnAddress(&BrainKernelGate) :
+        (config.enabled_mask&KNTWR_SOLDIER_TAIL) ? FnAddress(&SoldierTailGate) :
         (config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) ? kntwr_move_census::Entry() : V(0x585d10);
     siteCallees[13]=(BattleDod() || (config.enabled_mask&KNTWR_LOCO)) ? FnAddress(&LocoMoveGate) : V(0x531af0);
     const bool armyUnit=(config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW)!=0;
@@ -7525,6 +7535,10 @@ static U StartImpl(void* raw) {
         (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
         ((next.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) &&
          !(next.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW))) ||
+        ((next.scheduling_flags&KNTWR_SOLDIER_TAIL_PROBE) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
+        ((next.enabled_mask&KNTWR_SOLDIER_TAIL) &&
+         ((next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2|KNTWR_AI_ASYNC2|KNTWR_FORMATION)) || next.brain_flags ||
+          (next.scheduling_flags&(KNTWR_BATTLE_DOD|KNTWR_BRAIN_STAGE_CENSUS)))) ||
         ((next.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) &&
          (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || (next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2)) ||
           next.brain_flags || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
@@ -7756,6 +7770,7 @@ static U StartImpl(void* raw) {
     kntwr_tick_spin::ResetRow();
     for (U i=0;i<KNTWR_TICK_SPIN_WORDS;++i) kntwr_state.tick_spin_words[i]=0;
     for (U i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) kntwr_state.pool_census[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_TAIL_WORDS;++i) kntwr_state.soldier_tail_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_HOT_WORDS;++i) kntwr_state.brain_hot_words[i]=0;
     if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {
         kntwr_state.brain_hot_words[kntwr_brain_hot::Version]=kntwr_brain_hot::kVersion;

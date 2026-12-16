@@ -319,6 +319,8 @@ typedef struct Options {
     BOOL snapshot_workers;   /* --snapshot-workers: experimental chunked render snapshot dispatch; never implied by --features all */
     BOOL render_diagnostics; /* Explicit non-image renderer counters, never implied by --features all. */
     BOOL brain_stage_census;
+    BOOL no_soldier_tail;
+    BOOL soldier_tail_probe;
     BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
     BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
@@ -576,6 +578,7 @@ static const struct { uint32_t bit; const wchar_t *name; const char *jname; } k_
     { KNTWR_AI_ASYNC2, L"ai_async2", "ai_async2" },
     { KNTWR_ARMY_UNIT_SHADOW, L"army_unit_shadow", "army_unit_shadow" },
     { KNTWR_CAVALRY_ORBIT, L"cavalry_orbit", "cavalry_orbit" },
+    { KNTWR_SOLDIER_TAIL, L"soldier_tail", "soldier_tail" },
 };
 #define NFEATURES (sizeof k_features / sizeof k_features[0])
 
@@ -2126,6 +2129,12 @@ typedef struct {
     BrainS0Row rows[KNTWR_BRAIN_S0_ROWS];
 } BrainS0Table;
 static uint64_t s0_u64(const uint32_t *p) { return ((uint64_t)p[1] << 32) | p[0]; }
+
+static uint64_t tail_us(const uint32_t *p, uint64_t frequency)
+{
+    uint64_t ticks = s0_u64(p);
+    return ticks / frequency * 1000000 + ticks % frequency * 1000000 / frequency;
+}
 static double s0_f64(const uint32_t *p) { double d; uint64_t v = s0_u64(p); memcpy(&d, &v, sizeof d); return d; }
 static int s0_dispatch_row(unsigned r) { return (r >= 6 && r <= 16) || r == 29 || r == 30; }
 static int brain_s0_table(const uint32_t *w, BrainS0Table *t)
@@ -6369,6 +6378,30 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_snapshot_workers(&b, r);
     sb_render_diagnostics(&b, r);
     sb_brain_stage_census(&b, r);
+    if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
+        const uint32_t *tail = r->last.soldier_tail_words;
+        const uint32_t *two = tail + KNTWR_SOLDIER_TAIL_MODE_WORDS;
+        sb_fmt(&b, "  \"soldier_tail\": {\"stages\":%I64u,\"admitted\":%I64u",
+               s0_u64(tail) + s0_u64(two), s0_u64(two + 4));
+        if (r->opt.soldier_tail_probe) {
+            static const char *names[] = {"stock", "two_phase"};
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            sb_fmt(&b, ",\"modes\":{");
+            for (unsigned i = 0; i < _countof(names); ++i) {
+                const uint32_t *m = tail + i * KNTWR_SOLDIER_TAIL_MODE_WORDS;
+                sb_fmt(&b, "%s\"%s\":{\"stages\":%I64u,\"stage_us\":%I64u",
+                       i ? "," : "", names[i], s0_u64(m), tail_us(m + 2, frequency.QuadPart));
+                if (i) sb_fmt(&b, ",\"admitted\":%I64u,\"phase_a_us\":%I64u,\"duplicate_check_us\":%I64u,"
+                                  "\"phase_b_us\":%I64u,\"phase_c_us\":%I64u",
+                              s0_u64(m + 4), tail_us(m + 6, frequency.QuadPart), tail_us(m + 8, frequency.QuadPart),
+                              tail_us(m + 10, frequency.QuadPart), tail_us(m + 12, frequency.QuadPart));
+                sb_fmt(&b, "}");
+            }
+            sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, "},\n");
+    }
     sb_army_parallel(&b, r);
     sb_brain_hot(&b, r);
     sb_engage_census(&b, r);
@@ -7522,6 +7555,7 @@ static int install_runtime(Run *r)
                               (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
+                              (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
@@ -8046,6 +8080,7 @@ static BOOL launch_game(Run *r)
     if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
     if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
     if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
+    if (r->opt.soldier_tail_probe) say(L"  soldier tail probe: ON (alternating stock and two-phase stages)\n");
     if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
     if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
     if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
@@ -8245,6 +8280,7 @@ static void usage(void)
         L"  --replay FILE         start the game on a replay (game_startup_mode replay \"FILE\")\n"
         L"  --features LIST       default: all,cavalry_orbit; an explicit list replaces it (all selects accepted optimizations only,\n"
         L"                        and implies cavalry_orbit unless --no-cavalry-orbit or the exclusive ai_async2/brain2 are listed)\n"
+        L"                        all also implies soldier_tail unless --no-soldier-tail or an alternate brain/formation/ai_async2 route\n"
         L"                        all = batch64,ai,visual,loco,collide plus their default switches (--loco-clone --loco-parallel\n"
         L"                        --loco-owned-services --loco-quiet --loco-grid --loco-grid-incremental --loco-cw-workers\n"
         L"                        --collide-contact-workers --ai-poly --ai-record-test --ai-claim-once --brain-target-cull --tick-pcore\n"
@@ -8453,6 +8489,8 @@ static void usage(void)
         L"                        0x100000; no status row, no logging). Routes its own tick; excludes ai_async2 and brain2\n"
         L"                        (including serial cloned-driver diagnostics); replays desync vs vanilla\n"
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
+        L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
+        L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
         L"  --army-storm-census   requires profile or a simulation feature; exclusive with --army-unit-shadow: opt-in site-18 storm\n"
         L"                        census. Times every 0x581F30 call (sites 101/103), counts units taking the command/formation\n"
         L"                        route, sub-brackets the preparation/FSM/formation calls, and keeps the top-8 storm ticks (site 18\n"
@@ -8630,7 +8668,7 @@ static BOOL parse_features(const wchar_t *s, uint32_t *mask)
         for (i = 0; i < NFEATURES; ++i)
             if (_wcsicmp(tok, k_features[i].name) == 0) { bit = k_features[i].bit; break; }
         if (!bit) {
-            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit.\n", tok);
+            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail.\n", tok);
             return FALSE;
         }
         if (m & bit) {
@@ -8737,6 +8775,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--loco-owned-services")) o->loco_owned = TRUE;
         else if (!wcscmp(name, L"--brain-census")) o->brain_census = TRUE;
         else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
+        else if (!wcscmp(name, L"--no-soldier-tail")) o->no_soldier_tail = TRUE;
+        else if (!wcscmp(name, L"--soldier-tail-probe")) o->soldier_tail_probe = TRUE;
         else if (!wcscmp(name, L"--soldier-work-trace")) o->soldier_work_trace = TRUE;
         else if (!wcscmp(name, L"--brain-timing")) o->brain_timing = TRUE;
         else if (!wcscmp(name, L"--brain-node-shadow")) o->brain_node_shadow = TRUE;
@@ -9114,6 +9154,19 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
        --features all,ai_async2 keeps working. An explicit --cavalry-orbit still errors against them below. */
     if ((feature_options & KNTWR_CAVALRY_ORBIT) && o->no_cavalry_orbit) {
         errsay(L"--cavalry-orbit and --no-cavalry-orbit are exclusive.\n");
+        return -1;
+    }
+    if (o->no_soldier_tail || o->brain_stage_census || o->brain_hot || o->battle_dod ||
+        (o->mask & (KNTWR_BRAIN | KNTWR_BRAIN2 | KNTWR_AI_ASYNC2 | KNTWR_FORMATION))) {
+        if (o->mask & KNTWR_SOLDIER_TAIL) {
+            errsay(L"soldier_tail excludes --no-soldier-tail, other brain routes, --battle-dod, ai_async2 and formation.\n");
+            return -1;
+        }
+    } else if ((o->mask & KNTWR_ALL) == KNTWR_ALL) {
+        o->mask |= KNTWR_SOLDIER_TAIL;
+    }
+    if (o->soldier_tail_probe && !(o->mask & KNTWR_SOLDIER_TAIL)) {
+        errsay(L"--soldier-tail-probe requires the soldier_tail feature.\n");
         return -1;
     }
     if (o->no_cavalry_orbit)
@@ -9539,6 +9592,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
+                              (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
@@ -9610,6 +9664,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.loco_spatial_census) say(L"  loco spatial census: ON (read-only owned replay diagnostic; native operations unchanged; never implies grid_census or PROFILE)\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
+        if (r->opt.soldier_tail_probe) say(L"  soldier tail probe: ON (alternating stock and two-phase stages)\n");
         if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
         if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");
         if (r->opt.army_parallel) say(L"  army parallel: ON (EXPERIMENTAL frozen-stage foreign/planner reads; 3-unit chunks, ordered native commits; never implied by --features all)\n");

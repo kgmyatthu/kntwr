@@ -230,7 +230,7 @@ if(KNTWR_BUILD_RUNTIME)
     loco/native_move_delta.cpp loco/native_relink.cpp loco/native_grid_probation.cpp
     brain2/native_node.cpp brain2/native_node_projection.cpp brain2/native_fire.cpp brain2/native_finalizer.cpp
     brain2/native_brain_hot.cpp brain2/native_brain_hot_dispatch.cpp brain2/native_brain_hot_step.cpp brain2/native_brain_hot_helpers.cpp
-    brain2/native_move_census.cpp brain2/native_move_guard.cpp
+    brain2/native_move_census.cpp brain2/native_move_guard.cpp brain2/native_soldier_tail.cpp
     brain2/native_move_node.cpp brain2/native_brain_workers.cpp brain2/native_unit_brain.cpp
     brain2/native_idle_node.cpp brain2/native_action_node.cpp army/native_army_unit.cpp army/native_army_storm.cpp
     army/native_army_private.cpp army/native_army_parallel.cpp army/native_unit_neighbors.cpp

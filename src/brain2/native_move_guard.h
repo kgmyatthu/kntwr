@@ -20,4 +20,13 @@ enum Flag : uint32_t {
 struct Result { Reason reason; uint32_t flags, timer; };
 // Owner only. Caller supplies the authenticated, resident image's relocation delta.
 Result Classify(uint32_t actor, uint32_t imageDelta) noexcept;
+// Private to one read-only classification chunk. Never carried across stock calls.
+struct Stage {
+    uint32_t table, unit, root, model, mode;
+    float now;
+    bool singletons, queueKind, first, commandChecked, queueChecked;
+};
+// Live 585D10 occurrence only, before any mutation. Excludes all but the
+// two closed phase-zero drivers and frameless, warm, provider-free tails.
+bool SplitCandidate(uint32_t actor, uint32_t imageDelta, Stage& stage, uint32_t& timer) noexcept;
 } // namespace kntwr_move_guard

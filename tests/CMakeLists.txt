@@ -637,13 +637,29 @@ kntwr_harness(native_brain_hot_finalizer_oracle STD 20 FP strict
 kntwr_harness(native_brain_hot_dispatch_oracle STD 20 FP strict
   SOURCES native_brain_hot_dispatch_oracle.cpp "${KNTWR_SRC}/brain2/native_brain_hot_dispatch.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_soldier_tail_oracle STD 20 FP strict
+  SOURCES native_soldier_tail_oracle.cpp "${KNTWR_SRC}/brain2/native_soldier_tail.cpp" "${KNTWR_SRC}/brain2/native_move_guard.cpp"
+  OBJECTS kntwr_worker_dispatch
+  INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_move_guard_oracle STD 20 FP strict
   SOURCES native_move_guard_oracle.cpp "${KNTWR_SRC}/brain2/native_move_guard.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_move_census_oracle STD 20 FP strict
   SOURCES native_move_census_oracle.cpp "${KNTWR_SRC}/brain2/native_move_census.cpp" "${KNTWR_SRC}/brain2/native_move_guard.cpp"
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+if(KNTWR_HAVE_IMAGE AND _predicate_table)
+  add_test(NAME kntwr_soldier_tail_oracle
+    COMMAND native_soldier_tail_oracle "${KNTWR_IMAGE_ARG}" "${_predicate_table}")
+  set_tests_properties(kntwr_soldier_tail_oracle PROPERTIES LABELS "image" TIMEOUT 30)
+  kntwr_note_registered(kntwr_soldier_tail_oracle)
+else()
+  kntwr_note_skipped(kntwr_soldier_tail_oracle "missing patched image or angle table")
+endif()
 if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}" AND _predicate_table)
+  add_test(NAME kntwr_soldier_tail_stock_oracle
+    COMMAND native_soldier_tail_oracle "${KNTWR_STOCK_IMAGE}" "${_predicate_table}" --stock)
+  set_tests_properties(kntwr_soldier_tail_stock_oracle PROPERTIES LABELS "image" TIMEOUT 30)
+  kntwr_note_registered(kntwr_soldier_tail_stock_oracle)
   add_test(NAME kntwr_move_guard_oracle
     COMMAND native_move_guard_oracle "${KNTWR_STOCK_IMAGE}" "${_predicate_table}")
   set_tests_properties(kntwr_move_guard_oracle PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)

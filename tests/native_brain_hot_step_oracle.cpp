@@ -597,7 +597,7 @@ void RunCase(const char* name,
     g_passedTests++;
 }
 
-void Map(const char* path) {
+void Map(const char* path, const char* expectedImage = "44880ec1770f600163a336eec83b4366901484c5cceec83dc326e2932f02a054") {
     FILE* f = std::fopen(path, "rb");
     if (!f) {
         std::cerr << "[FAIL] Failed to open image at " << path << "\n";
@@ -631,7 +631,7 @@ void Map(const char* path) {
 
     char hex[65];
     for (U i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", imageHash[i]);
-    if (std::strcmp(hex, "44880ec1770f600163a336eec83b4366901484c5cceec83dc326e2932f02a054") != 0) {
+    if (std::strcmp(hex, expectedImage) != 0) {
         std::cerr << "[FAIL] Unsupported oracle image SHA-256: " << hex << "\n";
         std::exit(1);
     }

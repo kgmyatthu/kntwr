@@ -262,6 +262,50 @@ void Commands() {
     Put(unit, 0x930, 0u); Put(unit, 0x934, 0u);
     for (U index : {0u, 4u, 9u}) Put(unit, 0x398 + index * 0x90, 0u);
 }
+// A cold class/row must not reach native 671168. Exercise these refusals
+// without dispatching them, starting a fresh classification chunk after each change.
+void SharedChanges() {
+    Start("same-unit changes");
+    Actor next;
+    Init(next, 1);
+    a[0xa1] = next.a[0xa1] = 1;
+    auto* unit = world->group.data();
+    auto* manager = world->manager.data();
+    auto* animation = world->animation.data();
+    auto* queue = world->followerData.data();
+    U table[0x1b4 / 4];
+    std::memcpy(table, At(0x1333714), sizeof(table));
+    Put(table, 0xa8, A(At(0x4470b0))); Put(table, 0x1b0, A(At(0x4cdc60)));
+    Put(a, 0, A(table)); Put(next.a, 0, A(table));
+    Put(manager, 0x14, 2u);
+    Put(unit, 0x930, 1u); Put(unit, 0x398, A(At(0x1321250 - 0x34)));
+    const auto change = [&](void* base, U offset, U value, Reason expected) {
+        guard::Stage stage{};
+        U timer;
+        assert(guard::SplitCandidate(A(a), delta, stage, timer));
+        const U old = Get<U>(base, offset);
+        Put(base, offset, value);
+        guard::Stage nextChunk{};
+        assert(guard::Classify(A(next.a), delta).reason == expected);
+        assert(!guard::SplitCandidate(A(next.a), delta, nextChunk, timer));
+        Put(base, offset, old);
+    };
+    change(table, 0x28, A(At(0x461180)), Reason::ForeignSlot);
+    change(animation, 0x6c0, 0, Reason::ColdStats);
+    change(animation, 0x2c0, 0, Reason::ColdClasses);
+    change(unit, 0xd48, 1, Reason::BonusRow);
+    change(world->warmClassPointers.data(), 0, 0, Reason::BonusRow);
+    change(unit, 0x398, A(At(0x131238c - 0x34)), Reason::UnresolvedCommand);
+    change(queue, 0x460, 1, Reason::UnresolvedQueue);
+    Put(manager, 0x14, 0u); Put(queue, 0x460, 1u);
+    change(manager, 0x14, 2, Reason::UnresolvedQueue);
+    Put(queue, 0x460, 0u);
+    unit[0xda4] = 0;
+    change(unit, 0xd9e, 1, Reason::ChangedOrder);
+    unit[0xda4] = 1;
+    change(world->model.data(), 0x58, 1000, Reason::TimerDue);
+    Put(unit, 0x930, 0u); Put(unit, 0x398, 0u);
+}
 void Suffix() {
     for (U off : {8u, 12u}) {
         Start("timer equality"); Put(row.timer, off, 10.0f); Expect(Reason::TimerDue, guard::HasTimer);
@@ -304,7 +348,7 @@ int main(int argc, char** argv) {
     Map(argv[1]); AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     auto* memory = VirtualAlloc(nullptr, sizeof(Extra), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert(memory); extra = new(memory) Extra;
-    Drivers(); Traffic(); CellRounding(); CommitAndFatigue(); Commands(); Suffix();
+    Drivers(); Traffic(); CellRounding(); CommitAndFatigue(); Commands(); SharedChanges(); Suffix();
     std::printf("move guard: %u authentic steps, %u refusals\n", passed, refused);
     return 0;
 }

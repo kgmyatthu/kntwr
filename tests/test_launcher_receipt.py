@@ -77,6 +77,13 @@ def main():
             for option, output in zip(('--ai-ctrl-status', '--brain-stage-census'), status):
                 subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
         subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
+        probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        modes = probe['soldier_tail']['modes']
+        assert modes == {
+            'stock': dict(stages=1, stage_us=5000000000),
+            'two_phase': dict(stages=2, stage_us=5001000000, admitted=(1 << 32) + 1,
+                              phase_a_us=1000000, duplicate_check_us=2000000, phase_b_us=3000000, phase_c_us=4000000)
+        }, modes
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -95,6 +102,10 @@ def main():
                 assert 'abi' not in receipt['tick_log']
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
+            if flags:
+                assert 'soldier_tail' not in receipt
+            else:
+                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup

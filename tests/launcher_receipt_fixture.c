@@ -11,6 +11,12 @@ int wmain(int argc, wchar_t **argv)
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
                        L"--brain-stage-census", L"--soldier-work-trace"};
     if (argc != 4 && argc != 6) return 1;
+    wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
+    if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all"};
+    if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL)) return 1;
+    const uint32_t control_mask = g_run.opt.mask;
     g_run.have_status = TRUE;
     g_run.cfg.ai_prepass_flags = 72;
     for (int i = 1; i <= 2; ++i) {
@@ -18,6 +24,11 @@ int wmain(int argc, wchar_t **argv)
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
             parse_args((int)_countof(args) - 3 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
             !!g_run.opt.brain_stage_census != (i == 2)) return 1;
+        if (i == 1) {
+            if (g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL) || g_run.opt.soldier_tail_probe) return 1;
+            uint32_t *two = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_MODE_WORDS;
+            two[0] = 1; two[4] = 2049;
+        } else if (g_run.opt.mask & KNTWR_SOLDIER_TAIL) return 1;
         /* Two new slots straddle the end of the ring. Work must stay paired with the correct tick. */
         copy.trace.entries = KNTWR_TRACE_ENTRIES;
         copy.trace.head = 1;
@@ -63,6 +74,21 @@ int wmain(int argc, wchar_t **argv)
             row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;
         }
         if (!write_receipt(&g_run, 0)) return 1;
+        if (i == 1) {
+            wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe"};
+            LARGE_INTEGER frequency;
+            ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+            if (parse_args((int)_countof(probe), probe, &g_run.opt) || !g_run.opt.soldier_tail_probe ||
+                !(g_run.opt.mask & KNTWR_SOLDIER_TAIL) || !QueryPerformanceFrequency(&frequency)) return 1;
+            for (unsigned k = 0; k < 2; ++k) {
+                uint64_t fields[] = {k + 1, frequency.QuadPart * (5000 + k), k ? (1ULL << 32) + k : 0,
+                                     frequency.QuadPart * k, frequency.QuadPart * 2 * k,
+                                     frequency.QuadPart * 3 * k, frequency.QuadPart * 4 * k};
+                memcpy(g_run.last.soldier_tail_words + k * KNTWR_SOLDIER_TAIL_MODE_WORDS, fields, sizeof(fields));
+            }
+            if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.probe", argv[i]) < 0 ||
+                !write_receipt(&g_run, 0)) return 1;
+        }
         HeapFree(GetProcessHeap(), 0, g_run.tick_log.entries);
         g_run.tick_log.entries = NULL;
         g_run.tick_log.count = g_run.tick_log.capacity = 0;

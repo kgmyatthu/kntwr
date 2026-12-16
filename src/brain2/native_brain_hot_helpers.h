@@ -39,9 +39,11 @@ inline bool First(uint32_t group, uint32_t threshold, Mode modeOf) {
 template<class Readable>
 inline bool LabelsMatch(uint32_t holder, Readable readable, bool& changed) {
     using U = uint32_t;
-    const U subjects = Load<U>(holder, 0x28), labels = Load<U>(holder, 0x4c);
+    const U subjects = Load<U>(holder, 0x28);
     const U total = subjects + Load<U>(holder, 0x34);
     changed = false;
+    if (!total) return true;
+    const U labels = Load<U>(holder, 0x4c);
     for (U i = 0; i < total; ++i) {
         const U list = i < subjects ? holder + 0x18 : Load<U>(holder, 0x38);
         const U saved = i < labels ? holder + 0x3c : Load<U>(holder, 0x5c);
@@ -109,9 +111,8 @@ __forceinline bool OrderedZero(float value) {
     __asm { setnp result }
     return result != 0;
 }
-// Exact 63C440 read-only prefix; the writable angle table is read live.
+// 63C440 after the caller checks +EC == 1. Read the writable angle table live.
 __forceinline bool AgentActive(uint32_t agent, float now, uint32_t table) {
-    if (Load<uint8_t>(agent, 0xEC) != 1) return false;
     if (!Above(Load<float>(agent, 0x4EC), now) || !Load<uint32_t>(agent, 0x4E8)) return false;
     const float dz = Sub(Load<float>(agent, 0x1CC), Load<float>(agent, 0x50));
     const float dx = Sub(Load<float>(agent, 0x1C8), Load<float>(agent, 0x48));

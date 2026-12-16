@@ -1,0 +1,328 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include "native_soldier_tail.h"
+#include "native_brain_hot_helpers.h"
+#include "native_move_guard.h"
+#include <bit>
+#include <vector>
+#include "kntwr_runtime.h"
+
+#pragma fenv_access(on)
+extern "C" void __stdcall ntw_pool_dispatch(uint32_t, uint32_t, uint32_t, void*);
+
+namespace kntwr_soldier_tail {
+namespace {
+using U = uint32_t;
+using B = uint8_t;
+namespace g = kntwr_brain_hot_helpers::guard;
+using Step = void(__thiscall*)(U);
+static_assert(sizeof(void*) == 4);
+constexpr U Chunk = 256;
+enum Mode : U { Stock, TwoPhase };
+struct ModeTotals { uint64_t stages, stage, admitted, phaseA, duplicateCheck, phaseB, phaseC; };
+static_assert(sizeof(ModeTotals) == KNTWR_SOLDIER_TAIL_MODE_WORDS * sizeof(U));
+SRWLOCK lock = SRWLOCK_INIT;
+ModeTotals modes[2];
+U nextStage;
+bool running;
+
+uint64_t Qpc() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+inline U& D(U p) { return *reinterpret_cast<U*>(p); }
+inline B& Byte(U p) { return *reinterpret_cast<B*>(p); }
+
+// 6543D0's first two pushes are its local and saved ESI. Resume after
+// 659600, not at the entry: no second sequencer pass or shared effects.
+__declspec(naked) void __fastcall Motion(U /*actor*/, U /*continuation*/) {
+    __asm {
+        push ecx
+        push esi
+        mov esi, ecx
+        jmp edx
+    }
+}
+
+// 639200 on a frameless, unattached receiver. Before motion, the terrain
+// branch needs the cell 819C35 WILL write, whereas the
+// scale calculation at 654422 still needs the old +19C. Neither depends on
+// the new posture: 819B8B indexes the grid at the original +48/+50.
+void Material(U a, U delta) {
+    const U model = D(D(a + 0x28) + 8);
+    if (Byte(a + 0x18c) == 1 || _mm_comige_ss(_mm_setzero_ps(), _mm_set_ss(g::Load<float>(a, 0x4c))) ||
+        D(D(D(model) + 0x281ac) + 0x28) == 1) {
+        reinterpret_cast<Step>(delta + 0x639200)(a);
+        return;
+    }
+    const U grid = D(model + 0xa0), bias = D(grid + 0x10), limit = D(grid + 0x14);
+    const float scale = g::Load<float>(grid, 0x24);
+    const U x = g::Cell(g::Mul(scale, g::Load<float>(a, 0x48)), bias, limit);
+    const U z = g::Cell(g::Mul(scale, g::Load<float>(a, 0x50)), bias, limit);
+    D(a + 0x5f8) = Byte(D(grid) + 4 * (x + (z << (Byte(grid + 8) & 31))));
+}
+
+// SplitCandidate proves the quiet 66CE00 -> 658C50 branch. 63C440,
+// 62DFF0 and 6718F0 have no effects. The watcher can only observe this
+// receiver's move node. Its slot +0C returns zero, so only the direct
+// (no watcher) arm runs 66B080. Both arms step an already begun node.
+void DecideAndFinish(U a, U delta) {
+    D(a + 0x3c) = 0x10000;
+    D(a + 0x34) |= 0x20;
+    Byte(a + 0x4b4) = 0;
+    if (Byte(a + 0x35b) == 1) {
+        Byte(a + 0x619) = 1;
+        reinterpret_cast<Step>(delta + 0x66e780)(a + 0x2cc);
+        Byte(a + 0x364) = 0;
+    } else {
+        Byte(a + 0x5ac) = Byte(a + 0x35c) = Byte(a + 0x364) = 0;
+        Byte(a + 0xf1) = 1;
+    }
+    reinterpret_cast<Step>(delta + 0x819310)(a + 0x22c);
+    ++D(a + 0x238);
+    reinterpret_cast<Step>(delta + 0x663730)(a);
+    reinterpret_cast<Step>(delta + 0x659600)(a);
+
+    // 658FA1 has no action. Order 0..5 and stance 0..1 give activity
+    // 0..2,5..C,17h or 18h: neither engaged nor label D is possible.
+    // 805880 and +22C.vt18 are false. 55C2E0 is absent or queue-empty.
+    Byte(a + 0x365) = 0;
+    if (Byte(a + 0xa1) == 1) {
+        const U unit = D(a + 0x1f0);
+        const auto active = reinterpret_cast<B(__thiscall*)(U)>(delta + 0x53eee0);
+        Byte(a + 0xf0) = !active(unit) && D(unit + 0xaa0) != 0;
+    }
+    Byte(a + 0x5c) = 0;
+    const U following = D(a + 0x1f8);
+    if (following && D(following + 0x20f8) && D(D(following + 0x20f8) + 0x50) == 5)
+        Byte(a + 0xf2) = 1;
+    Material(a, delta);
+    Byte(a + 0x61c) = 0;
+}
+
+struct Item {
+    U serial, timer;
+    uint16_t actorBytes, timerBytes;
+};
+struct Job {
+    const U* roster;
+    Item* items;
+    B* admitted;
+    U count, delta, csr;
+    unsigned short cw;
+};
+enum : B { Refused, Quiet, Conflict };
+
+template<bool classify>
+void __fastcall Compute(void* context, U chunk) {
+    const auto& job = *static_cast<const Job*>(context);
+    const U first = chunk * Chunk, end = first + Chunk < job.count ? first + Chunk : job.count;
+    const U savedCsr = _mm_getcsr();
+    const unsigned short cw = job.cw;
+    // The owner claims chunks too. Neither guard arithmetic nor native motion
+    // may leak the FP status of a scheduling-dependent subset into phase C.
+    unsigned short savedEnv[14];
+    __asm {
+        lea eax, savedEnv
+        fnstenv [eax]
+        fldcw cw
+    }
+    _mm_setcsr(job.csr);
+    kntwr_move_guard::Stage cache{};
+    for (U i = first; i < end; ++i) {
+        const U a = job.roster[i];
+        auto& item = job.items[i];
+        if constexpr (classify) {
+            job.admitted[i] = Refused;
+            if (Byte(a + 0x30) != 1 || !kntwr_move_guard::SplitCandidate(a, job.delta, cache, item.timer)) continue;
+            item.serial = D(a + 0x2c);
+            // Sized deletes 624D40/7EDA10/7EDFA0; constructors 61D332/61D366.
+            const U table = D(a) - job.delta;
+            item.actorBytes = table == 0x1333714 ? 0x660 : table == 0x13475e4 ? 0x670 : 0x66c;
+            item.timerBytes = item.timer && D(item.timer) == job.delta + 0x132b300 ? 0x3c : 0x40;
+            job.admitted[i] = Quiet;
+        } else if (job.admitted[i] == Quiet) {
+            // 807490 reads other actors' +88. Only activity D writes it
+            // (66D5D9); none of the admitted orders and stances produces D.
+            DecideAndFinish(a, job.delta);
+            Motion(a, job.delta + 0x654400);
+            reinterpret_cast<Step>(job.delta + 0x670f40)(a);
+            if (item.timer) reinterpret_cast<Step>(job.delta + 0x602e00)(item.timer);
+        }
+    }
+    _mm_setcsr(savedCsr);
+    __asm {
+        lea eax, savedEnv
+        fldenv [eax]
+    }
+}
+
+// An overlap can start in the preceding bin or any bin touched by the query.
+// Separate 2 KiB and 64-byte bins keep densely packed timers out of actor chains.
+template<U Shift>
+struct Ranges {
+    struct Span { U start, bytes, position, next; };
+    std::vector<U> heads;
+    std::vector<Span> spans;
+    U mask;
+
+    void Clear(U n) {
+        mask = std::bit_ceil(n) - 1;
+        heads.assign(mask + 1, 0);
+        spans.clear();
+        spans.reserve(n);
+    }
+    void Add(U start, U bytes, U position) {
+        U& head = heads[(start >> Shift) & mask];
+        spans.push_back({start, bytes, position, head});
+        head = static_cast<U>(spans.size());
+    }
+    bool Check(const Job& job, U i, U start, U bytes) const {
+        for (U bin = (start >> Shift) - 1, end = ((start + bytes - 1) >> Shift) + 1; bin != end; ++bin) {
+            for (U j = heads[bin & mask]; j; j = spans[j-1].next) {
+                const auto& s = spans[j-1];
+                if (start - s.start >= s.bytes && s.start - start >= bytes) continue;
+                job.admitted[i] = job.admitted[s.position] = Conflict;
+                // The existing identical span already covers every other intersection.
+                if (start == s.start && bytes == s.bytes) return false;
+            }
+        }
+        return true;
+    }
+};
+
+std::vector<U> roster;
+std::vector<Item> items;
+std::vector<B> admitted;
+Ranges<11> actors;
+Ranges<6> timers;
+
+U ExcludeOverlaps(const Job& job) {
+    actors.Clear(job.count);
+    timers.Clear(job.count);
+    for (U i = 0; i < job.count; ++i) {
+        if (!job.admitted[i]) continue;
+        const U a = job.roster[i], bytes = job.items[i].actorBytes;
+        if (actors.Check(job, i, a, bytes)) actors.Add(a, bytes, i);
+    }
+    // Keep rejected spans indexed: A touching B and B touching C excludes all three.
+    for (U i = 0; i < job.count; ++i) {
+        if (!job.admitted[i]) continue;
+        const auto& item = job.items[i];
+        if (!item.timer) continue;
+        actors.Check(job, i, item.timer, item.timerBytes);
+        if (timers.Check(job, i, item.timer, item.timerBytes)) timers.Add(item.timer, item.timerBytes, i);
+    }
+    U count = 0;
+    for (U i = 0; i < job.count; ++i) count += job.admitted[i] == Quiet;
+    return count;
+}
+
+// Phase C reuses the actor index. New stock entries store the serial instead
+// of a span length. Never dereference a saved actor after a stock callback.
+bool AlreadyStepped(const Job& job, U a, U serial) {
+    constexpr U StockStep = UINT32_MAX;
+    for (U j = actors.heads[(a >> 11) & actors.mask]; j; j = actors.spans[j-1].next) {
+        auto& s = actors.spans[j-1];
+        if (s.start != a) continue;
+        if (s.position == StockStep) {
+            if (s.bytes == serial) return true;
+        } else if (job.items[s.position].serial == serial) {
+            if (job.admitted[s.position] == Quiet) return true;
+            s.position = StockStep;
+            s.bytes = serial;
+            return false;
+        }
+    }
+    actors.Add(a, serial, StockStep);
+    return false;
+}
+
+void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t start) {
+    const U count = D(manager + 0x260);
+    if (!count) {
+        if (probe) row.stage = Qpc() - start;
+        return;
+    }
+    const auto* base = reinterpret_cast<const U*>(D(manager + 0x264));
+    roster.assign(base, base + count);
+    items.resize(count);
+    admitted.resize(count);
+    unsigned short cw;
+    __asm fnstcw cw
+    Job job{roster.data(), items.data(), admitted.data(), count, delta, _mm_getcsr(), cw};
+    const U chunks = (count + Chunk - 1) / Chunk;
+    ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<true>), chunks, &job);
+    const auto classified = probe ? Qpc() : 0;
+    row.admitted = ExcludeOverlaps(job);
+    const auto checked = probe ? Qpc() : 0;
+    if (row.admitted) ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<false>), chunks, &job);
+    const auto computed = probe ? Qpc() : 0;
+
+    // Reload both live operands after each callback, including a rebased append.
+    for (U i = 0; i < D(manager + 0x260); ++i) {
+        const U a = D(D(manager + 0x264) + 4*i);
+        if (Byte(a + 0x30) != 1) continue;
+        const U serial = D(a + 0x2c);
+        if (i < count && job.admitted[i] == Quiet && job.roster[i] == a && job.items[i].serial == serial) continue;
+        if (!AlreadyStepped(job, a, serial)) reinterpret_cast<Step>(D(D(a) + 0xc))(a);
+    }
+    if (probe) {
+        row.phaseA = classified - start;
+        row.duplicateCheck = checked - classified;
+        row.phaseB = computed - checked;
+        const auto finished = Qpc();
+        row.phaseC = finished - computed;
+        row.stage = finished - start;
+    }
+}
+} // namespace
+
+void Run(U manager, U delta, U pool, bool probe) {
+    const auto stockLoop = reinterpret_cast<Step>(delta + 0x585d10);
+    if (running) {
+        stockLoop(manager);
+        return;
+    }
+    running = true;
+    const Mode mode = probe && !(nextStage++ & 1) ? Stock : TwoPhase;
+    ModeTotals row{};
+    const auto start = probe ? Qpc() : 0;
+    if (mode == Stock) {
+        stockLoop(manager);
+        row.stage = Qpc() - start;
+    } else Walk(manager, delta, pool, probe, row, start);
+    running = false;
+    AcquireSRWLockExclusive(&lock);
+    auto& m = modes[mode];
+    ++m.stages;
+    m.stage += row.stage;
+    m.admitted += row.admitted;
+    m.phaseA += row.phaseA;
+    m.duplicateCheck += row.duplicateCheck;
+    m.phaseB += row.phaseB;
+    m.phaseC += row.phaseC;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void Reset() {
+    AcquireSRWLockExclusive(&lock);
+    std::memset(modes, 0, sizeof(modes));
+    nextStage = 0;
+    ReleaseSRWLockExclusive(&lock);
+}
+void Snapshot(volatile U* words) {
+    AcquireSRWLockShared(&lock);
+    const auto write64 = [&](uint64_t value) {
+        *words++ = static_cast<U>(value);
+        *words++ = static_cast<U>(value >> 32);
+    };
+    for (const auto& m : modes) {
+        write64(m.stages); write64(m.stage); write64(m.admitted);
+        write64(m.phaseA); write64(m.duplicateCheck); write64(m.phaseB); write64(m.phaseC);
+    }
+    ReleaseSRWLockShared(&lock);
+}
+} // namespace kntwr_soldier_tail
