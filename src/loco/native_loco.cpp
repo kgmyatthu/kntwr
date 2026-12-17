@@ -169,7 +169,7 @@ constexpr U kOwnedBytes = 0x6C0, kOwnedPrefix = 0x200, kNoOccurrence = ~0u;
 constexpr U kOwnedChunkMin = 32, kOwnedChunkMax = 256, kOwnedHistogram = 8;
 constexpr U kOwnedClasses = 13, kOwnedVirtualWords = 0xF4 / 4;
 constexpr DWORD kOwnedUnsupported = 0xE042B201;
-enum OwnedState : unsigned char { OwnedUnprocessed, OwnedComputed, OwnedRefused, OwnedSkipped, OwnedCommitted };
+enum OwnedState : unsigned char { OwnedUnprocessed, OwnedComputed, OwnedVerified, OwnedRefused, OwnedSkipped, OwnedCommitted, OwnedShadow };
 template <class T> inline T Raw(const unsigned char* p) { T v; memcpy(&v, p, sizeof(v)); return v; }
 // Compact movement slot, one per worklist ordinal. The private receiver still gets the full 0x200 prefix, but
 // the slot retains only the audited footprint of the closed mover closure (all offsets are native receiver offsets):
@@ -249,11 +249,16 @@ static_assert(SpansOrdered(kGuardSpans, 0x62C, true) && SpansOrdered(kOutputSpan
               "movement footprint spans are ordered, dword aligned and inside the copied prefix");
 static_assert(OutputsProtected(), "every committed dword is guarded or rewritten on every committed path");
 static_assert(WrapperGroupsDisjoint(), "wrapper-only outputs never overlap the common outputs");
+// Only used after an opaque callback has changed the list. No worker result is then a grid source.
+struct ReplayVisit { U entity, serial, next, expected; };
 struct OwnedSlot {
     U entity, services, inputPredicate;
     unsigned char reason, detail, serviceCount, active, wrapper, readsPredicate, inputLatch, resultLatches[2], readsLinkByte, inputLinkByte, classWrapper;
     unsigned char guard[kGuardBytes];
-    unsigned char output[kOutputBytes + kWrapperBytes];
+    union {
+        unsigned char output[kOutputBytes + kWrapperBytes];
+        ReplayVisit visit;
+    };
 };
 template <size_t N, class F> __forceinline void EachSpanOf(F&& fn) {
     [&]<size_t... I>(std::index_sequence<I...>) { (fn(std::integral_constant<size_t, I>{}), ...); }(std::make_index_sequence<N>{});
@@ -379,6 +384,15 @@ struct OwnedArena {
     unsigned char* states = nullptr;
     U slotCapacity = 0;
     U* worklist = nullptr;
+    // One bit per 1 KiB of x86 address space. Aliases can only cause an extra full guard.
+    U touched[1u << 17];
+    bool Touch(U entity) {
+        U& word = touched[entity >> 15];
+        const U bit = 1u << ((entity >> 10) & 31);
+        const U old = word;
+        word |= bit;
+        return (old & bit) != 0;
+    }
     U* cwInfo = nullptr;       // per ordinal: children << 24 | first pooled event (phase-2 class wrappers only, else 0)
     CwEvent* cwEvents = nullptr; // capacity.primary entries; exhaustion refuses the occurrence (needs_capacity)
     volatile LONG cwNext = 0;
@@ -2386,7 +2400,9 @@ bool OwnedRunEntity(OwnedArena& arena, OwnedParticipant& participant, U index) {
     slot.services = current.services; slot.serviceCount = current.serviceCount;
     GatherOutput(slot, work);
     slot.resultLatches[0] = work[0x5EC]; slot.resultLatches[1] = work[0x5ED];
-    arena.states[index] = OwnedComputed;
+    // Class wrappers also depend on external child state. Native owner-list splices can write a neighbour's +4.
+    arena.states[index] = !g_binding.single_pass && !slot.classWrapper && !slot.readsLinkByte &&
+        OwnedGuardMatches(slot, live) ? OwnedVerified : OwnedComputed;
     return true;
 }
 // ntw_pool_dispatch body: ONE dispatch per stage, chunk = contiguous worklist range claimed atomically by the pool.
@@ -2450,7 +2466,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
                 }
                 if (!OwnedRunEntity(arena, *participant, i)) break;
                 const unsigned char state = arena.states[i];
-                if (state == OwnedComputed) ++computed; else if (state == OwnedRefused) ++refused;
+                if (state == OwnedComputed || state == OwnedVerified) ++computed; else if (state == OwnedRefused) ++refused;
             }
         }
     } __finally {
@@ -2731,13 +2747,14 @@ bool CwStillMatches(const OwnedArena& arena, U a, U info) {
 }
 // Live: the recorded child relocations, in child order, through the real 0x80BAC0 (reads the child's +28 context and the
 // live model, calls the native link services directly; a relink window flushes first).
-void CwReplay(const OwnedArena& arena, U info) {
+void CwReplay(OwnedArena& arena, U info) {
     const U children = info >> 24;
     const CwEvent* const events = arena.cwEvents + (info & 0xFFFFFF);
     using Relocate = void (__thiscall*)(void*, const float*, U);
     for (U k = 0; k < children; ++k) {
         const CwEvent& event = events[k];
         if (!event.submitted) continue;
+        if (!g_binding.single_pass) arena.Touch(event.child);
         reinterpret_cast<Relocate>(V(0x80BAC0))(P(event.child), event.pose, event.heading);
         ++g_cwWords[CwEvents];
     }
@@ -2956,20 +2973,20 @@ inline void RecordReplay(U phase, LONGLONG ticks, U records = 1) {
     g_replayPhases[phase].records += records;
     g_replayPhases[phase].ticks += ticks;
 }
-// A duplicate or child callback can invalidate the next guard. Time at the actual ordinal,
-// never in a separate validation pass. Unsampled commits have no per-component branches.
-template<bool timed> bool CommitOwned(U manager, U cursor) {
+// The closed pass uses the worker ordinal directly. Only the interleaved path crosses arbitrary callbacks.
+template<bool timed, bool split> bool CommitOwned(U manager, U cursor, U index = 0) {
     const LONGLONG lookupStart = timed ? Now() : 0;
-    if (!g_owned || g_parallelWords[ParallelSticky]) return false;
+    if constexpr (!split) if (!g_owned || g_parallelWords[ParallelSticky]) return false;
     OwnedArena& arena = *g_owned;
-    if (!arena.valid) {
-        if (B(D(cursor) + 0x30) == 1) ++g_ownedWords[arena.failureReason];
-        return false;
+    if constexpr (!split) {
+        if (!arena.valid) {
+            if (B(D(cursor) + 0x30) == 1) ++g_ownedWords[arena.failureReason];
+            return false;
+        }
+        if (D(manager + 0x264) != arena.list || D(manager + 0x260) != arena.count ||
+            cursor < arena.list || (cursor - arena.list) / 4 >= arena.count) { InvalidateOwned(arena, cursor); return false; }
+        index = (cursor - arena.list) / 4;
     }
-    // A fallback that changed the worklist shape (erase-shift, reallocation) invalidates every prepared ordinal.
-    if (D(manager + 0x264) != arena.list || D(manager + 0x260) != arena.count ||
-        cursor < arena.list || (cursor - arena.list) / 4 >= arena.count) { InvalidateOwned(arena, cursor); return false; }
-    const U index = (cursor - arena.list) / 4;
     const unsigned char state = arena.states[index];
     if (state == OwnedSkipped) return false;
     // Never inspect the slot of an ordinal no worker reached: its contents are stale.
@@ -2978,7 +2995,7 @@ template<bool timed> bool CommitOwned(U manager, U cursor) {
         return false;
     }
     OwnedSlot& slot = arena.slots[index];
-    if (D(cursor) != slot.entity) { InvalidateOwned(arena, cursor); return false; }
+    if constexpr (!split) if (D(cursor) != slot.entity) { InvalidateOwned(arena, cursor); return false; }
     if (index + 6 < arena.count) {
         const U ahead = D(arena.list + (index + 6) * 4);
         for (U line = 0; line < kOwnedPrefix; line += 64) _mm_prefetch(reinterpret_cast<const char*>(ahead + line), _MM_HINT_T0);
@@ -2992,18 +3009,22 @@ template<bool timed> bool CommitOwned(U manager, U cursor) {
         if (slot.detail) ++g_ownedDetails[slot.detail];
         return false;
     }
-    if (state != OwnedComputed) { ++g_ownedWords[OwnedNeedsCapacity]; return false; }
+    if (state != OwnedComputed && state != OwnedVerified) { ++g_ownedWords[OwnedNeedsCapacity]; return false; }
     if constexpr (timed) RecordReplay(ReplayLookup, Now() - lookupStart);
     const bool sample = !(++g_ownedReplaySeq & 15);
     const LONGLONG sampleStart = sample ? Now() : 0;
     const LONGLONG guardStart = timed ? Now() : 0;
     const unsigned char* const live = static_cast<const unsigned char*>(P(slot.entity));
-    // An earlier fallback/replay may have changed this very receiver (duplicate occurrence, class-wrapper children
-    // callbacks...): the speculative result is stale, so this one entity runs natively at its ordinal.
-    // +66C/+688 lie beyond the copied prefix: a class wrapper admitted as empty must still be empty when its result is replayed,
-    // a phase-2 wrapper must still have the very children/list/state/heading word its proxies saw.
+    // The dispatch has joined. Before the first fallback, only earlier receivers and 80BAC0 children can
+    // have changed guard bytes: grid neighbours are separate nodes, and +4 predicates always use the guard.
     const U cwInfo = slot.classWrapper && arena.cwInfo ? arena.cwInfo[index] : 0;
-    const bool guardOk = OwnedGuardMatches(slot, live);
+    // If the shared event pool overflowed, which wrappers obtained space depends on claim order.
+    if (split && cwInfo && static_cast<U>(arena.cwNext) > arena.slotCapacity) {
+        ++g_ownedWords[OwnedNeedsCapacity];
+        return false;
+    }
+    const bool guarded = !split || arena.Touch(slot.entity) || state != OwnedVerified;
+    const bool guardOk = !guarded || OwnedGuardMatches(slot, live);
     const bool valid = guardOk && (!slot.classWrapper || CwStillMatches(arena, slot.entity, cwInfo));
     if constexpr (timed) RecordReplay(ReplayGuard, Now() - guardStart);
     if (!valid) {
@@ -3016,7 +3037,11 @@ template<bool timed> bool CommitOwned(U manager, U cursor) {
     if (cwInfo) {
         ++g_cwWords[CwAdmitted];
         // Shadow: the owner runs this wrapper natively (stage loop fallback), then CwShadowCompare checks the worker result.
-        if (g_cwMode == 1) { --g_ownedReplaySeq; g_cwShadowIndex = index; return false; } // not a replay: keep the 1/16 sample cadence
+        if (g_cwMode == 1) {
+            --g_ownedReplaySeq;
+            if constexpr (split) arena.states[index] = OwnedShadow; else g_cwShadowIndex = index;
+            return false;
+        }
     }
     const LONGLONG countStart = timed ? Now() : 0;
     if (g_binding.use_spatial_census) ObserveSpatial(slot);
@@ -3061,6 +3086,7 @@ template<bool timed> bool CommitOwned(U manager, U cursor) {
     }
     const LONGLONG finishStart = timed ? Now() : 0;
     arena.states[index] = OwnedCommitted;
+    ++g_ownedPhase[guarded ? OwnedPhaseGuardedCommits : OwnedPhaseUnguardedCommits];
     g_gridCommittedReady = true;
     // Predicted transition events are env_untested and refuse before commit. No staging transaction is admitted.
     if (!g_quiet) FinishServices();
@@ -3079,6 +3105,68 @@ template<bool timed> bool CommitOwned(U manager, U cursor) {
     }
     return true;
 }
+// A callback can erase, reallocate or replace the worklist. Reconcile the new order with one entry
+// per completed occurrence, never by dereferencing an old receiver. The common path never builds this map.
+struct ReplayRescan {
+    U list, count, visited, extraCapacity;
+    ReplayVisit* extra;
+    bool active, forwardOnly;
+
+    ReplayVisit& At(OwnedArena& arena, U i) {
+        return i < arena.slotCapacity ? arena.slots[i].visit : extra[i - arena.slotCapacity];
+    }
+    bool Reserve(const OwnedArena& arena, U n) {
+        if (n <= arena.slotCapacity + extraCapacity) return true;
+        const U more = (std::max)(n - arena.slotCapacity, 2 * extraCapacity + 16);
+        if (more > SIZE_MAX / sizeof(ReplayVisit)) return false;
+        void* p = realloc(extra, more * sizeof(ReplayVisit));
+        if (!p) return false;
+        extra = static_cast<ReplayVisit*>(p);
+        extraCapacity = more;
+        return true;
+    }
+    void Remember(OwnedArena& arena, U entity, U serial) {
+        if (!Reserve(arena, visited + 1)) { forwardOnly = true; return; }
+        ReplayVisit& entry = At(arena, visited++);
+        entry.entity = entity;
+        entry.serial = serial;
+    }
+    void Restart(OwnedArena& arena, U firstUnvisited, U base, U length) {
+        if (!active) {
+            active = true;
+            g_gridCommittedReady = false; // reuse spent output storage; grid publication reads live records
+            for (U i = 0; i < arena.count; ++i) {
+                const OwnedSlot& slot = arena.slots[i];
+                if (arena.states[i] == OwnedCommitted)
+                    Remember(arena, slot.entity, GuardWord<0x2C>(slot));
+                else if (i < firstUnvisited)
+                    Remember(arena, arena.worklist[i], slot.inputPredicate);
+            }
+        }
+        ++g_ownedDetails[OwnedDetailListChangeRescans];
+        memset(arena.touched, 0, sizeof(arena.touched));
+        for (U i = 0; i < visited; ++i) {
+            ReplayVisit& entry = At(arena, i);
+            U& head = arena.touched[GridHash(entry.entity) >> 15];
+            entry.next = head;
+            head = i + 1;
+        }
+        list = base; count = length;
+        // If an exceptional expansion cannot be journalled, finish the live list forward, consuming
+        // only proven visits and running every unmatched occurrence through the full owner path.
+        if (!Reserve(arena, count)) { forwardOnly = true; return; }
+        for (U i = 0; i < count; ++i) At(arena, i).expected = D(list + 4 * i);
+    }
+    bool Consume(OwnedArena& arena, U entity, U serial) {
+        U* link = &arena.touched[GridHash(entity) >> 15];
+        while (*link) {
+            ReplayVisit& entry = At(arena, *link - 1);
+            if (entry.entity == entity && entry.serial == serial) { *link = entry.next; return true; }
+            link = &entry.next;
+        }
+        return false;
+    }
+};
 void FreeScratch(U* header, bool polymorphic) {
     const U data = header[polymorphic ? 4 : 3];
     // 444B60 is the pinned one-byte RET element destructor; no pointee owns
@@ -3142,7 +3230,7 @@ bool Start(const Binding& binding) {
     if (binding.use_shadow && !binding.use_clone) return false;
     if (binding.use_owned_services && !binding.use_parallel && !binding.use_battle_dod) return false;
     if (binding.use_quiet && !binding.use_owned_services) return false;
-    if ((binding.use_spatial_census || binding.use_replay_phases) &&
+    if ((binding.use_spatial_census || binding.use_replay_phases || binding.single_pass) &&
         (!binding.use_owned_services || binding.use_battle_dod)) return false;
     if (binding.use_relink_shadow && binding.use_relink_workers) return false;
     if ((binding.use_cw_shadow && binding.use_cw_workers) ||
@@ -3420,6 +3508,7 @@ U __fastcall Stage(void* manager) {
         __except(EXCEPTION_EXECUTE_HANDLER) { /* Before records a failed capture without changing gameplay. */ }
     }
     U entities = 0;
+    ReplayRescan rescan{};
     U cursor = D(m + 0x264);
     U end = cursor + 4 * D(m + 0x260);
     __try {
@@ -3432,19 +3521,65 @@ U __fastcall Stage(void* manager) {
         const U residue = (g_words[Calls] >> 1) & 63;
         if (g_relinkMode) RelinkBeginStage();
         g_cwShadowIndex = ~0u;
-        while (cursor != end) {
-            const bool timed = profile && (((cursor - first) / 4) & 63) == residue;
-            const U parallel = g_binding.use_owned_services ?
-                (timed ? CommitOwned<true>(m, cursor) : CommitOwned<false>(m, cursor)) : ParallelRun(m, cursor, end);
-            if (parallel) {
-                entities += parallel; cursor += parallel * 4;
-                end = D(m + 0x264) + 4 * D(m + 0x260);
-                continue;
+        OwnedArena* const split = g_owned && g_owned->valid && !g_binding.single_pass && !g_parallelWords[ParallelSticky] ?
+            g_owned : nullptr;
+        U ordinal = 0;
+        if (split) {
+            memset(split->touched, 0, sizeof(split->touched));
+            // No native fallback can run in this pass. Both the ordinal and the closed receiver stay live.
+            for (U i = 0; i < split->count; ++i) {
+                const U at = first + 4 * i;
+                entities += profile && (i & 63) == residue ?
+                    CommitOwned<true, true>(m, at, i) : CommitOwned<false, true>(m, at, i);
+            }
+            if (entities == split->count) ordinal = split->count;
+            else if (g_relinkWindow) RelinkFlush(RelinkCauseFallback);
+        }
+        for (;;) {
+            if (split) {
+                const U list = D(m + 0x264), count = D(m + 0x260);
+                end = list + 4 * count;
+                const U expectedList = rescan.active ? rescan.list : split->list;
+                const U expectedCount = rescan.active ? rescan.count : split->count;
+                if (!rescan.forwardOnly && (list != expectedList || count != expectedCount ||
+                    (ordinal < count && D(list + ordinal * 4) != (rescan.active ?
+                        rescan.At(*split, ordinal).expected : split->worklist[ordinal])))) {
+                    rescan.Restart(*split, ordinal, list, count);
+                    ordinal = 0;
+                }
+                if (ordinal >= count) break;
+                cursor = list + 4 * ordinal;
+                if (rescan.active) {
+                    ++g_words[ListRescanRecords];
+                    const U a = D(cursor), serial = D(a + 0x2C);
+                    if (rescan.Consume(*split, a, serial)) { ++ordinal; continue; }
+                    if (!rescan.forwardOnly) rescan.Remember(*split, a, serial);
+                } else {
+                    // A committed ordinal has passed: same-address replacements there first step next tick.
+                    if (split->states[ordinal] == OwnedCommitted) { ++ordinal; continue; }
+                    OwnedSlot& slot = split->slots[ordinal];
+                    slot.inputPredicate = D(D(cursor) + 0x2C); // retain the visited incarnation across a callback
+                    if (split->states[ordinal] == OwnedShadow && GuardWord<0x2C>(slot) == slot.inputPredicate &&
+                        D(slot.entity) == GuardWord<0>(slot) && B(slot.entity + 0x30) == 1 &&
+                        CwStillMatches(*split, slot.entity, split->cwInfo[ordinal])) g_cwShadowIndex = ordinal;
+                }
+                ++ordinal;
+            } else {
+                if (cursor == end) break;
+                const bool timed = profile && (((cursor - first) / 4) & 63) == residue;
+                const U parallel = g_binding.use_owned_services ?
+                    (timed ? CommitOwned<true, false>(m, cursor) : CommitOwned<false, false>(m, cursor)) : ParallelRun(m, cursor, end);
+                if (parallel) {
+                    entities += parallel; cursor += parallel * 4;
+                    end = D(m + 0x264) + 4 * D(m + 0x260);
+                    continue;
+                }
             }
             const U a = D(cursor);
             g_stageEntity = a; g_stageOrdinal = (cursor - D(m + 0x264)) / 4;
             if (B(a + 0x30) == 1) {
                 ++entities;
+                if (split) ++g_ownedDetails[OwnedDetailFinalPassRecords];
                 if (g_binding.use_spatial_census) SpatialAdd(SpatialNativeFallback);
                 const U reason = CountEntity(a);
                 const bool selector = Candidate(D(a));
@@ -3498,9 +3633,18 @@ U __fastcall Stage(void* manager) {
                 }
                 // Selector tests A3 AFTER integrating; the pre-call value can
                 // differ at map bounds. No staging callback is replayed here.
-                if (selector && B(a + 0xA3) == 0) ++g_words[Staging];
-                if (g_cwShadowIndex != ~0u) CwShadowCompare(); // --loco-cw-shadow: native wrapper just ran at this ordinal
+                const bool stillHere = g_stageOrdinal < D(m + 0x260) && D(D(m + 0x264) + 4 * g_stageOrdinal) == a;
+                if (selector && stillHere && B(a + 0xA3) == 0) ++g_words[Staging];
+                if (g_cwShadowIndex != ~0u) {
+                    if (stillHere) CwShadowCompare();
+                    else g_cwShadowIndex = ~0u;
+                }
+                if (split && !stillHere && !rescan.forwardOnly) {
+                    rescan.Restart(*split, ordinal, D(m + 0x264), D(m + 0x260));
+                    ordinal = 0;
+                }
             } else ++g_words[Filtered];
+            if (split) continue;
             // Exact 531AF0 semantics: keep the absolute cursor; reload BOTH
             // list base and count after each occurrence (including filtered).
             cursor += 4;
@@ -3510,7 +3654,7 @@ U __fastcall Stage(void* manager) {
         if (g_binding.use_owned_services) {
             const LONGLONG replayTicks = Now() - replayStart;
             if (g_binding.use_replay_phases)
-                RecordReplay(profile ? ReplayProfiled : ReplayControl, replayTicks, (cursor - first) / 4);
+                RecordReplay(profile ? ReplayProfiled : ReplayControl, replayTicks, split ? split->count : (cursor - first) / 4);
             const U replayUs = Microseconds(replayTicks);
             g_ownedWords[OwnedReplayUs] += replayUs;
             g_ownedPhase[OwnedPhaseReplayLoopUs] += replayUs;
@@ -3518,6 +3662,7 @@ U __fastcall Stage(void* manager) {
         }
         if (g_binding.use_grid) CaptureGrid(manager); // one end-of-site-13 publication for following collision
     } __finally {
+        if (rescan.extra) free(rescan.extra);
         if (g_binding.use_spatial_census || g_binding.use_replay_phases) PublishSpatial();
         if (g_relinkWindow) RelinkAbortStage();
         // Probation: the owner's relink window closes after replay and grid publication; this re-arms the heads.

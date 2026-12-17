@@ -12,7 +12,7 @@
     "dispatch_us", "dispatch_max_us", "max_entities", "filtered", "cloned", "native", \
     "service_calls", "max_entity_services", "serviced_entities", \
     "unlink_grid", "unlink_owner", "insert_owner", "insert_grid", "sweep", "resolve", "height_owner", "wrapper_query", \
-    "trace_overflow", "class_wrapper", "clone_bytes", "generation", "clone_enabled", "owner_thread", "reentry_refusals", "reserved"
+    "trace_overflow", "class_wrapper", "clone_bytes", "generation", "clone_enabled", "owner_thread", "reentry_refusals", "list_rescan_records"
 
 // Independent diagnostics at site 13; these buckets overlap and are not a
 // partition. Only reasons selected by enforced_mask refuse serial MOVE.
@@ -66,7 +66,7 @@
     "version", "quiet_enabled", "staging_initial_a3_zero", "staging_result_a3_zero", \
     "staging_clamp_callback", "actual_class_wrapper", "other_class", "actual_alternate_wrapper", \
     "unit_blocked_class", "unit_blocked_staging", "unit_blocked_other", \
-    "observed_f0", "worker_f0", "observed_initial_a3_zero", "reserved_14", "reserved_15"
+    "observed_f0", "worker_f0", "observed_initial_a3_zero", "final_pass_records", "list_change_rescans"
 
 // Per-stage B2 phase breakdown. `dispatches / loco_words.calls` must stay 1.0 per active stage.
 // chunk_us histogram buckets are <=16, <=32, <=64, <=128, <=256, <=512, <=1024, >1024 microseconds.
@@ -77,7 +77,7 @@
     "index_us", "scene_prepare_us", "catalog_prepare_us", "worker_prepare_us", "dispatch_wall_us", \
     "replay_loop_us", "replay_commit_est_us", "replay_fallback_est_us", "replay_samples", \
     "unprocessed", "validation_refusals", "chunk_time_sum_us", "computed", "worker_refused", \
-    "participants_used", "chunk_size_last", "participant_overflow", "reserved_30", "reserved_31"
+    "participants_used", "chunk_size_last", "participant_overflow", "guarded_commits", "unguarded_commits"
 
 // Raw cumulative QPC for 1/64 ordinals on alternating stages, not extrapolated. Clock is an empty
 // interval. Control/profiled cover entire replay loops, including fallback and filtered ordinals.
@@ -172,7 +172,7 @@ enum Word : uint32_t {
     ServiceUnlinkGrid, ServiceUnlinkOwner, ServiceInsertOwner, ServiceInsertGrid,
     ServiceSweep, ServiceResolve, ServiceHeightOwner, ServiceWrapperQuery,
     TraceOverflow, ClassWrapper, CloneBytes, Generation, CloneEnabled, OwnerThread,
-    ReentryRefusals, Reserved, WordCount
+    ReentryRefusals, ListRescanRecords, WordCount
 };
 enum Reason : uint32_t {
     Eligible, Class, Lifetime, Activity, Target, Parked, Pending,
@@ -236,7 +236,7 @@ enum OwnedDetailWord : uint32_t {
     OwnedDetailClampCallback, OwnedDetailClassWrapper, OwnedDetailOtherClass, OwnedDetailAlternate,
     OwnedDetailUnitClass, OwnedDetailUnitStaging, OwnedDetailUnitOther,
     OwnedDetailObservedF0, OwnedDetailWorkerF0, OwnedDetailObservedInitialA3,
-    OwnedDetailReserved14, OwnedDetailReserved15, OwnedDetailWordCount
+    OwnedDetailFinalPassRecords, OwnedDetailListChangeRescans, OwnedDetailWordCount
 };
 enum OwnedPhaseWord : uint32_t {
     OwnedPhaseVersion, OwnedPhaseDispatches, OwnedPhaseChunks, OwnedPhaseListEntities, OwnedPhaseMaxChunkEntities,
@@ -246,7 +246,7 @@ enum OwnedPhaseWord : uint32_t {
     OwnedPhaseDispatchWallUs, OwnedPhaseReplayLoopUs, OwnedPhaseReplayCommitEstUs, OwnedPhaseReplayFallbackEstUs,
     OwnedPhaseReplaySamples, OwnedPhaseUnprocessed, OwnedPhaseValidationRefusals, OwnedPhaseChunkTimeSumUs,
     OwnedPhaseComputed, OwnedPhaseWorkerRefused, OwnedPhaseParticipantsUsed, OwnedPhaseChunkSizeLast,
-    OwnedPhaseParticipantOverflow, OwnedPhaseReserved30, OwnedPhaseReserved31, OwnedPhaseWordCount
+    OwnedPhaseParticipantOverflow, OwnedPhaseGuardedCommits, OwnedPhaseUnguardedCommits, OwnedPhaseWordCount
 };
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
@@ -350,6 +350,7 @@ struct Binding {
     bool use_battle_dod;
     bool use_spatial_census;
     bool use_replay_phases;
+    bool single_pass; // Original order with a full receiver guard at every computed ordinal.
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);

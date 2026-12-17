@@ -99,6 +99,7 @@ struct Binding {
     const volatile U* epochMask;
     U routedMask;
     U admissionCensus = 0; // Diagnostic only; valid with either rank policy.
+    bool queuePack = false;
 };
 // Fills KNTWR_BIND_SOLVER_ASSIGN / _SOLVE / _SHIM / _CACHE_ASSIGN with host gate addresses and records the native targets; the
 // gates run the native originals until Start. Called before kntwr_build_clones.
@@ -110,6 +111,7 @@ bool Start(const Binding& binding);
 bool Stop();
 bool CommandRouteInstalled();
 void Reset();
+void QueuePackSnapshot(volatile U* words);
 bool Started();
 // Bytes of the memo workspace allocated by Start; rank-only uses fixed invocation-local stack scratch, no heap workspace.
 unsigned long long StorageBytes();

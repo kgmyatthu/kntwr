@@ -121,16 +121,30 @@ static void CommonCases() {
         const auto sample = Pair(sc, plan); Row expected{}; expected[SpatialVersion] = expected[SpatialNativeFallback] = 1;
         Expect(sample.words, expected);
     }
-    for (U relinkMode : {1u, 2u}) for (bool barrier : {false, true}) {
+    for (U relinkMode : {1u, 2u}) for (bool barrier : {false, true}) for (bool singlePass : {false, true}) {
         currentCase = barrier ? "spatial relink class-wrapper flush barrier" : "spatial pending native relink batch is unknown";
         auto sc = One(); sc.agents.push_back(sc.agents[0]); sc.list.push_back(1);
         if (barrier) { sc.agents.push_back(sc.agents[0]); sc.list.push_back(2); sc.agents[1].vt = VtClass; sc.agents[1].b688 = 2; }
-        auto plan = Plan(); plan.grid = true; plan.relink = relinkMode;
-        if (barrier) { plan.owner[1] = true; plan.classRefusals = 1; plan.details[OwnedDetailClassWrapper] = 1; }
+        auto plan = Plan(); plan.grid = true; plan.relink = relinkMode; plan.singlePass = singlePass;
+        static bool originalOrder;
+        static U entries;
+        originalOrder = singlePass; entries = 0;
+        if (barrier) {
+            plan.owner[1] = true; plan.classRefusals = 1; plan.details[OwnedDetailClassWrapper] = 1;
+            plan.inspectGrid = [](const World& w, bool end) {
+                if (!end) ++entries;
+                const U head = Get<U>(w.softCells.p(), 725 * 4);
+                const U expected = end ? (originalOrder ? 2u : 1u) : (originalOrder ? 0u : 2u);
+                EqU("native chain reflects every preceding insertion before fallback and at return",
+                    head, A(w.agents[expected]->nodes.p()));
+            };
+        }
         const auto sample = Pair(sc, plan);
+        if (barrier) EqU("both observations inspected the fallback's first native unlink", entries, 2);
         Row expected{}; expected[SpatialVersion] = 1; expected[SpatialAttempts] = expected[SpatialCompletePairs] = expected[SpatialOrderUnknown] = 2;
-        expected[SpatialSameFootprintMover] = barrier ? 2 : 1; expected[SpatialRelinkPending] = barrier ? 0 : 1;
-        expected[SpatialOldNodes] = expected[SpatialNewNodes] = barrier ? 2 : 1; expected[SpatialNativeFallback] = barrier ? 1 : 0;
+        const bool middleFlush = barrier && singlePass;
+        expected[SpatialSameFootprintMover] = middleFlush ? 2 : 1; expected[SpatialRelinkPending] = middleFlush ? 0 : 1;
+        expected[SpatialOldNodes] = expected[SpatialNewNodes] = middleFlush ? 2 : 1; expected[SpatialNativeFallback] = barrier ? 1 : 0;
         Expect(sample.words, expected);
     }
 }
@@ -319,6 +333,7 @@ static std::vector<U> RefusalOnce(bool enabled, OwnedSpatialSample& sample) {
     PrepareStagingFixture(); cur = &native; vlog = &native.log; SetOwnerFp(0, 3, true);
     const U nativeEnd = CallStageOriginal(native.mgr.p()); ResetFp();
     auto binding = CensusBinding(); binding.use_spatial_census = enabled;
+    binding.single_pass = true; // This case needs the owner callback before the next commit.
     Require(Start(binding), "guard refusal starts"); Require(ActivateOwned(owned.model.p(), FixtureCapacity(owned, 2)), "guard refusal activates mapped scene");
     OwnedClear(); SetOwnedServiceObserverForTest(&ObserveOwned); ownedSpatialSample = &sample;
     PrepareStagingFixture(); cur = &owned; vlog = &owned.log; SetOwnerFp(0, 3, true); SeedSpatialFp(); sample.incomingFp = SpatialFp();

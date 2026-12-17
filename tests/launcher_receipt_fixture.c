@@ -9,20 +9,23 @@ int wmain(int argc, wchar_t **argv)
     wchar_t log_path[MAXP];
     wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore", L"--tick-log", log_path,
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
-                       L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases", L"--loco-replay-phases"};
+                       L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases", L"--loco-replay-phases",
+                       L"--no-loco-split-replay"};
     if (argc != 4 && argc != 6) return 1;
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
-    wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all"};
-    if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL)) return 1;
+    wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack"};
+    if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
+        g_run.opt.army_queue_pack || !g_run.opt.army_solver_memo) return 1;
     const uint32_t control_mask = g_run.opt.mask;
     g_run.have_status = TRUE;
     g_run.cfg.ai_prepass_flags = 72;
     for (int i = 1; i <= 2; ++i) {
         ZeroMemory(&g_run.opt, sizeof(g_run.opt));
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
-            parse_args((int)_countof(args) - 5 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+            parse_args((int)_countof(args) - 6 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+            !!(loco_flags_from(&g_run.opt) & KNTWR_LOCO_SINGLE_PASS) != (i == 2) ||
             !!(loco_flags_from(&g_run.opt) & KNTWR_LOCO_REPLAY_PHASES) != (i == 2) ||
             !!g_run.opt.brain_stage_census != (i == 2) || !!g_run.opt.unit_update_phases != (i == 2)) return 1;
         if (i == 1) {
@@ -78,16 +81,25 @@ int wmain(int argc, wchar_t **argv)
         w[81] = 0x88760827u; /* weighted.single.draw_last_failure_hresult */
         LARGE_INTEGER phase_frequency;
         if (!QueryPerformanceFrequency(&phase_frequency)) return 1;
+        g_run.last.loco_owned_phase_words[30] = 31;
+        g_run.last.loco_owned_phase_words[31] = i == 1 ? 37 : 0;
+        g_run.last.loco_owned_detail_words[14] = i == 1 ? 41 : 0;
+        g_run.last.loco_owned_detail_words[15] = i == 1 ? 43 : 0;
+        g_run.last.loco_words[47] = i == 1 ? 47 : 0;
         for (unsigned j = 0; j < KNTWR_LOCO_REPLAY_PHASE_WORDS / 4; ++j) {
             uint64_t fields[] = {(1ULL << 32) + j, phase_frequency.QuadPart * (5000 + j)};
             memcpy(g_run.last.loco_replay_phase_words + 4*j, fields, sizeof(fields));
         }
         for (unsigned j = 0; j < KNTWR_UNIT_PHASE_COUNT; ++j) {
             uint64_t fields[] = {(1ULL << 32) + j, phase_frequency.QuadPart * (5000 + j), phase_frequency.QuadPart * (1 + j)};
-            memcpy(g_run.last.unit_update_phase_words + 6*j, fields, sizeof(fields));
+            uint32_t *row = j < KNTWR_FORM_PHASE_queue_r2 ? g_run.last.unit_update_phase_words + 6*j :
+                            g_run.last.queue_phase_words + 6*(j - KNTWR_FORM_PHASE_queue_r2);
+            memcpy(row, fields, sizeof(fields));
         }
         if (i == 2) {
             uint32_t *row = g_run.last.army_regroup_words;
+            g_run.last.queue_pack_words[0] = 147;
+            g_run.last.queue_pack_words[1] = 23;
             row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;
         }
         if (!write_receipt(&g_run, 0)) return 1;

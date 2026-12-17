@@ -910,6 +910,51 @@ as::Binding CommandBinding(as::Mode mode, bool command) {
 }
 bool SiteIsOriginal() { return std::memcmp((const void*)(uintptr_t)NativeAddress(0x57B021), kCmdSiteOriginal, 8) == 0; }
 
+int QueuePackCases() {
+    as::Binding binding = CommandBinding(as::ModeMemo, false);
+    binding.queuePack = true;
+    if (!as::Start(binding)) return 1;
+    int failures = 0;
+    auto compare = [&](const Case& c, bool pack, bool warm = true) {
+        DumpResult result[2];
+        as::Reset();
+        for (U i = 0; i < 2; ++i) {
+            Mock m; Build(c, m); SetUnitPredicate(c.unitFlag); ResetList();
+            Put<U>(m.formation, 0x14, c.n);
+            if (warm) {
+                Put<U>(m.formation, 0x51C, c.n);
+                Put<U>(m.formation, 0x524, Addr(std::calloc(c.n, 12)));
+            }
+            if (!RunStub(i ? g_clones.entries[KNTWR_CLONE_SOLVER_555CA0] : NativeAddress(0x555CA0), m, c, result[i], 4)) {
+                std::fprintf(stderr, "FAIL %s: 555CA0 faulted, clone=%u\n", c.label.c_str(), i);
+                ++failures;
+                return;
+            }
+        }
+        U counts[2]; as::QueuePackSnapshot(counts);
+        const auto why = Diff(result[0], result[1]);
+        if (!why.empty() || counts[0] != U(pack) || counts[1] != U(!pack)) {
+            std::fprintf(stderr, "FAIL %s: unit=%u selected=%d uses=%u fallbacks=%u %s\n",
+                         c.label.c_str(), c.unitFlag, c.layoutIndex, counts[0], counts[1], why.c_str());
+            ++failures;
+        }
+    };
+    for (uint8_t tail = 0; tail < 2; ++tail) {
+        for (int selected : {-1, 0, 1, 4})
+            compare(HandCase("queue-mixed", {kAnchored, kNormal, kAnchored, kNormal, kNormal}, tail, 0, selected, 0), true);
+        compare(HandCase("queue-all-anchored", {kAnchored, kAnchored}, tail, 0, -1, 0), true);
+    }
+    auto c = HandCase("queue-overlay", {kOfficer, kNormal, kNormal, kNormal}, 0, 0, -1, 0);
+    compare(c, false);
+    c.id[0] = 0;
+    compare(c, true);
+    compare(c, false, false);
+    compare(HandCase("queue-cap", std::vector<uint8_t>(ntw_solver::kMaxM, kNormal), 0, 0, -1, 1), true);
+    compare(HandCase("queue-over", std::vector<uint8_t>(ntw_solver::kMaxM + 1, kNormal), 0, 0, -1, 1), false);
+    as::Stop();
+    return failures;
+}
+
 int RunCommandCases(const std::vector<Case>& all) {
     int failures = 0;
     std::vector<size_t> sel;                   // 0x57B000 always passes layout index -1; its callers push flag = 1 (flag 0 is covered too)
@@ -2686,7 +2731,7 @@ int main(int argc, char** argv) {
 
     // twin A: the ORIGINAL 0x18F0A00 once per case, plus the native pre-step probe
     std::vector<NativeRun> nat(all.size());
-    int failures = 0;
+    int failures = QueuePackCases();
     if (!InstallHooks(true)) { std::fprintf(stderr, "original trampoline 0x18F0D00 / solver 0x502770 do not have the pinned bytes\n"); return 2; }
     for (size_t i = 0; i < all.size(); ++i) {
         const Case& c = all[i];

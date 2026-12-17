@@ -2489,8 +2489,8 @@ static void CheckOwnedPhase(U count, U lanes, U refused, U validation = 0, bool 
     }
     if (owned[loco::OwnedWorkerDirect] + owned[loco::OwnedWorkerBattle] >= 16)
         Require(phase[loco::OwnedPhaseReplaySamples] != 0, "large replay cohorts retain sampled phase timing");
-    EqU("phase reserved word 30", phase[loco::OwnedPhaseReserved30], 0);
-    EqU("phase reserved word 31", phase[loco::OwnedPhaseReserved31], 0);
+    EqU("guarded and unguarded commits partition actual publication",
+        phase[loco::OwnedPhaseGuardedCommits] + phase[loco::OwnedPhaseUnguardedCommits], ParallelStatus()[loco::ParallelCommitted]);
 }
 struct ShadowSnapshot {
     std::array<U, kntwr_sweep::WordCount> sweep{};
@@ -2522,6 +2522,7 @@ struct OwnedSpatialSample {
     std::vector<U> beforeCells, afterCells, callbacks, replay;
 };
 static OwnedSpatialSample* ownedSpatialSample;
+static void (*checkFallbackGrid)(const World&, bool);
 static std::array<U, 3> SpatialFp() {
     unsigned short cw, sw;
     __asm fnstcw word ptr [cw]
@@ -2559,6 +2560,8 @@ static std::vector<U> SpatialCells(const World& w) {
 }
 static void ObserveOwned(U original, loco::Service service, U ordinal, loco::OwnedTestPhase phase) {
     const U p = OwnedPhaseIndex(phase);
+    if (phase == loco::OwnedTestSerial && service == loco::UnlinkGrid && checkFallbackGrid)
+        checkFallbackGrid(*cur, false);
     const U serial = Get<U>(reinterpret_cast<const void*>(static_cast<uintptr_t>(original)), 0x2c);
     const U slot = ordinal; // occurrence-owned slots remain race-free when one entity appears in multiple chunks
     if (p > 2 || slot >= kOwnedSlots || ownedLogs[p].count[slot] >= kOwnedRecs) { InterlockedIncrement(&ownedBad); return; }
@@ -2651,7 +2654,8 @@ struct OwnedPlan {
     U envRefusals = 0;                     // occurrences refused as env_untested (OwnedNeedsEnv == this)
     std::array<bool, kOwnedSlots> owner{}; // only this occurrence stays on the serial owner path
     U foreignTransforms = 0;
-    bool quiet = false, grid = false, spatial = false, replayPhases = false;
+    bool quiet = false, grid = false, spatial = false, replayPhases = false, singlePass = false;
+    void (*inspectGrid)(const World&, bool) = nullptr;
     U relink = 0, relinkMin = 1; // 0 off / 1 shadow / 2 live; parallel-apply threshold in cell operations
     U stagingRefusals = 0, classRefusals = 0, alternateRefusals = 0, unitRefusals = 0;
     U cw = 0;                              // class-wrapper phase 2: 0 off / 1 shadow / 2 live
@@ -2704,6 +2708,16 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
     Same(original, serial, "identical owned pre-run graphs"); Same(original, owned, "identical owned pre-run graphs");
     const U ownerThread = GetCurrentThreadId();
 
+    // Give both independent references the specified closed-then-opaque order, without changing the
+    // owned worklist. Restore their list bytes afterwards so Same still checks native links and all fields.
+    std::vector<U> order = ids;
+    if (!plan.singlePass) std::stable_partition(order.begin(), order.end(), [&](U i) { return !plan.owner[i]; });
+    auto referenceOrder = [&](World& w, bool restore) {
+        for (U i = 0; i < n; ++i) w.list[i] = A(w.agents[restore ? i : order[i]]->b.p());
+    };
+    referenceOrder(original, false);
+    referenceOrder(serial, false);
+    expectedDetails[loco::OwnedDetailFinalPassRecords] = plan.singlePass ? 0 : ownerCount;
     // A: untouched original bytes under the owner's FP controls.
     PrepareStagingFixture(); cur = &original; vlog = &original.log; SetOwnerFp(plan.rounding, plan.precision, plan.ftzDaz);
     const U originalEnd = CallStageOriginal(original.mgr.p()); FpOkRounded(plan.rounding, plan.precision, plan.ftzDaz); ResetFp();
@@ -2717,16 +2731,18 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
     Require(loco::SetOwnedServiceObserverForTest(&ObserveOwned) == nullptr, "no stale owned observer");
     PrepareStagingFixture(); cur = &serial; vlog = &serial.log; SetOwnerFp(plan.rounding, plan.precision, plan.ftzDaz);
     const U serialEnd = CallStageModule(serial.mgr.p()); FpOkRounded(plan.rounding, plan.precision, plan.ftzDaz); ResetFp();
+    referenceOrder(original, true);
+    referenceOrder(serial, true);
     CheckGridMode(serialRegistry, plan.grid);
     EqU("owned observer restores", Fn(loco::SetOwnedServiceObserverForTest(nullptr)), Fn(&ObserveOwned));
     CallStop();
     EqU("serial observer sees no bad records", ownedBad, 0);
     std::vector<std::vector<U>> baseline(n);
     for (U i = 0; i < n; ++i) {
-        baseline[i] = OwnedSeq(0, i);
-        Require(baseline[i] == OwnedExpected(sc.agents[i], spatialSample == nullptr), "serial service sequence equals the recovered mover order");
+        baseline[order[i]] = OwnedSeq(0, i);
+        Require(baseline[order[i]] == OwnedExpected(sc.agents[order[i]], spatialSample == nullptr), "serial service sequence equals the recovered mover order");
         OwnedOrdinals(0, i, i, "serial ordinal is the absolute Stage ordinal");
-        if (!baseline[i].empty()) EqU("serial sequence is replay-safe owner-thread data", ownedLogs[0].rec[i][0].thread, ownerThread);
+        if (!baseline[order[i]].empty()) EqU("serial sequence is replay-safe owner-thread data", ownedLogs[0].rec[i][0].thread, ownerThread);
     }
     EqU("serial clone Stage returns exact end", serialEnd - A(serial.list.data()), originalEnd - A(original.list.data()));
     Same(original, serial, "serial clone Stage equals untouched original on active A1");
@@ -2742,6 +2758,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
     static_assert(KNTWR_LOCO_SPATIAL_WORDS == 24 && loco::SpatialWordCount == 24, "spatial census contract");
     binding.use_spatial_census = plan.spatial;
     binding.use_replay_phases = plan.replayPhases;
+    binding.single_pass = plan.singlePass;
     reverseChunks = plan.reversed; dispatchLanes = plan.lanes; dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
     concurrentChunks = plan.concurrent;
     Require(loco::Start(binding), "owned-services oracle starts through public binding");
@@ -2774,10 +2791,13 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
         spatialSample->beforePose = SpatialPose(owned); spatialSample->beforeCells = SpatialCells(owned);
     }
     ownedSpatialSample = spatialSample;
+    checkFallbackGrid = plan.inspectGrid;
     PrepareStagingFixture(); cur = &owned; vlog = &owned.log; SetOwnerFp(plan.rounding, plan.precision, plan.ftzDaz);
     if (spatialSample) { SeedSpatialFp(); spatialSample->incomingFp = SpatialFp(); }
     const U ownedEnd = CallStageModule(owned.mgr.p());
     if (spatialSample) spatialSample->outgoingFp = SpatialFp();
+    if (checkFallbackGrid) checkFallbackGrid(owned, true);
+    checkFallbackGrid = nullptr;
     FpOkRounded(plan.rounding, plan.precision, plan.ftzDaz); ResetFp();
     ownedSpatialSample = nullptr;
     loco::SetOwnedServiceObserverForTest(nullptr);
@@ -3199,7 +3219,84 @@ static void OwnedAdmissionCases() {
     }
 }
 
+static void SplitReplayCases() {
+    StageGatherPatch gather;
+    for (U kind : {0u, 1u, 2u}) {
+        currentCase = kind == 0 ? "split replay guards relocated child and repeated receiver" :
+            kind == 1 ? "deferred class callback sees the later receiver already moved" :
+                        "final pass reconciles append, erase and repeated identities";
+        Scenario sc = OwnedScenario(96, false);
+        if (kind == 0) {
+            sc.agents[3].vt = VtClass; sc.agents[3].kids = {95};
+            sc.agents[94].b628 = 1; sc.agents[94].b62c = 3;
+            sc.list.push_back(2);
+        } else if (kind == 1) {
+            sc.agents[0].vt = VtClass; sc.agents[0].classMutate = true; sc.agents[0].arg = 1;
+        } else {
+            sc.agents[0] = Callback(0, 1, 2); // append another occurrence of an already committed receiver
+            sc.agents[1] = Callback(1, 3, 0); // erase behind the live cursor
+            sc.list.push_back(2);
+        }
+        std::vector<U> baseline;
+        for (U workers : {1u, 3u}) for (bool single : {false, true}) {
+            if (kind && single) continue; // These callbacks intentionally observe different state in original order.
+            World reference(sc), owned(sc);
+            GridRegistry expectedRegistry(reference), registry(owned);
+            std::vector<U> ids; for (U i = 0; i < sc.agents.size(); ++i) ids.push_back(i);
+            expectedRegistry.Set(ids, {}); registry.Set(ids, {});
+            PrepareStagingFixture(); cur = &reference; vlog = &reference.log; ResetFp();
+            if (kind == 2) {
+                // The native entries see the actual list, including its two mutations, in the specified order.
+                auto step = [&](U id) {
+                    B* p = reference.agents[id]->b.p();
+                    CallEntry(Get<U>(reinterpret_cast<void*>(Get<U>(p, 0)), 0x10), p, "ordered native occurrence");
+                };
+                for (U i = 2; i < 96; ++i) step(i);
+                step(0); step(1); step(2); step(2);
+            } else {
+                if (kind == 1) std::rotate(reference.list.begin(), reference.list.begin() + 1, reference.list.begin() + 96);
+                CallStageOriginal(reference.mgr.p());
+                if (kind == 1) std::rotate(reference.list.begin(), reference.list.begin() + 95, reference.list.begin() + 96);
+            }
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_cw_workers = true;
+            binding.use_grid = binding.verify_grid = binding.use_replay_phases = true;
+            binding.single_pass = single; binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu;
+            binding.workers = workers; dispatchLanes = workers + 1; concurrentChunks = true; reverseChunks = workers == 3;
+            dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
+            Require(loco::Start(binding), "split replay oracle starts");
+            Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, U(sc.list.size()))), "split replay activates");
+            PrepareStagingFixture(); cur = &owned; vlog = &owned.log; ResetFp();
+            const U end = CallStageModule(owned.mgr.p()); FpOk();
+            EqU("final pass returns the live end", end, Get<U>(owned.mgr.p(), 0x264) + 4 * Get<U>(owned.mgr.p(), 0x260));
+            Same(reference, owned, "split replay matches ordered native fields, worklist and chains");
+            SameLog(reference, owned, "each opaque callback runs once in live order");
+            CheckGridMode(registry, true);
+            const auto phase = OwnedPhase(); const auto detail = OwnedDetails();
+            const auto committed = ParallelStatus()[loco::ParallelCommitted];
+            EqU("all and only closed moves commit", committed, kind == 1 ? 95 : 94);
+            EqU("guarded child and duplicate each refuse once", phase[loco::OwnedPhaseValidationRefusals], kind == 0 ? 2 : kind == 2 ? 1 : 0);
+            EqU("full guards cover the class wrapper or every original-order commit",
+                phase[loco::OwnedPhaseGuardedCommits], single ? committed : kind == 0 ? 1 : 0);
+            EqU("untouched receivers skip the owner guard", phase[loco::OwnedPhaseUnguardedCommits],
+                single ? 0 : committed - (kind == 0));
+            EqU("only the split path defers opaque records", detail[loco::OwnedDetailFinalPassRecords],
+                single ? 0 : kind == 0 ? 3 : kind == 1 ? 1 : 4);
+            EqU("rescan once per structural callback", detail[loco::OwnedDetailListChangeRescans], kind == 2 ? 2 : 0);
+            U words[loco::WordCount]{}; loco::Sample(words);
+            EqU("rescan work includes skipped identities", words[loco::ListRescanRecords], kind == 2 ? 99 : 0);
+            if (kind == 1) EqU("late mutation survives the earlier closed move", Get<U>(owned.agents[1]->b.p(), 0xd4), classMutateBits);
+            auto output = Canon(owned);
+            const auto grid = GridCanonical(owned, *loco::ReadGrid(), false);
+            output.insert(output.end(), grid.begin(), grid.end());
+            if (baseline.empty()) baseline = output;
+            else Require(output == baseline, "record bytes and grid match across workers and equivalent replay orders");
+            CallStop(); ++cases;
+        }
+    }
+}
 static void OwnedValidationCases() {
+    SplitReplayCases();
     StageGatherPatch gather;
     for (U variant : {0u, 1u, 2u}) for (U lanes : {1u, 4u, 8u}) for (bool reversed : {false, true})
         for (bool quiet : {false, true}) {
@@ -3239,6 +3336,7 @@ static void OwnedValidationCases() {
         binding.use_quiet = quiet; binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = lanes - 1;
         dispatchLanes = lanes; reverseChunks = reversed; concurrentChunks = lanes > 1;
         dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
+        binding.single_pass = true; // Original-order opt-out: opaque mutations precede the later guard.
         Require(loco::Start(binding), "per-occurrence validation oracle starts");
         Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, count)), "validation arena activates for its World.model");
         OwnedClear(); loco::SetOwnedServiceObserverForTest(&ObserveOwned);
@@ -3393,6 +3491,7 @@ static void OwnedFootprintMutationCases() {
         binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = lanes - 1;
         dispatchLanes = lanes; reverseChunks = false; concurrentChunks = lanes > 1;
         dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
+        binding.single_pass = true; // Exercise each original-order guard byte after a native callback.
         Require(loco::Start(binding), "footprint oracle starts");
         Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, count)), "footprint arena activates");
         PrepareStagingFixture(); cur = &owned; vlog = &owned.log; ResetFp();
@@ -3432,6 +3531,7 @@ static void OwnedParticipantOverflowCases() {
         binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = 0;
         dispatchLanes = 4; concurrentChunks = true; reverseChunks = reversed;
         dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
+        binding.single_pass = true; // Interleaved unprocessed-chunk recovery retains the original grid order.
         Require(loco::Start(binding), "overflow oracle starts with one participant scratch slot");
         Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, U(sc.list.size()))), "overflow arena activates for its World.model");
         OwnedClear(); loco::SetOwnedServiceObserverForTest(&ObserveOwned);

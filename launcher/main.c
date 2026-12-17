@@ -325,6 +325,7 @@ typedef struct Options {
     BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
     BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
+    BOOL army_queue_pack, no_army_queue_pack;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -379,6 +380,7 @@ typedef struct Options {
     BOOL loco_cw_workers;    /* --loco-cw-workers: class-wrapper phase 2 live (owner replays child relocations natively); exclusive with shadow */
     BOOL loco_spatial_census; /* Explicit --loco-spatial-census: read-only owned replay diagnostic; never implied by all. */
     BOOL loco_replay_phases;
+    BOOL no_loco_split_replay;
     BOOL no_loco_cw_workers; /* Explicit opt-out of live class-wrapper workers. */
     BOOL ai_deferred;        /* --ai-deferred: ai_async2 deferred sliced thinks (kntwr_config::ai_deferred) */
     uint32_t ai_deferred_k;  /* --ai-deferred-k K, 1..KNTWR_AI_DEFERRED_MAX_K (default KNTWR_AI_DEFERRED_DEFAULT_K) */
@@ -411,7 +413,8 @@ static uint32_t loco_flags_from(const Options *o)
            (o->loco_relink_shadow ? KNTWR_LOCO_RELINK_SHADOW : 0u) | (o->loco_relink_workers ? KNTWR_LOCO_RELINK_WORKERS : 0u) |
            (o->loco_cw_shadow ? KNTWR_LOCO_CW_SHADOW : 0u) | (o->loco_cw_workers ? KNTWR_LOCO_CW_WORKERS : 0u) |
            (o->loco_spatial_census ? KNTWR_LOCO_SPATIAL_CENSUS : 0u) |
-           (o->loco_replay_phases ? KNTWR_LOCO_REPLAY_PHASES : 0u);
+           (o->loco_replay_phases ? KNTWR_LOCO_REPLAY_PHASES : 0u) |
+           (o->no_loco_split_replay ? KNTWR_LOCO_SINGLE_PASS : 0u);
 }
 
 /* Quiet overrides owner shadow comparisons even when --loco-shadow is also supplied. */
@@ -5798,7 +5801,8 @@ static void sb_loco(Sb *b, const Run *r)
     sb_fmt(b, "}, \"detail\": {\"quiet_enabled\": %lu, \"metrics\": {", (unsigned long)r->last.loco_owned_detail_words[1]);
     for (i = 0; i < KNTWR_LOCO_OWNED_DETAIL_WORDS; ++i)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_loco_owned_detail_metrics[i], (unsigned long)r->last.loco_owned_detail_words[i]);
-    sb_fmt(b, "}}, \"phase\": {\"semantics\": \"phase timers remain under quiet; replay commit/fallback us are x16 estimates from every 16th occurrence\", \"metrics\": {");
+    sb_fmt(b, "}}, \"phase\": {\"split_replay\": %s, \"semantics\": \"split replay moves closed records before owner fallbacks; validation_refusals counts failed guards; commit/fallback us are x16 estimates from every 16th occurrence\", \"metrics\": {",
+           r->opt.loco_owned && !r->opt.battle_dod && !r->opt.no_loco_split_replay ? "true" : "false");
     for (i = 0; i < KNTWR_LOCO_OWNED_PHASE_WORDS; ++i)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_loco_owned_phase_metrics[i], (unsigned long)r->last.loco_owned_phase_words[i]);
     sb_fmt(b, "}, \"derived\": {\"dispatches_per_stage\": ");
@@ -6374,6 +6378,10 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_army_storm(&b, r);
     sb_army_residual(&b, r);
     sb_army_solver(&b, r);
+    if (r->have_status)
+        sb_fmt(&b, "  \"army_queue_pack\": {\"enabled\": %s, \"uses\": %lu, \"fallbacks\": %lu},\n",
+               r->opt.army_queue_pack ? "true" : "false", (unsigned long)r->last.queue_pack_words[0], (unsigned long)r->last.queue_pack_words[1]);
+    else sb_fmt(&b, "  \"army_queue_pack\": null,\n");
     if (r->have_status) {
         const uint32_t *regroup = r->last.army_regroup_words;
         sb_fmt(&b, "  \"army_regroup\": {\"invocations\": %lu, \"optimized_components\": %lu, \"native_components\": %lu, \"saturated\": %s},\n",
@@ -6630,7 +6638,8 @@ static BOOL write_receipt(Run *r, int exit_code)
                                        i == KNTWR_UNIT_PHASE_formations ? KNTWR_FORM_PHASE_list_ab4 : 0;
                 const unsigned end = i == KNTWR_UNIT_PHASE_preparation ? KNTWR_FORM_PHASE_list_ab4 : _countof(names);
                 for (unsigned j = first; j && j < end; ++j) {
-                    row = s->unit_update_phase_words + 6*j;
+                    row = j < KNTWR_FORM_PHASE_queue_r2 ? s->unit_update_phase_words + 6*j :
+                          s->queue_phase_words + 6*(j - KNTWR_FORM_PHASE_queue_r2);
                     sb_fmt(&b, ",\"%s\":{\"calls\":%I64u,\"us\":%I64u,\"max_us\":%I64u}",
                            names[j], s0_u64(row), tail_us(row + 2, frequency.QuadPart), tail_us(row + 4, frequency.QuadPart));
                 }
@@ -7596,6 +7605,7 @@ static int install_runtime(Run *r)
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
     r->cfg.army_solver_flags = (r->opt.army_solver_workers ? KNTWR_ARMY_SOLVER_WORKERS : 0u) |
+                               (r->opt.army_queue_pack ? KNTWR_ARMY_QUEUE_PACK : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -8505,6 +8515,7 @@ static void usage(void)
         L"  --loco-cw-workers     same requirements: live; the worker result is committed and each child relocation is replayed\n"
         L"                        through native 0x80BAC0 on the owner in worklist order\n"
         L"  --no-loco-cw-workers  disable live class-wrapper workers only; independent CW shadow remains available\n"
+        L"  --no-loco-split-replay  Move owner fallbacks in original order and recheck every worker output instead of moving fallbacks last.\n"
         L"  --loco-replay-phases  Time 1 in 64 owned replay records on alternate stages. Requires loco + --loco-owned-services; excludes --battle-dod.\n"
         L"                        Receipt: raw sample totals; clock = empty interval; control/profiled = whole replay loops.\n"
         L"  --loco-spatial-census requires loco + --loco-owned-services: read-only spatial-maintenance counts; explicit opt-in, never implied\n"
@@ -8571,6 +8582,7 @@ static void usage(void)
         L"                        recursive TBB decomposition with 256-item ntw_pool chunks. Same 79FF50 body and arguments;\n"
         L"                        original fallback for empty/malformed ranges and inline execution if the pool is unavailable.\n"
         L"                        Unmeasured live; receipt/status counters report dispatches, items, chunks, fallbacks and wall time.\n"
+        L"  --no-army-queue-pack  use native formation assignment packing instead of the exact fast path implied by all.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -8880,6 +8892,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--battle-dod")) { o->battle_dod = TRUE; o->snapshot_workers = TRUE; }
         else if (!wcscmp(name, L"--army-parallel")) o->army_parallel = TRUE;
         else if (!wcscmp(name, L"--army-solver-memo")) o->army_solver_memo = TRUE;
+        else if (!wcscmp(name, L"--no-army-queue-pack")) o->no_army_queue_pack = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -8974,6 +8987,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-loco-cw-workers")) o->no_loco_cw_workers = TRUE;
         else if (!wcscmp(name, L"--loco-spatial-census")) o->loco_spatial_census = TRUE;
         else if (!wcscmp(name, L"--loco-replay-phases")) o->loco_replay_phases = TRUE;
+        else if (!wcscmp(name, L"--no-loco-split-replay")) o->no_loco_split_replay = TRUE;
         else if (!wcscmp(name, L"--loco-shadow")) o->loco_shadow = TRUE;
         else if (!wcscmp(name, L"--ai-ctrl")) feature_options |= KNTWR_AI_CTRL;
         else if (!wcscmp(name, L"--check") || !wcscmp(name, L"--validate-only")) o->validate_only = TRUE;
@@ -9142,7 +9156,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
     if ((o->mask & KNTWR_ALL) == KNTWR_ALL && !o->tick_core_ab && !o->no_tick_pcore) o->tick_pcore = TRUE;
     /* The shipping set also implies the bit-exact slot solver kernel (--army-solver-memo; sv-memo4: perf bad storm-tick
        site 18 2306 -> 473 ms, ticks >300 ms 5 -> 1; 0 mismatches over 2132 live shadow solves). --army-solver-shadow opts out. */
-    if ((o->mask & KNTWR_ALL) == KNTWR_ALL && !o->army_solver_shadow) o->army_solver_memo = TRUE;
+    if ((o->mask & KNTWR_ALL) == KNTWR_ALL && !o->army_solver_shadow) {
+        o->army_solver_memo = TRUE;
+        o->army_queue_pack = !o->no_army_queue_pack && !o->battle_dod;
+    }
     /* The shipping set also implies the two planner-tail levers (dx-gate, perf bad: tick p99 132 -> 88 ms, max 618 -> 283, ticks >150 ms
        28 -> 6, planner sum 26.9 -> 13.7 s; borodino unchanged):
        - --ai-record-test: the alternate placement delegate 0x13376AC routed into the bit-exact poly kernel (rt-shadow: 304,318 compares,
@@ -9527,6 +9544,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--loco-cw-shadow and --loco-cw-workers require --features loco and --loco-owned-services.\n");
         return -1;
     }
+    if (o->no_loco_split_replay && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
+        errsay(L"--no-loco-split-replay requires --features loco and --loco-owned-services, and excludes --battle-dod.\n");
+        return -1;
+    }
     if (o->loco_replay_phases && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
         errsay(L"--loco-replay-phases requires --features loco and --loco-owned-services, and excludes --battle-dod.\n");
         return -1;
@@ -9650,6 +9671,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
     r->cfg.army_solver_flags = (r->opt.army_solver_workers ? KNTWR_ARMY_SOLVER_WORKERS : 0u) |
+                               (r->opt.army_queue_pack ? KNTWR_ARMY_QUEUE_PACK : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -9731,6 +9753,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
         if (r->opt.loco_spatial_census) say(L"  loco spatial census: ON (read-only owned replay diagnostic; native operations unchanged; never implies grid_census or PROFILE)\n");
         if (r->opt.loco_replay_phases) say(L"  loco replay phases: ON (1 in 64 records on alternate stages)\n");
+        if (r->opt.no_loco_split_replay) say(L"  loco split replay: OFF (fully guarded, original order)\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
         if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");

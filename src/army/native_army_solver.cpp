@@ -2,12 +2,14 @@
 // allocator state the kernel replicates (ntw_solver).
 #include "native_army_solver.h"
 #include "native_army_solver_workers.h"
+#include "native_unit_update_phases.h"
 #include "formation/native_formation_solver.h"
 #include "formation/experimental_formation_rank.h"
 #include "clones/kntwr_clones.h"
 #include "core/kntwr_entry_patch.h"
 #include <windows.h>
 #include <intrin.h>
+#include <float.h>
 #include <string.h>
 
 namespace kntwr_army_solver {
@@ -22,6 +24,8 @@ using NativeCacheAssign = U (__fastcall*)(void* cache, void* edx, U slots, U fla
 using NativeFormation = void* (__fastcall*)(void* cache, void* edx);
 
 bool g_started;
+bool g_queuePack;
+std::atomic<U> g_packCounts[KNTWR_QUEUE_PACK_WORDS];
 Mode g_mode;
 U g_delta, g_nativeSolve, g_nativeAssign, g_cloneAssign, g_cacheCloneAssign;
 LimitedSink g_limitedSink;   // nullable: set from Binding::limitedSink at Start, cleared at Stop
@@ -281,7 +285,7 @@ U RankSolve(NativeSolve native, const float* ctx, void* edx, Entry12* begin, Ent
 
 // ---- host gates (bound into the SOLVER clones)
 // 18F12AA / the shim's tail jump: the 0x502770 call (thiscall ECX = ctx, four stack arguments, ret 0x10, EAX = (iterations & ~0xFF) | done).
-U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
+static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
     const NativeSolve native = reinterpret_cast<NativeSolve>(g_nativeSolve);
     const bool viaShim = g_viaShim != 0; // set by SolveShim's forward path just before it jumps here; 18F12AA's direct call leaves it clear
     g_viaShim = 0;
@@ -376,6 +380,68 @@ U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end
     Record(m, c, static_cast<u64>(t3 - t2), static_cast<u64>(t1 - t0), 1u | 8u | (c.fallback << 4), eax);
     return eax;
 }
+U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
+    if (!kntwr_unit_phases::inQueue) return RunSolve(ctx, edx, begin, end, limit, thr);
+    const LONGLONG start = Now();
+    const U result = RunSolve(ctx, edx, begin, end, limit, thr);
+    kntwr_unit_phases::Record(limit ? KNTWR_FORM_PHASE_queue_limited : KNTWR_FORM_PHASE_queue_unlimited, Now() - start);
+    return result;
+}
+
+// 537442/537500/537675 ask the same pure role question on two passes. Read each
+// scattered man once, partitioning pointers from opposite ends of local scratch.
+// Only an already-sized vector can skip the native growth/copy/free sequence.
+static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
+    if (!n || n > ntw_solver::kMaxM || Bits(slots + 8) != n || Bits(entries + 4) < n ||
+        (selected != 0xFFFFFFFFu && selected >= n)) return false;
+    const U data = Bits(slots + 12), members = Bits(f + 0x1C), unit = Bits(f + 0x510);
+    auto* const rows = reinterpret_cast<Entry12*>(Bits(entries + 12));
+    if (!data || !members || !unit || !rows) return false;
+    const U normal = V(0x1333714), officer = V(0x134841C);
+    if (Bits(normal + 0xF4) != V(0x64FA80) || Bits(normal + 0xA8) != V(0x461180)) return false;
+    // 18F0200 only reaches the geometry scan for this layout, side and a
+    // tagged officer. Leave that entire overlay (including 18F1200) native.
+    const U layout = selected == 0xFFFFFFFFu ? Bits(f + 0x628) : 0;
+    const U side = layout && Bits(Bits(layout) + 0x24) == V(0x18ED200) ? Bits(unit + 0x2C) : 0;
+    const bool overlay = side && Bits(side + 0x1C) == 2;
+    U packed[ntw_solver::kMaxM], freeCount = 0, anchored = n, chosen = 0, selectedAnchor = n;
+    for (U i = 0; i < n; ++i) {
+        const U man = Bits(members + 4*i);
+        const U vt = Bits(man);
+        if (vt == normal) {
+            if (i == selected) chosen = man;
+            else packed[freeCount++] = man;
+        } else {
+            if (Bits(vt + 0xF4) != V(0x64FA80) || Bits(vt + 0xA8) != V(0x4470B0)) return false;
+            if (overlay && vt == officer && Bits(man + 0x66C) - 0x57460001u < 2) return false;
+            packed[--anchored] = man;
+            if (i == selected) selectedAnchor = anchored;
+        }
+    }
+    const bool tail = reinterpret_cast<U(__thiscall*)(void*)>(V(0x54C8B0))(reinterpret_cast<void*>(unit)) != 0;
+    U count = 0;
+    auto append = [&](U man) {
+        rows[count] = {man, data + 36*count, 0.0f};
+        ++count;
+    };
+    if (!tail) for (U i = n; i > anchored; ) append(packed[--i]);
+    if (chosen) append(chosen);
+    const U prefix = count;
+    for (U i = 0; i < freeCount; ++i) append(packed[i]);
+    auto& size = *reinterpret_cast<U*>(entries + 8);
+    size = count;
+    if (prefix == n) return true; // 537613: no trampoline, no tail
+    const float ctx[] = {0.0f, FLT_MAX};
+    ++g_shimForwarded;
+    g_viaShim = 1;
+    SolveGate(ctx, nullptr, rows + prefix, rows + count, 1, *reinterpret_cast<const float*>(V(0x1325D48)));
+    if (tail) {
+        // 537687 excludes a selected anchored man by index, not identity.
+        for (U i = n; i > anchored; ) if (--i != selectedAnchor) append(packed[i]);
+        size = count;
+    }
+    return true;
+}
 // Common assignment scope: both the ordinary 555CEB route and the formerly native cache assignment use the same solver gates.
 U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin origin, bool workerR2 = false) {
     const U f = static_cast<U>(reinterpret_cast<uintptr_t>(formation));
@@ -397,7 +463,8 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     const bool censusTimed = t_censusProbe && !g_assignDepth; // census only: outermost scope inside the routed GateAssign (default: one TLS load + test, no QPC)
     if (!g_assignDepth++) g_ownerTid = GetCurrentThreadId();
     g_curFormation = f; g_curMembers = members;
-    const LONGLONG scopeT0 = censusTimed ? Now() : 0;
+    const bool queueTimed = kntwr_unit_phases::inQueue;
+    const LONGLONG scopeT0 = censusTimed || queueTimed ? Now() : 0;
     U r = 0;
     bool committed = false;
     __try {
@@ -405,10 +472,20 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
             committed = kntwr_army_solver_workers::TryCommitR2(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
         else if (origin == Origin::Command)
             committed = kntwr_army_solver_workers::TryCommit(formation, a1, a2, a3, static_cast<int32_t>(a4), &r);
+        if (!committed && g_queuePack && origin == Origin::Ordinary && !(a2 & 255u)) {
+            committed = PackAssignment(f, members, a1, a3, a4); // 555CFD overwrites EAX before use.
+            auto& counter = g_packCounts[committed ? 0 : 1];
+            const U value = counter.load(std::memory_order_relaxed);
+            if (value != UINT32_MAX) counter.store(value + 1, std::memory_order_relaxed);
+        }
         if (!committed) r = reinterpret_cast<NativeAssign>(target)(formation, edx, a1, a2, a3, a4);
     } __finally {
         if (RankMode() && AbnormalTermination() && g_rank[RankFaults] == rankFaultsBefore) RankAdd(RankFaults);
-        if (censusTimed) { g_total.assignScopeQ += static_cast<u64>(Now() - scopeT0); ++g_total.assignScopeCalls; }
+        if (censusTimed || queueTimed) {
+            const u64 elapsed = static_cast<u64>(Now() - scopeT0);
+            if (censusTimed) { g_total.assignScopeQ += elapsed; ++g_total.assignScopeCalls; }
+            if (queueTimed) kntwr_unit_phases::Record(KNTWR_FORM_PHASE_queue_assign, elapsed);
+        }
         if (g_assignDepth) --g_assignDepth;
         g_curFormation = savedFormation; g_curMembers = savedMembers;
         g_rankSlots = savedSlots; g_rankEntries = savedEntries; g_rankFlag = savedFlag;
@@ -608,9 +685,13 @@ bool Start(const Binding& binding) {
     else if (memcmp(cacheWrapper, cacheOverlay, sizeof(cacheOverlay)) == 0) g_cacheCloneAssign = binding.cloneAssign;
     else return false;
     if (!binding.cloneAssign || !binding.cloneStockAssign) return false;
+    static const unsigned char anchored[] = {0x8B,0x01,0xFF,0x90,0xA8,0x00,0x00,0x00,0x85,0xC0,0x0F,0x95,0xC0,0xC3};
+    static const unsigned char zero[] = {0x33,0xC0,0xC3};
+    static const unsigned char self[] = {0x8B,0xC1,0xC3};
+    g_queuePack = binding.queuePack && binding.mode == ModeMemo &&
+        BytesAre(V(0x64FA80), anchored, sizeof(anchored)) && BytesAre(V(0x461180), zero, sizeof(zero)) &&
+        BytesAre(V(0x4470B0), self, sizeof(self));
     if (RankMode()) {
-        static const unsigned char anchored[] = {0x8B,0x01,0xFF,0x90,0xA8,0x00,0x00,0x00,0x85,0xC0,0x0F,0x95,0xC0,0xC3};
-        static const unsigned char zero[] = {0x33,0xC0,0xC3};
         static const unsigned char cost[] = {0x83,0xEC,0x10,0x8B,0x4C,0x24,0x18};
         if (binding.cloneCommandAssign || !binding.tickOwner || !binding.epochMask || !binding.routedMask ||
             !BytesAre(V(0x64FA80), anchored, sizeof(anchored)) || !BytesAre(V(0x461180), zero, sizeof(zero)) ||
@@ -671,7 +752,11 @@ bool Stop() {
     g_ownerTid = 0;
     return restored;
 }
+void QueuePackSnapshot(volatile U* words) {
+    for (U i = 0; i < KNTWR_QUEUE_PACK_WORDS; ++i) words[i] = g_packCounts[i].load(std::memory_order_relaxed);
+}
 void Reset() {
+    for (auto& count : g_packCounts) count.store(0, std::memory_order_relaxed);
     memset(&g_total, 0, sizeof(g_total));
     memset(&g_tick, 0, sizeof(g_tick));
     memset(g_curSolves, 0, sizeof(g_curSolves)); g_curCount = 0;

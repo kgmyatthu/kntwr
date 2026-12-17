@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "kntwr_runtime.h"
+#include "native_formation_queue.h"
 
 namespace kntwr_unit_phases {
 using U = uint32_t;
@@ -14,24 +15,27 @@ inline uint8_t* code;
 
 // Only the tick owner enters the private copy. Publish once per tick, never
 // rounding individual calls to microseconds or exposing torn pairs to the monitor.
-inline std::atomic<U> sequence, published[KNTWR_UNIT_PHASE_WORDS];
+constexpr U phaseWords = KNTWR_UNIT_PHASE_WORDS + KNTWR_QUEUE_PHASE_WORDS;
+inline std::atomic<U> sequence, published[phaseWords];
 inline void Publish() {
-    U words[KNTWR_UNIT_PHASE_WORDS];
+    U words[phaseWords];
     static_assert(sizeof words == sizeof totals && std::atomic<U>::is_always_lock_free);
     memcpy(words, totals, sizeof words);
     const U seq = sequence.load(std::memory_order_relaxed);
     sequence.store(seq + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
-    for (U i = 0; i < KNTWR_UNIT_PHASE_WORDS; ++i) published[i].store(words[i], std::memory_order_relaxed);
+    for (U i = 0; i < phaseWords; ++i) published[i].store(words[i], std::memory_order_relaxed);
     sequence.store(seq + 2, std::memory_order_release);
 }
-inline void Snapshot(volatile U* out) {
+inline void Snapshot(volatile U* out, volatile U* queue) {
     const U seq = sequence.load(std::memory_order_acquire);
     if (seq & 1) return;
-    U words[KNTWR_UNIT_PHASE_WORDS];
-    for (U i = 0; i < KNTWR_UNIT_PHASE_WORDS; ++i) words[i] = published[i].load(std::memory_order_relaxed);
+    U words[phaseWords];
+    for (U i = 0; i < phaseWords; ++i) words[i] = published[i].load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (seq == sequence.load(std::memory_order_relaxed)) memcpy(const_cast<U*>(out), words, sizeof words);
+    if (seq != sequence.load(std::memory_order_relaxed)) return;
+    memcpy(const_cast<U*>(out), words, KNTWR_UNIT_PHASE_WORDS * sizeof(U));
+    memcpy(const_cast<U*>(queue), words + KNTWR_UNIT_PHASE_WORDS, KNTWR_QUEUE_PHASE_WORDS * sizeof(U));
 }
 
 inline void Record(kntwr_unit_phase phase, uint64_t elapsed) {
@@ -43,6 +47,26 @@ inline void Record(kntwr_unit_phase phase, uint64_t elapsed) {
 
 using Native = U (__fastcall*)(void*);
 inline U imageDelta;
+inline bool inQueue;
+inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
+    const U vt = table - imageDelta;
+    Record(slot != kntwr_formation_queue::kSlotLast ? KNTWR_FORM_PHASE_queue_other :
+           vt == 0x1325470 ? KNTWR_FORM_PHASE_queue_r2 :
+           vt == 0x1325428 ? KNTWR_FORM_PHASE_queue_command_fsm :
+           vt == 0x13239F0 ? KNTWR_FORM_PHASE_queue_relayout :
+           vt == 0x1324B54 ? KNTWR_FORM_PHASE_queue_order : KNTWR_FORM_PHASE_queue_other, elapsed);
+}
+inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, const kntwr_formation_queue::Probe& probe) {
+    const bool saved = inQueue;
+    inQueue = true;
+    __try { kntwr_formation_queue::Run(queue, erase, &probe); }
+    __finally { inQueue = saved; }
+}
+inline U __fastcall Queue(void* queue, void*) {
+    const kntwr_formation_queue::Probe probe{0, 0, nullptr, &QueueEnd};
+    RunQueue(queue, reinterpret_cast<kntwr_formation_queue::EraseFn>(kntwr_formation_queue::kNativeEraseVa + imageDelta), probe);
+    return 0; // EAX dead at 580B7F.
+}
 constexpr U prepOffset = 0x280, formOffset = 0x510, aggregateOffset = 0x6F0;
 inline U Aggregate() { return reinterpret_cast<U>(code + aggregateOffset); }
 
@@ -221,7 +245,7 @@ inline U Start(U resident, U delta) {
         !Call<0x580AB5, KNTWR_FORM_PHASE_fsm>::Bind(form) ||
         !Call<0x580AFA, KNTWR_FORM_PHASE_command_predicate, U>::Bind(form) ||
         !Call<0x580B34, KNTWR_FORM_PHASE_command_constructor, U,U,U>::Bind(form) ||
-        !Call<0x580B7A, KNTWR_FORM_PHASE_queue>::Bind(form) ||
+        !Call<0x580B7A, KNTWR_FORM_PHASE_queue>::Bind(form, reinterpret_cast<U>(&Queue)) ||
         !Call<0x580B85, KNTWR_FORM_PHASE_tail>::Bind(form) ||
         !Call<0x53C371, KNTWR_FORM_PHASE_geometry, U>::Bind(agg)) {
         Stop();

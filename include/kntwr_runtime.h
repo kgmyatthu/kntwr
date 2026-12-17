@@ -51,7 +51,8 @@ extern "C" {
 #define KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED 0x4u /* Explicit --experimental-formation-rank-limited: R2 one-swap approximate policy2; default off. */
 #define KNTWR_FORMATION_RANK_FLAGS (KNTWR_EXPERIMENTAL_FORMATION_RANK | KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED)
 #define KNTWR_FORMATION_RANK_ADMISSION_CENSUS 0x8u /* Explicit default-OFF diagnostic; requires exactly one rank policy, never a timing arm. */
-#define KNTWR_ARMY_SOLVER_FLAGS_VALID (KNTWR_ARMY_SOLVER_WORKERS | KNTWR_FORMATION_RANK_FLAGS | KNTWR_FORMATION_RANK_ADMISSION_CENSUS)
+#define KNTWR_ARMY_QUEUE_PACK 0x10u /* Exact ordinary assignment packing on the memo route. */
+#define KNTWR_ARMY_SOLVER_FLAGS_VALID (KNTWR_ARMY_SOLVER_WORKERS | KNTWR_FORMATION_RANK_FLAGS | KNTWR_FORMATION_RANK_ADMISSION_CENSUS | KNTWR_ARMY_QUEUE_PACK)
 #define KNTWR_TICK_SPIN_ASSIST 0x1u /* kntwr_config::scheduling_flags bit (launcher --tick-spin-assist): experimental bounded pool scheduling spins plus legacy tick-scoped IAT wait assistance; simulation unchanged; explicit opt-in, never implied by --features all */
 #define KNTWR_POOL_CENSUS 0x2u /* scheduling_flags: measurement-only opt-in per-dispatch and per-chunk TSC census */
 #define KNTWR_SNAPSHOT_WORKERS 0x4u /* scheduling_flags bit (launcher --snapshot-workers): experimental chunked ntw_pool execution of the 0x78BE50 render snapshot task; explicit opt-in, never implied by --features all */
@@ -110,7 +111,8 @@ enum kntwr_va_word {
 #define KNTWR_LOCO_CW_WORKERS 0x1000u /* kntwr_config::loco_flags bit (launcher --loco-cw-workers): class-wrapper phase 2 live: the worker result is committed and each child relocation is replayed on the owner through native 0x80BAC0 in ordinal order. Same requirements as KNTWR_LOCO_CW_SHADOW; exclusive with it. */
 #define KNTWR_LOCO_SPATIAL_CENSUS 0x2000u /* Explicit --loco-spatial-census: observation only, never implied by --features all. Requires LOCO_OWNED_SERVICES; incompatible with battle-dod (no owned replay seam). */
 #define KNTWR_LOCO_REPLAY_PHASES 0x4000u /* --loco-replay-phases: sample owned replay, excluding battle-dod. */
-#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS | KNTWR_LOCO_REPLAY_PHASES)
+#define KNTWR_LOCO_SINGLE_PASS 0x8000u /* --no-loco-split-replay: fully guarded, original-order owned replay. */
+#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS | KNTWR_LOCO_REPLAY_PHASES | KNTWR_LOCO_SINGLE_PASS)
 /* Brain profiling geometry (see kntwr_status::brain_words). Families, in entry-site order 46..50:
    0 slot +0x0C = 0x66CE00 (11 vtables), 1 = 0x6F50F0 thunk (1), 2 = 0x6F4660 wrapper (6), 3 = 0x602EB0 wrapper (1), 4 = 0x5FCEB0 wrapper (4). */
 #define KNTWR_BRAIN_FAMILIES 5u
@@ -577,7 +579,9 @@ enum kntwr_soldier_tail_reason {
     X(reset_formation) X(order) X(command) X(attachment) X(other)
 #define KNTWR_FORMATIONS_PHASES(X) \
     X(list_ab4) X(list_ad0) X(infantry) X(dirty_a) X(dirty_b) X(aggregate) X(fsm) X(command_predicate) \
-    X(command_constructor) X(queue) X(tail) X(recorder) X(geometry)
+    X(command_constructor) X(queue) X(tail) X(recorder) X(geometry) \
+    X(queue_r2) X(queue_command_fsm) X(queue_order) X(queue_other) X(queue_assign) X(queue_limited) X(queue_unlimited) \
+    X(queue_relayout)
 #define KNTWR_UNIT_PHASE_ID(name) KNTWR_UNIT_PHASE_##name,
 #define KNTWR_PREP_PHASE_ID(name) KNTWR_PREP_PHASE_##name,
 #define KNTWR_FORM_PHASE_ID(name) KNTWR_FORM_PHASE_##name,
@@ -590,7 +594,9 @@ enum kntwr_unit_phase {
 #undef KNTWR_UNIT_PHASE_ID
 #undef KNTWR_PREP_PHASE_ID
 #undef KNTWR_FORM_PHASE_ID
-#define KNTWR_UNIT_PHASE_WORDS (6u * KNTWR_UNIT_PHASE_COUNT) /* uint64 pairs: calls, total QPC ticks, max single-call QPC ticks */
+#define KNTWR_UNIT_PHASE_WORDS (6u * KNTWR_FORM_PHASE_queue_r2) /* uint64 pairs: calls, total QPC ticks, max single-call QPC ticks */
+#define KNTWR_QUEUE_PHASE_WORDS (6u * KNTWR_UNIT_PHASE_COUNT - KNTWR_UNIT_PHASE_WORDS)
+#define KNTWR_QUEUE_PACK_WORDS 2u /* Packed assignments, native fallbacks. */
 #define KNTWR_FORMATION_RANK_LABELS \
     "version", "policy_version", "effective", "assignment_entries", "solve_entries", "eligible", "refused", "commits", \
     "members", "bypassed_search", "old_solver_calls", "validation_members", "materialized_entries", "pair_cost_calls", "faults", "pending", \
@@ -1094,7 +1100,7 @@ typedef struct kntwr_status {
        original, 29..31 owner service calls / max per entity / serviced entities, 32..39 per-service counts (unlink_grid, unlink_owner,
        insert_owner, insert_grid, sweep, resolve, height_owner, wrapper_query), 40 service trace overflow, 41 class-wrapper occurrences,
        42 emitted LOCO clone bytes, 43 generation, 44 clone execution enabled (KNTWR_LOCO_CLONE), 45 latest Stage owner thread id (no permanent owner latch), 46 re-entry refusals,
-       47 reserved. Native publication/services remain owner-only; optional closed movement workers use private state.
+       47 live entries walked by list-change rescans. Native publication/services remain owner-only; optional closed movement workers use private state.
        No speculative native execution or retry. Off-epoch ticks run the original 0x531AF0 and do not touch these counters. */
     uint32_t loco_words[KNTWR_LOCO_WORDS];
     /* Independent all-gates diagnostics for the same serial owner MOVE occurrences; appended without changing loco_words.
@@ -1161,7 +1167,7 @@ typedef struct kntwr_status {
        Reset at start/activation, retained after stop, zero without LOCO. Counts wrap modulo 2^32.
        0 version, 1 quiet_enabled (KNTWR_LOCO_QUIET), 2 staging_initial_a3_zero, 3 staging_result_a3_zero, 4 staging_clamp_callback,
        5 actual_class_wrapper, 6 other_class, 7 actual_alternate_wrapper, 8 unit_blocked_class, 9 unit_blocked_staging, 10 unit_blocked_other,
-       11 observed_f0, 12 worker_f0, 13 observed_initial_a3_zero, 14..15 reserved.
+       11 observed_f0, 12 worker_f0, 13 observed_initial_a3_zero, 14 final_pass_records, 15 list_change_rescans.
        Quiet disables loco_service_words work/timing (word 1 = 0), all-gates work counters (version 1 and enforced mask 0x233 retained) and shadow
        comparisons; basic fault/share counters (loco_owned_words) remain. */
     uint32_t loco_owned_detail_words[KNTWR_LOCO_OWNED_DETAIL_WORDS];
@@ -1171,7 +1177,7 @@ typedef struct kntwr_status {
        13 index us, 14 scene identity-check us, 15 catalog prepare us (zero after activation), 16 per-stage worker FP-control prepare us, 17 dispatch wall us, 18 replay loop us,
        19 replay commit estimated us, 20 replay fallback estimated us (x16 estimates from every 16th occurrence), 21 replay samples,
        22 unprocessed, 23 validation refusals, 24 chunk time sum us, 25 computed, 26 worker refused, 27 participants used,
-       28 last chunk size, 29 participant overflow, 30..31 reserved. Counts/us wrap modulo 2^32; phase timers remain under quiet. */
+       28 last chunk size, 29 participant overflow, 30 guarded commits, 31 unguarded commits. Counts/us wrap modulo 2^32; phase timers remain under quiet. */
     uint32_t loco_owned_phase_words[KNTWR_LOCO_OWNED_PHASE_WORDS];
     /* Owned activation/load diagnostics; native_loco.h OwnedLoadWord / KNTWR_LOCO_OWNED_LOAD_LABELS.
        Append-only, reset at Start, retained after Stop; all zero without owned services. Counts/us wrap modulo 2^32.
@@ -1431,6 +1437,8 @@ typedef struct kntwr_status {
     uint32_t soldier_tail_words[KNTWR_SOLDIER_TAIL_WORDS];
     uint32_t unit_update_phase_words[KNTWR_UNIT_PHASE_WORDS];
     uint32_t loco_replay_phase_words[KNTWR_LOCO_REPLAY_PHASE_WORDS];
+    uint32_t queue_phase_words[KNTWR_QUEUE_PHASE_WORDS];
+    uint32_t queue_pack_words[KNTWR_QUEUE_PACK_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1951,7 +1959,9 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,army_regroup_words) + KNTWR_ARMY_REGROUP_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_tail_words) &&
               offsetof(kntwr_status,soldier_tail_words) + KNTWR_SOLDIER_TAIL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,unit_update_phase_words) &&
               offsetof(kntwr_status,unit_update_phase_words) + KNTWR_UNIT_PHASE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,loco_replay_phase_words) &&
-              offsetof(kntwr_status,loco_replay_phase_words) + KNTWR_LOCO_REPLAY_PHASE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,loco_replay_phase_words) + KNTWR_LOCO_REPLAY_PHASE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,queue_phase_words) &&
+              offsetof(kntwr_status,queue_phase_words) + KNTWR_QUEUE_PHASE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,queue_pack_words) &&
+              offsetof(kntwr_status,queue_pack_words) + KNTWR_QUEUE_PACK_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
@@ -1982,7 +1992,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_RANK_CENSUS_WORDS == KNTWR_RANK_CENSUS_TUPLE_BASE + KNTWR_RANK_CENSUS_TUPLES * KNTWR_RANK_CENSUS_TUPLE_WORDS &&
               KNTWR_RANK_CENSUS_BASE + KNTWR_RANK_CENSUS_WORDS == KNTWR_ARMY_SOLVER_WORDS &&
               KNTWR_EXPERIMENTAL_FORMATION_RANK == 0x2u && KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED == 0x4u &&
-              KNTWR_FORMATION_RANK_ADMISSION_CENSUS == 0x8u && KNTWR_FORMATION_RANK_FLAGS == 0x6u && KNTWR_ARMY_SOLVER_FLAGS_VALID == 0xFu &&
+              KNTWR_FORMATION_RANK_ADMISSION_CENSUS == 0x8u && KNTWR_FORMATION_RANK_FLAGS == 0x6u && KNTWR_ARMY_QUEUE_PACK == 0x10u && KNTWR_ARMY_SOLVER_FLAGS_VALID == 0x1Fu &&
               KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
               KNTWR_AI_PREPASS_CENSUS_WORDS == 82u && KNTWR_AI_POLY_WORDS == 32u && KNTWR_AI_RECORD_TEST_WORDS == 28u && KNTWR_AI_PREPASS_WORDS == 60u &&
               KNTWR_AI_PREPASS_CENSUS == 0x1u && KNTWR_AI_PRESIZE == 0x2u &&

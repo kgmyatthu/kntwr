@@ -246,7 +246,8 @@ U __fastcall GateQueue(void* ecx) {
     u64 r2q0 = 0;
     kntwr_army_storm::OccurrenceRouteQ(nullptr, nullptr, &r2q0);
     const LONGLONG a = Now();
-    kntwr_formation_queue::Run(ecx, erase, &probe);
+    if (kntwr_unit_phases::code) kntwr_unit_phases::RunQueue(ecx, erase, probe);
+    else kntwr_formation_queue::Run(ecx, erase, &probe);
     const LONGLONG b = Now();
     if (scopeThread) PopStale(gqFrame);
     u64 r2q1 = 0;
@@ -567,7 +568,10 @@ void QueueObserved(U vtable, U slot, u64 q, bool routed, U frame) {
     }
     PublishLedgerLive(); // pending (open-invocation) calls are visible live through queue_calls - folded - aborted - outside
 }
-void QueueEnd(U vtable, U slot, unsigned long long qpcTicks, bool routed, U frame) { QueueObserved(vtable, slot, qpcTicks, routed, frame); }
+void QueueEnd(U vtable, U slot, unsigned long long qpcTicks, bool routed, U frame) {
+    if (kntwr_unit_phases::code) kntwr_unit_phases::QueueEnd(vtable, slot, qpcTicks, routed, frame);
+    QueueObserved(vtable, slot, qpcTicks, routed, frame);
+}
 } // namespace
 
 void Bind(U delta, uint32_t* bindings) {

@@ -111,6 +111,15 @@ def main():
                 assert 'abi' not in receipt['tick_log']
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
+            loco = receipt['loco']
+            phase = loco['owned']['phase']
+            detail = loco['owned']['detail']['metrics']
+            assert phase['split_replay'] is (not flags)
+            assert phase['metrics']['guarded_commits'] == 31
+            assert phase['metrics']['unguarded_commits'] == (0 if flags else 37)
+            assert detail['final_pass_records'] == (0 if flags else 41)
+            assert detail['list_change_rescans'] == (0 if flags else 43)
+            assert loco['metrics']['list_rescan_records'] == (0 if flags else 47)
             if flags:
                 phases = ('lookup guard count fields unlink_grid unlink_owner insert_owner insert_grid '
                           'children bookkeeping clock control profiled').split()
@@ -125,7 +134,8 @@ def main():
                 prep = ('regroup bounds candidates controller_c78 transition controller_c00 reset_formation '
                         'order command attachment other').split()
                 forms = ('list_ab4 list_ad0 infantry dirty_a dirty_b aggregate fsm command_predicate '
-                         'command_constructor queue tail recorder geometry').split()
+                         'command_constructor queue tail recorder geometry queue_r2 queue_command_fsm queue_order '
+                         'queue_other queue_assign queue_limited queue_unlimited queue_relayout').split()
                 def rows(labels, start):
                     return {name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
                             for i, name in enumerate(labels, start)}
@@ -140,6 +150,7 @@ def main():
             else:
                 assert receipt['soldier_tail'] == dict(stages=1, admitted=2049, idle_abandoned=rejected['idle_rng'],
                                                        rejected=rejected)
+            assert receipt['army_queue_pack'] == dict(enabled=True, uses=147 * flags, fallbacks=23 * flags)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup
