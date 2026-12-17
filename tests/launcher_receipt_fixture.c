@@ -9,7 +9,7 @@ int wmain(int argc, wchar_t **argv)
     wchar_t log_path[MAXP];
     wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore", L"--tick-log", log_path,
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
-                       L"--brain-stage-census", L"--soldier-work-trace"};
+                       L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases"};
     if (argc != 4 && argc != 6) return 1;
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
@@ -22,8 +22,8 @@ int wmain(int argc, wchar_t **argv)
     for (int i = 1; i <= 2; ++i) {
         ZeroMemory(&g_run.opt, sizeof(g_run.opt));
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
-            parse_args((int)_countof(args) - 3 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
-            !!g_run.opt.brain_stage_census != (i == 2)) return 1;
+            parse_args((int)_countof(args) - 4 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+            !!g_run.opt.brain_stage_census != (i == 2) || !!g_run.opt.unit_update_phases != (i == 2)) return 1;
         if (i == 1) {
             if (g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL) || g_run.opt.soldier_tail_probe) return 1;
             uint32_t *two = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_MODE_WORDS;
@@ -75,6 +75,12 @@ int wmain(int argc, wchar_t **argv)
         w[0] = w[1] = 1;
         w[2] = 0;
         w[81] = 0x88760827u; /* weighted.single.draw_last_failure_hresult */
+        LARGE_INTEGER phase_frequency;
+        if (!QueryPerformanceFrequency(&phase_frequency)) return 1;
+        for (unsigned j = 0; j < KNTWR_UNIT_PHASE_COUNT; ++j) {
+            uint64_t fields[] = {(1ULL << 32) + j, phase_frequency.QuadPart * (5000 + j), phase_frequency.QuadPart * (1 + j)};
+            memcpy(g_run.last.unit_update_phase_words + 6*j, fields, sizeof(fields));
+        }
         if (i == 2) {
             uint32_t *row = g_run.last.army_regroup_words;
             row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;

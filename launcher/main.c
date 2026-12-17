@@ -310,6 +310,7 @@ typedef struct Options {
     BOOL no_collide_contact_workers; /* Explicit opt-out; never changes the feature mask. */
     BOOL va_watch;           /* --va-watch: opt-in 1 Hz process-VA sampler on the monitor thread (kntwr_config::va_watch_flags); load-crash forensics only. */
     BOOL army_storm_census;  /* --army-storm-census: opt-in site-18 storm census (kntwr_config::va_watch_flags KNTWR_ARMY_STORM_CENSUS) */
+    BOOL unit_update_phases;
     uint32_t army_storm_sample_ms; /* --army-storm-sample-ms N, 1..255 (0 = off): storm-gated sampler threshold, bits 8..15 of va_watch_flags */
     BOOL tick_pcore;         /* --tick-pcore: pin the routed tick body to P cores on a hybrid CPU (va_watch_flags KNTWR_TICK_PCORE) */
     BOOL no_tick_pcore;      /* --no-tick-pcore: opt out of tick placement under --features all */
@@ -6384,8 +6385,9 @@ static BOOL write_receipt(Run *r, int exit_code)
 #define KNTWR_TAIL_NAME(name) #name,
         static const char *reasons[] = { KNTWR_SOLDIER_TAIL_REASONS(KNTWR_TAIL_NAME) };
 #undef KNTWR_TAIL_NAME
-        sb_fmt(&b, "  \"soldier_tail\": {\"stages\":%I64u,\"admitted\":%I64u,\"rejected\":{",
-               s0_u64(tail) + s0_u64(two), s0_u64(two + 4));
+        sb_fmt(&b, "  \"soldier_tail\": {\"stages\":%I64u,\"admitted\":%I64u,\"idle_abandoned\":%I64u,\"rejected\":{",
+               s0_u64(tail) + s0_u64(two), s0_u64(two + 4),
+               s0_u64(tail + KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng));
         for (unsigned i = 0; i < _countof(reasons); ++i)
             sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(tail + KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*i));
         sb_fmt(&b, "}");
@@ -6592,9 +6594,24 @@ static BOOL write_receipt(Run *r, int exit_code)
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "render_diagnostic_words", s->render_diagnostic_words, KNTWR_RENDER_DIAGNOSTIC_WORDS);
             }
-            sb_fmt(&b, "\n");
-            sb_put(&b, "  }\n", 4);
+            sb_fmt(&b, "\n  }");
         }
+        if (r->opt.unit_update_phases) {
+#define KNTWR_PHASE_NAME(name) #name,
+            static const char *names[] = { KNTWR_UNIT_PHASES(KNTWR_PHASE_NAME) };
+#undef KNTWR_PHASE_NAME
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            sb_fmt(&b, ",\n  \"unit_update_phases\": {");
+            for (unsigned i = 0; i < _countof(names); ++i) {
+                const uint32_t *row = s->unit_update_phase_words + 6*i;
+                sb_fmt(&b, "%s\"%s\":{\"calls\":%I64u,\"us\":%I64u,\"max_us\":%I64u}",
+                       i ? "," : "", names[i], s0_u64(row), tail_us(row + 2, frequency.QuadPart),
+                       tail_us(row + 4, frequency.QuadPart));
+            }
+            sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, "\n");
     } else {
         sb_put(&b, "  \"last_status\": null\n", 22);
     }
@@ -7562,6 +7579,7 @@ static int install_runtime(Run *r)
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
+                              (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
@@ -8069,6 +8087,7 @@ static BOOL launch_game(Run *r)
     }
     say(L"Launching: %ls\n  working directory: %ls\n", cmd, r->game_dir);
     if (r->opt.army_storm_census) say(L"  army storm census: ON\n");
+    if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");
     if (r->opt.army_storm_sample_ms) say(L"  profile site %lu: sample after %lu ms\n",
         (unsigned long)(r->opt.profile_site - 1), (unsigned long)r->opt.army_storm_sample_ms);
     if (r->opt.army_solver_memo || r->opt.army_solver_shadow) say(L"  army solver: %ls\n", r->opt.army_solver_memo ? L"MEMO (kernel replaces the native flag=1 solver)" : L"SHADOW (native authoritative, kernel compared)");
@@ -8497,6 +8516,7 @@ static void usage(void)
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
         L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
         L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
+        L"  --unit-update-phases  Time direct calls in each unit update on the tick thread. Needs a manager route (e.g. profile).\n"
         L"  --army-storm-census   requires profile or a simulation feature; exclusive with --army-unit-shadow: opt-in site-18 storm\n"
         L"                        census. Times every 0x581F30 call (sites 101/103), counts units taking the command/formation\n"
         L"                        route, sub-brackets the preparation/FSM/formation calls, and keeps the top-8 storm ticks (site 18\n"
@@ -8820,6 +8840,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-collide-contact-workers")) o->no_collide_contact_workers = TRUE;
         else if (!wcscmp(name, L"--va-watch")) o->va_watch = TRUE;
         else if (!wcscmp(name, L"--army-storm-census")) o->army_storm_census = TRUE;
+        else if (!wcscmp(name, L"--unit-update-phases")) o->unit_update_phases = TRUE;
         else if (!wcscmp(name, L"--tick-pcore")) o->tick_pcore = TRUE;
         else if (!wcscmp(name, L"--no-tick-pcore")) o->no_tick_pcore = TRUE;
         else if (!wcscmp(name, L"--tick-core-ab")) o->tick_core_ab = TRUE;
@@ -9249,6 +9270,12 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
                L"an explicit --ai-prepass-census opts out of it).\n");
         return -1;
     }
+    if (o->unit_update_phases &&
+        !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD |
+                     KNTWR_LOCO | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL))) {
+        errsay(L"--unit-update-phases needs a manager-routed tick (e.g. --features profile).\n");
+        return -1;
+    }
     if (o->army_storm_census &&
         !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT))) {
         errsay(L"--army-storm-census needs the manager-routed tick: add profile, ai, brain2, collide, collide_lod or loco (e.g. --features ai,profile).\n");
@@ -9599,6 +9626,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
+                              (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
                               (r->opt.record_arena ? KNTWR_RECORD_ARENA : 0u) |
@@ -9670,6 +9698,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.loco_spatial_census) say(L"  loco spatial census: ON (read-only owned replay diagnostic; native operations unchanged; never implies grid_census or PROFILE)\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
+        if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");
         if (r->opt.soldier_tail_probe) say(L"  soldier tail probe: ON (alternating stock and two-phase stages)\n");
         if (r->opt.snapshot_workers) say(L"  snapshot workers: ON (EXPERIMENTAL, unmeasured; 256-soldier chunks on ntw_pool; explicit opt-in only)\n");
         if (r->opt.battle_dod) say(L"  battle DOD: ON (selection only, not runtime activation; divergent owned pipeline + prepared snapshots; multiplayer peers must match build/settings/inputs)\n");

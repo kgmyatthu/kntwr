@@ -295,7 +295,6 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
         if (!Controlled(a, delta)) return Reason::Inactive;
     } else if (!b(0xec)) {
         const auto clip = [&]() -> U {
-            if (!d(0x218) || d(0x1bc) >= 0x360) return 0;
             const U db = Load<U>(d(0x218)), rows = Load<U>(db, 0x2c);
             if (!Load<U>(rows, 24*d(0x1bc) + 0x14)) return 0;
             return reinterpret_cast<U(__thiscall*)(U, U, U)>(delta + 0xe5f760)(db, d(0x1bc), d(0x1e0));
@@ -305,7 +304,8 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             // avoids both order changes and the weighted draw at 67952C.
             const U action = d(0x444);
             if (action && d(0x1c0) <= Load<U>(Load<U>(action, 4), 0x50)) return Reason::LocalQuiet;
-            if (d(0x1d8) - 0x3c <= 1 || d(0x1bc) - 0x32a <= 4) return Reason::Inactive;
+            if (d(0x1d8) - 0x3c <= 1 || d(0x1bc) - 0x32a <= 4 || !d(0x218) || d(0x1bc) >= 0x360)
+                return Reason::Inactive;
             const U row = clip();
             if (!row || (Load<B>(row, 0x60) && (Load<U>(row, 0x5c) || Load<U>(row, 0x54))))
                 return Reason::Inactive;
@@ -313,9 +313,10 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
         }
         if (b(0x37a) && d(0x628)) return Reason::Inactive;
         if (!b(0x5ee)) {
+            if (!d(0x218) || d(0x1bc) >= 0x360) return Reason::Inactive;
+            // Empty clip row: 66CFEA jumps directly to the private +5EE store.
             const U row = clip();
-            if (!row) return Reason::Inactive;
-            if (d(0x1c0) + 1 >= Load<U>(row, 0x50)) {
+            if (row && d(0x1c0) + 1 >= Load<U>(row, 0x50)) {
                 // 66D00B..DF: only F uses a destination, 14/15 sample a curve.
                 const U kind = Load<U>(row, 0x1c);
                 if (kind - 0x14 <= 1) return Reason::Inactive;
@@ -355,28 +356,47 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
     return TailInputs<true>(a, delta, unit, root, model, false, resident, &stage, false, motion);
 }
 
-// 66DD10 after the initial unchanged-order checks. Return only before a draw
-// or on an explicit order that 663217 will leave unchanged.
+// Read-only 66DD10 preflight. 5FC070 scales the high half by 1/65535;
+// these integer cutoffs are exact even with directed single-precision rounding.
 Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
     const auto b = [a](U o) { return Load<B>(a, o); };
     if (d(0x240) != root) return Reason::WrongNode;
     if (d(0x444) || (mode > 1 && (b(0x18c) || (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117))))))
         return Reason::LocalQuiet;
-    if (!first && !b(0x250)) {
-        if (d(0x24c) != 0x49) {
-            // 6631E1 can remap order zero to four on related kinds 0/1.
-            if (d(0x24c) == order && order != 10 && (order || Load<U>(d(0), 0xa8) == delta + 0x461180))
-                return Reason::LocalQuiet;
-            return Reason::ChangedOrder;
-        }
-        if (b(0x378)) return Reason::ChangedOrder;
+    const bool latched = b(0x250) != 0;
+    const auto unchanged = [&](U requested) {
+        // 6631E1 can remap zero to four on related kinds 0/1.
+        return requested == order && order != 10 && (order || Load<U>(d(0), 0xa8) == delta + 0x461180);
+    };
+    if (!first && !latched && d(0x24c) != 0x49)
+        return unchanged(d(0x24c)) ? Reason::LocalQuiet : Reason::ChangedOrder;
+    const U model = Load<U>(root, 8);
+    U state = IdleSeed(Load<U>(model, 0x50), Load<U>(model, 0x58), d(0x2c));
+    const auto draw = [&] {
+        out.flags |= IdleDraw;
+        state = NextSeed(state);
+        return state >> 16;
+    };
+    const auto refuse = [&] { return out.flags & IdleDraw ? Reason::WrongNode : Reason::ChangedOrder; };
+    if (!first && d(0x24c) == 0x49 && (!latched || draw() <= 65)) { // 66DE62
+        if (b(0x378))
+            return order - 0x14 <= 2 || order == 6 || order == 7 ? Reason::LocalQuiet : refuse();
         if (unit && Load<int32_t>(unit, 0x194) >= 3 && Load<U>(Load<U>(Load<U>(d(0x218)), 0x2c), 0x59c))
-            return order == 4 ? Reason::LocalQuiet : Reason::ChangedOrder;
-        if (order) return Reason::ChangedOrder;
+            return order == 4 ? Reason::LocalQuiet : refuse();
+        if (order) return refuse();
+        const U roll = draw(); // 66DF04 precedes even the +F0 override.
+        if (!unchanged(0)) return refuse();
+        if (Load<U>(d(0), 0xf0) == delta + 0x462cb0) {
+            const auto available = reinterpret_cast<B(__thiscall*)(U, U)>(delta + 0x664b40);
+            for (U k = 1; k <= 3; ++k)
+                if (roll < k * 16384 && available(a, k)) return refuse();
+        }
+        return Reason::LocalQuiet;
     }
-    out.flags |= IdleDraw;
-    return Reason::WrongNode;
+    // 66E002 -> 80E028 consumes one more draw even on an empty table.
+    // Any nonempty selection can start an action (66E03F); leave it intact.
+    return draw() > 655 || !d(0x468) ? Reason::LocalQuiet : refuse();
 }
 
 template<bool live, class Readable>
@@ -403,6 +423,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const bool idle = running && node == 0x133405c && !mounted;
     const bool move = running && (node == 0x1348b44 || node == 0x1347270);
     bool beginIdle = idle && !b(0x23c);
+    bool watcherStop = false;
     bool replaceNode = false;
     bool queueKind = false;
     if constexpr (live) {
@@ -539,11 +560,16 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 }
                 out.flags = NativeStep;
             } else if (primary) {
-                // 7FF5C0 -> 650600 constructs 1334028. If already stopped,
-                // 665E42 marks it complete without 6669B0's path reset.
-                if (wt == delta + 0x1349054 && !b(0x35c) && !b(0x2e4) && !b(0x35d) &&
+                // 7FF5C0 -> 650600 constructs 1334028. 63CDD0 can first
+                // destroy the same embedded node, but only via the self holder.
+                if (wt == delta + 0x1349054 && !b(0x35c) && !b(0x2e4) &&
+                    (b(0x35d) != 1 || d(0x2d0) == a + 0x228) &&
                     d(0x2dc) && Load<U>(d(0x2dc)) == a && d(0x2e0) == a + 0x228 &&
-                    (move || idle) && !leader && Load<U>(table, 0x134) == delta + 0x650600 && Stopped(a, delta)) {
+                    (move || idle) && !leader && Load<U>(table, 0x134) == delta + 0x650600) {
+                    // 665E48 stops only if 665E42 didn't already finish the node.
+                    watcherStop = !Stopped(a, delta);
+                    if (watcherStop && (d(0x39c) || d(0x3bc) || d(0x3c8) || d(0x178) ||
+                                        !d(0xf8) || d(0x444) || d(0x170))) return Reason::Watcher;
                     replaceNode = true;
                     beginIdle = false;
                     out.flags = NativeStep;
@@ -626,7 +652,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     // 665E60 resets the route before 659600. 807490 always reads labels,
     // but 659629 discards its result outside routes 4/5; 65975D skips all
     // gather/commit work for zero, completed routes and a pending request.
-    const U path = beginIdle ? 0 : route;
+    const U path = beginIdle || watcherStop ? 0 : route;
     const bool tracking = path - 4 <= 1;
     if (tracking) {
         bool changed;
@@ -720,11 +746,17 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             // 665E60 -> 6669B0: no request, subjects or attached list for
             // 8120F0/811970/7F7380 to release. 816F10 resets +110 before 66DDE2.
             if (d(0x39c) || d(0x3bc) || d(0x3c8) || d(0x178) || !d(0xf8) || d(0x444) ||
-                d(0x170) || (!replaceNode && d(0x240) != root) || (special ? order != 5 : order == 5) ||
-                mode <= 1 || (!b(0x18c) && (b(0x118) != 1 || b(0x117)))) {
+                d(0x170) || (!replaceNode && d(0x240) != root) || (special ? order != 5 : order == 5)) {
                 if (!replaceNode) return Reason::WrongNode;
                 out.flags = DriverSecondary;
                 return Reason::Driver;
+            }
+            // +110 becomes zero and the controller exit may clear +117.
+            // Unless the mode gate definitely skips, preflight the draw arm.
+            if (mode <= 1 || (!b(0x18c) && (b(0x118) != 1 || b(0x117)))) {
+                if (replaceNode) { out.flags = DriverSecondary; return Reason::Driver; }
+                const auto reason = Idle(a, root, unit, 0, order, special, delta, out);
+                if (reason != Reason::LocalQuiet) return reason;
             }
         } else if (idle && !replaceNode) {
             const auto reason = Idle(a, root, unit, mode, order, special, delta, out);

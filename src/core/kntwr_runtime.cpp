@@ -44,6 +44,7 @@
 #include "army/native_army_storm.h"
 #include "army/native_army_bounds.h"
 #include "army/native_army_regroup.h"
+#include "army/native_unit_update_phases.h"
 #include "army/native_formation_residual.h"
 #include "army/native_army_solver.h"
 #include "army/native_army_solver_workers.h"
@@ -1201,6 +1202,11 @@ bool ArmyBoundsRoute() {
         !(config.scheduling_flags&(KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL));
 }
 bool ArmyBoundsEpoch() { return ArmyBoundsRoute() && SolverEpoch() && (epochMask&kSimulation); }
+U armyUnitEntry; // resident ARMY_UNIT or its private, timed copy; only reached inside an owner epoch
+U __fastcall PhaseUnitGate(void* unit) {
+    const U entry=Epoch(kManagerRouted) ? armyUnitEntry : V(0x581f30);
+    return reinterpret_cast<kntwr_army_unit::Native>(entry)(unit);
+}
 U __fastcall ArmyBoundsUnitGate(void* unit) {
     const U entry=ArmyBoundsEpoch() ? clones.entries[KNTWR_CLONE_ARMY_UNIT] : V(0x581f30);
     return reinterpret_cast<kntwr_army_unit::Native>(entry)(unit);
@@ -1227,7 +1233,7 @@ bool ArmyParallelEpoch() {
         BattleDod() && kntwr_battle::Active() && Epoch(kRouted);
 }
 U __fastcall ArmyParallelNativeMain(void* unit) {
-    const auto native=reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]);
+    const auto native=reinterpret_cast<kntwr_army_unit::Native>(armyUnitEntry);
     if (Epoch(KNTWR_ARMY_UNIT_SHADOW)) return kntwr_army_unit::Unit(unit,0,native);
     if (StormEpoch()) return kntwr_army_storm::Unit(unit,0,reinterpret_cast<kntwr_army_storm::Native>(native));
     return native(unit);
@@ -1247,11 +1253,11 @@ U __fastcall ArmyStageGate(void* container) {
 U __fastcall ArmyUnitGateMain(void* unit) {
     if (ArmyParallelEpoch()) return kntwr_army_parallel::Unit(unit,&ArmyParallelNativeMain);
     if (!Epoch(KNTWR_ARMY_UNIT_SHADOW)) return reinterpret_cast<kntwr_army_unit::Native>(V(0x581f30))(unit);
-    return kntwr_army_unit::Unit(unit,0,reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]));
+    return kntwr_army_unit::Unit(unit,0,reinterpret_cast<kntwr_army_unit::Native>(armyUnitEntry));
 }
 U __fastcall ArmyUnitGateAlternate(void* unit) {
     if (!Epoch(KNTWR_ARMY_UNIT_SHADOW)) return reinterpret_cast<kntwr_army_unit::Native>(V(0x581f30))(unit);
-    return kntwr_army_unit::Unit(unit,1,reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]));
+    return kntwr_army_unit::Unit(unit,1,reinterpret_cast<kntwr_army_unit::Native>(armyUnitEntry));
 }
 // ARMY_UNIT's call 58202E of 0x582530 (ECX = S = U+D68, no stack argument, plain return, AL result; EAX/ECX/EDX are
 // caller-saved there). Forwards the original exactly once; the module only reads S around it.
@@ -1265,11 +1271,11 @@ U __fastcall ArmyFsmGate(void* fsm) {
 // the inclusive brackets below (ECX = U, no stack argument, plain return). Outside the epoch every gate runs the original.
 U __fastcall StormUnitGateMain(void* unit) {
     if (!StormEpoch()) return reinterpret_cast<kntwr_army_storm::Native>(V(0x581f30))(unit);
-    return kntwr_army_storm::Unit(unit,siteThis[2],reinterpret_cast<kntwr_army_storm::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]));
+    return kntwr_army_storm::Unit(unit,siteThis[2],reinterpret_cast<kntwr_army_storm::Native>(armyUnitEntry));
 }
 U __fastcall StormUnitGateAlternate(void* unit) {
     if (!StormEpoch()) return reinterpret_cast<kntwr_army_storm::Native>(V(0x581f30))(unit);
-    return kntwr_army_storm::Unit(unit,siteThis[2],reinterpret_cast<kntwr_army_storm::Native>(clones.entries[KNTWR_CLONE_ARMY_UNIT]));
+    return kntwr_army_storm::Unit(unit,siteThis[2],reinterpret_cast<kntwr_army_storm::Native>(armyUnitEntry));
 }
 U __fastcall ArmyPrepGate(void* unit) {
     if (ArmyBoundsEpoch())
@@ -4182,6 +4188,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         if (!traced) kntwr_army_solver_workers::TickAbort();
         if (config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::EndTick();
         if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) CaptureRankSnapshot();
+        if(config.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) kntwr_unit_phases::Publish();
         tickGeneration=0;
         epochMask=0; _InterlockedExchange(&tickOwner,0);
         if(Load(&budgetReleasePending)) {
@@ -5748,6 +5755,11 @@ void RetireBudgetOwned() {
     StateBegin(); PublishMemory(); StateEnd();
 }
 bool StartModules() {
+    armyUnitEntry=clones.entries[KNTWR_CLONE_ARMY_UNIT];
+    if(config.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) {
+        armyUnitEntry=kntwr_unit_phases::Start(armyUnitEntry);
+        if(!armyUnitEntry) { RecordError(CloneError,KNTWR_CLONE_ARMY_UNIT); return false; }
+    }
     const U mask=(config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask)))&
         ~(BattleDod() ? (KNTWR_BRAIN2|KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD) : 0u);
     const bool brainParallel=(mask&KNTWR_BRAIN2) && (config.brain_flags&KNTWR_BRAIN_PARALLEL);
@@ -6326,6 +6338,7 @@ void SampleCounters() {
     kntwr_army_unit::SnapshotB0(const_cast<U*>(kntwr_state.army_b0_words));
     SnapshotArmyStorm();
     SnapshotArmySolver();
+    if(kntwr_unit_phases::code) kntwr_unit_phases::Snapshot(kntwr_state.unit_update_phase_words);
     SnapshotArmyResidual();
     SnapshotBrainRow();
     SnapshotUnitPolicy();
@@ -6392,6 +6405,7 @@ bool StopModules() {
     }
     if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) CaptureRankSnapshot();
     SampleCounters();
+    kntwr_unit_phases::Stop();
     PublishSnapshotWorkers();
     kntwr_snapshot_workers::Stop(); // tick and visual owners drained; final counters remain published
     if(BattleDod()) {
@@ -6741,7 +6755,8 @@ bool Activate(const World& candidate) {
     const bool solverWorkers=(config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0;
     const bool armyStorm=(config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)!=0; // exclusive with armyUnit (validated)
     siteCallees[18]=(armyUnit || solverWorkers || armyParallel) ? FnAddress(&ArmyStageGate) : clones.entries[KNTWR_CLONE_ARMY_UPDATE];
-    const U ordinaryUnit=ArmyBoundsRoute() ? FnAddress(&ArmyBoundsUnitGate) : V(0x581f30);
+    const U ordinaryUnit=(config.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) ? FnAddress(&PhaseUnitGate) :
+        ArmyBoundsRoute() ? FnAddress(&ArmyBoundsUnitGate) : V(0x581f30);
     siteCallees[101]=(armyUnit || armyParallel) ? FnAddress(&ArmyUnitGateMain) : armyStorm ? FnAddress(&StormUnitGateMain) : ordinaryUnit;
     siteCallees[103]=armyUnit ? FnAddress(&ArmyUnitGateAlternate) : armyStorm ? FnAddress(&StormUnitGateAlternate) : ordinaryUnit;
     CollideLodReset();
@@ -6779,6 +6794,7 @@ bool Activate(const World& candidate) {
     kntwr_army_unit::SnapshotB0(const_cast<U*>(kntwr_state.army_b0_words));
     SnapshotArmyStorm();
     SnapshotArmySolver();
+    if(kntwr_unit_phases::code) kntwr_unit_phases::Snapshot(kntwr_state.unit_update_phase_words);
     SnapshotArmyResidual();
     SnapshotBrainRow();
     SnapshotUnitPolicy();
@@ -7536,6 +7552,7 @@ static U StartImpl(void* raw) {
         ((next.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) &&
          !(next.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW))) ||
         ((next.scheduling_flags&KNTWR_SOLDIER_TAIL_PROBE) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
+        ((next.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) && (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id)) ||
         ((next.enabled_mask&KNTWR_SOLDIER_TAIL) &&
          ((next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2|KNTWR_AI_ASYNC2|KNTWR_FORMATION)) || next.brain_flags ||
           (next.scheduling_flags&(KNTWR_BATTLE_DOD|KNTWR_BRAIN_STAGE_CENSUS)))) ||
@@ -7771,6 +7788,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_TICK_SPIN_WORDS;++i) kntwr_state.tick_spin_words[i]=0;
     for (U i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) kntwr_state.pool_census[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_TAIL_WORDS;++i) kntwr_state.soldier_tail_words[i]=0;
+    for (U i=0;i<KNTWR_UNIT_PHASE_WORDS;++i) kntwr_state.unit_update_phase_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_HOT_WORDS;++i) kntwr_state.brain_hot_words[i]=0;
     if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {
         kntwr_state.brain_hot_words[kntwr_brain_hot::Version]=kntwr_brain_hot::kVersion;

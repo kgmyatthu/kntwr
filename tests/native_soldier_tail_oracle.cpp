@@ -11,6 +11,30 @@ namespace {
 alignas(64) ntw_pool pool{};
 using Stats = std::array<U, KNTWR_SOLDIER_TAIL_WORDS>;
 constexpr U Two = KNTWR_SOLDIER_TAIL_MODE_WORDS;
+DWORD owner;
+U seedWrites;
+bool writingSeed;
+
+// Keep the whole world read-only, granting exactly one instruction on the
+// owner for each model seed write. Any worker store goes to Fault instead.
+LONG WINAPI SeedWrite(EXCEPTION_POINTERS* ep) {
+    const auto& e = *ep->ExceptionRecord;
+    if (GetCurrentThreadId() != owner) return EXCEPTION_CONTINUE_SEARCH;
+    B* word = world->model.data() + 0x50;
+    DWORD old;
+    if (e.ExceptionCode == EXCEPTION_SINGLE_STEP && writingSeed) {
+        assert(VirtualProtect(word, 4, PAGE_READONLY, &old));
+        writingSeed = false;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (e.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e.ExceptionInformation[0] != 1 ||
+        e.ExceptionInformation[1] != A(word)) return EXCEPTION_CONTINUE_SEARCH;
+    assert(!writingSeed && VirtualProtect(word, 4, PAGE_READWRITE, &old));
+    ep->ContextRecord->EFlags |= 0x100;
+    writingSeed = true;
+    ++seedWrites;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
 
 void CheckRejections(const Stats& words, U order, U entry = 0) {
     for (U i = 0; i < KNTWR_TAIL_REASON_COUNT; ++i) {
@@ -133,7 +157,7 @@ void ClosedArms() {
         0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
         0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
         0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4};
-    constexpr U arms = 87 + std::size(nodes), count = 13 * arms;
+    constexpr U arms = 90 + std::size(nodes), count = 13 * arms;
     std::vector<LargeActor> actors(count);
     U entries[count];
     B manager[0x268]{};
@@ -142,6 +166,8 @@ void ClosedArms() {
     auto leader = world->group;
     leader[0xd9d] = 1;
     U typeOne[10]{}; Put(typeOne, 0x18, 1u); Put(typeOne, 0x20, 2.5f);
+    U emptyRows[6]{}, emptyDb[12]{}, emptySet[]{A(emptyDb)};
+    Put(emptyDb, 0x2c, A(emptyRows));
     for (U i = 0; i < count; ++i) {
         Init(actors[i].base, i);
         auto* a = actors[i].base.a;
@@ -255,8 +281,14 @@ void ClosedArms() {
             Put(a, 0x248, 1u); Put(a, 0x24c, 0u);
             if ((i/arms) & 1) { a[0x117] = 1; Put(a, 0x1d8, 9u); }
             break;
+        case 87: case 88:
+            watch(0x1349054); a[0x35c] = 0; Put(a, 0x2dc, A(a + 0x228));
+            Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u);
+            if (arm == 88) { a[0x35d] = 1; Put(a, 0x2d0, A(a + 0x228)); }
+            break;
+        case 89: a[0xec] = 0; Put(a, 0x218, A(emptySet)); break;
         default: {
-            const U node = nodes[arm - 87];
+            const U node = nodes[arm - 90];
             Put(a, 0x22c, A(At(node)));
             if (node == 0x1333e3c) a[0x29d] = 1;
             if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
@@ -298,6 +330,11 @@ void ClosedArms() {
     }
     assert(!expected[73].base.a[0x35c] && Get<U>(expected[74].base.a, 0x2e8) == 1);
     assert(expected[82].base.a[0x2e4] && expected[83].base.a[0x2e4] && !expected[84].base.a[0x2e4]);
+    for (U i : {87u, 88u}) {
+        assert(Get<U>(expected[i].base.a, 0x22c) == A(At(0x1334028)));
+        assert(!Get<U>(expected[i].base.a, 0x390) && Get<U>(expected[i].base.a, 0x108) == 2);
+    }
+    assert(expected[89].base.a[0x5ee]);
     std::vector<LargeActor> one;
     for (U workers : {1u, 3u}) {
         phase = "closed worker arms";
@@ -355,7 +392,6 @@ constexpr U N = 515;
 Actor live[N+1];
 B manager[0x268];
 U rebased[N+4], observedTable[0x1b4/4], calls[N+1];
-DWORD owner;
 
 void __fastcall ObserveStock(B* a, void*) {
     assert(GetCurrentThreadId() == owner);
@@ -387,7 +423,6 @@ void __fastcall ChangeRoster(void*, void*) {
 
 void LiveChanges() {
     phase = "duplicates, shared and partially overlapping spans, live append";
-    owner = GetCurrentThreadId();
     U mutator[]{0, 0, 0, reinterpret_cast<U>(&ChangeRoster)};
     std::memcpy(observedTable, At(0x1333714), sizeof(observedTable));
     observedTable[3] = reinterpret_cast<U>(&ObserveStock);
@@ -434,6 +469,101 @@ void LiveChanges() {
         else assert(!std::memcmp(one.data(), live, sizeof(live)));
     }
 }
+
+constexpr U DrawCount = 521;
+struct DrawingActor { Actor actor; U weights[32]; };
+DrawingActor drawing[DrawCount];
+const DrawingActor* pristine;
+bool appendDraws;
+
+void __fastcall BeforeDrawFallback(void*, void*) {
+    assert(GetCurrentThreadId() == owner && seedWrites == 1);
+    assert(Get<U>(world->model.data(), 0x50) == 0xe23473c0);
+    // Includes the timer, latch and distribution backing, not just the elapsed word.
+    assert(!std::memcmp(drawing, pristine, 2 * sizeof(DrawingActor)));
+    assert(Get<U>(drawing[2].actor.a, 0x238) == 1);
+    if (appendDraws) Put(manager, 0x260, DrawCount + 1);
+    else assert(Get<U>(drawing[DrawCount-1].actor.a, 0x238) == 1);
+}
+
+void Draws() {
+    constexpr U seed = 0x76432501;
+    DWORD old;
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->group.data(), 0x194, 0u);
+    U slotA[]{2, A(world->clip.data()), 0}, slotB[]{3, A(world->clip.data()), 0};
+    U transitions[7*4]{};
+    transitions[7] = 2; transitions[9] = 3; transitions[13] = 2; // old 0 -> new 1
+    std::vector<U> rows(0x360 * 6);
+    rows[0xd0 * 6 + 5] = 1; // 664B40 offers order 1
+    rows[0xd2 * 6 + 5] = 1; // 663346 rebuilds into the actor's own backing
+    Put(world->db, 0x2c, A(rows.data()));
+    world->slots[2] = A(slotA); world->slots[3] = A(slotB);
+    // Independent SplitMix64 vectors for tick 100. Include a hidden transition
+    // draw, weighted selection, empty weighted table, zero retention and +378.
+    constexpr U serials[]{10, 299, 52, 2, 534};
+    constexpr U starts[]{0xdf5b2543, 0xfe87a270, 0xf1bdceb3, 0xe15e2d7a, 0x8c47da4e};
+    for (U i = 0; i < DrawCount; ++i) {
+        auto& item = drawing[i];
+        Init(item.actor, i);
+        auto* a = item.actor.a;
+        a[0x30] = a[0x250] = 1;
+        Put(a, 0x2c, i < std::size(serials) ? serials[i] : 10000u + i);
+        Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x240, A(world->root.data()));
+        Put(a, 0x24c, i == 2 ? 4u : 0x49u); Put(a, 0x390, 0u);
+        Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u); Put(a, 0x45c, A(world->root.data()));
+        Put(a, 0x21c, A(transitions)); Put(a, 0x464, 16u); Put(a, 0x46c, A(item.weights));
+        if (i == 0 || i == 3) { a[0x250] = 0; Put(a, 0x1d8, 0u); }
+        if (i == 1) {
+            Put(a, 0x468, 2u); Put(a, 0x470, 2.f);
+            Put(item.weights, 0, 2u); Put(item.weights, 4, 1.f);
+            Put(item.weights, 8, 3u); Put(item.weights, 12, 2.f);
+        }
+        if (i == 4) { a[0x378] = 1; Put(a, 0x1d8, 7u); }
+        if (i == 5) a[0x23c] = 0; // begin: unlinked, no subjects or request
+    }
+    const std::vector<DrawingActor> initial(drawing, drawing + DrawCount);
+    pristine = initial.data();
+    phase = "native private reference";
+    ResetFp();
+    for (U i = 0; i < DrawCount; ++i) {
+        // Filler entries use the ordinary 49h latched no-op decision.
+        Put(world->model.data(), 0x50, i < std::size(starts) ? starts[i] : starts[3]);
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x66ce00))(drawing[i].actor.a);
+    }
+    assert(Get<U>(drawing[0].actor.a, 0x1d8) == 1 && Get<U>(drawing[0].actor.a, 0x444) == A(slotB));
+    assert(Get<U>(drawing[0].actor.a, 0x468) == 1 && drawing[0].weights[0] == 0xd2);
+    assert(Get<U>(drawing[1].actor.a, 0x444) == A(slotA));
+    assert(drawing[5].actor.a[0x23c] && Get<U>(drawing[5].actor.a, 0x108) == 2);
+    assert(!Get<U>(drawing[2].actor.a, 0x444) && drawing[3].actor.a[0x250]);
+    const std::vector<DrawingActor> expected(drawing, drawing + DrawCount);
+    U observer[]{0, 0, 0, reinterpret_cast<U>(&BeforeDrawFallback)};
+    Actor probe{}; Put(probe.a, 0, A(observer)); probe.a[0x30] = 1;
+    U entries[DrawCount+1]{A(probe.a)};
+    Put(manager, 0x264, A(entries));
+    for (U workers : {1u, 3u}) for (U mode : {0u, 1u, 2u}) {
+        phase = "private draws, reorder and forced live fallback";
+        std::memcpy(drawing, initial.data(), sizeof(drawing));
+        for (U i = 0; i < DrawCount; ++i) entries[i+1] = A(drawing[(i+2)%DrawCount].actor.a);
+        if (mode == 1) std::reverse(entries+1, entries+DrawCount+1);
+        appendDraws = mode == 2;
+        Put(manager, 0x260, appendDraws ? 2u : DrawCount + 1);
+        assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+        Put(world->model.data(), 0x50, seed);
+        assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+        StartPool(workers);
+        seedWrites = 0;
+        kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+        assert(seedWrites == 1 && Get<U>(world->model.data(), 0x50) == 0xe23473c0);
+        Stats words{};
+        kntwr_soldier_tail::Snapshot(words.data());
+        assert(words[Two+4] == (appendDraws ? 1u : DrawCount-2));
+        assert(words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng] == (appendDraws ? 0u : 2u));
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        for (U i = 0; i < DrawCount; ++i)
+            CompareBytes(&expected[i], &drawing[i], sizeof(DrawingActor), phase);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -441,7 +571,9 @@ int main(int argc, char** argv) {
     else if (argc == 4 && !std::strcmp(argv[3], "--stock")) Map(argv[1]);
     else return 2;
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); SplitRejections();
+    owner = GetCurrentThreadId();
+    assert(AddVectoredExceptionHandler(1, SeedWrite));
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); SplitRejections(); Draws();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

@@ -173,14 +173,62 @@ struct Item {
     U serial, timer;
     uint16_t actorBytes, timerBytes;
 };
+struct Streams { U model, seed, tick; };
 struct Job {
     const U* roster;
     Item* items;
     B* admitted;
     U count, delta, csr;
     unsigned short cw;
+    Streams streams;
 };
-enum : B { Refused, Conflict, Quiet, Native };
+enum : B { Refused, Conflict, Quiet, Native, Idle };
+
+bool SoldierEntry(U entry) {
+    return entry == 0x66ce00 || entry == 0x6f50f0 || entry == 0x602eb0 || entry == 0x5fceb0;
+}
+
+// Redirect only the lifetime of the idle node's +08 call. The outer step,
+// including stop/begin, motion and timers, still sees the real world.
+struct IdleDispatch {
+    U slots[13]; // 133405C .. 133408C
+    U original, seed;
+    bool owner;
+};
+void __fastcall PrivateIdle(U node) {
+    const auto& dispatch = *reinterpret_cast<const IdleDispatch*>(D(node));
+    D(node) = dispatch.original;
+    const U a = D(node + 4);
+    const U root = D(a + 0x28), nodeRoot = D(node + 0x14), weightsRoot = D(a + 0x45c);
+    // 66DD10 and 6631A0 only use these roots for the mode (+B0) and
+    // random word. 80E028 and the transition picker 817BD6 must share
+    // the same word as the three calls to 5FC070, in native draw order.
+    U model[0xb4/4], local[3];
+    model[0x50/4] = dispatch.seed;
+    model[0xb0/4] = D(D(root + 8) + 0xb0);
+    local[2] = reinterpret_cast<U>(model);
+    D(node + 0x14) = D(a + 0x45c) = reinterpret_cast<U>(local);
+    // Only the fallback can pass the changed-order check at 663217.
+    if (dispatch.owner) D(a + 0x28) = reinterpret_cast<U>(local);
+    reinterpret_cast<Step>(D(dispatch.original + 8))(node);
+    if (dispatch.owner) D(a + 0x28) = root;
+    D(a + 0x45c) = weightsRoot;
+    D(node + 0x14) = nodeRoot;
+}
+
+void StepIdle(U a, U serial, const Streams& streams, Step step, IdleDispatch& dispatch, bool owner) {
+    if (!dispatch.original) {
+        dispatch.original = D(a + 0x22c);
+        std::memcpy(dispatch.slots, reinterpret_cast<const void*>(dispatch.original), sizeof(dispatch.slots));
+        dispatch.slots[2] = reinterpret_cast<U>(&PrivateIdle);
+        dispatch.owner = owner;
+    }
+    dispatch.seed = guard::IdleSeed(streams.seed, streams.tick, serial);
+    D(a + 0x22c) = reinterpret_cast<U>(&dispatch);
+    step(a);
+    // An owner-side watcher may replace the node or bypass it entirely.
+    if (D(a + 0x22c) == reinterpret_cast<U>(&dispatch)) D(a + 0x22c) = dispatch.original;
+}
 
 template<bool classify>
 void __fastcall Compute(void* context, U chunk) {
@@ -198,6 +246,7 @@ void __fastcall Compute(void* context, U chunk) {
     }
     _mm_setcsr(job.csr);
     guard::Stage cache{};
+    IdleDispatch dispatch{};
     if constexpr (classify) byChunk[chunk] = {};
     for (U i = first; i < end; ++i) {
         const U a = job.roster[i];
@@ -206,6 +255,10 @@ void __fastcall Compute(void* context, U chunk) {
             job.admitted[i] = Refused;
             if (Byte(a + 0x30) != 1) continue;
             const auto result = guard::SplitCandidate(a, job.delta, cache);
+            if ((result.flags & guard::IdleDraw) && D(D(a + 0x28) + 8) != job.streams.model) {
+                ++byChunk[chunk].counts[KNTWR_TAIL_node_idle];
+                continue;
+            }
             if (result.reason != guard::Reason::LocalQuiet) {
                 ++byChunk[chunk].counts[Group(result, a, job.delta)];
                 continue;
@@ -214,7 +267,9 @@ void __fastcall Compute(void* context, U chunk) {
             item.timer = result.timer;
             item.actorBytes = ActorBytes(D(a) - job.delta);
             item.timerBytes = item.timer && D(item.timer) == job.delta + 0x132b300 ? 0x3c : 0x40;
-            job.admitted[i] = result.flags & guard::NativeStep ? Native : Quiet;
+            job.admitted[i] = result.flags & guard::IdleDraw ? Idle : result.flags & guard::NativeStep ? Native : Quiet;
+        } else if (job.admitted[i] == Idle) {
+            StepIdle(a, item.serial, job.streams, reinterpret_cast<Step>(D(D(a) + 0xc)), dispatch, false);
         } else if (job.admitted[i] == Native) {
             reinterpret_cast<Step>(D(D(a) + 0xc))(a);
         } else if (job.admitted[i] == Quiet) {
@@ -327,7 +382,15 @@ void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t star
     admitted.resize(count);
     unsigned short cw;
     __asm fnstcw cw
-    Job job{roster.data(), items.data(), admitted.data(), count, delta, _mm_getcsr(), cw};
+    Job job{roster.data(), items.data(), admitted.data(), count, delta, _mm_getcsr(), cw, {}};
+    // Site 6 is a single battle model. Bind before phase A and reserve
+    // exactly one LCG step regardless of draws, overlap or fallback.
+    for (U a : roster) {
+        if (Byte(a + 0x30) != 1 || !SoldierEntry(D(D(a) + 0xc) - delta)) continue;
+        const U model = D(D(a + 0x28) + 8);
+        job.streams = {model, D(model + 0x50), D(model + 0x58)};
+        break;
+    }
     const U chunks = (count + Chunk - 1) / Chunk;
     byChunk.resize(chunks);
     ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<true>), chunks, &job);
@@ -336,14 +399,23 @@ void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t star
     const auto checked = probe ? Qpc() : 0;
     if (row.admitted) ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<false>), chunks, &job);
     const auto computed = probe ? Qpc() : 0;
+    if (job.streams.model) D(job.streams.model + 0x50) = guard::NextSeed(job.streams.seed);
 
     // Reload both live operands after each callback, including a rebased append.
+    IdleDispatch dispatch{};
     for (U i = 0; i < D(manager + 0x260); ++i) {
         const U a = D(D(manager + 0x264) + 4*i);
         if (Byte(a + 0x30) != 1) continue;
         const U serial = D(a + 0x2c);
         if (i < count && job.admitted[i] >= Quiet && job.roster[i] == a && job.items[i].serial == serial) continue;
-        if (!AlreadyStepped(job, a, serial)) reinterpret_cast<Step>(D(D(a) + 0xc))(a);
+        if (AlreadyStepped(job, a, serial)) continue;
+        const U entry = D(D(a) + 0xc);
+        const auto step = reinterpret_cast<Step>(entry);
+        if (job.streams.model && SoldierEntry(entry - delta) && D(a + 0x22c) == delta + 0x133405c &&
+            Byte(a + 0x2c4) == 1 && !Byte(a + 0x234) && D(a + 0x230) == a &&
+            D(a + 0x240) == D(a + 0x28) && D(D(a + 0x28) + 8) == job.streams.model)
+            StepIdle(a, serial, job.streams, step, dispatch, true);
+        else step(a);
     }
     if (probe) {
         row.phaseA = classified - start;

@@ -20,6 +20,15 @@ enum Flag : uint32_t {
     DriverOwner = 1u << 15, DriverFrame = 1u << 16, DriverSecondary = 1u << 17
 };
 struct Result { Reason reason; uint32_t flags, timer; };
+// Same SplitMix64 finalizer as brain workers, keyed by identity, not position.
+inline uint32_t IdleSeed(uint32_t seed, uint32_t tick, uint32_t serial) noexcept {
+    uint64_t z = (uint64_t(seed) << 32 | tick) + uint64_t(serial) * 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return uint32_t(z) ^ uint32_t(z >> 32);
+}
+inline uint32_t NextSeed(uint32_t seed) noexcept { return seed * 0x343fdu + 0x269ec3u; }
 // Owner only. Caller supplies the authenticated, resident image's relocation delta.
 Result Classify(uint32_t actor, uint32_t imageDelta) noexcept;
 // Private to one read-only classification chunk. Never carried across stock calls.

@@ -86,6 +86,7 @@ def main():
                         node_idle=25, node_1347270=(3 << 32) + 26, node_1333e3c=27, path_release=28,
                         watcher_begin=29, tail_controller=30, foreign_mounted=31, foreign_group=32)
         assert probe['soldier_tail']['rejected'] == rejected
+        assert probe['soldier_tail']['idle_abandoned'] == rejected['idle_rng']
         modes = probe['soldier_tail']['modes']
         assert modes == {
             'stock': dict(stages=1, stage_us=5000000000),
@@ -111,9 +112,19 @@ def main():
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
             if flags:
+                names = ('command_pop command_check preparation post_preparation fsm commands driver_remove formations '
+                         'attachment_remove unit_flags controller_dc8 controller_dcc engagement bookkeeping other').split()
+                assert receipt['unit_update_phases'] == {
+                    name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
+                    for i, name in enumerate(names)
+                }
+            else:
+                assert 'unit_update_phases' not in receipt
+            if flags:
                 assert 'soldier_tail' not in receipt
             else:
-                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049, rejected=rejected)
+                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049, idle_abandoned=rejected['idle_rng'],
+                                                       rejected=rejected)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup

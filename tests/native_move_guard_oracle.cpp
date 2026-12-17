@@ -325,10 +325,26 @@ void LiveGuard() {
     Start("latched idle draw");
     Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x240, A(world->root.data()));
     Put(a, 0x24c, 0x49u); a[0x250] = 1;
+    Put(world->model.data(), 0x50, 0x76432501u);
+    assert(check(Reason::LocalQuiet).flags & guard::IdleDraw);
+    Put(a, 0x2c, 40u); Put(a, 0x468, 2u); // high halves 62638, 362: weighted action
+    const auto before = row;
+    assert(check(Reason::WrongNode).flags & guard::IdleDraw);
+    assert(!std::memcmp(&before, &row, sizeof(row)));
+    Put(a, 0x468, 0u); assert(check(Reason::LocalQuiet).flags & guard::IdleDraw);
+    Put(a, 0x2c, 534u); // 53: reconsider the current order
     assert(check(Reason::WrongNode).flags & guard::IdleDraw);
     a[0x250] = 0; check(Reason::ChangedOrder);
-    Put(a, 0x1d8, 0u);
-    assert(check(Reason::WrongNode).flags & guard::IdleDraw);
+    Put(a, 0x1d8, 0u); Put(a, 0x2c, 2u); // 59534: retain zero
+    assert(check(Reason::LocalQuiet).flags & guard::IdleDraw);
+    Start("watcher stop reset");
+    a[0x35b] = 1; Put(a, 0x2d4, A(At(0x1349054))); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(a + 0x228));
+    check(Reason::Watcher);
+    Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u); check(Reason::LocalQuiet);
+    Put(a, 0x178, 1u); check(Reason::Watcher);
+    Put(a, 0x178, 0u); Put(a, 0x39c, 1u); check(Reason::Watcher);
+    Put(a, 0x39c, 0u); a[0x35d] = 1; check(Reason::Watcher);
+    Put(a, 0x2d0, A(a + 0x228)); check(Reason::LocalQuiet);
     Start("watcher teardown");
     a[0x35b] = a[0x35e] = a[0x2e4] = 1; Put(a, 0x2d4, A(At(0x13493b8)));
     check(Reason::LocalQuiet);

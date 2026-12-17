@@ -66,7 +66,8 @@ extern "C" {
 #define KNTWR_BRAIN_STAGE_CENSUS 0x200u /* --brain-stage-census: sample actual serial site 6 occurrences; never implied by all. */
 #define KNTWR_SOLDIER_WORK_TRACE 0x400u /* --soldier-work-trace: target-cull work and inclusive QPC timing in the optional ABI 9 tick log. */
 #define KNTWR_SOLDIER_TAIL_PROBE 0x800u /* --soldier-tail-probe: alternate stock and two-phase site 6; requires SOLDIER_TAIL. */
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_SOLDIER_WORK_TRACE | KNTWR_SOLDIER_TAIL_PROBE | KNTWR_RECORD_ARENA_SHIFT_MASK)
+#define KNTWR_UNIT_UPDATE_PHASES 0x1000u /* --unit-update-phases: direct calls in the owner-thread unit update. */
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_SOLDIER_WORK_TRACE | KNTWR_SOLDIER_TAIL_PROBE | KNTWR_UNIT_UPDATE_PHASES | KNTWR_RECORD_ARENA_SHIFT_MASK)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit (launcher --army-solver-memo): bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id; exclusive with KNTWR_ARMY_SOLVER_SHADOW; compatible with KNTWR_ARMY_STORM_CENSUS. */
 #define KNTWR_ARMY_SOLVER_SHADOW 0x20u /* kntwr_config::va_watch_flags bit (launcher --army-solver-shadow): same chain, but the NATIVE 0x502770 stays authoritative; the kernel re-solves a pre-call copy and the result (entries bytes, EAX) is compared and counted; native/kernel inclusive times are recorded per solve. Same requirements as KNTWR_ARMY_SOLVER_MEMO; exclusive with it. */
@@ -566,6 +567,13 @@ enum kntwr_soldier_tail_reason {
 #undef KNTWR_TAIL_REASON
 #define KNTWR_SOLDIER_TAIL_REJECT_BASE (2u * KNTWR_SOLDIER_TAIL_MODE_WORDS)
 #define KNTWR_SOLDIER_TAIL_WORDS (KNTWR_SOLDIER_TAIL_REJECT_BASE + 2u * KNTWR_TAIL_REASON_COUNT)
+#define KNTWR_UNIT_PHASES(X) \
+    X(command_pop) X(command_check) X(preparation) X(post_preparation) X(fsm) X(commands) X(driver_remove) \
+    X(formations) X(attachment_remove) X(unit_flags) X(controller_dc8) X(controller_dcc) X(engagement) X(bookkeeping) X(other)
+#define KNTWR_UNIT_PHASE_ID(name) KNTWR_UNIT_PHASE_##name,
+enum kntwr_unit_phase { KNTWR_UNIT_PHASES(KNTWR_UNIT_PHASE_ID) KNTWR_UNIT_PHASE_COUNT };
+#undef KNTWR_UNIT_PHASE_ID
+#define KNTWR_UNIT_PHASE_WORDS (6u * KNTWR_UNIT_PHASE_COUNT) /* uint64 pairs: calls, total QPC ticks, max single-call QPC ticks */
 #define KNTWR_FORMATION_RANK_LABELS \
     "version", "policy_version", "effective", "assignment_entries", "solve_entries", "eligible", "refused", "commits", \
     "members", "bypassed_search", "old_solver_calls", "validation_members", "materialized_entries", "pair_cost_calls", "faults", "pending", \
@@ -1404,6 +1412,7 @@ typedef struct kntwr_status {
     uint32_t brain_stage_words[KNTWR_BRAIN_STAGE_WORDS]; /* Zero when off or before the first activation. */
     uint32_t army_regroup_words[KNTWR_ARMY_REGROUP_WORDS]; /* Ordinary owner memo route only. */
     uint32_t soldier_tail_words[KNTWR_SOLDIER_TAIL_WORDS];
+    uint32_t unit_update_phase_words[KNTWR_UNIT_PHASE_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1922,14 +1931,15 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,brain_stage_words) + KNTWR_BRAIN_STAGE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_regroup_words) &&
               KNTWR_BRAIN_STAGE_WORDS == 71u && KNTWR_ARMY_REGROUP_WORDS == 4u &&
               offsetof(kntwr_status,army_regroup_words) + KNTWR_ARMY_REGROUP_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_tail_words) &&
-              offsetof(kntwr_status,soldier_tail_words) + KNTWR_SOLDIER_TAIL_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,soldier_tail_words) + KNTWR_SOLDIER_TAIL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,unit_update_phase_words) &&
+              offsetof(kntwr_status,unit_update_phase_words) + KNTWR_UNIT_PHASE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
               KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_TIMER_STREAM == 0x40u && KNTWR_SAMPLE_STREAM == 0x80u &&
               KNTWR_RENDER_DIAGNOSTICS == 0x100u && KNTWR_BRAIN_STAGE_CENSUS == 0x200u && KNTWR_SOLDIER_WORK_TRACE == 0x400u &&
-              KNTWR_SOLDIER_TAIL_PROBE == 0x800u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF0FFFu &&
+              KNTWR_SOLDIER_TAIL_PROBE == 0x800u && KNTWR_UNIT_UPDATE_PHASES == 0x1000u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF1FFFu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
               KNTWR_DEFER_WORDS == 16u && KNTWR_DEFERRED_TICK_JOIN == 0x8u &&
