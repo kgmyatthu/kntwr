@@ -1219,9 +1219,20 @@ void TrackRun(const Tracker& left,const Tracker& right,const EffectRow* rows,U c
         run.fault=true;
     }
 }
+Visit TrackVisit(const Tracker& tracker,U serial,U member,U other) {
+    if (!L<U>(other,0x1f0)) return Visit::Done;
+    const U host=tracker.address;
+    if (L<U>(host,0x202c)>=L<U>(host,0x2028)) return Visit::Original;
+    U calls=0;
+    if (!TrackBound<true>(host,serial,tracker.bank,calls) || L<U>(member,0x44)==L<U>(other,0x44))
+        return Visit::Done;
+    Stage stage{};
+    stage.two=L<float>(Va(0x1325d14),0);
+    return port::TrackerDistance(stage,member,other)?Visit::Unit:Visit::Done;
+}
 // 52EE68..52EF65. Only a first tracker visit passing the worker distance gate
 // reaches the flag and pair vector. Both the slot search and growth need the live prefix.
-static void PublishUnitPair(U tracker,void* a,void* b) {
+void PublishUnitPair(U tracker,void* a,void* b) {
     struct Pair { U unit,count,aux; };
     const U unit=L<U>(reinterpret_cast<U>(b),0x1f0);
     static_cast<volatile B*>(a)[0x5ec]=1;

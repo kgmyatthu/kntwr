@@ -71,6 +71,7 @@ inline uint64_t membersBegin;
 inline uint64_t queueChildren;
 inline void Peak(U kind, U table, U type, U men, U slot, uint64_t elapsed, SolveCost before) {
     dominant.Note(type, elapsed, men);
+    samples::Callback(type,elapsed,solves.q-before.q);
     if (elapsed <= peaks[kind]) return;
     peaks[kind] = elapsed;
     const U index = kind == 0 ? samples::OtherTable : kind == 1 ? samples::FsmTable : samples::RelayoutTable;

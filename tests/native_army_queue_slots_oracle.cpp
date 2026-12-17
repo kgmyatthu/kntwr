@@ -482,6 +482,7 @@ void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_sol
     const float ctx[]={0,FLT_MAX};
     auto actual=rows;
     env.spatialSeed=true;
+    env.jointSeed=true;
     env.steep=true;
     env.searchGroups=&qs::RowDispatch::Search;
     env.rowContext=&qs::solverRows;
@@ -528,8 +529,20 @@ void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_sol
            workers,U(targets),n,shape,U(c.seeded),iterations,c.iterations,exactUs,sm::Micros(best),
            old.first,now.first,old.second,now.second);
     Check(now.first<=old.first && now.second<=old.second,"no worse than native worst or total cost");
-    if (!targets && shape==1)
-        Check(!c.seeded && c.steep && c.iterations*2<iterations,"skew ranks escape adjacent swaps after seed rejection");
+    if (!targets && shape==1) {
+        auto prior=rows;
+        auto baseline=env;
+        baseline.jointSeed=false;
+        baseline.searchGroups=&qs::RowDispatch::Search;
+        ns::Counters before{};
+        const auto begin=phases::Clock();
+        const auto outcome=ns::SolveWith(ns::kIndexed,false,ws,baseline,ctx,prior.data(),prior.data()+n,0,FLT_MAX,&eax,&before);
+        const auto elapsed=sm::Micros(phases::Clock()-begin);
+        Check(outcome==ns::kSolved && before.seedResult==ns::SeedIdentity &&
+              c.seedResult==ns::SeedRecovered && c.iterations*2<before.iterations,
+              "joint rank projection escapes the original identity seed");
+        printf("joint workers=%u n=%u iter=%u/%u us=%llu/%llu\n",workers,n,before.iterations,c.iterations,elapsed,sm::Micros(best));
+    }
     if (!targets && (n==shape || n==787))
         Check(c.seeded && c.iterations*2<=iterations,"at least halve displaced-line search");
     std::vector<U> normalized;

@@ -215,6 +215,7 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
     }
     g_total.nativeQ += nativeQ; g_total.kernelQ += kernelQ;
     kntwr_unit_phases::solves.q += nativeQ + kernelQ;
+    kntwr_army_samples::SolveElapsed(kntwr_army_samples::FormationSolve,nativeQ+kernelQ,c.iterations);
     kntwr_unit_phases::solves.iterations += c.iterations;
     if (g_pruneSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
         kntwr_army_samples::Search : kntwr_army_samples::SearchFallback);
@@ -256,6 +257,7 @@ U NativeLimited(NativeSolve native, const float* ctx, void* edx, Entry12* begin,
     const U eax = native(ctx, edx, begin, end, limit, thr);
     const LONGLONG t1 = Now();
     kntwr_unit_phases::solves.q += t1 - t0;
+    kntwr_army_samples::SolveElapsed(kntwr_army_samples::NativeStep,t1-t0,limit==1);
     if (limit == 1) ++kntwr_unit_phases::solves.iterations;
     if (sink) {
         g_total.limitedQ += static_cast<u64>(t1 - t0);
@@ -399,8 +401,10 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
         kntwr_army_samples::LocalSearch : kntwr_army_samples::LocalMiss);
     if (g_env.steep && m>=128) kntwr_army_samples::Count(c.steep ?
         kntwr_army_samples::Steep : kntwr_army_samples::SteepMiss);
-    if (g_env.spatialSeed && m>=128) kntwr_army_samples::Add(c.seeded ?
-        kntwr_army_samples::Seed : kntwr_army_samples::SeedFallback);
+    if (g_env.spatialSeed && m>=128) {
+        kntwr_army_samples::Add(c.seeded ? kntwr_army_samples::Seed : kntwr_army_samples::SeedFallback);
+        kntwr_army_samples::SeedOutcome(false,c.seedResult);
+    }
     if (g_env.rows && m>=128) kntwr_army_samples::Add(out==ntw_solver::kSolved ?
         kntwr_army_samples::ParallelRows : kntwr_army_samples::SerialRows);
     if (out == ntw_solver::kSolved) {
@@ -450,7 +454,9 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
             *reinterpret_cast<U*>(entries+8)=n;
             sm::Add(sm::Packed);
             sm::Add(sm::Limited);
-            kntwr_unit_phases::solves.q+=Now()-begin;
+            const auto elapsed=Now()-begin;
+            kntwr_unit_phases::solves.q+=elapsed;
+            sm::SolveElapsed(sm::ProjectedStep,elapsed,1);
             ++kntwr_unit_phases::solves.iterations;
             return true;
         }
@@ -493,7 +499,9 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
             ntw_solver::ListInitialized(g_env) && qs::CommitLimited(f, slots, rows, prefix, count);
         kntwr_army_samples::Add(predicted ? kntwr_army_samples::Limited : kntwr_army_samples::LimitedFallback);
         if (predicted) {
-            kntwr_unit_phases::solves.q += Now() - begin;
+            const auto elapsed=Now()-begin;
+            kntwr_unit_phases::solves.q+=elapsed;
+            sm::SolveElapsed(sm::ProjectedStep,elapsed,1);
             ++kntwr_unit_phases::solves.iterations;
         }
     }
@@ -633,9 +641,14 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
         eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
     }
     if (env.searchGroups && n>=384) sm::Note(c.grouped ? sm::LocalSearch : sm::LocalMiss);
-    if (env.spatialSeed && n>=128) sm::Add(c.seeded ? sm::TargetSeed : sm::TargetSeedFallback);
+    if (env.spatialSeed && n>=128) {
+        sm::Add(c.seeded ? sm::TargetSeed : sm::TargetSeedFallback);
+        sm::SeedOutcome(true,c.seedResult);
+    }
     if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
-    kntwr_unit_phases::solves.q += Now()-start;
+    const auto elapsed=Now()-start;
+    kntwr_unit_phases::solves.q+=elapsed;
+    sm::SolveElapsed(sm::RangedSolve,elapsed,c.iterations);
     kntwr_unit_phases::solves.iterations += c.iterations;
     sm::Add(solved ? sm::Target : sm::TargetFallback);
     return eax;
@@ -912,6 +925,8 @@ bool Start(const Binding& binding) {
     namespace qs = kntwr_army_queue_slots;
     g_wide = binding.targets && binding.mode == ModeMemo && qs::solverRows.dispatch;
     g_env.spatialSeed = binding.spatialSeed && binding.mode == ModeMemo;
+    static_assert(ntw_solver::SeedRecovered+1==kntwr_army_samples::seedKinds);
+    g_env.jointSeed=g_env.spatialSeed && kntwr_army_samples::jointSeed;
     g_env.steep = g_env.spatialSeed && kntwr_army_samples::steep;
     if (qs::solverRows.dispatch && binding.mode == ModeMemo) {
         g_env.rows = &qs::RowDispatch::Run;

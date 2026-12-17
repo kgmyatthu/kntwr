@@ -143,6 +143,11 @@ struct Tracker {
 };
 bool BindTracker(Tracker&, U address, bool full);
 bool TrackKey(const Tracker&, U serial, U& appends);
+// 52EDB0 for one borrowed host. Growth leaves this visit untouched; unit
+// publication, including its own possible growth, remains on the tick thread.
+enum class Visit : uint8_t { Original, Done, Unit };
+Visit TrackVisit(const Tracker&, U serial, U member, U other);
+void PublishUnitPair(U tracker,void* member,void* other);
 // Both trackers belong to the same exclusive chain. No growth or shared tail on a worker.
 void TrackRun(const Tracker& left, const Tracker& right, const EffectRow*, U count, EffectRun&, U& appends);
 bool ReplayRemainder(const Stage&, const Plan&, void* r, void* s);

@@ -43,11 +43,69 @@ inline uint64_t frequency, duration[5];
 inline U calls[5];
 inline uint64_t Micros(uint64_t q) { return q / frequency * 1000000 + q % frequency * 1000000 / frequency; }
 struct SlowRow { U va, n, men; uint64_t q, solver; };
-inline SlowRow slow[2][KNTWR_ARMY_DOMINANT_ROWS];
+inline SlowRow slow[3][KNTWR_ARMY_DOMINANT_ROWS];
 enum Part : U { CheckBounds, CheckFatigue, Geometry, Slots, R2, Fsm, Command, Reissue, Other, Parts };
 inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
 inline bool batch, reads, stageRows, bidCache, steep;
-inline bool projected;
+inline bool projected, jointSeed;
+// Only owner time inside the unit gate belongs to these solve buckets.
+// Site 18 also contains an army prepass, the worker barrier and list traversal.
+enum SolvePart : U { FormationSolve, RangedSolve, NativeStep, ProjectedStep, SolveParts };
+struct SolveTime { uint64_t q; U n, iterations; };
+struct TickCost {
+    uint64_t stage, prepare, units, longest;
+    U n, va;
+    SolveTime solves[SolveParts];
+    uint64_t callback[4];
+    U fsmCalls;
+};
+inline TickCost cost;
+inline bool insideUnit;
+constexpr U seedKinds=9, tickRows=32, tickStride=24;
+constexpr U mediumBase=2*seedKinds, tickBase=mediumBase+KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE;
+inline std::atomic<U> costs[tickBase+tickStride*tickRows];
+inline uint64_t ranks[tickRows];
+inline U smallest;
+inline void SeedOutcome(bool target,U reason) {
+    auto& w=costs[U(target)*seedKinds+reason];
+    const U n=w.load(std::memory_order_relaxed);
+    if (n!=UINT32_MAX) w.store(n+1,std::memory_order_relaxed);
+}
+inline void SolveElapsed(SolvePart part,uint64_t q,U iterations) {
+    if (!insideUnit) return;
+    auto& t=cost.solves[part];
+    ++t.n;
+    t.q+=q;
+    t.iterations+=iterations;
+}
+inline void Callback(U va,uint64_t elapsed,uint64_t solver) {
+    if (!insideUnit) return;
+    if (va==0x6488E0) ++cost.fsmCalls;
+    const U k=va==0x6488E0 ? 0 : va==0x564870 ? 1 : va==0x581AE0 ? 2 : 3;
+    if (elapsed>=solver) cost.callback[k]+=elapsed-solver;
+}
+inline void PublishTick() {
+    insideUnit=false;
+    if (cost.stage<=ranks[smallest]) return;
+    ranks[smallest]=cost.stage;
+    U at=tickBase+smallest*tickStride;
+    const auto put=[&](U value) { costs[at++].store(value,std::memory_order_relaxed); };
+    put(tick); put(U(Micros(cost.stage))); put(U(Micros(cost.prepare)));
+    put(cost.n); put(U(Micros(cost.units))); put(cost.va); put(U(Micros(cost.longest)));
+    uint64_t spent=0;
+    for (U k=0;k<SolveParts;++k) {
+        const auto& t=cost.solves[k];
+        spent+=t.q;
+        put(t.n); put(U(Micros(t.q)));
+        if (k<=RangedSolve) put(t.iterations);
+    }
+    put(cost.fsmCalls);
+    for (auto q:cost.callback) { put(U(Micros(q))); spent+=q; }
+    put(U(Micros(cost.units>=spent ? cost.units-spent : 0)));
+    const auto work=cost.units+cost.prepare;
+    put(U(Micros(cost.stage>=work ? cost.stage-work : 0)));
+    for (U i=0;i<tickRows;++i) if (ranks[i]<ranks[smallest]) smallest=i;
+}
 enum Projection : U {
     FlankSide, FlankCapacity, FlankStructure, FlankChanged, FlankLegacy,
     RowMissing, RowRole, RowSelected, RowChanged, RowOverlay, RowList, RowTail,
@@ -84,6 +142,7 @@ inline U DetailIndex(U va) {
 }
 inline uint64_t Clock() { LARGE_INTEGER now; QueryPerformanceCounter(&now); return now.QuadPart; }
 inline void BeginUnit() {
+    insideUnit=true;
     memset(current,0,sizeof current);
     memset(detailTime,0,sizeof detailTime);
 }
@@ -92,6 +151,10 @@ inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
     ++calls[i];
     duration[i] += q;
+    insideUnit=false;
+    ++cost.n;
+    cost.units+=q;
+    if (q>cost.longest) { cost.longest=q; cost.va=va; }
     if (i < 2) {
         uint64_t left = q;
         for (U k=0; k<Other; ++k) {
@@ -104,9 +167,9 @@ inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
             details[k].ticks+=detailTime[k];
             ++details[k].calls;
         }
-        return;
+        if (!i) return;
     }
-    auto& rows = slow[i >= 3];
+    auto& rows = slow[i==1 ? 2 : U(i>=3)];
     U k = 0;
     while (k < _countof(rows)-1 && rows[k].n && rows[k].va != va) ++k;
     auto& row = rows[k];
@@ -118,6 +181,7 @@ inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     row.men += men;
 }
 inline void PublishDurations() {
+    PublishTick();
     auto storeTime = [](U at, uint64_t q) {
         const auto us = Micros(q);
         counts[at].store(U(us),std::memory_order_relaxed);
@@ -144,14 +208,16 @@ inline void PublishDurations() {
         counts[Histogram+3*i+1].store(static_cast<U>(us), std::memory_order_relaxed);
         counts[Histogram+3*i+2].store(static_cast<U>(us >> 32), std::memory_order_relaxed);
     }
-    for (U bucket = 0; bucket < 2; ++bucket) {
+    for (U bucket = 0; bucket < 3; ++bucket) {
         for (U k = 0; k < KNTWR_ARMY_DOMINANT_ROWS; ++k) {
             const auto& row = slow[bucket][k];
             if (!row.n) break;
-            const U base = Dominant + (bucket*KNTWR_ARMY_DOMINANT_ROWS+k)*KNTWR_ARMY_DOMINANT_STRIDE;
+            const U base = bucket==2 ? mediumBase+k*KNTWR_ARMY_DOMINANT_STRIDE :
+                Dominant + (bucket*KNTWR_ARMY_DOMINANT_ROWS+k)*KNTWR_ARMY_DOMINANT_STRIDE;
+            auto* out=bucket==2 ? costs : counts;
             const uint64_t us = Micros(row.q), nested = Micros(row.solver);
             const U data[] = {row.va,row.n,U(us),U(us>>32),U(nested),U(nested>>32),row.men};
-            for (U j=0; j<_countof(data); ++j) counts[base+j].store(data[j],std::memory_order_relaxed);
+            for (U j=0; j<_countof(data); ++j) out[base+j].store(data[j],std::memory_order_relaxed);
         }
     }
 }
@@ -227,6 +293,11 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(calls, 0, sizeof calls);
     memset(duration, 0, sizeof duration);
     memset(slow, 0, sizeof slow);
+    cost={};
+    insideUnit=jointSeed=false;
+    smallest=0;
+    memset(ranks,0,sizeof ranks);
+    for (auto& w:costs) w.store(0,std::memory_order_relaxed);
     memset(ordinary, 0, sizeof ordinary);
     reissueTicks = 0;
     batch = reads = filter = false;

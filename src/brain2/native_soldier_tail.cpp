@@ -35,6 +35,14 @@ using Batch = uint64_t[KNTWR_BATCH_COUNT];
 Batch stageBatch, totals[2];
 using Compact = uint64_t[KNTWR_COMPACT_COUNT];
 Compact stageCompact, compactTotals;
+using Paths = uint64_t[KNTWR_PATH_COUNT];
+Paths stagePaths, pathTotals[2];
+void MergePaths(Paths& into, const Paths& from) {
+    for (U k = 0; k < KNTWR_PATH_COUNT; ++k) {
+        if (k < KNTWR_PATH_target_va) into[k] += from[k];
+        else if (from[k]) into[k] = from[k];
+    }
+}
 bool IsTable(U field) {
     return field == KNTWR_COMPACT_node_va || field == KNTWR_COMPACT_queue_va || field == KNTWR_COMPACT_watcher_va ||
            field == KNTWR_COMPACT_predicate_va || field == KNTWR_COMPACT_provider_va;
@@ -62,11 +70,11 @@ struct RosterChoice {
     U unit, count, members, last, best, index, serial, bounds;
     float distance;
 };
-enum class Lane : B { Hold, Turn, Back, Side };
+enum class Lane : B { Hold, Turn, Back, Side, Request, Strike };
 struct Acquisition {
-    U previous, region;
+    U previous, region, action;
     Lane lane;
-    bool resetLatch;
+    bool resetLatch, engage;
     uint16_t heading;
     float x, z;
     LONG unchanged;
@@ -98,6 +106,9 @@ constexpr U Forward = 256, Reverse = 512, MarkOnly = 1024;
 struct Begin {
     U watcher, unit, order, radius, scale, heading, request[16];
     U reuse, polygon, lastId, previous[16];
+    U fresh, old;
+    B slot;
+    bool used, installing, recycled;
 };
 struct Mark { U stage, serial, watcher; };
 std::vector<Mark> lastLinked;
@@ -125,6 +136,7 @@ struct alignas(64) ChunkResult {
     uint64_t ticks[2];
     U counts[KNTWR_TAIL_REASON_COUNT];
     Compact compact;
+    Paths paths;
     U releaseCount, serialCount;
     B serialSlots[Chunk];
     U candidates, newCount, leaves, reissues, adjusted, repeated, sameWatcher, retired;
@@ -139,16 +151,20 @@ struct alignas(64) ChunkResult {
     std::vector<Weights> weights;
     std::vector<Search> searches;
     std::vector<Begin> begins;
+    std::vector<B> requests;
+    std::vector<U> expandedMembers;
+    struct Pair { U a, target; };
+    std::vector<Pair> pairs;
     std::vector<Visit> visits;
     MeleeCounts melee;
-    U owners, expanded, region, folded, blocked, contactCount, visited;
+    U owners, expanded, region, folded, blocked, contactCount, visited, groupSearches;
     std::vector<EffectGroup> groups;
     std::vector<uint16_t> touched;
     std::vector<U> neighbors;
     U touchedCount, neighborCount;
     bool opaque;
-    void Detach(U a, B slot) {
-        releases[releaseCount++] = {D(a + 0x39c), D(a + 0x3c8), slot, B(D(a + 0x3bc))};
+    void Detach(U a, B offset) {
+        releases[releaseCount++] = {D(a + 0x39c), D(a + 0x3c8), offset, B(D(a + 0x3bc))};
         D(a + 0x39c) = D(a + 0x3bc) = D(a + 0x3c8) = 0;
     }
     EffectGroup& GroupFor(U owner) {
@@ -1581,7 +1597,7 @@ struct Job {
     bool cache, search, full, melee;
     int epoch;
 };
-enum : B { Refused, Conflict, Quiet, QuietBlocked, Native, Idle, RebuildIdle, StopWithReleases, Death, Follow, Reissue, Melee, InstallIdle, InstallPose };
+enum : B { Refused, Conflict, Quiet, QuietBlocked, Native, Idle, RebuildIdle, StopWithReleases, Death, Follow, Reissue, Melee, Pursue, InstallIdle, InstallPose };
 
 bool SoldierEntry(U entry) {
     return entry == 0x66ce00 || entry == 0x6f50f0 || entry == 0x602eb0 || entry == 0x5fceb0;
@@ -1654,17 +1670,53 @@ bool SideStep(const Search& s, Acquisition& m) {
     return true;
 }
 
+bool PreparePursuit(U a, U target, const Job& job, Begin& b, bool melee);
+void StartPursuit(U a, Begin& b, bool melee, ChunkResult& out);
+
+// 659B70: equal weights, two actor-keyed draws. Select from the same
+// non-empty clips without touching the shared 14DEF80 picker or model seed.
+U StrikeClip(U a, U delta, U& seed) {
+    if (D(a + 0x444) || Byte(a + 0x458)) return 0;
+    seed = guard::NextSeed(seed);
+    const float scale = g::Load<float>(delta + 0x131a7ac);
+    if (!g::Above(g::Load<float>(delta + 0x1318038), g::Mul(float(seed >> 16), scale))) return 0;
+    seed = guard::NextSeed(seed);
+    const U start = D(delta + 0x1452100), count = D(delta + 0x1452104);
+    if (!count) return 0;
+    const U clips = D(D(D(a + 0x218)) + 0x2c);
+    U n = 0;
+    for (U i = 0; i < count; ++i) n += D(clips + (start+i)*24 + 20) != 0;
+    if (!n) return 0;
+    const float threshold = g::Mul(float(n), g::Mul(float(seed >> 16), scale));
+    U rank = 0;
+    for (U i = 0; i < count; ++i)
+        if (D(clips + (start+i)*24 + 20) && !g::Above(threshold, float(++rank))) return start+i;
+    return 0;
+}
+
 // Admit a complete +08 occurrence, not just a speculative query. A failed
 // proof leaves the original prepared search available to the ordered step.
-bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result& result, MeleeCounts& counts) {
+bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
     const U a = s.actor, delta = job.delta, target = s.approach.target;
+    auto& counts = out.melee;
     const auto reject = [](U& counter) { ++counter; return false; };
     if (!job.melee || !s.ordinal || s.contacts > D(delta + 0x14525ac) || (s.contacts && !D(delta + 0x14525c0)) ||
         s.end - s.first > D(delta + 0x14dec68)) return reject(counts.disabled);
-    if (s.refusal || s.mode == 2 || s.groups || !Byte(a + 0x23c) || !target ||
-        D(a + 0x240) != D(a + 0x28) || D(D(a + 0x28) + 8) != job.streams.model ||
-        !s.unit || (!s.best && (!PureCandidate(a, target, delta) ||
-        !reinterpret_cast<B(__thiscall*)(U,U)>(delta + 0x6795a0)(a + 0x274, a)))) return reject(counts.tracker);
+    const auto tracker = [&](U why) { ++out.paths[why]; return reject(counts.tracker); };
+    const bool destination = s.mode == 2;
+    if (destination && (s.refusal || D(a + 0x444) ||
+        !g::Above(s.approach.distance, g::Load<float>(delta + 0x1335a08)))) return tracker(KNTWR_PATH_tracker_mode);
+    if (s.refusal || !Byte(a + 0x23c) || !s.unit || D(a + 0x240) != D(a + 0x28) ||
+        D(D(a + 0x28) + 8) != job.streams.model) return tracker(KNTWR_PATH_tracker_setup);
+    if (s.groups) for (U i = s.first; i < s.end; ++i) {
+        const auto& v = out.visits[i];
+        if (v.group && D(MemberGroup(v.other, delta) + 0x66c) > D(delta + 0x14525c0))
+            return tracker(KNTWR_PATH_tracker_group);
+    }
+    if (!destination && !target && (!s.facingUnit || D(a + 0x284) || D(a + 0x288) <= 1))
+        return tracker(KNTWR_PATH_tracker_missing);
+    if (target && !s.best && (!PureCandidate(a, target, delta) ||
+        !reinterpret_cast<B(__thiscall*)(U,U)>(delta + 0x6795a0)(a + 0x274, a))) return tracker(KNTWR_PATH_tracker_invalid);
     // 66C160 or 658F7D, with no installer, parent or secondary watcher.
     if (D(D(a) + 0xc) != delta + 0x66ce00 || Byte(a + 0xb5) || D(a + 0x628) || D(a + 0x1ec) ||
         D(a + 0x10) || D(a + 0x18) || D(a + 0x5b8) || Byte(a + 0x5c0) ||
@@ -1677,7 +1729,7 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
     m.previous = D(a + 0x284);
     m.region = UINT32_MAX;
     if (p.blocked && (!p.resolved || !s.mode)) return reject(counts.reach);
-    if (s.best || !p.reachable) {
+    if (target && (s.best || !p.reachable)) {
         const float dy = g::Sub(g::Load<float>(a, 0x4c), g::Load<float>(target, 0x4c));
         if (!g::Above(g::Load<float>(dy < 0.f ? a : target, 0x54), std::fabs(dy))) return reject(counts.reach);
         const U own = LanePolygon(a, job.streams.model, m.region);
@@ -1689,9 +1741,26 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
         g::Load<int>(delta + 0x14d0a7c) > job.epoch)) return reject(counts.reach);
     const float dx = g::Sub(p.endX, p.x), dz = g::Sub(p.endZ, p.z);
     const float distance = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(g::Add(g::Mul(dx, dx), g::Mul(dz, dz)))));
-    const bool close = !D(a + 0x178) && g::Above(g::Load<float>(delta + 0x1325d1c), distance);
-    if (close && p.clear) return reject(counts.close); // 659B70 and the engagement manager
-    if (Byte(a + 0x29c) || D(a + 0x444) || (!Byte(a + 0x117) && Byte(a + 0x458) == 1)) {
+    const bool close = target && !D(a + 0x178) && g::Above(g::Load<float>(delta + 0x1325d1c), distance);
+    U seed = guard::IdleSeed(job.streams.seed, job.streams.tick, s.identity);
+    if (close && p.clear) {
+        const U vt = D(target), mount = D(vt + 0x9c) - delta;
+        ++out.paths[mount == 0x461180 ? KNTWR_PATH_close_actor : mount == 0x4470b0 ?
+                    KNTWR_PATH_close_mount : KNTWR_PATH_close_other];
+        out.paths[KNTWR_PATH_target_va] = vt - delta;
+        if (Byte(target + 0x35b) == 1 && !Byte(target + 0x2e4) && D(target + 0x2d4)) {
+            const U watcher = D(target + 0x2d4);
+            ++out.paths[D(watcher + 0x3c) == delta + 0x461180 ? KNTWR_PATH_watcher_null : KNTWR_PATH_watcher_other];
+            out.paths[KNTWR_PATH_watcher_va] = watcher - delta;
+        }
+        m.action = StrikeClip(a, delta, seed);
+        if (m.action) m.lane = Lane::Strike;
+        else m.engage = true;
+    }
+    if (destination) m.lane = Lane::Request;
+    else if (!target) {
+        m.lane = Lane::Turn;
+    } else if (m.lane == Lane::Strike || Byte(a + 0x29c) || D(a + 0x444) || (!Byte(a + 0x117) && Byte(a + 0x458) == 1)) {
         m.resetLatch = Byte(a + 0x117) == 1;
     } else if (p.closeLeft && p.closeRight) {
         m.lane = Lane::Back;
@@ -1704,10 +1773,18 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
             (D(s.owner + 0x6ec) || D(other + 0x6ec))) return reject(counts.submit);
         if (s.mode != 1 || !SideStep(s, m)) m.lane = Lane::Turn;
     } else if (close) {
-        if (g::Above(g::Load<float>(delta + 0x1331bc4), distance)) return reject(counts.close);
-        m.lane = Lane::Turn;
+        if (g::Above(g::Load<float>(delta + 0x1331bc4), distance)) {
+            const U slot = D(D(a) + 0xf0) - delta;
+            if (slot != 0x462cb0 && slot != 0x447880) return reject(counts.close);
+            if (slot == 0x462cb0) {
+                m.lane = Lane::Back;
+                m.heading = Bearing(dx, dz, delta);
+                m.x = g::Sub(p.x, dx);
+                m.z = g::Sub(p.z, dz);
+            } else m.lane = Lane::Turn;
+        } else m.lane = Lane::Turn;
     } else if (!p.destination || (!D(a + 0x254) && !D(a + 0x250)) || !s.route || s.route - 6 <= 1) {
-        return reject(counts.submit); // 659520 -> 7FC030 / 8021E0
+        m.lane = Lane::Request;
     }
     if (m.lane != Lane::Hold) {
         if (D(a + 0x178) || D(a + 0x98) || D(a + 0x170) || !D(a + 0xf8) || Byte(a + 0xb4) ||
@@ -1716,16 +1793,25 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
         if (m.lane == Lane::Turn) {
             // 659DA0 draws only on a free actor. Reserve its private draw,
             // but leave actual clip starts (666730) and their effects ordered.
-            if (!Byte(a + 0x458) && (guard::NextSeed(guard::IdleSeed(job.streams.seed, job.streams.tick, s.identity)) >> 16) < 6554)
-                return reject(counts.close);
-            m.heading = Bearing(dx, dz, delta);
+            if (!Byte(a + 0x458) && (guard::NextSeed(seed) >> 16) < 6554) return reject(counts.close);
+            m.heading = target ? Bearing(dx, dz, delta) : s.facing;
         }
     }
     cache.acquired = true;
     cache.clearsHolder = m.lane != Lane::Hold;
+    cache.submitting = m.lane == Lane::Request;
     result = guard::SplitCandidate(a, delta, cache);
-    cache.acquired = cache.clearsHolder = false;
+    cache.acquired = cache.clearsHolder = cache.submitting = false;
     if (result.reason != guard::Reason::LocalQuiet || result.flags != guard::NativeStep) return reject(counts.tail);
+    if (m.lane == Lane::Request) {
+        auto& b = out.begins.emplace_back();
+        if (!PreparePursuit(a, target, job, b, true)) {
+            out.begins.pop_back();
+            ++out.paths[KNTWR_PATH_fallbacks];
+            return reject(counts.submit);
+        }
+        m.action = U(out.begins.size()) - 1;
+    }
     m.unchanged = m.lane == Lane::Hold && m.previous == target && D(a + 0x298) == target &&
                   !(m.resetLatch && Byte(a + 0x29c)) && Byte(a + 0x294) == p.destination &&
                   (!p.destination || (D(a + 0x28c) == std::bit_cast<U>(p.endX) && D(a + 0x290) == std::bit_cast<U>(p.endZ)));
@@ -1746,6 +1832,8 @@ void __fastcall PrivateMelee(U node) {
         D(node + 0x60) = D(a + 0x424);
         D(node + 0x64) = D(a + 0x42c);
     }
+    // 6771F2 -> 677427 bypasses the tracker even when a query won.
+    if (s.mode == 2) return StartPursuit(a, dispatch.out->begins[m.action], true, *dispatch.out);
     // Valid branch of 6671A0. The reference delta is published separately.
     if (s.best) {
         D(node + 0x58) = s.best;
@@ -1756,10 +1844,17 @@ void __fastcall PrivateMelee(U node) {
         Byte(node + 0x68) = 0;
     }
     if (m.resetLatch) Byte(node + 0x70) = 0;
+    if (m.engage) dispatch.out->pairs.push_back({a, s.approach.target});
     if (m.lane == Lane::Hold) return;
+    if (m.lane == Lane::Request) return StartPursuit(a, dispatch.out->begins[m.action], true, *dispatch.out);
     // 66B9D0 and 655B80 both run 6595A0 -> 8120F0. Defer only
     // the intrusive releases; native clears the holder and both labels.
     if (D(a + 0x39c) || D(a + 0x3bc)) dispatch.out->Detach(a, dispatch.slot);
+    if (m.lane == Lane::Strike) {
+        reinterpret_cast<void(__thiscall*)(U,U,U,U,float)>(delta + 0x6666e0)(a, m.action, 1, 0, 1.f);
+        *reinterpret_cast<uint16_t*>(node + 0x71) = 1;
+        return;
+    }
     U pose[]{D(a + 0x48), D(a + 0x4c), D(a + 0x50), m.heading, 0};
     if (m.lane == Lane::Turn)
         return reinterpret_cast<void(__thiscall*)(U,U*,U)>(delta + 0x66b9d0)(a, pose, 0);
@@ -1801,10 +1896,13 @@ void StepMelee(Search& s, ChunkResult& out, MeleeDispatch& dispatch, B slot) {
     case Lane::Turn: ++counts.turns; break;
     case Lane::Back: ++counts.backs; break;
     case Lane::Side: ++counts.sides; break;
+    case Lane::Request: ++out.paths[KNTWR_PATH_melee]; break;
+    case Lane::Strike: ++out.paths[KNTWR_PATH_near]; break;
     }
     // The unit key only partitions work. A null unit still has a single
     // owner, and no target count is read during the publication dispatch.
-    if (s.best && s.best != m.previous) {
+    if (!s.approach.target && s.mode != 2) ++out.paths[KNTWR_PATH_cooldown];
+    if (s.mode != 2 && s.best && s.best != m.previous) {
         const auto reference = [&](U who, U change) {
             out.GroupFor(D(who + 0x1f0) | 1).effects.push_back({who, 0, change, nullptr});
             ++counts.references;
@@ -1835,7 +1933,22 @@ void StepMelee(Search& s, ChunkResult& out, MeleeDispatch& dispatch, B slot) {
         if (v.reverseOwner && !v.duplicate)
             out.GroupFor(v.reverseOwner).effects.push_back({v.other, a, s.identity, &s, bool(v.nearPair)});
     }
-    if (n) out.expanded = out.neighbors[n-1];
+    if (s.groups) {
+        ++out.groupSearches;
+        U written = 0;
+        for (U i = s.end; i > s.first; --i) {
+            const auto& v = out.visits[i-1];
+            if (!v.other) continue;
+            const U group = v.group ? MemberGroup(v.other, nodeDelta) : 0;
+            const U count = group ? D(group + 0x66c) : 1;
+            if (written >= count) continue;
+            if (out.expandedMembers.size() < count) out.expandedMembers.resize(count);
+            const U* source = group ? reinterpret_cast<const U*>(D(group + 0x670)) : &v.other;
+            std::memcpy(out.expandedMembers.data() + written, source + written, 4*(count-written));
+            out.expanded = out.expandedMembers[0];
+            written = count;
+        }
+    } else if (n) out.expanded = out.neighbors[n-1];
     s.covered = 1;
 }
 
@@ -1902,10 +2015,14 @@ void PublishMelee(U pool, const Job& job) {
         contacts += out.contactCount;
         blocked += out.blocked;
         afterSearch.uses += out.visited;
+        stageBatch[KNTWR_BATCH_group_search] += out.groupSearches;
         if (out.touchedCount) std::memcpy(reinterpret_cast<void*>(D(nodeDelta + 0x14dec70)), out.touched.data(), 2*out.touchedCount);
         if (out.neighborCount) {
             std::memcpy(reinterpret_cast<void*>(D(nodeDelta + 0x14525b4)), out.neighbors.data(), 4*out.neighborCount);
-            D(D(nodeDelta + 0x14525c8)) = out.expanded;
+            auto* expanded = reinterpret_cast<U*>(D(nodeDelta + 0x14525c8));
+            if (out.expanded) expanded[0] = out.expanded;
+            if (out.expandedMembers.size() > 1)
+                std::memcpy(expanded+1, out.expandedMembers.data()+1, (out.expandedMembers.size()-1)*4);
         }
         if (out.region != UINT32_MAX) D(D(nodeDelta + 0x14d0a78)) = out.region;
         for (U j = 0; j < out.owners; ++j) {
@@ -2001,13 +2118,18 @@ bool Project(U a, U delta, U model, U unit, U heading, U* output) {
     return true;
 }
 
-// Recheck the branch before publishing anything. The old node destructor
-// 623A70 and the pre-begin hook only touch this soldier on this arm.
-bool MoveBegin(U a, U delta) {
+bool QuietBegin(U a, U delta) {
     const auto speed2 = [a](U offset) {
         const float v = g::Mul(g::Load<float>(a, offset), g::Load<float>(a, 0x6c));
         return g::Mul(v, v);
     };
+    return !D(a + 0x4e8) && (D(a + 0x1b8) == 0xd ||
+        !g::Above(g::Add(speed2(0xc8), speed2(0xcc)), g::Load<float>(delta + 0x1325d20)));
+}
+
+// Recheck the branch before publishing anything. The old node destructor
+// 623A70 and the pre-begin hook only touch this soldier on this arm.
+bool MoveBegin(U a, U delta) {
     return D(a) == delta + 0x1333714 && Byte(a + 0xec) == 1 && !g::Load<uint16_t>(a, 0xb4) &&
         !D(a + 0x628) && !D(a + 0x1ec) && !D(a + 0x18) && !D(a + 0x10) && !D(a + 0x224) &&
         !Byte(a + 0x5c0) && !(Byte(a + 0x5ab) == 1 && !Byte(a + 0x534)) &&
@@ -2015,9 +2137,7 @@ bool MoveBegin(U a, U delta) {
         D(a + 0x2d4) == delta + 0x13493b8 && D(a + 0x2dc) == a + 0x2cc &&
         D(a + 0x2cc) == a && D(a + 0x2e0) == a + 0x228 && D(a + 0x228) == a &&
         (Byte(a + 0x35d) != 1 || D(a + 0x2d0) == a + 0x228) &&
-        D(a + 0x22c) == delta + 0x1348b44 && D(a + 0x230) == a && Byte(a + 0x2c4) == 1 &&
-        D(a + 0x39c) && !D(a + 0x4e8) && (D(a + 0x1b8) == 0xd ||
-        !g::Above(g::Add(speed2(0xc8), speed2(0xcc)), g::Load<float>(delta + 0x1325d20)));
+        D(a + 0x22c) == delta + 0x1348b44 && D(a + 0x230) == a && Byte(a + 0x2c4) == 1 && QuietBegin(a, delta);
 }
 
 // 67A790 -> 6498B0: a uniform 2x2 stencil contributes exactly one id, no
@@ -2045,7 +2165,7 @@ U UniformPolygon(U model, const U* point, U& id) {
 // 7FC030's five lookups, before the first manager write at 7FC085.
 void PrepareReuse(U a, U model, Begin& b) {
     const U old = D(a + 0x39c), paths = D(model + 0xb4);
-    if (Byte(old + 0x20) != 1 || Byte(old + 0x21) != 1 || !paths || D(D(paths) + 8) != model) return;
+    if (!old || Byte(old + 0x20) != 1 || Byte(old + 0x21) != 1 || !paths || D(D(paths) + 8) != model) return;
     const U* prior = reinterpret_cast<const U*>(old + 0x24);
     const U* next = b.request;
     if (prior[14] != next[14] || B(prior[13]) != B(next[13]) || B(prior[15]) != B(next[15]) ||
@@ -2062,6 +2182,64 @@ void PrepareReuse(U a, U model, Begin& b) {
     if ((mode && mode <= 5 && kind == U(mode != 2)) || D(old + 0x68) != b.polygon) return;
     b.reuse = old;
     std::memcpy(b.previous, prior, sizeof(b.previous));
+}
+
+// 8021E0 -> 8022B5 produces an immediately completed, edge-free root.
+// A failed reuse proof is not itself evidence that 7FC030 would fail.
+bool DirectRequest(U a, const Job& job, Begin& b) {
+    const U model = job.streams.model, delta = job.delta;
+    if (!model || D(D(a + 0x28) + 8) != model || Byte(model + 0x54) ||
+        (soldierFlags & (KNTWR_NO_SOLDIER_COMPACT | KNTWR_NO_SOLDIER_REUSE)) ||
+        !D(delta + 0x14d0a70) || D(delta + 0x14d0a74) || g::Load<int>(delta + 0x14d0a7c) > job.epoch) return false;
+    const U paths = D(model + 0xb4), old = b.old = D(a + 0x39c);
+    if (!paths || D(paths) != D(a + 0x28) || (old && D(old + 4) != D(paths))) return false;
+    if (b.reuse) {
+        if (D(old + 0x64)) return false;
+        if (const U parent = D(old + 12)) {
+            if (D(parent + 12) || D(parent + 4) != D(paths) || D(parent + 0x64) ||
+                D(parent + 0x68) != b.polygon) return false;
+            // 801FA0 always references the root, not the previous child.
+            b.reuse = parent;
+        }
+        return true;
+    }
+    const U polygon = UniformPolygon(model, b.request + 1, b.lastId);
+    if (!polygon || polygon != UniformPolygon(model, b.request + 6, b.lastId) || D(polygon + 0x24) ||
+        D(polygon + 0x18) == 1 || !D(polygon + 12)) return false;
+    const U predicate = D(D(polygon + 12)) - delta;
+    if (predicate != 0x447880 && (predicate != 0x7ff170 || Byte(polygon + 0x10) != 1)) return false;
+    if (old && Byte(old + 0x20) == 1 && Byte(old + 0x21) == 1 && D(old + 0x68) == polygon &&
+        D(old + 0x5c) == b.request[14] && Byte(old + 0x58) == B(b.request[13]) &&
+        Byte(old + 0x60) == B(b.request[15]) &&
+        g::Load<float>(old, 0x50) >= std::bit_cast<float>(b.request[11])) return false;
+    b.polygon = polygon;
+    return true;
+}
+
+// 678077 and 66D8BD read the other soldier twice. Snapshot the one
+// unframed point, speed and 63EFA0 request together before motion starts.
+bool PreparePursuit(U a, U target, const Job& job, Begin& b, bool melee) {
+    const U delta = job.delta;
+    if (D(a) != delta + 0x1333714 || !D(a + 0x44) || Byte(a + 0x174) ||
+        D(a + 0x3bc) > 4 || (D(a + 0x3bc) && !D(a + 0x398)) ||
+        (D(a + 0x3c8) && (!D(a + 0x3bc) || !D(a + 0x3cc))) ||
+        (target && (D(target + 0x10) || D(target + 0x18) || D(D(target + 0x28) + 8) != job.streams.model)) ||
+        (Byte(a + 0x35b) == 1 && !Byte(a + 0x2e4) && D(D(a + 0x2d4) + 0x14) != delta + 0x462cb0)) return false;
+    U point[5];
+    if (target) reinterpret_cast<U(__thiscall*)(U,U*)>(delta + 0x659480)(target, point);
+    else std::memcpy(point, reinterpret_cast<void*>(a + 0x25c), sizeof(point));
+    if (point[3] || point[4]) return false;
+    reinterpret_cast<U(__thiscall*)(U,U*,const U*,U,U)>(delta + 0x63efa0)(a, b.request, point, 0, 3);
+    bool changed = false;
+    if (D(a + 0x3bc) && !g::LabelsMatch(a + 0x394, [](U base,U,U) { return base != 0; }, changed)) return false;
+    if (!changed) PrepareReuse(a, job.streams.model, b);
+    if (!DirectRequest(a, job, b)) return false;
+    const float dx = g::Sub(g::Load<float>(a, 0x48), std::bit_cast<float>(point[0]));
+    const float dz = g::Sub(g::Load<float>(a, 0x50), std::bit_cast<float>(point[2]));
+    const bool nearPoint = g::Above(g::Load<float>(delta + 0x1325d54), g::Add(g::Mul(dx, dx), g::Mul(dz, dz)));
+    b.scale = D(D(a + 0x1e8) + (melee ? nearPoint ? 0x1c : 0x20 : 0x2c));
+    if (!target) b.heading = 1 | (U(g::Load<uint16_t>(a, 0x270)) << 16) | (U(nearPoint) << 8);
+    return true;
 }
 
 bool PrepareBegin(U a, U delta, ChunkResult& out) {
@@ -2137,6 +2315,7 @@ __declspec(naked) void __fastcall Submit(U /*a*/, const U* /*request*/, U /*labe
         lea ebx, [edi+394h]
         mov esi, 3
         mov [esp+0fh], dl
+        mov dh, 1 // 65994C: first post-gather commit even when +414 is zero
         // 80DB77 writes a 16-bit heading. The next two bytes are
         // padding, but 6598A3 and 80B742 copy them to both destinations.
         mov word ptr [esp+46h], 0
@@ -2174,6 +2353,28 @@ __declspec(naked) void __fastcall FinishBegin(U /*a*/, U /*delta*/) {
     }
 }
 
+// 7FE270 / 7ED150 / 811D20, transferring the child's parent reference.
+// In a reservation pass the first pending append is the logical successor
+// of the old tail, but does not become visible until after the worker join.
+void UnlinkChild(U paths, U old, U pending = 0) {
+    D(old + 8) = 0;
+    const U prev = D(old + 0x10), next = D(old + 0x14);
+    if (D(paths + 0x15c) == old) D(paths + 0x15c) = next;
+    if (prev) D(prev + 0x14) = next;
+    if (next) D(next + 0x10) = prev;
+    else {
+        D(paths + 0x160) = prev;
+        D(old + 0x14) = pending;
+    }
+    const U before = D(old + 0x18), after = D(old + 0x1c);
+    if (D(paths + 0x164) == old) D(paths + 0x164) = after;
+    if (D(paths + 0x168) == old) D(paths + 0x168) = before;
+    if (D(paths + 0x16c) == old) D(paths + 0x16c) = before;
+    if (before) D(before + 0x1c) = after;
+    if (after) D(after + 0x18) = before;
+    D(old + 0x18) = D(old + 0x1c) = 0;
+}
+
 // One owner batch, streamed through Walk's live roster loop. A separate
 // pass would reorder releases across stock callbacks and miss rebased slots.
 // 7FC085 -> 7EBE50 -> 801FA0 -> 811930. The new wrapper references the
@@ -2206,21 +2407,7 @@ struct RequestBatch {
         if (!D(paths + 0x15c)) D(paths + 0x15c) = fresh;
         D(paths + 0x160) = fresh;
         if (parent == root && D(old + 8) == 1 && !Byte(model + 0x54)) {
-            // 7FE270 / 7ED150 / 811D20 unlink both intrusive lists.
-            // The released root stays live through the transfer. +708
-            // and root+8 each get one increment and one decrement.
-            D(old + 8) = 0;
-            const U prev = D(old + 0x10), next = D(old + 0x14);
-            if (D(paths + 0x15c) == old) D(paths + 0x15c) = next;
-            if (prev) D(prev + 0x14) = next;
-            if (next) D(next + 0x10) = prev;
-            const U before = D(old + 0x18), after = D(old + 0x1c);
-            if (D(paths + 0x164) == old) D(paths + 0x164) = after;
-            if (D(paths + 0x168) == old) D(paths + 0x168) = before;
-            if (D(paths + 0x16c) == old) D(paths + 0x16c) = before;
-            if (before) D(before + 0x1c) = after;
-            if (after) D(after + 0x18) = before;
-            D(old + 0x18) = D(old + 0x1c) = 0;
+            UnlinkChild(paths, old);
             D(old) = D(paths + 0x170);
             D(paths + 0x170) = old;
         } else {
@@ -2268,14 +2455,30 @@ void InstallBegin(U a, U delta, const Begin& b) {
     Byte(a + 0xef) = D(a + 0x1c4) != 1;
 }
 
+// Each reserved wrapper is private through the B join. Only the owner
+// changes the free/active lists, manager counters and old references.
+void FillRequest(U a, Begin& b) {
+    const U w = b.fresh;
+    D(w + 4) = D(a + 0x28);
+    D(w + 8) = 1;
+    D(w + 12) = b.reuse;
+    D(w + 0x18) = D(w + 0x1c) = D(w + 0x64) = 0;
+    *reinterpret_cast<uint16_t*>(w + 0x20) = 0x101;
+    WriteRequest(w, b.request);
+    D(w + 0x68) = b.polygon;
+    Byte(w + 0x6c) = b.reuse ? Byte(b.reuse + 0x6c) : 0;
+    D(a + 0x39c) = w;
+    b.used = true;
+}
+
 // 80BFFA -> 80DA94: a path without intervening edges selects the
 // unframed endpoint. No subjects, queue, callback or shared polygon scratch.
-bool DirectBegin(U a, U delta, const Begin& b) {
-    InstallBegin(a, delta, b);
-    WriteRequest(b.reuse, b.request);
+bool DirectRoute(U a, U delta, Begin& b) {
+    if (b.fresh) FillRequest(a, b);
+    else WriteRequest(b.reuse, b.request);
     D(a + 0x3a0) = D(a + 0x3a8) = 0;
     Byte(a + 0x3a4) = 1;
-    const bool heading = Byte(a + 0x408) != 0;
+    const bool heading = Byte(a + 0x41a) || Byte(a + 0x418);
     D(a + 0x424) = b.request[6];
     D(a + 0x428) = b.request[7];
     D(a + 0x42c) = b.request[8];
@@ -2283,9 +2486,9 @@ bool DirectBegin(U a, U delta, const Begin& b) {
         Bearing(g::Sub(std::bit_cast<float>(b.request[6]), g::Load<float>(a, 0x48)),
                 g::Sub(std::bit_cast<float>(b.request[8]), g::Load<float>(a, 0x50)), delta);
     D(a + 0x434) = 0;
-    D(a + 0x438) = heading ? 0x430 : 0x11;
-    D(a + 0x390) = 4;
-    Submit(a, b.request, 0, delta + 0x659a28);
+    // The native post-gather suffix applies the full option set, including
+    // 677473's mode-2 final-facing and short-destination flags.
+    Submit(a, b.request, 0, delta + 0x659945);
     D(a + 0x43c) = 0;
     // +184==2 alone is not a gather. 659779 also needs the stopped
     // latch, which the preceding controller exit may have cleared.
@@ -2293,8 +2496,123 @@ bool DirectBegin(U a, U delta, const Begin& b) {
     // Detach the wrapper there and retire it in roster order on the owner.
     const bool retire = Byte(a + 0x117) == 1 && D(a + 0x184) == 2;
     if (retire) D(a + 0x39c) = 0;
-    FinishBegin(a, delta);
     return retire;
+}
+
+void StartPursuit(U a, Begin& b, bool melee, ChunkResult& out) {
+    reinterpret_cast<Step>(nodeDelta + 0x6543b0)(a);
+    std::memcpy(reinterpret_cast<void*>(a + 0x3f4), b.request + 6, 20);
+    D(a + 0x408) = D(a + 0x410) = D(a + 0x41c) = D(a + 0x420) = D(a + 0x43c) = 0;
+    D(a + 0x40c) = b.scale;
+    D(a + 0x414) = U(g::Load<uint16_t>(nodeDelta + 0x14d05b0)) << 16;
+    D(a + 0x418) = melee ? U(D(a + 0x254) || D(a + 0x250)) : 0x100;
+    if (b.heading) {
+        // 677488 sets the low byte of +420 from !distant, and the
+        // remaining options are the two fixed final-facing flags.
+        D(a + 0x408) = 1;
+        D(a + 0x414) = b.heading & 0xffff0000;
+        D(a + 0x418) = 0x1010000;
+        Byte(a + 0x420) = B(b.heading >> 8);
+    }
+    Byte(a + 0x440) = Byte(a + 0x441) = 0;
+    Byte(a + 0xef) = D(a + 0x1c4) != 1;
+    const U subjects = D(a + 0x3bc), overflow = D(a + 0x3c8);
+    D(a + 0x3bc) = D(a + 0x3c8) = D(a + 0x3e0) = D(a + 0x3ec) = 0;
+    const bool retire = DirectRoute(a, nodeDelta, b);
+    if (retire || subjects) out.releases[out.releaseCount++] = {retire ? b.fresh : 0, overflow, b.slot, B(subjects)};
+}
+
+// 1348F7C -> 6503B0 -> 665910 -> 66D7E0. A first pursuit also
+// queues a pair; only its allocator/eligibility transaction stays ordered.
+bool PrepareFollow(U a, const Job& job, bool installing, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
+    const U delta = job.delta;
+    if (cache.noCompact || cache.noLeaves || nodeDelta != delta || !job.streams.model ||
+        D(a) != delta + 0x1333714 || Byte(a + 0xec) != 1 || g::Load<uint16_t>(a, 0xb4) ||
+        D(a + 0x628) || D(a + 0x1ec) || D(a + 0x10) || D(a + 0x18) || D(a + 0x224) ||
+        D(a + 0x178) || D(a + 0x170) || D(a + 0x98) || D(a + 0x5b8) || Byte(a + 0x5c0) ||
+        (Byte(a + 0x5ab) == 1 && !Byte(a + 0x534)) || D(a + 0x230) != a || Byte(a + 0x2c4) != 1) return false;
+    if (installing) {
+        const U previous = D(a + 0x22c) - delta;
+        if ((previous != 0x1348b44 && previous != 0x1333ea4 && previous != 0x133405c) || !QuietBegin(a, delta) ||
+            D(a + 0x2cc) != a || D(a + 0x228) != a || D(a + 0x2dc) != a + 0x2cc ||
+            D(a + 0x2e0) != a + 0x228 || D(a + 0x2c8) != D(a + 0x28) ||
+            (Byte(a + 0x35d) == 1 && D(a + 0x2d0) != a + 0x228)) return false;
+        if (const U order = D(a + 0x1d8)) {
+            // 66593F -> 663223 rebuilds order-zero weights. 817BCC
+            // skips the model RNG only for an empty transition row.
+            if (order >= 0x49 || !D(a + 0x21c) || D(D(a + 0x21c) + order*0x49*28 + 24) ||
+                D(delta + 0x1454398) != 0x360 || D(delta + 0x14520b4) > 11 ||
+                D(a + 0x464) < D(delta + 0x14520b4) || !D(a + 0x46c)) return false;
+        }
+    } else if (Byte(a + 0x234) || !Byte(a + 0x23c) || D(a + 0x240) != D(a + 0x28) ||
+               (Byte(a + 0x35b) == 1 ? !Byte(a + 0x35c) || Byte(a + 0x2e4) : Byte(a + 0x619) || !Byte(a + 0x618)))
+        return false;
+    const U target = D(a + (installing ? 0x2f4 : 0x248));
+    if (!target) return false;
+    const bool started = !installing && Byte(a + 0x254);
+    const float dx = g::Sub(g::Load<float>(a, 0x48), g::Load<float>(target, 0x48));
+    const float dz = g::Sub(g::Load<float>(a, 0x50), g::Load<float>(target, 0x50));
+    const bool submit = !started || g::Above(g::Add(g::Mul(dx, dx), g::Mul(dz, dz)), g::Load<float>(delta + 0x1325d48));
+    if (!installing && g::Add(g::Load<float>(a, 0x258), g::Load<float>(delta + 0x131a7b0)) >= 1.f) return false;
+    cache.acquired = true;
+    cache.submitting = submit;
+    result = installing ? guard::ReissueTail(a, delta, cache) : guard::SplitCandidate(a, delta, cache);
+    cache.acquired = cache.submitting = false;
+    if (result.reason != guard::Reason::LocalQuiet) return false;
+    auto& b = out.begins.emplace_back();
+    b.installing = installing;
+    if (submit && !PreparePursuit(a, target, job, b, false)) {
+        out.begins.pop_back();
+        return false;
+    }
+    return true;
+}
+
+struct FollowDispatch { U slots[13]; Begin* begin; ChunkResult* out; };
+void __fastcall PrivateFollow(U node) {
+    const auto& dispatch = *reinterpret_cast<const FollowDispatch*>(D(node));
+    const U a = D(node + 4), target = D(node + 0x1c);
+    D(node) = nodeDelta + 0x1333ea4;
+    if (dispatch.begin->fresh) StartPursuit(a, *dispatch.begin, false, *dispatch.out);
+    if (!Byte(node + 0x28)) {
+        dispatch.out->pairs.push_back({a, target});
+        Byte(node + 0x28) = 1;
+    } else if (D(a + 0x390) - 6 <= 1) Byte(node + 8) = 1;
+    // 66D92C timeout suffix, with no further target query or submit.
+    D(node + 0x1c) = 0;
+    reinterpret_cast<Step>(nodeDelta + 0x66d7e0)(node);
+    D(node + 0x1c) = target;
+}
+
+void StepFollow(U a, U delta, Begin& b, ChunkResult& out, FollowDispatch& dispatch) {
+    if (b.installing) {
+        D(a + 0x3c) = 0x10000;
+        D(a + 0x34) |= 0x20;
+        Byte(a + 0x4b4) = 0;
+        Byte(a + 0x619) = 1;
+        reinterpret_cast<Step>(delta + 0x66e780)(a + 0x2cc);
+        Byte(a + 0x364) = 0;
+        if (D(a + 0x1d8)) {
+            auto& weights = out.weights.emplace_back();
+            weights.target = D(a + 0x46c);
+            D(a + 0x46c) = reinterpret_cast<U>(weights.pairs);
+            reinterpret_cast<Step>(delta + 0x665910)(a + 0x22c);
+            D(a + 0x46c) = weights.target;
+            weights.count = D(a + 0x468);
+        } else reinterpret_cast<Step>(delta + 0x665910)(a + 0x22c);
+    }
+    if (!dispatch.slots[2]) {
+        std::memcpy(dispatch.slots, reinterpret_cast<void*>(delta + 0x1333ea4), sizeof(dispatch.slots));
+        dispatch.slots[2] = reinterpret_cast<U>(&PrivateFollow);
+    }
+    dispatch.begin = &b;
+    dispatch.out = &out;
+    D(a + 0x22c) = reinterpret_cast<U>(&dispatch);
+    if (b.installing) FinishBegin(a, delta);
+    else reinterpret_cast<Step>(delta + 0x66ce00)(a);
+    if (D(a + 0x22c) == reinterpret_cast<U>(&dispatch)) D(a + 0x22c) = delta + 0x1333ea4;
+    --out.counts[b.installing ? KNTWR_TAIL_watcher_begin : KNTWR_TAIL_node_other];
+    ++out.paths[KNTWR_PATH_follow];
 }
 
 bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
@@ -2339,11 +2657,19 @@ bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
 
 // First failed predicate, plus independent counts for co-occurring
 // barriers on otherwise exclusive wrappers. All writes are chunk-local.
-U ReissueGuard(U a, const Begin& b, const Job& job, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
-    if (!b.reuse) return KNTWR_COMMIT_reissue_reuse;
+U ReissueGuard(U a, Begin& b, const Job& job, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
     if (!job.streams.model || D(D(a + 0x28) + 8) != job.streams.model) return KNTWR_COMMIT_reissue_model;
-    if (!ExclusiveChild(b.reuse, D(job.streams.model + 0xb4))) return KNTWR_COMMIT_reissue_shared;
-    const bool edges = D(b.reuse + 0x64) != 0;
+    const U manager = D(job.streams.model + 0xb4), old = D(a + 0x39c);
+    if (!b.reuse || !ExclusiveChild(b.reuse, manager)) {
+        if (!b.reuse) ++out.paths[old && Byte(old + 0x20) != 1 ? KNTWR_PATH_pending : KNTWR_PATH_reuse];
+        else if (D(old + 0x64)) ++out.paths[KNTWR_PATH_complex];
+        else if (!D(old + 12)) ++out.paths[KNTWR_PATH_root];
+        else if (D(old + 0x18) || D(old + 0x1c) || D(manager + 0x164) == old ||
+                 D(manager + 0x168) == old || D(manager + 0x16c) == old) ++out.paths[KNTWR_PATH_secondary];
+        else ++out.paths[KNTWR_PATH_shared];
+        if (!DirectRequest(a, job, b)) return b.reuse ? KNTWR_COMMIT_reissue_shared : KNTWR_COMMIT_reissue_reuse;
+    }
+    const bool edges = b.reuse && D(b.reuse + 0x64) != 0;
     const bool subjects = D(a + 0x3bc) || D(a + 0x3c8);
     out.Detail(KNTWR_COMMIT_reissue_has_edges) += edges;
     out.Detail(KNTWR_COMMIT_reissue_has_subjects) += subjects;
@@ -2474,6 +2800,7 @@ void __fastcall Compute(void* context, U chunk) {
     IdleDispatch dispatch{};
     QuietUnit quiet{};
     MeleeDispatch melee{};
+    FollowDispatch pursue{};
     PriorContact prior[256];
     auto& output = byChunk[chunk];
     if constexpr (classify) {
@@ -2485,12 +2812,17 @@ void __fastcall Compute(void* context, U chunk) {
         output.opaque = false;
         output.region = UINT32_MAX;
         std::memset(output.compact, 0, sizeof(output.compact));
+        std::memset(output.paths, 0, sizeof(output.paths));
         output.candidates = output.newCount = output.leaves = 0;
         output.reissues = output.adjusted = output.repeated = output.sameWatcher = output.retired = 0;
         std::memset(output.refused, 0, sizeof(output.refused));
         std::memset(output.detail, 0, sizeof(output.detail));
         output.searches.clear();
         output.begins.clear();
+        output.requests.clear();
+        output.pairs.clear();
+        output.expandedMembers.clear();
+        output.expanded = output.groupSearches = 0;
         output.visits.clear();
         output.facing.clear();
         output.weights.clear();
@@ -2519,7 +2851,7 @@ void __fastcall Compute(void* context, U chunk) {
             }
             item.serial = D(a + 0x2c);
             auto result = guard::SplitCandidate(a, job.delta, cache);
-            bool direct = false, acquired = false;
+            bool direct = false, acquired = false, pursuing = false;
             const bool otherModel = (result.flags & (guard::IdleDraw | guard::DeathDraw)) &&
                                     D(D(a + 0x28) + 8) != job.streams.model;
             if (otherModel || result.reason != guard::Reason::LocalQuiet) {
@@ -2556,7 +2888,16 @@ void __fastcall Compute(void* context, U chunk) {
                 } else if (reason == KNTWR_COMMIT_leaf_refused_node)
                     ++output.Detail(cache.refusal ? cache.refusal : NodeRefusal(D(a + 0x22c) - job.delta, output));
                 const bool installing = item.rejection == KNTWR_TAIL_watcher_begin;
-                if (item.rejection == KNTWR_TAIL_node_1333e3c || installing) {
+                if ((installing && D(a + 0x2d4) == job.delta + 0x1348f7c) ||
+                    (item.rejection == KNTWR_TAIL_node_other && D(a + 0x22c) == job.delta + 0x1333ea4)) {
+                    direct = pursuing = PrepareFollow(a, job, installing, cache, result, output);
+                    if (direct) {
+                        auto& b = output.begins.back();
+                        b.slot = B(i - first);
+                        output.slot[i - first] = B(output.begins.size() - 1);
+                        if (b.polygon) output.requests.push_back(output.slot[i - first]);
+                    } else ++output.paths[KNTWR_PATH_fallbacks];
+                } else if (item.rejection == KNTWR_TAIL_node_1333e3c || installing) {
                     item.search = 0;
                     item.timerBytes = KNTWR_COMMIT_disabled;
                     if (job.search && (!installing || (!(soldierFlags & KNTWR_NO_SOLDIER_APPROACH) &&
@@ -2568,20 +2909,41 @@ void __fastcall Compute(void* context, U chunk) {
                             item.search = uint16_t(output.searches.size());
                             if (!installing) {
                                 ++output.compact[KNTWR_COMPACT_melee_workers];
-                                direct = acquired = PrepareMelee(output.searches.back(), job, cache, result, output.melee);
-                                if (direct) output.slot[i - first] = B(item.search - 1);
+                                direct = acquired = PrepareMelee(output.searches.back(), job, cache, result, output);
+                                if (direct) {
+                                    output.slot[i - first] = B(item.search - 1);
+                                    const auto& m = output.searches.back().acquired;
+                                    if (m.lane == Lane::Request) {
+                                        output.begins[m.action].slot = B(i - first);
+                                        output.requests.push_back(B(m.action));
+                                    }
+                                }
                             }
                         }
                         else output.visits.resize(firstVisit);
                     }
-                } else if (item.rejection == KNTWR_TAIL_watcher_begin_13493b8_linked) {
+                } else if (item.rejection == KNTWR_TAIL_watcher_begin_13493b8_linked ||
+                           item.rejection == KNTWR_TAIL_watcher_begin_13493b8_allocate) {
+                    const bool hasOld = item.rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
                     item.search = !(nodeFlags & KNTWR_NO_SOLDIER_LINKED_PREFIX) && PrepareBegin(a, job.delta, output)
                         ? uint16_t(output.begins.size()) : 0;
                     const U refusal = item.search ? ReissueGuard(a, output.begins.back(), job, cache, result, output)
                                                   : KNTWR_COMMIT_reissue_prefix;
-                    if (refusal) { ++output.Detail(refusal); continue; }
-                    ++output.Detail(KNTWR_COMMIT_reissue_overlap);
+                    if (refusal) {
+                        if (hasOld) ++output.Detail(refusal);
+                        if (!item.search) ++output.paths[KNTWR_PATH_prefix];
+                        else if (refusal != KNTWR_COMMIT_reissue_shared && refusal != KNTWR_COMMIT_reissue_reuse)
+                            ++output.paths[KNTWR_PATH_tail];
+                        ++output.paths[KNTWR_PATH_fallbacks];
+                        continue;
+                    }
+                    if (hasOld) ++output.Detail(KNTWR_COMMIT_reissue_overlap);
                     output.slot[i - first] = B(item.search - 1);
+                    auto& b = output.begins.back();
+                    if (b.old || !b.reuse) {
+                        b.slot = B(i - first);
+                        output.requests.push_back(B(item.search - 1));
+                    }
                     direct = true;
                 }
                 if (!direct) continue;
@@ -2604,7 +2966,7 @@ void __fastcall Compute(void* context, U chunk) {
                 if (output.facing.empty()) output.facing.resize(end - first);
                 output.facing[i - first] = FollowSerial(a, job.delta);
             }
-            job.admitted[i] = acquired ? Melee : direct ? Reissue :
+            job.admitted[i] = acquired ? Melee : pursuing ? Pursue : direct ? Reissue :
                               result.flags & guard::DeathDraw ? Death : result.flags & guard::FollowPose ? Follow :
                               result.flags & (guard::DeferSubjects | guard::DeferRequest) ? StopWithReleases :
                               result.flags & guard::IdleInstall ? InstallIdle : result.flags & guard::PoseInstall ? InstallPose :
@@ -2612,8 +2974,20 @@ void __fastcall Compute(void* context, U chunk) {
                               result.flags & guard::NativeStep ? Native : cache.clearsTerrain ? Quiet : QuietBlocked;
         } else if (job.admitted[i] == Melee) {
             StepMelee(output.searches[output.slot[i - first]], output, melee, B(i - first));
+        } else if (job.admitted[i] == Pursue) {
+            StepFollow(a, job.delta, output.begins[output.slot[i - first]], output, pursue);
         } else if (job.admitted[i] == Reissue) {
-            const auto& b = output.begins[output.slot[i - first]];
+            auto& b = output.begins[output.slot[i - first]];
+            InstallBegin(a, job.delta, b);
+            const bool retire = DirectRoute(a, job.delta, b);
+            FinishBegin(a, job.delta);
+            if (retire) output.releases[output.releaseCount++] = {b.fresh ? b.fresh : b.reuse, 0, B(i - first), 0};
+            if (b.fresh && !b.old) {
+                ++output.paths[KNTWR_PATH_allocated];
+                --output.counts[KNTWR_TAIL_watcher_begin_13493b8_allocate];
+                continue;
+            }
+            if (b.fresh) ++output.paths[b.reuse ? KNTWR_PATH_children : KNTWR_PATH_replaced];
             auto& mark = lastLinked[i];
             if (mark.stage && mark.stage + 1 == stageId && mark.serial == item.serial) {
                 ++output.repeated;
@@ -2624,10 +2998,7 @@ void __fastcall Compute(void* context, U chunk) {
             --output.Detail(KNTWR_COMMIT_reissue_overlap);
             output.adjusted += b.heading != UINT32_MAX;
             --output.counts[KNTWR_TAIL_watcher_begin_13493b8_linked];
-            if (DirectBegin(a, job.delta, b)) {
-                output.releases[output.releaseCount++] = {b.reuse, 0, B(i - first), 0};
-                ++output.retired;
-            }
+            if (retire && !b.fresh) ++output.retired;
         } else if (job.admitted[i] == StopWithReleases) {
             // 8120F0 clears the request; 811970 trims counts, not the
             // pointer storage. Leave the label clear on the worker.
@@ -2919,6 +3290,109 @@ uint64_t TeamCpu(const ntw_pool* team) {
     return total;
 }
 
+// 7FC08B / 8022BB pop the same manager's +170 chain. One roster pass
+// after the alias barrier reserves exactly the admitted occurrences, never
+// speculative candidates. There is no per-wrapper ID: +6F8 counts reuses.
+void ReservePaths(const Job& job, ModeTotals& row) {
+    const U model = job.streams.model, delta = job.delta;
+    U paths = 0, free = 0, first = 0;
+    for (U chunk = 0; chunk < byChunk.size(); ++chunk) {
+        auto& out = byChunk[chunk];
+        for (B index : out.requests) {
+            auto& b = out.begins[index];
+            const U i = chunk*Chunk + b.slot;
+            if (job.admitted[i] < Quiet) continue;
+            if (!paths) {
+                paths = D(model + 0xb4);
+                free = D(paths + 0x170);
+            }
+            if (!free) {
+                // Same slab constructor as 7FC0BB, on the allocator owner.
+                const U size = D(paths + 0x178);
+                if (!size) {
+                    auto& item = job.items[i];
+                    if (job.admitted[i] == Melee) {
+                        item.rejection = KNTWR_TAIL_node_1333e3c;
+                        --out.melee.overlap;
+                        ++out.melee.submit;
+                    } else if (job.admitted[i] == Pursue)
+                        item.rejection = b.installing ? KNTWR_TAIL_watcher_begin : KNTWR_TAIL_node_other;
+                    else {
+                        item.rejection = b.old ? KNTWR_TAIL_watcher_begin_13493b8_linked : KNTWR_TAIL_watcher_begin_13493b8_allocate;
+                        if (b.old) {
+                            --out.Detail(KNTWR_COMMIT_reissue_overlap);
+                            ++out.Detail(b.reuse ? KNTWR_COMMIT_reissue_shared : KNTWR_COMMIT_reissue_reuse);
+                        }
+                    }
+                    item.search = uint16_t(out.slot[b.slot]+1);
+                    job.admitted[i] = Refused;
+                    ++out.paths[KNTWR_PATH_fallbacks];
+                    --row.admitted;
+                    continue;
+                }
+                const U slab = reinterpret_cast<U(__cdecl*)(U,U)>(delta + 0xff7f20)(8, D(delta + 0x1462cfc));
+                const U previous = D(paths + 0x174);
+                D(paths + 0x174) = slab;
+                reinterpret_cast<U(__thiscall*)(U,U,U)>(delta + 0x7e1630)(slab, size, previous);
+                free = D(slab);
+                ++stagePaths[KNTWR_PATH_slabs];
+            }
+            b.fresh = free;
+            if (!first) first = free;
+            free = D(free);
+            if (job.admitted[i] == Reissue && b.reuse && b.reuse != b.old && D(b.old + 8) == 1) {
+                // Installation is unconditional. The next reservation can
+                // use this exact child, even if it was on a second list.
+                UnlinkChild(paths, b.old, first);
+                D(b.old) = free;
+                free = b.old;
+                b.recycled = true;
+            }
+        }
+    }
+    if (paths) D(paths + 0x170) = free;
+}
+
+// Workers never touch list links. Splice their completed wrappers once,
+// in roster order; replacing a root with its own child transfers the
+// holder reference exactly (+1 at 7EE6F0, -1 at 811933), even if shared.
+void PublishPaths(const Job& job) {
+    U manager = 0, tail = 0, fresh = 0, reuse = 0, recycled = 0, lastId = 0;
+    for (const auto& out : byChunk) for (B index : out.requests) {
+        const auto& b = out.begins[index];
+        if (!b.fresh) continue;
+        if (!manager) {
+            manager = D(job.streams.model + 0xb4);
+            tail = D(manager + 0x160);
+        }
+        if (!b.used) {
+            // Watcher completed before invoking +08.
+            D(b.fresh) = D(manager + 0x170);
+            D(manager + 0x170) = b.fresh;
+            continue;
+        }
+        D(b.fresh + 0x10) = tail;
+        if (tail) D(tail + 0x14) = b.fresh;
+        else D(manager + 0x15c) = b.fresh;
+        tail = b.fresh;
+        lastId = b.lastId;
+        ++fresh;
+        reuse += b.reuse != 0;
+        recycled += b.recycled;
+        if (b.reuse && b.reuse != b.old && !b.recycled)
+            reinterpret_cast<Step>(job.delta + 0x7ee6f0)(b.reuse);
+    }
+    if (!fresh) return;
+    D(tail + 0x14) = 0;
+    D(manager + 0x160) = tail;
+    D(manager + 0x708) += fresh - recycled;
+    D(manager + 0x6f8) += reuse;
+    D(manager + 0x6e4) += fresh - reuse;
+    D(manager + 0x6e8) += fresh - reuse;
+    D(D(job.delta + 0x14d0a78)) = lastId;
+    stagePaths[KNTWR_PATH_uses] += fresh;
+}
+
 void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked& stats, uint64_t start) {
     const U count = D(manager + 0x260);
     if (!count) {
@@ -2987,6 +3461,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         }
         break;
     }
+    ReservePaths(job, row);
     const auto cpuStartB = row.admitted ? TeamCpu(team) : cpuEndA;
     const auto checked = Qpc();
     if (row.admitted) ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<false>), chunks, &job);
@@ -3000,6 +3475,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     if (stageMelee.uses) PublishMelee(pool, job);
     const auto cpuEndB = row.admitted ? TeamCpu(team) : cpuStartB;
     const auto computed = Qpc();
+    PublishPaths(job);
     if (cpuStartA != UINT64_MAX && cpuEndA != UINT64_MAX && cpuStartB != UINT64_MAX && cpuEndB != UINT64_MAX) {
         ++stageBatch[KNTWR_BATCH_cpu_stages];
         stageBatch[KNTWR_BATCH_a_cpu_us] = cpuEndA - cpuStartA;
@@ -3014,6 +3490,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     for (U chunk = 0; chunk < chunks; ++chunk) {
         const auto& output = byChunk[chunk];
         stageBatch[KNTWR_BATCH_releases] += output.releaseCount;
+        MergePaths(stagePaths, output.paths);
         for (const auto& w : output.weights)
             std::memcpy(reinterpret_cast<void*>(w.target), w.pairs, 8*w.count);
         for (U j = 0; j < KNTWR_COMPACT_COUNT; ++j) if (output.compact[j]) {
@@ -3026,10 +3503,16 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             if (slowest < output.ticks[p]) slowest = output.ticks[p];
         }
         if (const U n = output.reissues) {
-            D(D(job.streams.model + 0xb4) + 0x6f8) += n;
-            commit[KNTWR_COMMIT_inplace_uses] += n;
+            const U children = U(output.paths[KNTWR_PATH_children]), replaced = U(output.paths[KNTWR_PATH_replaced]);
+            const U inplace = n - children - replaced;
+            D(D(job.streams.model + 0xb4) + 0x6f8) += inplace;
+            commit[KNTWR_COMMIT_inplace_uses] += inplace;
+            commit[KNTWR_COMMIT_inplace_fallbacks] += n - inplace;
+            commit[KNTWR_COMMIT_batch_uses] += children;
+            commit[KNTWR_COMMIT_batch_fallbacks] += replaced;
             commit[KNTWR_COMMIT_reissue_workers] += n;
-            commit[KNTWR_COMMIT_reuse_uses] += n;
+            commit[KNTWR_COMMIT_reuse_uses] += n - replaced;
+            commit[KNTWR_COMMIT_reuse_fallbacks] += replaced;
             stats[KNTWR_LINKED_steps] += n;
             stats[KNTWR_LINKED_repeated] += output.repeated;
             stats[KNTWR_LINKED_same_watcher] += output.sameWatcher;
@@ -3037,8 +3520,9 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             stats[KNTWR_LINKED_adjusted] += output.adjusted;
             stats[KNTWR_LINKED_uses] += n;
             stats[KNTWR_LINKED_installed] += n;
-            stats[KNTWR_LINKED_reused] += n;
-            stats[KNTWR_LINKED_released] += output.retired;
+            stats[KNTWR_LINKED_reused] += n - replaced;
+            stats[KNTWR_LINKED_allocated] += replaced;
+            stats[KNTWR_LINKED_released] += output.retired + n - inplace;
             commit[KNTWR_COMMIT_reissue_retired] += output.retired;
             stats[KNTWR_LINKED_succeeded] += n;
         }
@@ -3052,6 +3536,19 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         for (U j = 0; j < std::size(output.refused); ++j) {
             commit[KNTWR_COMMIT_leaf_refused_control + j] += output.refused[j];
             commit[KNTWR_COMMIT_leaf_fallbacks] += output.refused[j];
+        }
+        for (B index : output.requests) {
+            const auto& b = output.begins[index];
+            if (b.used && b.old && b.reuse != b.old && !b.recycled) {
+                reinterpret_cast<Step>(delta + 0x811930)(b.old);
+                ++stagePaths[KNTWR_PATH_released];
+            }
+        }
+        for (const auto& p : output.pairs) {
+            const U engagement = D(job.streams.model + 0xc8);
+            using Check = B(__thiscall*)(U,U,U);
+            if (reinterpret_cast<Check>(delta + 0x664100)(engagement, p.a, p.target))
+                reinterpret_cast<void(__thiscall*)(U,U,U)>(delta + 0x629240)(engagement, p.a, p.target);
         }
         for (U j = 0; j < output.releaseCount; ++j) {
             const auto entry = output.releases[j];
@@ -3140,10 +3637,17 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             else step(a);
         };
         if (watcher) {
+            const U table = D(a + 0x2d4) - delta;
+            const U kind = melee ? KNTWR_PATH_watch_melee : table == 0x1348f7c ? KNTWR_PATH_watch_follow :
+                table == 0x1348640 ? KNTWR_PATH_watch_fire : table == 0x1348e5c ? KNTWR_PATH_watch_move : KNTWR_PATH_watch_other;
+            if (kind == KNTWR_PATH_watch_other) stagePaths[KNTWR_PATH_begin_va] = table;
             const auto begin = Qpc(), uses = workerTotals.uses;
             stock();
+            const auto elapsed = Qpc() - begin;
+            ++stagePaths[kind];
+            stagePaths[kind + KNTWR_PATH_watch_melee_us - KNTWR_PATH_watch_melee] += elapsed;
             ++commit[melee ? KNTWR_COMMIT_watcher_melee : KNTWR_COMMIT_watcher_other];
-            commit[melee ? KNTWR_COMMIT_watcher_melee_us : KNTWR_COMMIT_watcher_other_us] += Qpc() - begin;
+            commit[melee ? KNTWR_COMMIT_watcher_melee_us : KNTWR_COMMIT_watcher_other_us] += elapsed;
             ++commit[uses != workerTotals.uses ? KNTWR_COMMIT_watcher_uses : KNTWR_COMMIT_watcher_fallbacks];
         } else if (!linkedBegin) stock();
         else {
@@ -3424,6 +3928,7 @@ void Run(U manager, U delta, U pool, bool probe) {
         stageMelee = {};
         std::memset(stageBatch, 0, sizeof(stageBatch));
         std::memset(stageCompact, 0, sizeof(stageCompact));
+        std::memset(stagePaths, 0, sizeof(stagePaths));
         ++stageBatch[KNTWR_BATCH_stages];
         Walk(manager, delta, pool, row, samples, stats, start);
     }
@@ -3443,6 +3948,7 @@ void Run(U manager, U delta, U pool, bool probe) {
     m.phaseC += row.phaseC;
     if (mode == TwoPhase) {
         const bool slow = row.phaseC > heavyThreshold;
+        MergePaths(pathTotals[slow], stagePaths);
         const auto fields = std::bit_cast<std::array<U, std::size(meleeTotals)>>(stageMelee);
         for (U j = 0; j < fields.size(); ++j) meleeTotals[j] += fields[j];
         for (U i = 0; i < KNTWR_BATCH_COUNT; ++i) totals[slow][i] += stageBatch[i];
@@ -3482,6 +3988,7 @@ void Reset() {
     std::memset(totals, 0, sizeof(totals));
     std::memset(compactTotals, 0, sizeof(compactTotals));
     std::memset(meleeTotals, 0, sizeof(meleeTotals));
+    std::memset(pathTotals, 0, sizeof(pathTotals));
     nodeTotals = publishedNode = {};
     workerTotals = publishedWorkers = {};
     afterSearch = publishedAfter = {};
@@ -3499,7 +4006,7 @@ void Reset() {
     ReleaseSRWLockExclusive(&lock);
 }
 void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWords, volatile U* batchWords,
-              volatile U* compactWords, volatile U* meleeWords) {
+              volatile U* compactWords, volatile U* meleeWords, volatile U* pathWords) {
     AcquireSRWLockShared(&lock);
     const auto write64 = [&](uint64_t value) {
         *words++ = static_cast<U>(value);
@@ -3536,6 +4043,8 @@ void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWord
     for (auto value : compactTotals) write64(value);
     words = meleeWords;
     for (auto value : meleeTotals) write64(value);
+    words = pathWords;
+    for (const auto& row : pathTotals) for (auto value : row) write64(value);
     ReleaseSRWLockShared(&lock);
 }
 } // namespace kntwr_soldier_tail

@@ -576,6 +576,180 @@ inline U Microseconds(LONGLONG ticks) {
                           static_cast<unsigned long long>(g_frequency.QuadPart));
 }
 
+// Clock pairs belong to one thread. Never subtract cycles across lanes or
+// convert them to time using a presumed CPU frequency.
+struct Stamp { LONGLONG wall; ULONGLONG cycles; };
+enum GapKind : U { PhaseBody, ToFirstClaim, InChunk, BetweenClaims, DispatchReturn, NoClaim };
+struct Gap {
+    LONGLONG ticks;
+    ULONGLONG cycles;
+    U phase, kind, chunk;
+    void Observe(Stamp a, Stamp b, U where, U what, U index = ~0u) {
+        if (b.wall - a.wall > ticks)
+            *this = {b.wall - a.wall, a.cycles && b.cycles >= a.cycles ? b.cycles - a.cycles : 0, where, what, index};
+    }
+    void Write(U* out) const {
+        out[0] = phase; out[1] = kind; out[2] = chunk; out[3] = Microseconds(ticks);
+        memcpy(out + 4, &cycles, sizeof(cycles));
+    }
+};
+struct alignas(64) ClaimClock {
+    Stamp first, last;
+    Gap gap;
+    U thread, priority, disabled, chunk;
+};
+struct StageClock {
+    Stamp start, edge, post;
+    Gap gap;
+    U phase;
+    volatile LONG claims, failures;
+    ClaimClock lanes[kParallelChunks];
+};
+StageClock g_clock;
+U g_clocks[ClockWordCount], g_clockSnapshot[ClockWordCount];
+volatile LONG g_clockSequence;
+bool g_measure;
+ULONGLONG g_dispatchSerial;
+__declspec(thread) ULONGLONG g_claimSerial;
+__declspec(thread) ClaimClock* g_claim;
+
+Stamp ReadStamp() {
+    Stamp s{Now()};
+    if (!QueryThreadCycleTime(GetCurrentThread(), &s.cycles)) _InterlockedIncrement(&g_clock.failures);
+    return s;
+}
+void Priority(U& priority, U& disabled) {
+    BOOL noBoost;
+    priority = static_cast<U>(GetThreadPriority(GetCurrentThread()));
+    disabled = GetThreadPriorityBoost(GetCurrentThread(), &noBoost) ? static_cast<U>(noBoost) : ~0u;
+    if (disabled == ~0u || priority == THREAD_PRIORITY_ERROR_RETURN) _InterlockedIncrement(&g_clock.failures);
+}
+void MarkPhase(U phase) {
+    if (!g_measure) return;
+    const Stamp at = ReadStamp();
+    g_clock.gap.Observe(g_clock.edge, at, phase, PhaseBody);
+    g_clock.edge = at;
+}
+void PostDispatch(U phase, U preceding) {
+    if (!g_measure) return;
+    ++g_dispatchSerial;
+    g_clock.claims = 0;
+    g_clock.phase = phase;
+    MarkPhase(preceding);
+    g_clock.post = g_clock.edge;
+}
+// Only the first claim on a lane reserves a row. Measure the actual kernel
+// chunks inside OwnedPump, not its outer participant-capacity tasks.
+inline void BeginClaim(U chunk) {
+    if (!g_measure) return;
+    const Stamp at = ReadStamp();
+    if (g_claimSerial != g_dispatchSerial) {
+        g_claimSerial = g_dispatchSerial;
+        const U i = static_cast<U>(_InterlockedIncrement(&g_clock.claims) - 1);
+        if (i >= kParallelChunks) { g_claim = nullptr; _InterlockedIncrement(&g_clock.failures); return; }
+        g_claim = &g_clock.lanes[i];
+        g_claim->thread = GetCurrentThreadId();
+        g_claim->first = at;
+        g_claim->gap = {};
+        Priority(g_claim->priority, g_claim->disabled);
+    } else if (g_claim) g_claim->gap.Observe(g_claim->last, at, g_clock.phase, BetweenClaims, chunk);
+    if (g_claim) { g_claim->last = at; g_claim->chunk = chunk; }
+}
+inline void EndClaim() {
+    if (!g_measure || !g_claim) return;
+    const Stamp at = ReadStamp();
+    g_claim->gap.Observe(g_claim->last, at, g_clock.phase, InChunk, g_claim->chunk);
+    g_claim->last = at;
+}
+U ClockBin(U us) { return us < 1000 ? 0 : us < 5000 ? 1 : us < 20000 ? 2 : us < 50000 ? 3 : 4; }
+void AddCycles(U* out, ULONGLONG delta) {
+    ULONGLONG sum;
+    memcpy(&sum, out, sizeof(sum));
+    sum += delta;
+    memcpy(out, &sum, sizeof(sum));
+}
+ULONGLONG Cycles(Stamp a, Stamp b) { return a.cycles && b.cycles >= a.cycles ? b.cycles - a.cycles : 0; }
+void FinishDispatch() {
+    if (!g_measure) return;
+    const Stamp end = ReadStamp(), post = g_clock.post;
+    g_clock.edge = end;
+    const U phase = g_clock.phase, us = Microseconds(end.wall - post.wall);
+    const ULONGLONG cycles = Cycles(post, end);
+    U* row = g_clocks + ClockRows + 7 * (phase - 1);
+    ++row[0]; row[1] += us; AddCycles(row + 2, cycles);
+    if (row[0] == 1 || us > row[4]) { row[4] = us; memcpy(row + 5, &cycles, sizeof(cycles)); }
+    ++g_clocks[ClockDispatches];
+    const U used = (std::min)(kParallelChunks, static_cast<U>(g_clock.claims));
+    const ClaimClock *owner = nullptr, *last = nullptr;
+    U wake = 0;
+    for (U i = 0; i < used; ++i) {
+        const ClaimClock& lane = g_clock.lanes[i];
+        if (lane.thread == g_words[OwnerThread]) owner = &lane;
+        else wake = (std::max)(wake, Microseconds(lane.first.wall - post.wall));
+        if (!last || lane.last.wall > last->last.wall) last = &lane;
+    }
+    // The shared dispatcher exposes no barrier hook. This is an upper bound:
+    // last owner body to return, or the entire dispatch if it claimed no work.
+    Gap gap{};
+    if (owner) {
+        gap = owner->gap;
+        gap.Observe(post, owner->first, phase, ToFirstClaim);
+        gap.Observe(owner->last, end, phase, DispatchReturn, owner->chunk);
+    } else gap.Observe(post, end, phase, NoClaim);
+    if (gap.ticks > g_clock.gap.ticks) g_clock.gap = gap;
+    const U tail = owner ? Microseconds(end.wall - owner->last.wall) : us;
+    ++g_clocks[ClockWakeHistogram + ClockBin(wake)];
+    ++g_clocks[ClockTailHistogram + ClockBin(tail)];
+    if (g_clocks[ClockDispatchStage] && us <= g_clocks[ClockDispatchUs]) return;
+    g_clocks[ClockDispatchStage] = g_words[Calls];
+    g_clocks[ClockDispatchPhase] = phase;
+    g_clocks[ClockPostUs] = Microseconds(post.wall - g_clock.start.wall);
+    g_clocks[ClockDispatchUs] = us;
+    memcpy(g_clocks + ClockDispatchCycles, &cycles, sizeof(cycles));
+    g_clocks[ClockOwner] = g_words[OwnerThread];
+    g_clocks[ClockClaims] = used;
+    g_clocks[ClockWakeUs] = wake;
+    g_clocks[ClockTailUs] = tail;
+    gap.Write(g_clocks + ClockOwnerGap);
+    memset(g_clocks + ClockLastThread, 0, (ClockRows - ClockLastThread) * sizeof(U));
+    for (U i = 0; i < used; ++i) {
+        const ClaimClock& lane = g_clock.lanes[i];
+        U* out = g_clocks + ClockLanes + 5 * i;
+        out[0] = lane.thread; out[1] = lane.priority; out[2] = lane.disabled;
+        out[3] = Microseconds(lane.first.wall - post.wall); out[4] = Microseconds(lane.last.wall - post.wall);
+        if (&lane != last) continue;
+        g_clocks[ClockLastThread] = lane.thread;
+        g_clocks[ClockFirstUs] = out[3]; g_clocks[ClockFinishUs] = out[4];
+        AddCycles(g_clocks + ClockLastCycles, Cycles(lane.first, lane.last));
+        lane.gap.Write(g_clocks + ClockLastGap);
+    }
+}
+void FinishClock(U us) {
+    MarkPhase(ClockCleanup);
+    g_measure = false;
+    const ULONGLONG cycles = Cycles(g_clock.start, g_clock.edge);
+    ++g_clocks[ClockStages];
+    g_clocks[ClockStageUs] += us;
+    AddCycles(g_clocks + ClockStageCycles, cycles);
+    const U gapUs = Microseconds(g_clock.gap.ticks);
+    ++g_clocks[ClockHistogram + ClockBin(gapUs)];
+    if (gapUs >= 20000) ++g_clocks[ClockSlowGaps + g_clock.gap.phase];
+    if (!g_clocks[ClockPeakStage] || us > g_clocks[ClockPeakUs]) {
+        g_clocks[ClockPeakStage] = g_words[Calls];
+        g_clocks[ClockPeakUs] = us;
+        memcpy(g_clocks + ClockPeakCycles, &cycles, sizeof(cycles));
+        g_clocks[ClockPeakThread] = g_words[OwnerThread];
+        g_clocks[ClockProcessClass] = GetPriorityClass(GetCurrentProcess());
+        if (!g_clocks[ClockProcessClass]) ++g_clock.failures;
+        Priority(g_clocks[ClockPriority], g_clocks[ClockBoostDisabled]);
+        g_clock.gap.Write(g_clocks + ClockPeakGap);
+    }
+    g_clocks[ClockFailures] += g_clock.failures;
+    _InterlockedIncrement(&g_clockSequence);
+    memcpy(g_clockSnapshot, g_clocks, sizeof(g_clocks));
+    _InterlockedIncrement(&g_clockSequence);
+}
+
 inline float Float(U address) { return *reinterpret_cast<const float*>(static_cast<uintptr_t>(address)); }
 inline U GridStripOf(const GridJob& job, U z) { return job.stripBits < 32 ? z >> job.stripBits : z / job.stripHeight; }
 inline bool SameWords(const void* a, const void* b, U words) { return !words || !memcmp(a, b, static_cast<size_t>(words) * sizeof(U)); }
@@ -1269,6 +1443,7 @@ void GridVerifyPhase(GridJob& job, U chunk) {
     _InterlockedExchangeAdd(&job.nativeMembers, static_cast<LONG>(members));
 }
 void __fastcall GridChunk(void* context, U chunk) {
+    BeginClaim(chunk);
     GridJob& job = *static_cast<GridJob*>(context);
     // Only capture touches floating point (native FISTP cell bounds follow the owner's rounding mode).
     const bool floating = job.phase == GridPhaseCapture;
@@ -1298,13 +1473,16 @@ void __fastcall GridChunk(void* context, U chunk) {
             _mm_setcsr(saved);
         }
     }
+    EndClaim();
 }
 void GridDispatch(GridJob& job, U phase, U count) {
     job.phase = phase;
     if (!job.shadow) { ++g_gridV2Words[GridV2Dispatches]; ++g_gridBuildWords[GridBuildDispatches]; }
     const LONGLONG start = Now();
+    PostDispatch(ClockGridCapture + phase, phase == GridPhaseCapture ? ClockRegistry : ClockPlan);
     if (g_binding.dispatch) g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&GridChunk)), count, &job);
     else for (U i = 0; i < count; ++i) GridChunk(&job, i);
+    FinishDispatch();
     job.wallTicks[phase] += Now() - start;
 }
 // Serial identity pass for a changed registry: primary slots keep their registry index (null holes included), unique
@@ -2766,6 +2944,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     }
     OwnedParticipant* const participant = g_ownedParticipant;
     if (!participant) { _InterlockedIncrement(&arena.overflow); return; }
+    BeginClaim(chunk);
     if (!arena.fused) {
         arena.storeNext[chunk] = static_cast<U>(participant->storeHead);
         participant->storeHead = static_cast<LONG>(chunk + 1);
@@ -2821,6 +3000,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     }
     participant->computed += computed; participant->refused += refused;
     ++(participant->isOwner ? participant->inlineChunks : participant->chunks);
+    EndClaim();
     if (!track) return;
     const LONGLONG ticks = Now() - start;
     const bool longest = ticks > participant->maximum || !participant->longestStart;
@@ -3183,6 +3363,7 @@ void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned c
 // entire chain (hottest chunk first). A missing participant's chain can be claimed once by a
 // spare thread, including an inline pool fallback; no barrier waits for a particular thread.
 void __fastcall StoreOwnedChunks(void* context, U task) {
+    BeginClaim(task);
     OwnedArena& arena = *static_cast<OwnedArena*>(context);
     OwnedParticipant* lane = g_ownedEpoch == arena.epoch ? g_ownedParticipant : nullptr;
     LONG head = lane ? _InterlockedExchange(&lane->storeHead, 0) : 0;
@@ -3210,6 +3391,7 @@ void __fastcall StoreOwnedChunks(void* context, U task) {
     __asm { fnclex }
     __asm { fldcw savedCw }
     _mm_setcsr(saved);
+    EndClaim();
 }
 void StoreOwned(OwnedArena& arena, U used) {
     if (static_cast<U>(arena.cwNext) <= arena.slotCapacity)
@@ -3217,9 +3399,11 @@ void StoreOwned(OwnedArena& arena, U used) {
             if (arena.cwEvents[i].submitted) arena.Exclude(arena.cwEvents[i].child);
     const LONGLONG start = Now();
     g_parallelInFlight = 1;
+    PostDispatch(ClockStores, ClockFold);
     if (g_binding.dispatch)
         g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&StoreOwnedChunks)), used, &arena);
     else StoreOwnedChunks(&arena, 0);
+    FinishDispatch();
     g_parallelInFlight = 0;
     g_storeWords[StoreDispatchUs] += Microseconds(Now() - start);
 }
@@ -3397,6 +3581,7 @@ void PrepareOwned(U manager) {
     g_parallelInFlight = 1;
     // Grid chains, child operations and service publication remain behind the join.
     arena.nextChunk = 0;
+    PostDispatch(ClockKernel, ClockPrepare);
     if (arena.fused) {
         if (g_binding.dispatch) g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&OwnedPump)),
             (std::min)(participants, arena.chunks), &arena);
@@ -3406,7 +3591,9 @@ void PrepareOwned(U manager) {
     else for (U i = 0; i < arena.chunks; ++i) OwnedChunk(&arena, i);
     g_parallelInFlight = 0;
     const LONGLONG joined = Now();
+    FinishDispatch();
     if (arena.fused) JoinFused(arena);
+    MarkPhase(ClockJoin);
     const LONGLONG folded = Now();
     const U elapsed = Microseconds(folded - kernel);
     LONGLONG last = kernel;
@@ -3815,8 +4002,10 @@ void __fastcall RelinkTiles(void* context, U task) {
     _mm_setcsr(saved);
 }
 void __fastcall RelinkAndBucket(void* context, U task) {
+    BeginClaim(task);
     if (task < kTileTasks) RelinkTiles(context, task);
     else BucketGridStage(task - kTileTasks);
+    EndClaim();
 }
 inline LONGLONG TickPart(U part, U records, LONGLONG begin) {
     const LONGLONG end = Now();
@@ -3864,18 +4053,22 @@ U ScheduleStored(OwnedArena& arena, U& entities, LONGLONG& edge) {
     const LONGLONG start = edge;
     if (batch.workers) {
         g_parallelInFlight = 1;
+        PostDispatch(ClockRelinks, ClockWalk);
         if (g_binding.dispatch)
             g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&RelinkAndBucket)),
                 kTileTasks + (bucket ? g_nextGrid.chunks : 0), &batch);
-        else for (U i = 0; i < kTileTasks; ++i) RelinkTiles(&batch, i);
+        else for (U i = 0; i < kTileTasks; ++i) RelinkAndBucket(&batch, i);
+        FinishDispatch();
         g_parallelInFlight = 0;
         edge = TickPart(TickWorkerRelinks, batch.workers, edge);
     }
     if (bucket && (!batch.workers || !g_binding.dispatch))
         for (U c = 0; c < g_nextGrid.chunks; ++c) BucketGridStage(c);
+    if (!batch.workers) MarkPhase(ClockWalk);
     if (batch.owner) {
         RelinkTiles(&batch, kTileTasks);
         edge = TickPart(TickOwnerRelinks, batch.owner, edge);
+        MarkPhase(ClockOwnerRelinks);
     }
     const U pairs = batch.workers + batch.owner;
     g_storeWords[StoreGridRelinks] += pairs;
@@ -4186,6 +4379,8 @@ bool Start(const Binding& binding) {
     memset(g_gridMap, 0, sizeof(g_gridMap));
     memset(g_tail, 0, sizeof(g_tail));
     memset(g_stalls, 0, sizeof(g_stalls));
+    memset(g_clocks, 0, sizeof(g_clocks));
+    memset(g_clockSnapshot, 0, sizeof(g_clockSnapshot));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -4559,10 +4754,15 @@ U __fastcall Stage(void* manager) {
     const U namedBefore = NamedStageUs();
     const StageTimes tailBefore = g_binding.use_owned_services ? StageSnapshot() : StageTimes{};
     StallStart stall{};
-    if (g_binding.use_owned_services && !g_binding.no_stall_sampling) {
+    g_measure = g_binding.use_owned_services && !g_binding.no_stall_sampling;
+    if (g_measure) {
+        g_clock.gap = {};
+        g_clock.failures = 0;
+        g_clock.start = g_clock.edge = ReadStamp();
         stall.dispatches = g_ownedPhase[OwnedPhaseDispatches];
         stall.cpu = ThreadCpu100ns();
         stall.valid = PageFaults(stall.faults);
+        MarkPhase(ClockSamples);
     }
     g_gridValid = false; g_gridCommittedReady = false; // publication occurs only after replay
     g_nextGrid.store = nullptr;
@@ -4576,6 +4776,7 @@ U __fastcall Stage(void* manager) {
     U end = cursor + 4 * D(m + 0x260);
     __try {
         PrepareOwned(m);
+        MarkPhase(ClockFold);
         if (g_binding.grid_window) g_binding.grid_window(manager, 1); // probation: owner's relink window opens
         const LONGLONG replayStart = g_binding.use_owned_services ? Now() : 0;
         const U first = cursor;
@@ -4619,6 +4820,7 @@ U __fastcall Stage(void* manager) {
             if (entities == split->count) ordinal = split->count;
             else if (g_relinkWindow) RelinkFlush(RelinkCauseFallback);
             edge = TickPart(TickClosed, g_storeWords[StoreTickCommits] - beforeClosed, edge);
+            MarkPhase(ClockClosed);
         }
         for (;;) {
             if (split) {
@@ -4748,7 +4950,9 @@ U __fastcall Stage(void* manager) {
             g_ownedPhase[OwnedPhaseReplayLoopUs] += replayUs;
             g_parallelWords[ParallelReplayUs] += replayUs;
         }
+        MarkPhase(ClockOpaque);
         if (g_binding.use_grid) CaptureGrid(manager); // one end-of-site-13 publication for following collision
+        MarkPhase(ClockPublish);
     } __finally {
         if (rescan.extra) free(rescan.extra);
         if (g_binding.use_spatial_census || g_binding.use_replay_phases) PublishSpatial();
@@ -4756,6 +4960,7 @@ U __fastcall Stage(void* manager) {
         // Probation: the owner's relink window closes after replay and grid publication; this re-arms the heads.
         if (g_binding.grid_window) g_binding.grid_window(manager, 0);
         const U us = Microseconds(Now() - dispatchStart);
+        if (g_measure) FinishClock(us);
         if (g_binding.use_owned_services) {
             const U named = NamedStageUs() - namedBefore;
             g_tickPass[TickStage] += entities;
@@ -4818,6 +5023,16 @@ void SampleOwnedPhase(U words[OwnedPhaseWordCount], U stores[StoreWordCount], U 
 void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, sizeof(g_ownedLoad)); }
 void SampleTail(U words[TailWordCount]) { memcpy(words, g_tail, sizeof(g_tail)); }
  void SampleStalls(U words[StallWordCount]) { memcpy(words, g_stalls, sizeof(g_stalls)); }
+void SampleClocks(U words[ClockWordCount]) {
+    for (;;) {
+        const LONG sequence = g_clockSequence;
+        if (sequence & 1) continue;
+        _ReadWriteBarrier();
+        memcpy(words, g_clockSnapshot, sizeof(g_clockSnapshot));
+        _ReadWriteBarrier();
+        if (sequence == g_clockSequence) return;
+    }
+}
 U StorageBytes() { return g_storageBytes; }
 void SampleStorage(U words[StorageWordCount]) { memcpy(words, g_storageWords, sizeof(g_storageWords)); }
 void SampleCatalogStorage(U words[CatalogStorageWordCount]) { memcpy(words, g_catalogStorage, sizeof(g_catalogStorage)); }

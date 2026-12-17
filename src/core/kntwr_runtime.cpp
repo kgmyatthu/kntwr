@@ -1210,7 +1210,9 @@ U armyUnitEntry; // resident ARMY_UNIT or its private, timed copy; only reached 
 void SampleArmy() {
     if(!kntwr_army_samples::pending || !ArmyBoundsEpoch()) return;
     const auto prepare=kntwr_army_samples::batch ? &kntwr_army_queue_slots::BeginBatch : &kntwr_army_samples::Begin;
+    const auto start=kntwr_army_samples::Clock();
     prepare(kntwr_army_samples::pending,&ntw_pool_dispatch,Address(&pool));
+    kntwr_army_samples::cost.prepare+=kntwr_army_samples::Clock()-start;
 }
 U __fastcall PhaseUnitGate(void* unit) {
     if (!(kntwr_unit_phases::timingEnabled ? Epoch(kManagerRouted) : ArmyBoundsEpoch()))
@@ -1256,6 +1258,7 @@ U __fastcall ArmyParallelNativeMain(void* unit) {
 }
 U __fastcall ArmyStageGate(void* container) {
     // Existing pinned site-18 entry 0x580390: 83 EC 08 53 55 56 57 8B F9; native 0x5804C0 later calls 0x581F30.
+    const auto start=kntwr_army_samples::storage ? kntwr_army_samples::Clock() : 0;
     kntwr_army_solver_workers::PrefetchArmy(container);
     const bool slots=(config.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS) && SolverEpoch();
     const bool samples=kntwr_army_samples::storage && ArmyBoundsEpoch();
@@ -1271,6 +1274,7 @@ U __fastcall ArmyStageGate(void* container) {
     if (parallel) kntwr_army_parallel::EndStage();
     if(samples) kntwr_army_samples::End();
     if(slots) kntwr_army_queue_slots::End();
+    if(samples) kntwr_army_samples::cost.stage+=kntwr_army_samples::Clock()-start;
     return result;
 }
 U __fastcall ArmyUnitGateMain(void* unit) {
@@ -1431,6 +1435,7 @@ extern "C" __declspec(noinline) void __stdcall EnterSite(U site, U* returnSlot, 
     // Census (observation only): the covered walk's key is read before its frame timer starts.
     if (site==40) kntwr_prepass::WalkBegin(ecx,returnSlot[1],frame.returnAddress,0);
     if(!QueryPerformanceCounter(&frame.start)) frame.start.QuadPart=-1;
+    if(site<=24 && remainderTiming::current) kntwr_tick_clocks::Site(remainderTiming::current->clock,site,true);
     CoreSample(frame.start.QuadPart); // tick core census (trace flags): the class sample costs one processor-number read
     if (site==6) { coreCensus.inSite6=true; brainScopeTid=GetCurrentThreadId(); }
 }
@@ -1438,6 +1443,7 @@ extern "C" __declspec(noinline) U __stdcall LeaveSite(U eax) { // EAX of the exi
     LARGE_INTEGER end{};
     if(!QueryPerformanceCounter(&end)) end.QuadPart=-1;
     const SiteFrame& frame=siteStack[--siteDepth];
+    if(frame.site<=24 && remainderTiming::current) kntwr_tick_clocks::Site(remainderTiming::current->clock,frame.site,false);
     LeaveTimerCallNode(frame.treeNode,frame.treeParent,frame.start.QuadPart,end.QuadPart);
     CoreSample(end.QuadPart);
     if (frame.site==6) { coreCensus.inSite6=false; brainScopeTid=0; }
@@ -1985,12 +1991,13 @@ void TraceTick(kntwr_trace_entry& e, U tick, U tid, U duration, U interval, bool
         kntwr_army_solver::TickEnd(e.tick); // same tick id for legacy and rank accounting
     if (routed) kntwr_army_solver_workers::TickEnd(); // non-routed contention paths may run while the tick owner still has a live batch
 }
-void PublishTrace(kntwr_tick_log_entry_v9& row, LONGLONG end) {
+void PublishTrace(kntwr_tick_log_entry_v9& row, LONGLONG end,const kntwr_tick_clock* clock) {
     auto& trace=kntwr_trace.trace;
     row.tick.qpc_end_lo=static_cast<U>(end); row.tick.qpc_end_hi=static_cast<U>(static_cast<uint64_t>(end)>>32);
     trace.qpc_freq_lo=static_cast<U>(qpcFreq);
     trace.qpc_freq_hi=static_cast<U>(static_cast<uint64_t>(qpcFreq)>>32);
-    // Publish both parts at the same index before advancing the shared head.
+    // Publish all sidecars before advancing the shared head.
+    if(clock) kntwr_trace.clocks[trace.head]=*clock;
     if (config.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) kntwr_trace.work[trace.head]=row.work;
     trace.ring[trace.head]=row.tick;
     trace.head=(trace.head+1)%KNTWR_TRACE_ENTRIES;
@@ -4104,6 +4111,9 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     LARGE_INTEGER start, end;
     kntwr_tick_log_entry_v9 row{};
     auto& trace=row.tick;
+    kntwr_tick_clock clocks{};
+    auto* clock=(config.gameplay_flags&KNTWR_NO_TICK_CLOCKS) ? nullptr : &clocks;
+    if(clock) kntwr_tick_clocks::Begin(*clock);
     QueryPerformanceCounter(&start);
     uint64_t timerInvocation=0;
     bool rejectedTimerObservation=false;
@@ -4115,6 +4125,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
             ? reinterpret_cast<Tick>(privateTick)(model,edx,a,b)
             : NativeTickOriginal(model,edx,a,b);
         QueryPerformanceCounter(&end);
+        if(clock) kntwr_tick_clocks::End(*clock);
         if(rejectedTimerObservation) SetTimerBodyMeasurement(start.QuadPart,end.QuadPart,true);
         if(rejectedTimerObservation && timerInstalledContentionBodyDone) {
             SetEvent(timerInstalledContentionBodyDone);
@@ -4125,7 +4136,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
         _InterlockedDecrement(&gateDepth);
         QueryPerformanceCounter(&end);
-        PublishTrace(row,end.QuadPart);
+        PublishTrace(row,end.QuadPart,clock);
         if(rejectedTimerObservation)
             PublishTimers(0,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,false,false);
         return r;
@@ -4145,13 +4156,14 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         _InterlockedExchange(&tickOwner,0);
         const U r=NativeTickOriginal(model,edx,a,b);
         QueryPerformanceCounter(&end);
+        if(clock) kntwr_tick_clocks::End(*clock);
         if(timerInvocation || kntwr_timer_stream::Armed()) SetTimerBodyMeasurement(start.QuadPart,end.QuadPart,true);
         SimRecord(start.QuadPart,end.QuadPart,tid,false);
         TraceTick(trace,modelTick,tid,Micro(start.QuadPart,end.QuadPart),interval,false,start.QuadPart);
         _InterlockedDecrement(&gateDepth);
         QueryPerformanceCounter(&end);
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
-        PublishTrace(row,end.QuadPart);
+        PublishTrace(row,end.QuadPart,clock);
         if(timerInvocation || kntwr_timer_stream::Armed())
             PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,trace.duration_us,true,true,true);
         tickInProgress=0;
@@ -4183,9 +4195,11 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     if (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) kntwr_form_residual::TickBegin(); // owner + model guards passed: scope of this one invocation (closed by TraceTick's TickEnd or aborted below)
     kntwr_army_solver_workers::TickBegin();
     kntwr_army_samples::tick=modelTick;
+    kntwr_army_samples::cost={};
     const bool soldierWork=(config.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE)!=0;
     if (soldierWork) kntwr_target_cull::BeginTick(row.work);
     remainderTiming::Frame frame{start.QuadPart};
+    frame.clock=clock;
     remainderTiming::current=&frame;
     __try {
         if(BattleDod()) remainderTiming::Measure(remainderTiming::battle_begin,[] {
@@ -4213,6 +4227,11 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
             BattleCanonicalFp();
         });
         QueryPerformanceCounter(&end);
+        if(clock) {
+            kntwr_tick_clocks::End(*clock);
+            clock->avoidance_us=Micro(0,frame.ticks[remainderTiming::model_cc]);
+            kntwr_tick_clocks::ObserveThread(kntwr_trace.clock_thread,tid);
+        }
         remainderTiming::Finish(frame,end.QuadPart);
         U bodyQuality=0;
         const uint64_t bodyTimerUs=TimerMicro(start.QuadPart,end.QuadPart,bodyQuality);
@@ -4256,7 +4275,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
         QueryPerformanceCounter(&end);
         if (mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) kntwr_profile_tick_end(end.QuadPart);
         kntwr_grid_census_site=0;
-        if (traced) PublishTrace(row,end.QuadPart);
+        if (traced) PublishTrace(row,end.QuadPart,clock);
         if(timerInvocation || kntwr_timer_stream::Armed())
             PublishTimers(timerInvocation,tid,start.QuadPart,end.QuadPart,traced ? trace.duration_us : 0u,traced,!traced,!traced);
         tickInProgress=0;
@@ -5141,7 +5160,8 @@ void SnapshotBrainRow() {
     if (config.enabled_mask&KNTWR_SOLDIER_TAIL) {
         kntwr_soldier_tail::Snapshot(kntwr_state.soldier_tail_words,kntwr_state.soldier_heavy_words,
                                      kntwr_state.soldier_watcher_words,kntwr_state.soldier_batch_words,
-                                     kntwr_state.soldier_compact_words,kntwr_state.soldier_melee_words);
+                                     kntwr_state.soldier_compact_words,kntwr_state.soldier_melee_words,
+                                     kntwr_state.soldier_path_words);
         kntwr_soldier_tail::NodeSnapshot(kntwr_state.soldier_node_words);
     }
     U* row=const_cast<U*>(kntwr_state.brain_s0_words);
@@ -5179,6 +5199,9 @@ void SnapshotArmySolver() {
         kntwr_state.army_projection_words[i]=kntwr_army_samples::projection[i].load(std::memory_order_relaxed);
     kntwr_state.army_corridor_words[0]=kntwr_unit_phases::corridor::uses.load(std::memory_order_relaxed);
     kntwr_state.army_corridor_words[1]=kntwr_unit_phases::corridor::fallbacks.load(std::memory_order_relaxed);
+    static_assert(_countof(kntwr_army_samples::costs)==KNTWR_ARMY_COST_WORDS);
+    for (U i=0;i<KNTWR_ARMY_COST_WORDS;++i)
+        kntwr_state.army_cost_words[i]=kntwr_army_samples::costs[i].load(std::memory_order_relaxed);
     U words[KNTWR_ARMY_SOLVER_WORDS];
     if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) {
         const U sequence=rankSnapshotSequence.load(std::memory_order_acquire);
@@ -5882,6 +5905,7 @@ bool StartModules() {
     kntwr_army_samples::bidCache=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_BIDS);
     kntwr_army_samples::steep=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_STEEP);
     kntwr_army_samples::projected=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_PROJECTION);
+    kntwr_army_samples::jointSeed=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_JOINT_SEED);
     kntwr_army_queue_slots::solverRows={samples && !(config.army_solver_flags&KNTWR_NO_ARMY_ROWS) ?
         &ntw_pool_dispatch : nullptr,Address(&pool)};
     if(timed || slots || samples) {
@@ -5920,7 +5944,8 @@ bool StartModules() {
     if (((mask & poolMask) || brainParallel || brainUnitPool || solverWorkers || slots || samples || snapshotWorkers || armyParallel) &&
         !StartPool()) return false;
     kntwr_avoidance::Reset(delta,Address(&pool),poolReady ? pool.workers : 0,
-                           (mask&kSimulation) && !(config.gameplay_flags&KNTWR_NO_AVOIDANCE));
+                           (mask&kSimulation) && !(config.gameplay_flags&KNTWR_NO_AVOIDANCE),
+                           !(config.gameplay_flags&KNTWR_NO_AVOIDANCE_TRACKERS));
     if (snapshotWorkers) {
         const kntwr_snapshot_workers::Binding binding={delta,&ntw_pool_dispatch,&pool,0,0};
         if (!kntwr_snapshot_workers::Start(binding)) { RecordError(ModuleError,KNTWR_SNAPSHOT_WORKERS); return false; }
@@ -6360,7 +6385,8 @@ void SampleCounters() {
     for (U i=0;i<NFR_DIAG_WORDS;++i) kntwr_state.formation_diag[i]=formationDiag ? formationDiag[i] : 0;
     for (U i=0;i<16;++i) kntwr_state.sim_words[i]=simWords[i];
     remainderTiming::Snapshot(kntwr_state.tick_remainder_words);
-    kntwr_avoidance::Snapshot(kntwr_state.avoidance_words,kntwr_state.avoidance_refusal_words);
+    kntwr_avoidance::Snapshot(kntwr_state.avoidance_words,kntwr_state.avoidance_refusal_words,
+                              kntwr_state.avoidance_tracker_words);
     for (U i=0;i<64;++i) kntwr_state.planner_words[i]=plannerWords[i];
     for (U i=0;i<3;++i) plannerWalkWords[12+i]=kntwr_walk_memo::counters[1+i];
     for (U i=0;i<16;++i) kntwr_state.planner_walk_words[i]=plannerWalkWords[i];
@@ -6424,6 +6450,10 @@ void SampleCounters() {
         static_assert(kntwr_collide::OrderWordCount==KNTWR_COLLIDE_ORDER_WORDS, "collision order status");
         if ((config.enabled_mask&KNTWR_COLLIDE) && collideSampleReady) kntwr_collide::SampleOrder(collideOrder);
         for (U i=0;i<KNTWR_COLLIDE_ORDER_WORDS;++i) kntwr_state.collide_order_words[i]=collideOrder[i];
+        static_assert(kntwr_collide::StallWordCount==KNTWR_COLLIDE_STALL_WORDS,"collision stall layout");
+        U stalls[KNTWR_COLLIDE_STALL_WORDS]={};
+        if ((config.enabled_mask&KNTWR_COLLIDE) && collideSampleReady) kntwr_collide::SampleStalls(stalls);
+        for (U i=0;i<KNTWR_COLLIDE_STALL_WORDS;++i) kntwr_state.collide_stall_words[i]=stalls[i];
         U contactWords[KNTWR_COLLIDE_CONTACT_WORDS]={};
         static_assert(kntwr_contact::WordCount==KNTWR_COLLIDE_CONTACT_WORDS, "contact response status word contract");
         if ((config.collide_flags&(KNTWR_COLLIDE_CONTACT_SHADOW|KNTWR_COLLIDE_CONTACT_WORKERS)) && collideSampleReady)
@@ -6446,6 +6476,7 @@ void SampleCounters() {
         U locoGridMapWords[KNTWR_LOCO_GRID_MAP_WORDS]={};
         U locoTailWords[KNTWR_LOCO_TAIL_WORDS]={};
         U locoStallWords[KNTWR_LOCO_STALL_WORDS]={};
+        U locoClockWords[KNTWR_LOCO_CLOCK_WORDS]={};
         U locoOwnedLoadWords[KNTWR_LOCO_OWNED_LOAD_WORDS]={};
         U locoGridV2Words[KNTWR_LOCO_GRID_V2_WORDS]={};
         U locoRelinkWords[KNTWR_LOCO_RELINK_WORDS]={};
@@ -6476,6 +6507,7 @@ void SampleCounters() {
         static_assert(kntwr_loco::GridMapWordCount==KNTWR_LOCO_GRID_MAP_WORDS, "loco grid map status word contract");
         static_assert(kntwr_loco::TailWordCount==KNTWR_LOCO_TAIL_WORDS, "loco tail status word contract");
         static_assert(kntwr_loco::StallWordCount==KNTWR_LOCO_STALL_WORDS, "loco stall status word contract");
+        static_assert(kntwr_loco::ClockWordCount==KNTWR_LOCO_CLOCK_WORDS, "loco clock status word contract");
         static_assert(kntwr_loco::OwnedLoadWordCount==KNTWR_LOCO_OWNED_LOAD_WORDS, "loco owned load status word contract");
         if ((config.enabled_mask&KNTWR_LOCO) && locoSampleReady) {
             kntwr_loco::Sample(locoWords);
@@ -6499,6 +6531,7 @@ void SampleCounters() {
             kntwr_loco::SampleOwnedPhase(locoOwnedPhaseWords,locoStoreWords,locoTickPassWords,locoFusionWords,locoRepeatWords,locoGridReasonWords,locoGridMapWords);
             kntwr_loco::SampleTail(locoTailWords);
             kntwr_loco::SampleStalls(locoStallWords);
+            kntwr_loco::SampleClocks(locoClockWords);
             kntwr_loco::SampleOwnedLoad(locoOwnedLoadWords);
         }
         for (U i=0;i<KNTWR_LOCO_WORDS;++i) kntwr_state.loco_words[i]=locoWords[i];
@@ -6522,6 +6555,7 @@ void SampleCounters() {
         for (U i=0;i<KNTWR_LOCO_GRID_MAP_WORDS;++i) kntwr_state.loco_grid_map_words[i]=locoGridMapWords[i];
         for (U i=0;i<KNTWR_LOCO_TAIL_WORDS;++i) kntwr_state.loco_tail_words[i]=locoTailWords[i];
         for (U i=0;i<KNTWR_LOCO_STALL_WORDS;++i) kntwr_state.loco_stall_words[i]=locoStallWords[i];
+        for (U i=0;i<KNTWR_LOCO_CLOCK_WORDS;++i) kntwr_state.loco_clock_words[i]=locoClockWords[i];
         // TEMP: the selected admission failure was published at the protected
         // capture. Do not replace that tail with this inactive sampler's zeros.
         if(!(BattleDod() &&
@@ -7049,9 +7083,12 @@ bool Activate(const World& candidate) {
     for (U i=0;i<KNTWR_SOLDIER_BATCH_WORDS;++i) kntwr_state.soldier_batch_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_COMPACT_WORDS;++i) kntwr_state.soldier_compact_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_MELEE_WORDS;++i) kntwr_state.soldier_melee_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_PATH_WORDS;++i) kntwr_state.soldier_path_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;
+    for (U i=0;i<KNTWR_AVOIDANCE_TRACKER_WORDS;++i) kntwr_state.avoidance_tracker_words[i]=0;
+    for (U i=0;i<KNTWR_COLLIDE_STALL_WORDS;++i) kntwr_state.collide_stall_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_LOD_WORDS;++i) kntwr_state.collide_lod_words[i]=0;
     for (U i=0;i<KNTWR_ALLOC_CENSUS_WORDS;++i) kntwr_state.alloc_census_words[i]=0;
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
@@ -7090,6 +7127,7 @@ bool Activate(const World& candidate) {
                                     const_cast<U*>(kntwr_state.loco_grid_map_words));
         kntwr_loco::SampleTail(const_cast<U*>(kntwr_state.loco_tail_words));
         kntwr_loco::SampleStalls(const_cast<U*>(kntwr_state.loco_stall_words));
+        kntwr_loco::SampleClocks(const_cast<U*>(kntwr_state.loco_clock_words));
         kntwr_loco::SampleOwnedLoad(const_cast<U*>(kntwr_state.loco_owned_load_words));
     } else {
         for (U i=0;i<KNTWR_LOCO_WORDS;++i) kntwr_state.loco_words[i]=0;
@@ -7112,6 +7150,7 @@ bool Activate(const World& candidate) {
         for (U i=0;i<KNTWR_LOCO_GRID_MAP_WORDS;++i) kntwr_state.loco_grid_map_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_TAIL_WORDS;++i) kntwr_state.loco_tail_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_STALL_WORDS;++i) kntwr_state.loco_stall_words[i]=0;
+        for (U i=0;i<KNTWR_LOCO_CLOCK_WORDS;++i) kntwr_state.loco_clock_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_STORE_WORDS;++i) kntwr_state.loco_store_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) kntwr_state.loco_owned_load_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_GRID_V2_WORDS;++i) kntwr_state.loco_grid_v2_words[i]=0;
@@ -8031,9 +8070,12 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_SOLDIER_BATCH_WORDS;++i) kntwr_state.soldier_batch_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_COMPACT_WORDS;++i) kntwr_state.soldier_compact_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_MELEE_WORDS;++i) kntwr_state.soldier_melee_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_PATH_WORDS;++i) kntwr_state.soldier_path_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;
+    for (U i=0;i<KNTWR_AVOIDANCE_TRACKER_WORDS;++i) kntwr_state.avoidance_tracker_words[i]=0;
+    for (U i=0;i<KNTWR_COLLIDE_STALL_WORDS;++i) kntwr_state.collide_stall_words[i]=0;
     for (U i=0;i<KNTWR_GRID_PROBATION_WORDS;++i) kntwr_state.grid_probation_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_UNIT_WORDS;++i) kntwr_state.army_unit_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_B0_WORDS;++i) kntwr_state.army_b0_words[i]=0;

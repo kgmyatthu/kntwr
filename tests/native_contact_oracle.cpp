@@ -1256,6 +1256,29 @@ static void HighTrackerIdentity(World& w) {
         kntwr_query_seen(reinterpret_cast<U*>(second+0x20),1,0),"exclusive cross-host chain preserves opposite full keys");
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     reinterpret_cast<Clear>(Va(0x542aa0))(second + 0x20);
+    // Model+CC leases a host to one worker. Consume the last free entry;
+    // even a low-u16 alias must not be marked when handing growth to the owner.
+    Put<U>(tracker,0x2028,1);
+    Put<U>(agents[1],0x44,2);
+    C::Visit visits[3];
+    std::thread([&] {
+        visits[0]=C::TrackVisit(bound,65537,A(agents[0]),A(agents[1]));
+        visits[1]=C::TrackVisit(bound,1,A(agents[1]),A(agents[0]));
+    }).join();
+    Require(visits[0]==C::Visit::Unit && visits[1]==C::Visit::Original &&
+        Get<U>(tracker,0x202c)==1 && !Get<B>(agents[0],0x5ec) &&
+        !kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),1,0),
+        "opposing visit defers its unit event; capacity stop leaves the colliding low id unseen");
+    U pairs[6]{};
+    Put<U>(tracker,4,2); Put<U>(tracker,12,A(pairs));
+    C::PublishUnitPair(A(tracker),agents[0],agents[1]);
+    Put<U>(tracker,0x2028,capacity);
+    visits[2]=C::TrackVisit(bound,65537,A(agents[0]),A(agents[1]));
+    Require(visits[2]==C::Visit::Done && pairs[0]==Get<U>(agents[1],0x1f0) && pairs[1]==1 &&
+        Get<B>(agents[0],0x5ec)==1 && Get<U>(tracker,0x202c)==1,
+        "first opposing visit publishes once and a repeated mark cannot republish it");
+    Put<U>(agents[1],0x44,1);
+    reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     C::Sample(before); Put<U>(tracker,0x2030,0);
     Require(log.runs==1 && !C::ApplyEffects(st,rows,runs,log,true,ops,tails),"ordered log reports append faults");
     C::Sample(after);

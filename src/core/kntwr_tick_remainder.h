@@ -5,6 +5,7 @@
 #include <string.h>
 #include "kntwr_runtime.h"
 #include "kntwr_avoidance.h"
+#include "kntwr_tick_clocks.h"
 
 namespace kntwr_tick_remainder {
 using U = uint32_t;
@@ -20,6 +21,7 @@ static_assert(Count<=32 && sizeof(Row)*Count==4*KNTWR_TICK_REMAINDER_WORDS,"tick
 struct Frame {
     LONGLONG start, covered, ticks[Count];
     U seen;
+    kntwr_tick_clock* clock;
     void Add(Part part,LONGLONG elapsed) {
         ticks[part]=elapsed;
         seen|=1u<<part;
@@ -72,12 +74,14 @@ template<Part part> void __fastcall Gate(void* self) {
     // Original instructions at DFA8/DFB3 load the current receiver's vtable,
     // not a target learned at installation. All receiver return values are dead.
     if constexpr(part==model_cc) {
+        if(frame && frame->clock) kntwr_tick_clocks::Edge(*frame->clock,KNTWR_CLOCK_AVOIDANCE,true);
         if(!frame || !kntwr_avoidance::Run(reinterpret_cast<U>(self))) (*static_cast<Receiver**>(self))[1](self);
     } else if constexpr(part==model_c8) (*static_cast<Receiver**>(self))[1](self);
     else reinterpret_cast<Receiver>(targets[part])(self);
     const LONGLONG end=Now();
     if(!frame) return;
     if constexpr(part==call_6063c0) frame->Add(entry,begin-frame->start-frame->covered);
+    if constexpr(part==model_cc) if(frame->clock) kntwr_tick_clocks::Edge(*frame->clock,KNTWR_CLOCK_AVOIDANCE,false);
     frame->Add(part,end-begin);
 }
 template<Part part> U __fastcall CurveGate(void* self,void* edx,U output,U timeBits) {

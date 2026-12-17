@@ -174,7 +174,8 @@ struct Job {
     // PacketPhase candidate totals. Chunk n is the sole writer of chunkPairs[n] (one store at chunk end); the
     // owner folds them into totalPairs after the dispatch barrier.
     U chunkPairs[kChunks],unused[kChunks],rankRejects[kChunks],chunkContacts[kChunks],chunkShaped[kChunks];
-    ULONGLONG chunkEnd[kChunks+1];
+    ULONGLONG chunkEnd[kChunks+1],chunkStart[kChunks+1],launch;
+    bool firstClaim[kChunks+1];
     U tile,packetSlots;
     struct StreamChunk {
         U first,eligible,pairs,fences,tracker,writes,avoid,enemy,opaque,unsupported;
@@ -281,6 +282,7 @@ U effectWords[EffectWordCount];
 U pipelineWords[PipelineWordCount];
 U tailWords[TailWordCount];
 U orderWords[OrderWordCount];
+U stallWords[StallWordCount],stageStalls[StallWordCount/2];
 // Cost hints only. Packet lengths and stable outgoing prefixes are always
 // measured afresh. No remembered count can admit, skip or duplicate a row.
 constexpr U kBlock=64;
@@ -959,11 +961,17 @@ void Body(Job& j,U chunk) {
 void __fastcall Chunk(void* context,U chunk) {
     Job& j=*static_cast<Job*>(context);
     bool worker=GetCurrentThreadId()!=j.owner;
+    // First body entry of each participant, not a presumed lane number. A
+    // helper which never claims a chunk is not counted as a participant.
+    static __declspec(thread) ULONGLONG lastLaunch;
+    j.chunkStart[chunk]=Clock();
+    j.firstClaim[chunk]=worker && lastLaunch!=j.launch;
+    lastLaunch=j.launch;
     ULONGLONG cpu=worker?ThreadClock():0;
     bool redistribute=j.phase==ContactPlanPhase && j.overlap && chunk==0;
     bool plan=j.phase==ContactPlanPhase && !redistribute;
     U index=plan && j.overlap?chunk-1:chunk;
-    ULONGLONG busy=plan || j.phase==PacketPhase?Clock():0;
+    ULONGLONG busy=j.chunkStart[chunk];
     U previous=_mm_getcsr(); unsigned short cw;
     __asm { fnstcw cw }
     _mm_setcsr(j.mxcsr);
@@ -993,18 +1001,28 @@ void Dispatch(Job& j,U phase) {
     j.phase=phase;
     U chunks=(phase==TrackerPhase || phase==ValidationPhase || phase==RunPhase)?batch.chunks:phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
     const auto ownerCpu=ThreadClock(),workers=j.workerCpu;
-    const auto begin=Clock();
+    const auto begin=j.launch=Clock();
     if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
     else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
     const auto end=Clock(),ownerEnd=ThreadClock();
-    auto lastOwner=begin;
+    auto lastOwner=begin,lastBody=begin,lastWake=begin;
+    ULONGLONG bodies=0,longestBody=0;
+    U* const stalls=stageStalls+phase*StallStride;
     for (U n=0;n<chunks;++n) {
         j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks];
         if (!j.chunkWorker[n]) lastOwner=(std::max)(lastOwner,j.chunkEnd[n]);
+        if (j.firstClaim[n]) {
+            ++stalls[StallLanes];
+            lastWake=(std::max)(lastWake,j.chunkStart[n]);
+        }
+        lastBody=(std::max)(lastBody,j.chunkEnd[n]);
+        const auto body=j.chunkEnd[n]-j.chunkStart[n];
+        bodies+=body;
+        longestBody=(std::max)(longestBody,body);
     }
     // GetThreadTimes is in 100 ns units, quantized across many dispatches.
-    if (ownerEnd>=ownerCpu)
-        orderWords[DispatchCpu+phase]+=static_cast<U>((ownerEnd-ownerCpu+j.workerCpu-workers)/10);
+    const U cpu=ownerEnd>=ownerCpu?static_cast<U>((ownerEnd-ownerCpu+j.workerCpu-workers)/10):0;
+    orderWords[DispatchCpu+phase]+=cpu;
     ++pipelineWords[Dispatches];
     const U elapsed=static_cast<U>((end-begin)*1000000/frequency.QuadPart);
     pipelineWords[DispatchUs]+=elapsed;
@@ -1014,6 +1032,15 @@ void Dispatch(Job& j,U phase) {
     // entire dispatch was spent waiting/launching from the owner's viewpoint.
     const U tail=static_cast<U>((end-lastOwner)*1000000/frequency.QuadPart);
     pipelineWords[BarrierUs]+=tail;
+    const auto us=[](ULONGLONG ticks) { return static_cast<U>(ticks*1000000/frequency.QuadPart); };
+    const U wake=us(lastWake-begin);
+    ++stalls[StallCalls]; stalls[StallWall]+=elapsed; stalls[StallCpu]+=cpu;
+    stalls[StallWake]+=wake; stalls[StallWait]+=tail;
+    stalls[StallOwnerIdle]+=lastOwner==begin;
+    stalls[StallJoin]+=us(end-lastBody); stalls[StallBodies]+=us(bodies);
+    stalls[StallWakeMax]=(std::max)(stalls[StallWakeMax],wake);
+    stalls[StallWaitMax]=(std::max)(stalls[StallWaitMax],tail);
+    stalls[StallBodyMax]=(std::max)(stalls[StallBodyMax],us(longestBody));
     if (phase==PacketPhase || phase==ContactPlanPhase) {
         const bool packet=phase==PacketPhase;
         const U count=packet?chunks:j.planChunks;
@@ -2176,6 +2203,7 @@ bool Start(const Binding& value) {
     memset(pipelineWords,0,sizeof(pipelineWords));
     memset(tailWords,0,sizeof(tailWords));
     memset(orderWords,0,sizeof(orderWords));
+    memset(stallWords,0,sizeof stallWords);
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
@@ -2264,6 +2292,7 @@ void SampleEffects(U out[EffectWordCount]) { memcpy(out,effectWords,sizeof(effec
 void SamplePipeline(U out[PipelineWordCount]) { memcpy(out,pipelineWords,sizeof(pipelineWords)); }
 void SampleTail(U out[TailWordCount]) { memcpy(out,tailWords,sizeof(tailWords)); }
 void SampleOrder(U out[OrderWordCount]) { memcpy(out,orderWords,sizeof(orderWords)); }
+void SampleStalls(U out[StallWordCount]) { memcpy(out,stallWords,sizeof(stallWords)); }
 void RegistryMapOperations(U& builds,U& hits) { builds=registryMapBuilds; hits=registryMapHits; }
 const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;
@@ -2272,6 +2301,7 @@ const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
 namespace {
 U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
+    memset(stageStalls,0,sizeof stageStalls);
     U before[PipelineWordCount];
     memcpy(before,pipelineWords,sizeof(before));
     const U dispatchBefore=pipelineWords[DispatchUs];
@@ -2325,6 +2355,12 @@ U StageImpl(void* manager,bool nativeOnly) {
     U elapsed=Micros(start); words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
     ownerClock.Finish(elapsed);
     pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
+    U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
+    for (U i=0;i<_countof(stageStalls);i+=StallStride) if (stageStalls[i]) {
+        for (U field=0;field<StallWakeMax;++field) cohort[i+field]+=stageStalls[i+field];
+        for (U field=StallWakeMax;field<StallStride;++field)
+            cohort[i+field]=(std::max)(cohort[i+field],stageStalls[i+field]);
+    }
     if (elapsed>18000) {
         ++tailWords[SlowStages]; tailWords[SlowStageUs]+=elapsed;
         tailWords[SlowAudit]+=auditRetried; tailWords[SlowRepaired]+=job.changes!=0;

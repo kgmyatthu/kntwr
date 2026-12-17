@@ -126,6 +126,11 @@ enum OrderWord : uint32_t {
     SlotUses, SlotFallbacks, SlotRecords,
     DispatchCpu, OrderWordCount=DispatchCpu+13
 };
+// Per phase, separated into <=18 ms and >18 ms stage cohorts after the final join.
+enum StallWord : uint32_t {
+    StallCalls, StallWall, StallCpu, StallLanes, StallWake, StallWait, StallJoin, StallBodies,
+    StallOwnerIdle, StallWakeMax, StallWaitMax, StallBodyMax, StallStride, StallWordCount=2*13*StallStride
+};
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
 // Exact planned reservation (base + contact seed) after Start, without allocation;
@@ -170,6 +175,7 @@ void SampleEffects(uint32_t words[EffectWordCount]);
 void SamplePipeline(uint32_t words[PipelineWordCount]);
 void SampleTail(uint32_t words[TailWordCount]);
 void SampleOrder(uint32_t words[OrderWordCount]);
+void SampleStalls(uint32_t words[StallWordCount]);
 // Internal oracle seam, owner-only between stages; not part of the runtime status ABI.
 // Counts registry-map build attempts and exact-registry reuse hits since Start.
 void RegistryMapOperations(uint32_t& builds, uint32_t& hits);

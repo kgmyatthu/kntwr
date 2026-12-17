@@ -78,6 +78,11 @@ def main():
                 subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
         subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
         probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        clocks = probe['tick_clocks']
+        assert clocks['totals']['ticks'] == 65 and clocks['median_cycles_per_us'] == 2000
+        assert clocks['off_cpu_excess_us'] == sum(range(33, 65)) * 1000
+        assert clocks['off_cpu_excess_with_faults_us'] == 0
+        assert [row['tick'] for row in clocks['worst']] == list(range(164, 132, -1))
         rejected = dict(foreign_entry=1, foreign_slot=2, node_other=3, idle_rng=(1 << 32) + 4,
                         inactive=5, foreign_attachment=6, wrong_route=7, driver_setup=(2 << 32) + 8, watcher=9,
                         order=10, timer_due=11, activity=12, path_labels=13, terrain=14, command=15, tail=16,
@@ -108,6 +113,7 @@ def main():
         assert not probe['soldier_batch']['enabled']
         assert not probe['soldier_compact']['enabled']
         assert not probe['soldier_melee']['enabled']
+        assert not probe['soldier_paths']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -119,6 +125,22 @@ def main():
             assert len(raw) == 20 + 2 * stride
             assert [struct.unpack_from('<I', raw, 20 + i * stride)[0] for i in range(2)] == [88, 89]
             assert [row['tick'] for row in receipt['tick_log_summary']] == [88, 89]
+            clocks = receipt['tick_clocks']
+            if flags:
+                assert clocks == {'enabled': False}
+            else:
+                assert clocks['median_cycles_per_us'] == 2000 and clocks['calibration_ticks'] == 2
+                assert clocks['thread'] == dict(id=7, priority=-1, boost_disabled=False, process_priority_class=32, changed=True)
+                assert clocks['totals'] == dict(ticks=2, wall_us=250000, cycles=475000000, off_cpu_us=37500,
+                                               page_faults=12, cycle_samples=2, fault_samples=2, ticks_with_faults=1)
+                assert clocks['over_100ms']['ticks'] == clocks['at_or_under_100ms']['ticks'] == 1
+                assert clocks['over_100ms']['off_cpu_us'] == clocks['off_cpu_excess_with_faults_us'] == 37500
+                assert clocks['at_or_under_100ms']['off_cpu_us'] == 0 and clocks['excess_us'] == 50000
+                assert clocks['off_cpu_ms'] == {'under_1': 1, '1_to_5': 0, '5_to_20': 0, '20_to_50': 1, '50_plus': 0}
+                slow, fast = clocks['worst']
+                assert (slow['tick'], slow['page_faults'], fast['tick'], fast['page_faults']) == (89, 12, 88, 0)
+                assert slow['stages']['site18'] == dict(wall_us=22000, cycles=14000000, off_cpu_us=15000)
+                assert slow['stages']['avoidance']['off_cpu_us'] == 5200 and slow['stages']['site6'] is None
             if flags:
                 assert receipt['tick_log']['abi'] == 9
                 assert [struct.unpack_from('<I', raw, 20 + i * stride + 944)[0] for i in range(2)] == [23, 42]
@@ -165,6 +187,13 @@ def main():
             names = ['uses', 'fallbacks', 'records']
             names.extend(f'{p}_cpu_us' for p in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split())
             assert [order[name] for name in names] == receipt['last_status']['collide_order_words'] == list(range(240, 256))
+            stalls = receipt['collide']['stalls']
+            names = ('dispatches wall_us cpu_us worker_lanes last_wake_us owner_wait_us join_us '
+                     'body_us owner_no_claim max_wake_us max_wait_us max_body_us').split()
+            rows = [stalls[group][phase][key] for group in ('normal', 'slow')
+                    for phase in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split()
+                    for key in names]
+            assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
             parts = ('entry call_6063c0 model_c8 model_cc call_6f73c0 spatial_817d20 call_6f3d00 call_600910 '
                      'curve_57e052 curve_57e0a4 cavalry_scan cavalry_sweep reclaim ai_start ai_publish final_hold '
                      'battle_begin battle_finish unattributed').split()
@@ -174,6 +203,9 @@ def main():
             assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
             avoidance = receipt['avoidance']
             assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
+            names = 'uses fallbacks hosts worker_rows owner_rows unit_pairs growth_stops'.split()
+            assert avoidance['trackers'] == dict(enabled=not flags, **{key: (2 << 32)+j for j, key in enumerate(names)})
+            assert receipt['last_status']['avoidance_tracker_words'][::2] == list(range(len(names)))
             reasons = ('image manager_table manager_slots group_slots pending active_no_workers active_small '
                        'active_limit active_group active_member active_identity').split()
             assert avoidance['refusals'] == {reason: (1 << 32)+j for j, reason in enumerate(reasons)}
@@ -216,6 +248,16 @@ def main():
             assert (peak['grown_lanes'], peak['process_faults'], peak['owner_after_last_worker_us']) == (436, 437, 443)
             assert stalls['worst_grid_capture'] == dict(stage=444, capture_us=445, full_builds=446,
                                                        stage_process_faults=447, faults_valid=448, stage_tick_cpu_us=449)
+            clocks = stalls['clocks']
+            assert clocks['samples'] == 19 and clocks['tick_cycles'] == (2 << 32) + 17
+            assert clocks['stage_gap'] == [0, 0, 0, 0, 1] and clocks['stage_gap_ge_20ms']['kernel'] == 3
+            assert clocks['worst_stage']['gap'] == dict(phase='kernel', interval='chunk', chunk=58,
+                                                      wall_us=60000, cycles=0, call_boundary='none')
+            dispatch = clocks['worst_dispatch']
+            assert dispatch['phase'] == 'grid_build' and clocks['by_dispatch']['grid_build']['count'] == 11
+            assert 'WaitForSingleObject' in dispatch['owner_gap']['call_boundary']
+            assert dispatch['lanes'] == [dict(thread=313, priority=-1, boost_disabled=1, first_us=14, finish_us=91)]
+            assert dispatch['last_lane']['thread'] == 313 and dispatch['last_lane']['finish_us'] == 91
             tail = loco['owned']['tail']
             phases = ('stage capture kernel pool barrier join fold owner owner_idle stores replay walk relinks '
                       'worker_relinks owner_relinks closed opaque mixed grid registry grid_capture plan build verify other').split()
@@ -271,6 +313,8 @@ def main():
                 assert compact['enabled'] and compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
                 melee = receipt['soldier_melee']
                 assert melee['uses'] == 3 << 32 and melee['unchanged'] == 207
+                routes = receipt['soldier_paths']
+                assert routes['enabled'] and routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
                 commit = receipt['soldier_commit']
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
@@ -323,6 +367,13 @@ def main():
                 assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
                 assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
                 assert summaries['planner_corridor'] == dict(enabled=receipt['large_battle_requested'], uses=155, fallbacks=4)
+                assert summaries['formation_joint_seed']['uses']==9 and summaries['formation_joint_seed']['fallbacks']==28
+                assert summaries['target_joint_seed']['higher']==16 and summaries['target_joint_seed']['primary']==17
+                assert summaries['dominant']['100us_to_1ms']==[dict(command_type_va=19,calls=20,
+                    sum_us=(22<<32)+21,solve_us=(24<<32)+23,men=25)]
+                slow,=summaries['slow_ticks']
+                assert (slow['tick'],slow['formation_us'],slow['ranged_us'],slow['fsm_6488e0_outside_us'],
+                        slow['stage_rest_us'])==(200,208,211,218,223)
                 base = 65 + 2 * 16 * 7
                 assert summaries['under_1ms_us']['other'] == (base + 17) + ((base + 18) << 32)
                 assert summaries['reissue'] == dict(calls=base+19,men=base+20,sum_us=base+21+((base+22)<<32),requests=base+23)

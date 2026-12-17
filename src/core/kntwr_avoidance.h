@@ -7,6 +7,7 @@
 #include "kntwr_runtime.h"
 #include "worker/native_worker_dispatch.h"
 #include "collision/native_contact.h"
+#include "collision/native_query_identity.h"
 #include "collision/native_exclusion_identity.h"
 extern "C" void __stdcall ntw_pool_dispatch(uint32_t,uint32_t,uint32_t,void*);
 
@@ -82,6 +83,12 @@ struct Totals {
 static_assert(sizeof(Totals)==4*KNTWR_AVOIDANCE_WORDS,"avoidance status layout");
 static Totals totals;
 static Refusals refused;
+struct TrackerStats {
+    Q uses,fallbacks,hosts,workerRows,ownerRows,unitPairs,growthStops;
+};
+static_assert(sizeof(TrackerStats)==4*KNTWR_AVOIDANCE_TRACKER_WORDS,"avoidance tracker layout");
+static TrackerStats trackerStats;
+static bool batchTrackers;
 static volatile U sequence;
 inline Q Now() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 inline void Charge(Phase phase,U count,Q& start) {
@@ -92,22 +99,26 @@ inline void Charge(Phase phase,U count,Q& start) {
     if(elapsed>row.peak) { row.peak=elapsed; row.itemsAtPeak=count; }
     start=end;
 }
-inline void Reset(U imageDelta,U team,U workerCount,bool selected) {
+inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWorkers) {
+    batchTrackers=trackerWorkers;
     delta=imageDelta; pool=team; workers=workerCount; enabled=selected;
     authenticated=enabled && ImageMatches();
     memset(&totals,0,sizeof totals);
     refused={};
+    trackerStats={};
 }
-inline void Snapshot(volatile U* dst,volatile U* reasons) {
+inline void Snapshot(volatile U* dst,volatile U* reasons,volatile U* trackers) {
     const U before=sequence;
     if(before&1) return;
     _ReadWriteBarrier();
     const Totals copy=totals;
     const Refusals failures=refused;
+    const TrackerStats hostStats=trackerStats;
     _ReadWriteBarrier();
     if(before==sequence) {
         memcpy(const_cast<U*>(dst),&copy,sizeof copy);
         memcpy(const_cast<U*>(reasons),&failures,sizeof failures);
+        memcpy(const_cast<U*>(trackers),&hostStats,sizeof hostStats);
     }
 }
 
@@ -186,11 +197,62 @@ inline void Match(U manager) {
 
 // 66C250/66E680. Planning never writes game state. +4C is the other
 // participant in a one-member avoidance group, not a second writable member.
-struct Plan { U id[2],host[2]; bool retire; };
+struct Plan {
+    U id[2],host[2],next[2];
+    kntwr_contact::Visit visit[2];
+    bool retire;
+};
 constexpr U NoMember=~0u,InvalidGroup=~1u,InvalidMember=~2u,MaxGroups=65536,Grain=64;
 static Plan plans[MaxGroups];
 static U claimed[kntwr_contact::kAvoidBitsetBytes/4];
-struct Batch { const U* groups; U count,csr; unsigned short cw; };
+struct Batch { const U* groups; U count,csr,hosts; unsigned short cw; };
+constexpr U MaxHosts=16384;
+struct Host { kntwr_contact::Tracker tracker; U first; bool growth; };
+static Host hosts[MaxHosts];
+inline U LinkTrackers(U count) {
+    // Prepend in the inverse of 6792B0's native order. Group i side 0
+    // precedes side 1 even when both soldiers share their parent tracker.
+    static U slots[2*MaxHosts];
+    memset(slots,0,sizeof slots);
+    const bool full=kntwr_query_identity::FullSerials();
+    U used=0;
+    for(U i=0;i<count;++i) {
+        Plan& p=plans[i];
+        for(U side=2;side--;) if(p.host[side]) {
+            const U tracker=p.host[side]+0x74C;
+            U slot=(tracker*2654435761u)>>17;
+            while(slots[slot] && hosts[slots[slot]-1].tracker.address!=tracker)
+                slot=(slot+1)%_countof(slots);
+            if(!slots[slot]) {
+                if(used==MaxHosts || !kntwr_contact::BindTracker(hosts[used].tracker,tracker,full)) {
+                    ++trackerStats.fallbacks;
+                    return 0; // No bit, vector, plan outcome or game byte has changed.
+                }
+                hosts[used].first=NoMember;
+                hosts[used].growth=false;
+                slots[slot]=++used;
+            }
+            Host& h=hosts[slots[slot]-1];
+            p.next[side]=h.first;
+            h.first=2*i+side;
+        }
+    }
+    if(used) ++trackerStats.uses;
+    trackerStats.hosts+=used;
+    return used;
+}
+inline void VisitHost(const Batch& job,Host& h) {
+    for(U row=h.first;row!=NoMember;) {
+        const U side=row&1u,i=row>>1,group=job.groups[i];
+        Plan& p=plans[i];
+        p.visit[side]=kntwr_contact::TrackVisit(h.tracker,p.id[1-side],At(group,0x10+4*side),At(group,0x14-4*side));
+        if(p.visit[side]==kntwr_contact::Visit::Original) {
+            h.growth=true;
+            break; // Only the owner can grow. Leave this host's suffix in native order.
+        }
+        row=p.next[side];
+    }
+}
 inline bool KnownMember(U member) {
     const U table=At(member);
     if(!table || At(table,0x18)!=V(0x4470B0)) return false; // returns this
@@ -205,6 +267,7 @@ inline bool Inspect(U group,Plan& p) {
     const U a=At(group,0x10),b=other ? other : At(group,0x14);
     p.id[0]=At(a,0x2C); p.id[1]=other ? NoMember : At(b,0x2C);
     p.retire=true; p.host[0]=p.host[1]=0;
+    p.visit[0]=p.visit[1]=kntwr_contact::Visit::Original;
     const U tick=At(At(At(group,4),8),0x58);
     if(static_cast<float>(tick)*At<float>(V(0x131A7B0))>=At<float>(group,0x30)) return true;
     if(!KnownMember(a) || !KnownMember(b)) { p.id[0]=InvalidMember; return true; }
@@ -227,6 +290,12 @@ template<bool move> static void __fastcall Work(void* context,U chunk) {
     __asm fnstcw before
     __asm fldcw desired
     _mm_setcsr(job.csr);
+    if constexpr(move) {
+        // Host writes (bitmap and clear list) are disjoint from each other
+        // and from every move. No dependency requires a third pool join.
+        const U stride=(job.count+Grain-1)/Grain;
+        for(U h=chunk;h<job.hosts;h+=stride) VisitHost(job,hosts[h]);
+    }
     for(U i=begin;i<end;++i) {
         if constexpr(move) {
             // 672580 writes only group+34..3F and its members' +628..65E.
@@ -250,7 +319,7 @@ inline void Active(U manager,Q& start) {
     U* const groups=At<U*>(manager,0x78);
     const U n=count;
     bool eligible=workers && n>=Grain && n<=MaxGroups;
-    Batch job{groups,n,_mm_getcsr(),0};
+    Batch job{groups,n,_mm_getcsr(),0,0};
     unsigned short cw;
     __asm fnstcw cw
     job.cw=cw;
@@ -271,6 +340,7 @@ inline void Active(U manager,Q& start) {
             }
             surviving+=!p.retire;
         }
+        if(eligible && batchTrackers) job.hosts=LinkTrackers(n);
         Charge(active_check,n,start);
     } else if(n) {
         if(!workers) ++refused.active_no_workers;
@@ -284,7 +354,8 @@ inline void Active(U manager,Q& start) {
         return;
     }
     ++totals.active_uses;
-    if(surviving) ntw_pool_dispatch(pool,reinterpret_cast<U>(&Work<true>),chunks,&job);
+    if(surviving || job.hosts) ntw_pool_dispatch(pool,reinterpret_cast<U>(&Work<true>),chunks,&job);
+    for(U h=0;h<job.hosts;++h) trackerStats.growthStops+=hosts[h].growth;
     Charge(active_move,surviving,start);
     // 6792B0 visits backwards. Swap removal only overwrites the current
     // element, so every later plan still refers to the original group.
@@ -292,8 +363,18 @@ inline void Active(U manager,Q& start) {
         const U group=groups[i];
         const Plan& p=plans[i];
         for(U j=0;j<2;++j) if(p.host[j]) {
-            Native<void (__thiscall*)(U,U,U)>(0x52EDB0)(p.host[j]+0x74C,At(group,0x10+j*4),At(group,0x14-j*4));
             ++totals.tracker_calls;
+            if(p.visit[j]==kntwr_contact::Visit::Original) {
+                ++trackerStats.ownerRows;
+                Native<void (__thiscall*)(U,U,U)>(0x52EDB0)(p.host[j]+0x74C,At(group,0x10+j*4),At(group,0x14-j*4));
+            } else {
+                ++trackerStats.workerRows;
+                if(p.visit[j]==kntwr_contact::Visit::Unit) {
+                    ++trackerStats.unitPairs;
+                    kntwr_contact::PublishUnitPair(p.host[j]+0x74C,reinterpret_cast<void*>(At(group,0x10+j*4)),
+                                                  reinterpret_cast<void*>(At(group,0x14-j*4)));
+                }
+            }
         }
         if(p.retire) {
             Native<WithMember>(0x643210)(manager,group);

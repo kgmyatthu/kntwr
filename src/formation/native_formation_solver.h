@@ -70,10 +70,15 @@ struct Env {                   // every address already relocated
     CostRowDispatcher rows = nullptr;
     void* rowContext = nullptr;
     bool spatialSeed = false;   // unrestricted owner solves only; opt-out retains native swap order
+    bool jointSeed = false;
     bool steep = false;
     void (*searchGroups)(void* context,Workspace&,uint32_t groups) = nullptr;
 };
 
+enum SeedResult : uint32_t {
+    SeedIneligible, SeedSparse, SeedNonfinite, SeedTooFew, SeedIdentity, SeedEqual, SeedHigher,
+    SeedAccepted, SeedRecovered
+};
 struct Counters {              // all per call; evals = native-equivalent 0x5281D0 calls
     uint32_t m;                // entries
     uint32_t evals;            // 0x5281D0 calls the native solver would make.  kSimd packed loops: counted ONLY when telemetry != 0, else 0
@@ -94,6 +99,7 @@ struct Counters {              // all per call; evals = native-equivalent 0x5281
     uint64_t loopTicks;        // rdtsc: the solver loop (kSimd: including its table fill)
     uint64_t totalTicks;       // rdtsc: whole call (checks, gather, loop, list growth, commit)
     bool seeded;
+    SeedResult seedResult;
     bool steep;
     bool grouped;
 };

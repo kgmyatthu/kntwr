@@ -287,6 +287,23 @@ enum StallWord : uint32_t {
     StallGridStage, StallGridMaxUs, StallGridFull, StallGridFaults, StallGridFaultsValid, StallGridCpuUs,
     StallWordCount
 };
+// Cycle pairs are low word first. The peak dispatch is independent of the peak stage.
+enum ClockPhase : uint32_t {
+    ClockNone, ClockKernel, ClockRelinks, ClockGridCapture, ClockGridBuild, ClockGridVerify, ClockStores,
+    ClockSamples, ClockPrepare, ClockJoin, ClockFold, ClockWalk, ClockOwnerRelinks, ClockClosed, ClockOpaque,
+    ClockRegistry, ClockPlan, ClockPublish, ClockCleanup, ClockPhaseCount
+};
+enum ClockWord : uint32_t {
+    ClockStages, ClockFailures, ClockDispatches, ClockProcessClass, ClockStageUs, ClockStageCycles,
+    ClockHistogram = ClockStageCycles + 2, ClockWakeHistogram = ClockHistogram + 5, ClockTailHistogram = ClockWakeHistogram + 5,
+    ClockPeakStage = ClockTailHistogram + 5, ClockPeakUs, ClockPeakCycles, ClockPeakThread = ClockPeakCycles + 2,
+    ClockPriority, ClockBoostDisabled, ClockPeakGap,
+    ClockDispatchStage = ClockPeakGap + 6, ClockDispatchPhase, ClockPostUs, ClockDispatchUs, ClockDispatchCycles,
+    ClockOwner = ClockDispatchCycles + 2, ClockClaims, ClockWakeUs, ClockTailUs, ClockOwnerGap,
+    ClockLastThread = ClockOwnerGap + 6, ClockFirstUs, ClockFinishUs, ClockLastCycles, ClockLastGap = ClockLastCycles + 2,
+    ClockLanes = ClockLastGap + 6, ClockRows = ClockLanes + 32 * 5,
+    ClockSlowGaps = ClockRows + ClockStores * 7, ClockWordCount = ClockSlowGaps + ClockPhaseCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -434,6 +451,7 @@ void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[Store
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 void SampleTail(uint32_t words[TailWordCount]);
 void SampleStalls(uint32_t words[StallWordCount]);
+void SampleClocks(uint32_t words[ClockWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

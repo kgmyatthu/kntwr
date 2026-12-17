@@ -754,7 +754,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                     return Reason::WrongNode;
                 stage->leaf = true;
             }
-            if (node != 0x1348b44 && node != 0x133405c && !(stage->acquired && node == 0x1333e3c) &&
+            if (node != 0x1348b44 && node != 0x133405c && !(stage->acquired && (node == 0x1333e3c || node == 0x1333ea4)) &&
                 (running ? !LocalNode(a, node, delta, *stage) : !LocalTailSlot(d(0x22c), delta))) {
                 if (!running) stage->refusal = KNTWR_COMMIT_node_tail;
                 return Reason::WrongNode;
@@ -983,11 +983,11 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         out.flags |= NonzeroPhase;
     }
     const U order = d(0x1d8);
-    const U stance = reissue ? d(0x310) : d(0x220);
-    // 6545C1/ED/644: only stance 2 on orders 0..5 can select D and
-    // write the shared path label. Reissue installs its own descriptor.
-    if (order > (live ? 0x48u : 5u) || (stance > 1 && (!live || stage->noCompact || reissue ||
-        stance > 3 || (stance == 2 && order <= 5)))) return Reason::Order;
+    const U stance = reissue ? (stage->acquired ? 2 : d(0x310)) : d(0x220);
+    // 654658 can select D and write +88. A pursued actor with no +98
+    // table cannot be a label subject: 69FBB0 requires it on every attach.
+    if (order > (live ? 0x48u : 5u) || (stance > 1 && (!live || stage->noCompact ||
+        stance > 3 || (stance == 2 && order <= 5 && (!stage->acquired || d(0x98) || d(0x9c)))))) return Reason::Order;
     if constexpr (live) if (order > 5) out.flags = NativeStep;
     if constexpr (live) {
         out.timer = d(0x518);
@@ -1021,7 +1021,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     // 665E60 resets the route before 659600. 807490 always reads labels,
     // but 659629 discards its result outside routes 4/5; 65975D skips all
     // gather/commit work for zero, completed routes and a pending request.
-    const U path = reissue ? 4 : beginIdle || watcherStop || (live && stage->clearsHolder) ||
+    const bool direct = reissue || (live && stage->submitting);
+    const U path = direct ? 4 : beginIdle || watcherStop || (live && stage->clearsHolder) ||
                    (running && node == 0x13488ec) ? 0 : route;
     const bool tracking = path - 4 <= 1;
     if (tracking) {
@@ -1032,13 +1033,13 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     }
     // DirectBegin installs +3A4=1, +3A8=0 and handles the actual
     // post-commit +117 latch, not the stale, pre-install holder.
-    const bool gather = path == 3 || (!reissue && tracking && d(0x184) == 2 && (b(0x117) == 1 || d(0x3a8)));
+    const bool gather = path == 3 || (!direct && tracking && d(0x184) == 2 && (b(0x117) == 1 || d(0x3a8)));
     // 6597B2 only clears the local holder if neither a request (811933)
     // nor subjects (6E881D) need releasing. 6597B7 then selects route 6.
     if (gather && (!live || b(0x3a4) != 1 || d(0x39c) || d(0x3bc) || d(0x3c8))) return Reason::Gather;
-    const bool commit = reissue || (tracking && !gather && !d(0x3a8) && b(0x414) == 1 && ((d(0x438) & 1) || !b(0x440)));
+    const bool commit = direct || (tracking && !gather && !d(0x3a8) && b(0x414) == 1 && ((d(0x438) & 1) || !b(0x440)));
     if constexpr (live) {
-        if (!reissue && (commit ? d(0x404) || (d(0x434) && b(0x18c) != 1) : d(0x170) && b(0x18c) != 1)) {
+        if (!direct && (commit ? d(0x404) || (d(0x434) && b(0x18c) != 1) : d(0x170) && b(0x18c) != 1)) {
             out.flags = DriverFrame;
             return Reason::Driver;
         }

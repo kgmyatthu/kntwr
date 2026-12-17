@@ -4617,7 +4617,7 @@ static void WorldMixBench() {
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {77u, 13u, 13u, 77u, 77u, 13u, 13u, 77u, 77u, 13u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {141u, 13u, 13u, 141u, 141u, 13u, 13u, 141u, 141u, 13u, 13u, 141u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4631,6 +4631,7 @@ static void WorldMixBench() {
         binding.use_repeat = !(mode & 4);
         binding.no_batch_heads = (mode & 32) != 0;
         binding.no_batch_tiles = (mode & 64) != 0;
+        binding.no_stall_sampling = (mode & 128) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4813,15 +4814,43 @@ static void WorkerStoreCases() {
             EqU("identity never rebuilds a reverse map", map[loco::GridMapFallbacks], 0);
             Require(disabled ? !tail[loco::TailHeadUses] : tail[loco::TailHeadUses] && tail[loco::TailHeadChanges],
                     "batch finds a changed head despite an equal node count");
-            U stalls[loco::StallWordCount]{};
+            U stalls[loco::StallWordCount]{}, clocks[loco::ClockWordCount]{};
             loco::SampleStalls(stalls);
+            loco::SampleClocks(clocks);
             if (disabled) {
                 EqU("stall sampling can be disabled", stalls[loco::StallSamples], 0);
+                EqU("disabled cycle sampling issues no dispatch probes", clocks[loco::ClockDispatches], 0);
             } else {
                 Require(stalls[loco::TileHeadUses] && stalls[loco::TileHeadCrossings],
                         "a batched changed count crossing tiles is replayed on the owner");
                 EqU("three measured stages", stalls[loco::StallSamples], 3);
                 EqU("peak matches whole stage maximum", stalls[loco::StallWallUs], tail[loco::TailPhaseBase]);
+                auto bins = [&](U base) {
+                    U n = 0;
+                    for (U i = 0; i < 5; ++i) n += clocks[base + i];
+                    return n;
+                };
+                EqU("one tick-thread gap observation per stage", bins(loco::ClockHistogram), 3);
+                EqU("one wake observation per dispatch", bins(loco::ClockWakeHistogram), clocks[loco::ClockDispatches]);
+                EqU("one owner tail per dispatch", bins(loco::ClockTailHistogram), clocks[loco::ClockDispatches]);
+                EqU("peak clock belongs to the peak stage", clocks[loco::ClockPeakStage], stalls[loco::StallStage]);
+                EqU("peak wall spans the complete stage", clocks[loco::ClockPeakUs], stalls[loco::StallWallUs]);
+                EqU("cycle and priority samples valid", clocks[loco::ClockFailures], 0);
+                Require(clocks[loco::ClockPeakCycles] && clocks[loco::ClockPeakThread] == GetCurrentThreadId() &&
+                        clocks[loco::ClockProcessClass] == GetPriorityClass(GetCurrentProcess()) &&
+                        clocks[loco::ClockPriority] == static_cast<U>(GetThreadPriority(GetCurrentThread())),
+                        "peak stage measured the actual tick thread");
+                for (U phaseId : {loco::ClockKernel, loco::ClockRelinks, loco::ClockGridCapture, loco::ClockGridBuild})
+                    Require(clocks[loco::ClockRows + (phaseId - 1) * 7], "each work phase produced dispatch evidence");
+                U last = 0;
+                for (U i = 0; i < clocks[loco::ClockClaims]; ++i) {
+                    const U* lane = clocks + loco::ClockLanes + 5 * i;
+                    Require(lane[0] && lane[2] <= 1 && lane[3] <= lane[4] && lane[4] <= clocks[loco::ClockDispatchUs],
+                            "all claiming lanes report offsets inside the same post/return interval");
+                    last = std::max(last, lane[4]);
+                }
+                Require(clocks[loco::ClockLastThread] && clocks[loco::ClockFinishUs] == last,
+                        "slowest dispatch retains the lane that actually finished last");
                 Require(stalls[loco::StallChunkThread] && stalls[loco::StallChunkIndex] < stalls[loco::StallChunks] &&
                         stalls[loco::StallOwnerThread] == GetCurrentThreadId() && stalls[loco::StallFaultsValid],
                         "peak contains the actual thread and chunk and sampled page faults");

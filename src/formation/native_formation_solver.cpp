@@ -624,7 +624,7 @@ void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool o
 
 // Pair location quantiles on the longer axis of each slot rectangle.
 // Index is the final tie-breaker, never a game pointer or worker ordinal.
-static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uint32_t n) {
+static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uint32_t n, bool joint) {
     while (n > 1) {
         auto lo = w.slot[*slots], hi = lo;
         for (uint32_t i=1; i<n; ++i) {
@@ -634,7 +634,22 @@ static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uin
             if (s.x > hi.x) hi.x=s.x;
             if (s.z > hi.z) hi.z=s.z;
         }
-        const bool alongX = hi.x-lo.x >= hi.z-lo.z;
+        bool alongX = hi.x-lo.x >= hi.z-lo.z;
+        if (joint) {
+            // A narrow rank turning across the long axis of its destination
+            // may have effectively no spread along that axis. For squared
+            // distance the gain from swapping a pair is twice the dot
+            // product of the two displacements. Split on shared spread.
+            auto a=w.man[*men], b=a;
+            for (uint32_t i=1;i<n;++i) {
+                const auto& p=w.man[men[i]];
+                if (p.x<a.x) a.x=p.x;
+                if (p.z<a.z) a.z=p.z;
+                if (p.x>b.x) b.x=p.x;
+                if (p.z>b.z) b.z=p.z;
+            }
+            alongX=(hi.x-lo.x)*(b.x-a.x)>=(hi.z-lo.z)*(b.z-a.z);
+        }
         const uint32_t half=n/2;
         auto split = [&](uint32_t* ids, const auto* points) {
             std::nth_element(ids, ids+half, ids+n, [=](uint32_t a, uint32_t b) {
@@ -647,23 +662,24 @@ static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uin
         };
         split(men,w.man);
         split(slots,w.slot);
-        MatchRegions(w,men,slots,half);
+        MatchRegions(w,men,slots,half,joint);
         men+=half; slots+=half; n-=half;
     }
 }
-static bool Seed(Workspace& w, uint32_t m) {
+static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
     // Reuse list scratch before RunSimd initializes it. A null slot's
     // effective and raw costs differ; keep native initialization there.
     auto* men=w.lman;
     auto* slots=w.lslot;
     uint32_t n=0;
     for (uint32_t i=0;i<m;++i) {
-        if (!w.hasSlot[i] || !std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return false;
+        if (!w.hasSlot[i]) return SeedSparse;
+        if (!std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return SeedNonfinite;
         if (!w.manPtr[i]) continue;
-        if (!std::isfinite(w.man[i].x) || !std::isfinite(w.man[i].z)) return false;
+        if (!std::isfinite(w.man[i].x) || !std::isfinite(w.man[i].z)) return SeedNonfinite;
         men[n++]=i;
     }
-    if (n<2) return false;
+    if (n<2) return SeedTooFew;
     for (uint32_t i=0;i<m;++i) slots[i]=i;
     if (n<m) {
         // Select the n target slots with lowest attainable cost. The
@@ -678,17 +694,26 @@ static bool Seed(Workspace& w, uint32_t m) {
             return w.cost[a]==w.cost[b] ? a<b : w.cost[a]<w.cost[b];
         });
     }
-    MatchRegions(w,men,slots,n);
-    double original=0, candidate=0;
-    for (uint32_t i=0;i<n;++i) {
-        const auto* row=w.table+men[i]*w.rowStride;
-        original+=row[men[i]];
-        candidate+=row[slots[i]];
+    for (bool retry=false;;retry=true) {
+        MatchRegions(w,men,slots,n,retry);
+        double original=0, candidate=0;
+        bool identity=true;
+        for (uint32_t i=0;i<n;++i) {
+            const auto* row=w.table+men[i]*w.rowStride;
+            original+=row[men[i]];
+            candidate+=row[slots[i]];
+            identity &= men[i]==slots[i];
+        }
+        if (candidate<original) {
+            for (uint32_t i=0;i<n;++i) w.curMan[slots[i]]=men[i];
+            for (uint32_t i=n;i<m;++i) w.curMan[slots[i]]=-1;
+            return retry ? SeedRecovered : SeedAccepted;
+        }
+        if (!joint || retry || !original)
+            return identity ? SeedIdentity : candidate==original ? SeedEqual : SeedHigher;
+        // Both subsets remain intact. The second split needs neither a
+        // second cost-table fill nor another padded target selection.
     }
-    if (!(candidate<original)) return false;
-    for (uint32_t i=0;i<n;++i) w.curMan[slots[i]]=men[i];
-    for (uint32_t i=n;i<m;++i) w.curMan[slots[i]]=-1;
-    return true;
 }
 
 // RunSimd = the first-improvement solver (limit == 0) re-expressed over
@@ -988,8 +1013,11 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (!filled) return Fail(counters, kReasonDispatch);
         tot.fillTicks = __rdtsc() - f0;
         if (env.spatialSeed && !owned && !snapshot && m>=128 && def==0 && thr==FLT_MAX) {
-            const bool seeded=Seed(w,m);
-            if (counters) counters->seeded=seeded;
+            const auto seed=Seed(w,m,env.jointSeed);
+            if (counters) {
+                counters->seedResult=seed;
+                counters->seeded=seed>=SeedAccepted;
+            }
             // The command just materialized these slots. No other unit
             // can observe a partial permutation during this synchronous pass.
             // A null target is a native no-slot penalty, not a geometric
