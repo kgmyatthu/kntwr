@@ -5,6 +5,7 @@
 #include "native_army_solver.h"
 #include "clones/kntwr_clones.h"
 #include "native_formation_queue.h"
+#include "native_unit_update_phases.h"
 #include <windows.h>
 #include <string.h>
 #include <intrin.h>
@@ -187,7 +188,8 @@ U __fastcall GateDirtyB(void* ecx) {
 }
 // 53C180: ECX = F+62C, one stack argument (byte F+514), callee pops 4 (ret 4).
 U __fastcall GateAgg(void* ecx, void*, U arg) {
-    const auto native = reinterpret_cast<U(__fastcall*)(void*, void*, U)>(static_cast<uintptr_t>(V(0x53C180)));
+    const auto native = reinterpret_cast<U(__fastcall*)(void*, void*, U)>(
+        kntwr_unit_phases::code ? kntwr_unit_phases::Aggregate() : V(0x53C180));
     if (!g_inForm) { ++g_outside; return native(ecx, nullptr, arg); }
     const LONGLONG a = Now();
     const U r = native(ecx, nullptr, arg);
@@ -348,10 +350,6 @@ U __fastcall GatePerMan(void* ecx, void* edx, U a1, U a2, U a3, U a4, U a5) {
 }
 
 typedef U(__fastcall* MemberFn)(void*);
-U MemberCallee(void* obj) { // mov eax, [ecx]; call [eax+0xC] — plain reads like the original
-    const U vtbl = *reinterpret_cast<U*>(obj);
-    return *reinterpret_cast<U*>(vtbl + 0xC);
-}
 
 // One CLONE_FORM_UPDATE call (the infantry formation update 0x580A30): brackets the clone and its nine gates, attributes the
 // storm census's route-gate deltas (R1/R1b/R2) to the formation, and feeds the per-tick accumulators.
@@ -374,6 +372,16 @@ U RunClone(void* f) {
     if (q >= freq * kMid / 1000000ull) ++t.ge1ms;
     u64 gateSum = 0;
     for (U i = 0; i < kGates; ++i) { t.gateQ[i] += g_form.gates[i]; t.gateCalls[i] += g_form.gateCalls[i]; gateSum += g_form.gates[i]; }
+    // Each of the nine direct sites occurs at most once per 580A30 invocation.
+    if (kntwr_unit_phases::code) {
+        constexpr kntwr_unit_phase phases[kGates] = {
+            KNTWR_FORM_PHASE_dirty_a, KNTWR_FORM_PHASE_dirty_b, KNTWR_FORM_PHASE_aggregate, KNTWR_FORM_PHASE_fsm,
+            KNTWR_FORM_PHASE_command_predicate, KNTWR_FORM_PHASE_command_constructor, KNTWR_FORM_PHASE_queue,
+            KNTWR_FORM_PHASE_tail, KNTWR_FORM_PHASE_recorder
+        };
+        for (U i = 0; i < kGates; ++i)
+            if (g_form.gateCalls[i]) kntwr_unit_phases::Record(phases[i], g_form.gates[i]);
+    }
     t.r1Q += r1q - g_form.r1q0; t.r1bQ += r1bq - g_form.r1bq0; t.r2Q += r2q - g_form.r2q0; t.queueR2Q += g_form.queueR2Q;
     if (q > t.maxFormQ) { t.maxFormQ = q; t.maxFormMembers = g_form.members; t.maxFormGateQ = gateSum; }
     return r;
@@ -390,22 +398,13 @@ void RunMember(U callee, void* obj, U loopIx) {
     const u64 q = static_cast<u64>(b - a);
     ++g_t.memberCalls;
     CalleeRecord(callee - g_delta, loopIx, q);
+    if (kntwr_unit_phases::code) kntwr_unit_phases::Member(callee, loopIx, q);
 }
 
-// Exact port of one 0x585D50 member loop (disassembly-pinned): `esi = [u+list], eax = [u+count], end = esi + eax*4;
-// while (esi != end) { ecx = [esi]; call [ecx's vtbl + 0xC]; ecx = [u+count]; esi += 4; eax = [u+list]; end = eax + ecx*4; }`.
-void Loop(U u, U listOff, U countOff, U loopIx) {
+void Loop(U u, U loopIx) {
     NoteReads(2);
     const LONGLONG l0 = Now();
-    volatile U* p = *reinterpret_cast<U* volatile*>(u + listOff);
-    U* end = const_cast<U*>(p) + *reinterpret_cast<const volatile U*>(u + countOff);
-    while (const_cast<U*>(p) != end) {
-        void* obj = reinterpret_cast<void*>(static_cast<uintptr_t>(*p));
-        RunMember(MemberCallee(obj), obj, loopIx);
-        const U count = *reinterpret_cast<const volatile U*>(u + countOff);
-        ++p;
-        end = *reinterpret_cast<U* volatile*>(u + listOff) + count;
-    }
+    kntwr_unit_phases::Walk(u, loopIx, RunMember);
     const LONGLONG l1 = Now();
     (loopIx ? g_t.loop2Q : g_t.loop1Q) += static_cast<u64>(l1 - l0);
     ++g_t.loopCalls;
@@ -623,25 +622,15 @@ void Reset() {
 U __fastcall Formation(void* unit) {
     if (!kntwr_army_storm::InUnit()) { // not inside a census occurrence: plain port, original callees, no accounting
         const U u = static_cast<U>(reinterpret_cast<uintptr_t>(unit));
-        for (U loopIx = 0; loopIx < 2; ++loopIx) {
-            const U listOff = loopIx ? 0xAD0u : 0xAB4u, countOff = loopIx ? 0xACCu : 0xAB0u;
-            volatile U* p = *reinterpret_cast<U* volatile*>(u + listOff);
-            U* end = const_cast<U*>(p) + *reinterpret_cast<const volatile U*>(u + countOff);
-            while (const_cast<U*>(p) != end) {
-                void* obj = reinterpret_cast<void*>(static_cast<uintptr_t>(*p));
-                reinterpret_cast<MemberFn>(static_cast<uintptr_t>(MemberCallee(obj)))(obj);
-                const U count = *reinterpret_cast<const volatile U*>(u + countOff);
-                ++p;
-                end = *reinterpret_cast<U* volatile*>(u + listOff) + count;
-            }
-        }
+        for (U i = 0; i < 2; ++i)
+            kntwr_unit_phases::Walk(u, i, [](U callee, void* obj, U) { reinterpret_cast<MemberFn>(callee)(obj); });
         return 0;
     }
     g_inForm = 0; // clears a stale flag if a previous clone call unwound
     ++g_words[FormCalls];
     const U u = static_cast<U>(reinterpret_cast<uintptr_t>(unit));
-    Loop(u, 0xAB4, 0xAB0, 0);
-    Loop(u, 0xAD0, 0xACC, 1);
+    Loop(u, 0);
+    Loop(u, 1);
     g_words[CloneForms] = Sat(g_agg[0].forms + g_agg[1].forms + g_t.forms);
     return 0;
 }

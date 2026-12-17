@@ -39,6 +39,9 @@ U g_spatialWords[SpatialWordCount];
 // The reader gate serializes front exchange/copy; a pinned front cannot become the producer's back.
 // Tick-owner drain serializes producer/lifecycle writes. Never reset ownership across Start/Stop.
 U g_spatialSlots[3][SpatialWordCount];
+struct ReplayRow { uint64_t records, ticks; };
+ReplayRow g_replayPhases[ReplayPhaseCount], g_replaySlots[3][ReplayPhaseCount];
+static_assert(sizeof(g_replayPhases) == ReplayPhaseWordCount * sizeof(U));
 U g_spatialFront = 0, g_spatialBack = 2;
 constexpr U kSpatialDirty = 4;
 volatile LONG g_spatialMiddle = 1, g_spatialReaderGate;
@@ -2775,6 +2778,7 @@ void CwShadowCompare() {
 }
 void PublishSpatial() {
     memcpy(g_spatialSlots[g_spatialBack], g_spatialWords, sizeof(g_spatialWords));
+    memcpy(g_replaySlots[g_spatialBack], g_replayPhases, sizeof(g_replayPhases));
 #ifdef KNTWR_LOCO_ORACLE
     if (g_spatialPublicationHook) g_spatialPublicationHook(SpatialBeforePublishExchange);
 #endif
@@ -2948,7 +2952,14 @@ __declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefuse
     } __finally { SetLastError(lastError); _fxrstor(scratch.fp); }
 }
 #pragma float_control(pop)
-bool CommitOwned(U manager, U cursor) {
+inline void RecordReplay(U phase, LONGLONG ticks, U records = 1) {
+    g_replayPhases[phase].records += records;
+    g_replayPhases[phase].ticks += ticks;
+}
+// A duplicate or child callback can invalidate the next guard. Time at the actual ordinal,
+// never in a separate validation pass. Unsampled commits have no per-component branches.
+template<bool timed> bool CommitOwned(U manager, U cursor) {
+    const LONGLONG lookupStart = timed ? Now() : 0;
     if (!g_owned || g_parallelWords[ParallelSticky]) return false;
     OwnedArena& arena = *g_owned;
     if (!arena.valid) {
@@ -2982,8 +2993,10 @@ bool CommitOwned(U manager, U cursor) {
         return false;
     }
     if (state != OwnedComputed) { ++g_ownedWords[OwnedNeedsCapacity]; return false; }
+    if constexpr (timed) RecordReplay(ReplayLookup, Now() - lookupStart);
     const bool sample = !(++g_ownedReplaySeq & 15);
     const LONGLONG sampleStart = sample ? Now() : 0;
+    const LONGLONG guardStart = timed ? Now() : 0;
     const unsigned char* const live = static_cast<const unsigned char*>(P(slot.entity));
     // An earlier fallback/replay may have changed this very receiver (duplicate occurrence, class-wrapper children
     // callbacks...): the speculative result is stale, so this one entity runs natively at its ordinal.
@@ -2991,7 +3004,9 @@ bool CommitOwned(U manager, U cursor) {
     // a phase-2 wrapper must still have the very children/list/state/heading word its proxies saw.
     const U cwInfo = slot.classWrapper && arena.cwInfo ? arena.cwInfo[index] : 0;
     const bool guardOk = OwnedGuardMatches(slot, live);
-    if (!guardOk || (slot.classWrapper && !CwStillMatches(arena, slot.entity, cwInfo))) {
+    const bool valid = guardOk && (!slot.classWrapper || CwStillMatches(arena, slot.entity, cwInfo));
+    if constexpr (timed) RecordReplay(ReplayGuard, Now() - guardStart);
+    if (!valid) {
         ++g_ownedWords[OwnedNeedsUnit]; ++g_ownedWords[OwnedDuplicateRefusals];
         ++g_ownedPhase[OwnedPhaseValidationRefusals]; ++g_parallelWords[ParallelInvalidated];
         if (guardOk && cwInfo) ++g_cwWords[CwRecheckFallbacks];
@@ -3003,36 +3018,48 @@ bool CommitOwned(U manager, U cursor) {
         // Shadow: the owner runs this wrapper natively (stage loop fallback), then CwShadowCompare checks the worker result.
         if (g_cwMode == 1) { --g_ownedReplaySeq; g_cwShadowIndex = index; return false; } // not a replay: keep the 1/16 sample cadence
     }
+    const LONGLONG countStart = timed ? Now() : 0;
     if (g_binding.use_spatial_census) ObserveSpatial(slot);
     if (g_quiet) CountCommitted(slot); else CountEntity(slot.entity);
     if (!g_quiet) ResetServiceTrace();
+    if constexpr (timed) RecordReplay(ReplayCount, Now() - countStart);
+    auto commitFields = [&] {
+        const LONGLONG start = timed ? Now() : 0;
+        CommitOwnedFields(slot);
+        if constexpr (timed) RecordReplay(ReplayFields, Now() - start);
+    };
     // Unlinks see the native pre-step receiver and live chain links. The result footprint is installed only
     // between unlink and insert; links, soft nodes, counts and owner masks are never copied from a stale snapshot.
     bool committed = false;
     for (U i = 0; i < slot.serviceCount; ++i) {
         const U service = (slot.services >> (4 * i)) & 15;
         if (service == InsertOwner || service == InsertGrid) {
-            if (!committed) { CommitOwnedFields(slot); committed = true; }
+            if (!committed) { commitFields(); committed = true; }
         }
 #ifdef KNTWR_LOCO_ORACLE
         ObserveOwned(slot.entity, service, index, OwnedTestReplay);
 #endif
         if (!g_quiet) RecordService(service, slot.entity + (service == WrapperQuery ? 0xF4 : 0));
         if (service < Sweep) {
+            const LONGLONG start = timed ? Now() : 0;
             if (g_relinkWindow && (service == UnlinkGrid || service == InsertGrid)) {
                 if (!RelinkLog(service == UnlinkGrid ? MoveUnlinkGrid : MoveInsertGrid, slot.entity, index, MoveFromWorker))
                     Call(g_relinkNative[service == UnlinkGrid ? 0 : 1], slot.entity);
             } else Call(g_serviceTargets[service], slot.entity);
+            if constexpr (timed) RecordReplay(ReplayUnlinkGrid + service, Now() - start);
             ++g_ownedWords[OwnedReplayUnlinkGrid + service];
         }
         ++g_parallelWords[ParallelReplayedServices];
     }
-    if (!committed) CommitOwnedFields(slot);
+    if (!committed) commitFields();
     if (cwInfo) {
+        const LONGLONG start = timed ? Now() : 0;
         // The child relocations run native link services untapped: a relink window flushes the parent's logged ops first.
         if (g_relinkWindow) RelinkBarrier(RelinkCauseClassWrapper);
         CwReplay(arena, cwInfo);
+        if constexpr (timed) RecordReplay(ReplayChildren, Now() - start);
     }
+    const LONGLONG finishStart = timed ? Now() : 0;
     arena.states[index] = OwnedCommitted;
     g_gridCommittedReady = true;
     // Predicted transition events are env_untested and refuse before commit. No staging transaction is admitted.
@@ -3040,6 +3067,11 @@ bool CommitOwned(U manager, U cursor) {
     ++g_words[Cloned]; ++g_parallelWords[ParallelWorkerEntities]; ++g_parallelWords[ParallelCommitted];
     ++g_ownedWords[slot.active ? (slot.wrapper ? OwnedWorkerBattle : OwnedWorkerDirect) : OwnedWorkerInactive];
     if (GuardByte<0xF0>(slot)) ++g_ownedDetails[OwnedDetailWorkerF0];
+    if constexpr (timed) {
+        RecordReplay(ReplayBookkeeping, Now() - finishStart);
+        const LONGLONG empty = Now();
+        RecordReplay(ReplayClock, Now() - empty);
+    }
     if (sample) {
         g_replayCommitTicks += Now() - sampleStart;
         g_ownedPhase[OwnedPhaseReplayCommitEstUs] = Microseconds(g_replayCommitTicks * 16);
@@ -3110,7 +3142,8 @@ bool Start(const Binding& binding) {
     if (binding.use_shadow && !binding.use_clone) return false;
     if (binding.use_owned_services && !binding.use_parallel && !binding.use_battle_dod) return false;
     if (binding.use_quiet && !binding.use_owned_services) return false;
-    if (binding.use_spatial_census && (!binding.use_owned_services || binding.use_battle_dod)) return false;
+    if ((binding.use_spatial_census || binding.use_replay_phases) &&
+        (!binding.use_owned_services || binding.use_battle_dod)) return false;
     if (binding.use_relink_shadow && binding.use_relink_workers) return false;
     if ((binding.use_cw_shadow && binding.use_cw_workers) ||
         ((binding.use_cw_shadow || binding.use_cw_workers) && !binding.use_owned_services)) return false;
@@ -3146,6 +3179,7 @@ bool Start(const Binding& binding) {
     g_ownedDetails[OwnedDetailVersion] = 1;
     g_ownedDetails[OwnedDetailQuiet] = g_quiet ? 1 : 0;
     memset(g_ownedPhase, 0, sizeof(g_ownedPhase));
+    memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
     g_ownedLoad[OwnedLoadVersion] = binding.use_owned_services ? 1 : 0;
@@ -3392,10 +3426,16 @@ U __fastcall Stage(void* manager) {
         PrepareOwned(m);
         if (g_binding.grid_window) g_binding.grid_window(manager, 1); // probation: owner's relink window opens
         const LONGLONG replayStart = g_binding.use_owned_services ? Now() : 0;
+        const U first = cursor;
+        const bool profile = g_binding.use_replay_phases && (g_words[Calls] & 1);
+        // Rotate the sampled residue so periodic unit layouts do not bias the same subset every stage.
+        const U residue = (g_words[Calls] >> 1) & 63;
         if (g_relinkMode) RelinkBeginStage();
         g_cwShadowIndex = ~0u;
         while (cursor != end) {
-            const U parallel = g_binding.use_owned_services ? (CommitOwned(m, cursor) ? 1u : 0u) : ParallelRun(m, cursor, end);
+            const bool timed = profile && (((cursor - first) / 4) & 63) == residue;
+            const U parallel = g_binding.use_owned_services ?
+                (timed ? CommitOwned<true>(m, cursor) : CommitOwned<false>(m, cursor)) : ParallelRun(m, cursor, end);
             if (parallel) {
                 entities += parallel; cursor += parallel * 4;
                 end = D(m + 0x264) + 4 * D(m + 0x260);
@@ -3468,14 +3508,17 @@ U __fastcall Stage(void* manager) {
         }
         if (g_relinkWindow) RelinkEndStage();
         if (g_binding.use_owned_services) {
-            const U replayUs = Microseconds(Now() - replayStart);
+            const LONGLONG replayTicks = Now() - replayStart;
+            if (g_binding.use_replay_phases)
+                RecordReplay(profile ? ReplayProfiled : ReplayControl, replayTicks, (cursor - first) / 4);
+            const U replayUs = Microseconds(replayTicks);
             g_ownedWords[OwnedReplayUs] += replayUs;
             g_ownedPhase[OwnedPhaseReplayLoopUs] += replayUs;
             g_parallelWords[ParallelReplayUs] += replayUs;
         }
         if (g_binding.use_grid) CaptureGrid(manager); // one end-of-site-13 publication for following collision
     } __finally {
-        if (g_binding.use_spatial_census) PublishSpatial();
+        if (g_binding.use_spatial_census || g_binding.use_replay_phases) PublishSpatial();
         if (g_relinkWindow) RelinkAbortStage();
         // Probation: the owner's relink window closes after replay and grid publication; this re-arms the heads.
         if (g_binding.grid_window) g_binding.grid_window(manager, 0);
@@ -3505,7 +3548,7 @@ void DebugGrid(long long* out) { for (int i = 0; i < 8; ++i) { out[i] = g_dbg[i]
 void SampleParallel(U words[ParallelWordCount]) { memcpy(words, g_parallelWords, sizeof(g_parallelWords)); }
 void SampleRelink(U words[RelinkWordCount]) { memcpy(words, g_relinkWords, sizeof(g_relinkWords)); }
 void SampleClassWrapper(U words[CwWordCount]) { memcpy(words, g_cwWords, sizeof(g_cwWords)); }
-bool SampleSpatial(U words[SpatialWordCount]) {
+bool SampleSpatial(U words[SpatialWordCount], U replay[ReplayPhaseWordCount]) {
     if (_InterlockedCompareExchange(&g_spatialReaderGate, 1, 0)) return false;
     if (static_cast<U>(_InterlockedCompareExchange(&g_spatialMiddle, 0, 0)) & kSpatialDirty)
         g_spatialFront = static_cast<U>(_InterlockedExchange(&g_spatialMiddle,
@@ -3514,6 +3557,7 @@ bool SampleSpatial(U words[SpatialWordCount]) {
     if (g_spatialPublicationHook) g_spatialPublicationHook(SpatialReadPinned);
 #endif
     memcpy(words, g_spatialSlots[g_spatialFront], sizeof(g_spatialWords));
+    if (replay) memcpy(replay, g_replaySlots[g_spatialFront], sizeof(g_replayPhases));
     _InterlockedExchange(&g_spatialReaderGate, 0);
     return true;
 }

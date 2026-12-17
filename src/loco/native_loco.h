@@ -79,6 +79,12 @@
     "unprocessed", "validation_refusals", "chunk_time_sum_us", "computed", "worker_refused", \
     "participants_used", "chunk_size_last", "participant_overflow", "reserved_30", "reserved_31"
 
+// Raw cumulative QPC for 1/64 ordinals on alternating stages, not extrapolated. Clock is an empty
+// interval. Control/profiled cover entire replay loops, including fallback and filtered ordinals.
+#define KNTWR_LOCO_REPLAY_PHASE_LABELS \
+    "lookup", "guard", "count", "fields", "unlink_grid", "unlink_owner", "insert_owner", "insert_grid", \
+    "children", "bookkeeping", "clock", "control", "profiled"
+
 // One-time activation work and paired chunk wall/CPU evidence; appended status block.
 #define KNTWR_LOCO_OWNED_LOAD_LABELS \
     "version", "activation_calls", "activation_us", "scene_us", "catalog_us", "participants_us", "arena_us", \
@@ -242,6 +248,11 @@ enum OwnedPhaseWord : uint32_t {
     OwnedPhaseComputed, OwnedPhaseWorkerRefused, OwnedPhaseParticipantsUsed, OwnedPhaseChunkSizeLast,
     OwnedPhaseParticipantOverflow, OwnedPhaseReserved30, OwnedPhaseReserved31, OwnedPhaseWordCount
 };
+enum ReplayPhase : uint32_t {
+    ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
+    ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
+    ReplayControl, ReplayProfiled, ReplayPhaseCount, ReplayPhaseWordCount = ReplayPhaseCount * 4
+};
 enum OwnedLoadWord : uint32_t {
     OwnedLoadVersion, OwnedLoadCalls, OwnedLoadUs, OwnedLoadSceneUs, OwnedLoadCatalogUs,
     OwnedLoadParticipantsUs, OwnedLoadArenaUs, OwnedLoadModelChanges, OwnedLoadCapacityRefusals,
@@ -338,6 +349,7 @@ struct Binding {
     // receiver snapshots, private mover clones or owned participants.
     bool use_battle_dod;
     bool use_spatial_census;
+    bool use_replay_phases;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -359,7 +371,8 @@ void SampleClassWrapper(uint32_t words[CwWordCount]);
 // without touching the destination; success may repeat the previous complete row while the owner runs.
 // The runtime monitor is the sole production consumer, serialized across restarts: activation/final drain
 // cannot contend. Any future additional production reader must explicitly handle false.
-bool SampleSpatial(uint32_t words[SpatialWordCount]);
+// The optional replay rows share the same publication, keeping 64-bit pairs intact on Win32.
+bool SampleSpatial(uint32_t words[SpatialWordCount], uint32_t replay[ReplayPhaseWordCount] = nullptr);
 void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);

@@ -1278,13 +1278,14 @@ U __fastcall StormUnitGateAlternate(void* unit) {
     return kntwr_army_storm::Unit(unit,siteThis[2],reinterpret_cast<kntwr_army_storm::Native>(armyUnitEntry));
 }
 U __fastcall ArmyPrepGate(void* unit) {
-    if (ArmyBoundsEpoch())
-        return reinterpret_cast<kntwr_army_storm::Native>(clones.entries[KNTWR_CLONE_ARMY_PREP_BOUNDS])(unit);
-    const auto native=reinterpret_cast<kntwr_army_storm::Native>(V(0x57f070));
+    const U entry=ArmyBoundsEpoch() ? clones.entries[KNTWR_CLONE_ARMY_PREP_BOUNDS] : V(0x57f070);
+    const auto native=kntwr_unit_phases::code ? kntwr_unit_phases::Preparation(entry) :
+        reinterpret_cast<kntwr_army_storm::Native>(entry);
     return StormEpoch() ? kntwr_army_storm::Call(kntwr_army_storm::BPrep,unit,native) : native(unit);
 }
 U __fastcall ArmyFormationGate(void* unit) {
-    const auto native=reinterpret_cast<kntwr_army_storm::Native>(V(0x585d50));
+    const auto native=kntwr_unit_phases::code ? &kntwr_unit_phases::Formation :
+        reinterpret_cast<kntwr_army_storm::Native>(V(0x585d50));
     // Census epoch: the residual module's exact port of 0x585D50 runs instead of the original (still one inclusive BFormation
     // bracket of the same native work; the port brackets every [vtbl+0xC] callee, native_formation_residual.h).
     return StormEpoch() ? kntwr_army_storm::Call(kntwr_army_storm::BFormation,unit,
@@ -5742,7 +5743,8 @@ void RetireBudgetOwned() {
     if(collideSafetyReady) kntwr_collide::RetireToOwnerAudit();
     if((stopped&KNTWR_LOCO) && locoRunning) {
         StateBegin();
-        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
+        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words),
+                                  const_cast<U*>(kntwr_state.loco_replay_phase_words));
         StateEnd();
         kntwr_loco::Stop(); locoRunning=false; locoSampleReady=false;
         ProbationStop(); // the native stage now relinks every tick: the detector has no owner window left
@@ -5757,7 +5759,7 @@ void RetireBudgetOwned() {
 bool StartModules() {
     armyUnitEntry=clones.entries[KNTWR_CLONE_ARMY_UNIT];
     if(config.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) {
-        armyUnitEntry=kntwr_unit_phases::Start(armyUnitEntry);
+        armyUnitEntry=kntwr_unit_phases::Start(armyUnitEntry,delta);
         if(!armyUnitEntry) { RecordError(CloneError,KNTWR_CLONE_ARMY_UNIT); return false; }
     }
     const U mask=(config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask)))&
@@ -5894,6 +5896,7 @@ bool StartModules() {
         binding.use_cw_shadow=(config.loco_flags&KNTWR_LOCO_CW_SHADOW)!=0;
         binding.use_cw_workers=(config.loco_flags&KNTWR_LOCO_CW_WORKERS)!=0;
         binding.use_spatial_census=(config.loco_flags&KNTWR_LOCO_SPATIAL_CENSUS)!=0;
+        binding.use_replay_phases=(config.loco_flags&KNTWR_LOCO_REPLAY_PHASES)!=0;
         binding.dispatch=&ntw_pool_dispatch;
         binding.pool=Address(&pool);
         binding.workers=config.workers;
@@ -6259,6 +6262,7 @@ void SampleCounters() {
         U locoCwWords[KNTWR_LOCO_CW_WORDS]={};
         U locoGridBuildWords[KNTWR_LOCO_GRID_BUILD_WORDS]={};
         static_assert(kntwr_loco::SpatialWordCount==KNTWR_LOCO_SPATIAL_WORDS, "loco spatial census status word contract");
+        static_assert(kntwr_loco::ReplayPhaseWordCount==KNTWR_LOCO_REPLAY_PHASE_WORDS, "loco replay phase word contract");
         static_assert(kntwr_loco::GridBuildWordCount==KNTWR_LOCO_GRID_BUILD_WORDS, "loco grid build status word contract");
         static_assert(kntwr_loco::WordCount==KNTWR_LOCO_WORDS, "loco status word contract");
         static_assert(kntwr_loco::GateWordCount==KNTWR_LOCO_GATE_WORDS, "loco all-gates status word contract");
@@ -6285,7 +6289,8 @@ void SampleCounters() {
             kntwr_loco::SampleClassWrapper(locoCwWords);
             kntwr_loco::SampleGridBuild(locoGridBuildWords);
             // Direct destination preserves the last complete row if another reader holds the try-gate.
-            kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
+            kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words),
+                                      const_cast<U*>(kntwr_state.loco_replay_phase_words));
             kntwr_loco::SampleParallel(locoParallelWords);
             kntwr_sweep::Sample(sweepWords);
             kntwr_resolve::Sample(resolveWords);
@@ -6830,7 +6835,8 @@ bool Activate(const World& candidate) {
         kntwr_loco::SampleRelink(const_cast<U*>(kntwr_state.loco_relink_words));
         kntwr_loco::SampleClassWrapper(const_cast<U*>(kntwr_state.loco_cw_words));
         kntwr_loco::SampleGridBuild(const_cast<U*>(kntwr_state.loco_grid_build_words));
-        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words));
+        kntwr_loco::SampleSpatial(const_cast<U*>(kntwr_state.loco_spatial_words),
+                                  const_cast<U*>(kntwr_state.loco_replay_phase_words));
         kntwr_loco::SampleParallel(const_cast<U*>(kntwr_state.loco_parallel_words));
         kntwr_sweep::Sample(const_cast<U*>(kntwr_state.sweep_words));
         kntwr_resolve::Sample(const_cast<U*>(kntwr_state.resolve_words));
@@ -6860,6 +6866,7 @@ bool Activate(const World& candidate) {
         for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_GRID_BUILD_WORDS;++i) kntwr_state.loco_grid_build_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_SPATIAL_WORDS;++i) kntwr_state.loco_spatial_words[i]=0;
+        for (U i=0;i<KNTWR_LOCO_REPLAY_PHASE_WORDS;++i) kntwr_state.loco_replay_phase_words[i]=0;
     }
     for (U i=0;i<16;++i) kntwr_state.ai_ctrl_words[i]=0;
     for (U i=0;i<KNTWR_AI_SLICE_BUDGET_WORDS;++i) kntwr_state.ai_slice_budget_words[i]=0;
@@ -7508,7 +7515,7 @@ static U StartImpl(void* raw) {
         // Class-wrapper phase 2 replays through the owned-service commit; shadow and live are exclusive.
         ((next.loco_flags&KNTWR_LOCO_CW_SHADOW) && (next.loco_flags&KNTWR_LOCO_CW_WORKERS)) ||
         ((next.loco_flags&(KNTWR_LOCO_CW_SHADOW|KNTWR_LOCO_CW_WORKERS)) && !(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES)) ||
-        ((next.loco_flags&KNTWR_LOCO_SPATIAL_CENSUS) &&
+        ((next.loco_flags&(KNTWR_LOCO_SPATIAL_CENSUS|KNTWR_LOCO_REPLAY_PHASES)) &&
          (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
         ((next.loco_flags&(KNTWR_LOCO_RELINK_SHADOW|KNTWR_LOCO_RELINK_WORKERS)) &&
          (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || !(next.loco_flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)))) ||
@@ -7823,6 +7830,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_GRID_BUILD_WORDS;++i) kntwr_state.loco_grid_build_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_SPATIAL_WORDS;++i) kntwr_state.loco_spatial_words[i]=0;
+    for (U i=0;i<KNTWR_LOCO_REPLAY_PHASE_WORDS;++i) kntwr_state.loco_replay_phase_words[i]=0;
     for (U i=0;i<16;++i) kntwr_state.ai_ctrl_words[i]=0;
     for (U i=0;i<KNTWR_AI_SLICE_BUDGET_WORDS;++i) kntwr_state.ai_slice_budget_words[i]=0;
     for (U i=0;i<8;++i) kntwr_state.ai_park_words[i]=0;

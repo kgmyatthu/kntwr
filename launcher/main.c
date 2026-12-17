@@ -378,6 +378,7 @@ typedef struct Options {
     BOOL loco_cw_shadow;     /* --loco-cw-shadow: class-wrapper phase 2 computed on workers, native wrapper still runs and is compared; requires --loco-owned-services */
     BOOL loco_cw_workers;    /* --loco-cw-workers: class-wrapper phase 2 live (owner replays child relocations natively); exclusive with shadow */
     BOOL loco_spatial_census; /* Explicit --loco-spatial-census: read-only owned replay diagnostic; never implied by all. */
+    BOOL loco_replay_phases;
     BOOL no_loco_cw_workers; /* Explicit opt-out of live class-wrapper workers. */
     BOOL ai_deferred;        /* --ai-deferred: ai_async2 deferred sliced thinks (kntwr_config::ai_deferred) */
     uint32_t ai_deferred_k;  /* --ai-deferred-k K, 1..KNTWR_AI_DEFERRED_MAX_K (default KNTWR_AI_DEFERRED_DEFAULT_K) */
@@ -409,7 +410,8 @@ static uint32_t loco_flags_from(const Options *o)
            (o->grid_probation ? KNTWR_LOCO_GRID_PROBATION : 0u) | (o->loco_grid_incremental ? KNTWR_LOCO_GRID_INCREMENTAL : 0u) |
            (o->loco_relink_shadow ? KNTWR_LOCO_RELINK_SHADOW : 0u) | (o->loco_relink_workers ? KNTWR_LOCO_RELINK_WORKERS : 0u) |
            (o->loco_cw_shadow ? KNTWR_LOCO_CW_SHADOW : 0u) | (o->loco_cw_workers ? KNTWR_LOCO_CW_WORKERS : 0u) |
-           (o->loco_spatial_census ? KNTWR_LOCO_SPATIAL_CENSUS : 0u);
+           (o->loco_spatial_census ? KNTWR_LOCO_SPATIAL_CENSUS : 0u) |
+           (o->loco_replay_phases ? KNTWR_LOCO_REPLAY_PHASES : 0u);
 }
 
 /* Quiet overrides owner shadow comparisons even when --loco-shadow is also supplied. */
@@ -5764,6 +5766,18 @@ static void sb_loco(Sb *b, const Run *r)
     for (i = 0; i < KNTWR_LOCO_SPATIAL_WORDS; ++i)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_loco_spatial_metrics[i], (unsigned long)r->last.loco_spatial_words[i]);
     sb_fmt(b, "}}");
+    if (r->opt.loco_replay_phases) {
+        static const char *const names[] = { KNTWR_LOCO_REPLAY_PHASE_LABELS };
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        sb_fmt(b, ", \"replay_phases\": {");
+        for (i = 0; i < _countof(names); ++i) {
+            const uint32_t *row = r->last.loco_replay_phase_words + 4*i;
+            sb_fmt(b, "%s\"%s\":{\"records\":%I64u,\"us\":%I64u}", i ? "," : "", names[i],
+                   s0_u64(row), tail_us(row + 2, frequency.QuadPart));
+        }
+        sb_fmt(b, "}");
+    }
     sb_fmt(b, ", \"parallel\": {\"metrics\": {");
     for (i = 0; i < KNTWR_LOCO_PARALLEL_WORDS; ++i)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_loco_parallel_metrics[i], (unsigned long)r->last.loco_parallel_words[i]);
@@ -6598,16 +6612,29 @@ static BOOL write_receipt(Run *r, int exit_code)
         }
         if (r->opt.unit_update_phases) {
 #define KNTWR_PHASE_NAME(name) #name,
-            static const char *names[] = { KNTWR_UNIT_PHASES(KNTWR_PHASE_NAME) };
+            static const char *names[] = {
+                KNTWR_UNIT_PHASES(KNTWR_PHASE_NAME)
+                KNTWR_PREPARATION_PHASES(KNTWR_PHASE_NAME)
+                KNTWR_FORMATIONS_PHASES(KNTWR_PHASE_NAME)
+            };
 #undef KNTWR_PHASE_NAME
             LARGE_INTEGER frequency;
             QueryPerformanceFrequency(&frequency);
             sb_fmt(&b, ",\n  \"unit_update_phases\": {");
-            for (unsigned i = 0; i < _countof(names); ++i) {
+            for (unsigned i = 0; i < KNTWR_PREP_PHASE_regroup; ++i) {
                 const uint32_t *row = s->unit_update_phase_words + 6*i;
-                sb_fmt(&b, "%s\"%s\":{\"calls\":%I64u,\"us\":%I64u,\"max_us\":%I64u}",
+                sb_fmt(&b, "%s\"%s\":{\"calls\":%I64u,\"us\":%I64u,\"max_us\":%I64u",
                        i ? "," : "", names[i], s0_u64(row), tail_us(row + 2, frequency.QuadPart),
                        tail_us(row + 4, frequency.QuadPart));
+                const unsigned first = i == KNTWR_UNIT_PHASE_preparation ? KNTWR_PREP_PHASE_regroup :
+                                       i == KNTWR_UNIT_PHASE_formations ? KNTWR_FORM_PHASE_list_ab4 : 0;
+                const unsigned end = i == KNTWR_UNIT_PHASE_preparation ? KNTWR_FORM_PHASE_list_ab4 : _countof(names);
+                for (unsigned j = first; j && j < end; ++j) {
+                    row = s->unit_update_phase_words + 6*j;
+                    sb_fmt(&b, ",\"%s\":{\"calls\":%I64u,\"us\":%I64u,\"max_us\":%I64u}",
+                           names[j], s0_u64(row), tail_us(row + 2, frequency.QuadPart), tail_us(row + 4, frequency.QuadPart));
+                }
+                sb_fmt(&b, "}");
             }
             sb_fmt(&b, "}");
         }
@@ -8478,6 +8505,8 @@ static void usage(void)
         L"  --loco-cw-workers     same requirements: live; the worker result is committed and each child relocation is replayed\n"
         L"                        through native 0x80BAC0 on the owner in worklist order\n"
         L"  --no-loco-cw-workers  disable live class-wrapper workers only; independent CW shadow remains available\n"
+        L"  --loco-replay-phases  Time 1 in 64 owned replay records on alternate stages. Requires loco + --loco-owned-services; excludes --battle-dod.\n"
+        L"                        Receipt: raw sample totals; clock = empty interval; control/profiled = whole replay loops.\n"
         L"  --loco-spatial-census requires loco + --loco-owned-services: read-only spatial-maintenance counts; explicit opt-in, never implied\n"
         L"                        by --features all; native operations unchanged, equal coverage is not chain-order safety; excludes --battle-dod\n"
         L"  --grid-probation      requires loco + --loco-grid (not ballistic): native cell-head array PAGE_NOACCESS outside the\n"
@@ -8944,6 +8973,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--loco-cw-workers")) o->loco_cw_workers = TRUE;
         else if (!wcscmp(name, L"--no-loco-cw-workers")) o->no_loco_cw_workers = TRUE;
         else if (!wcscmp(name, L"--loco-spatial-census")) o->loco_spatial_census = TRUE;
+        else if (!wcscmp(name, L"--loco-replay-phases")) o->loco_replay_phases = TRUE;
         else if (!wcscmp(name, L"--loco-shadow")) o->loco_shadow = TRUE;
         else if (!wcscmp(name, L"--ai-ctrl")) feature_options |= KNTWR_AI_CTRL;
         else if (!wcscmp(name, L"--check") || !wcscmp(name, L"--validate-only")) o->validate_only = TRUE;
@@ -9497,6 +9527,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--loco-cw-shadow and --loco-cw-workers require --features loco and --loco-owned-services.\n");
         return -1;
     }
+    if (o->loco_replay_phases && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
+        errsay(L"--loco-replay-phases requires --features loco and --loco-owned-services, and excludes --battle-dod.\n");
+        return -1;
+    }
     if (o->loco_spatial_census && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
         errsay(L"--loco-spatial-census requires --features loco and --loco-owned-services, and excludes --battle-dod (no owned replay seam).\n");
         return -1;
@@ -9696,6 +9730,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.tick_spin_assist) say(L"  tick spin assist: ON (EXPERIMENTAL; pool barrier 20000 spins, worker wake 96 polls; scheduling-only, higher CPU use)\n");
         if (r->opt.pool_census) say(L"  pool census: ON (measurement-only; dispatch/chunk timers add overhead; never implied by --features all)\n");
         if (r->opt.loco_spatial_census) say(L"  loco spatial census: ON (read-only owned replay diagnostic; native operations unchanged; never implies grid_census or PROFILE)\n");
+        if (r->opt.loco_replay_phases) say(L"  loco replay phases: ON (1 in 64 records on alternate stages)\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
         if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");

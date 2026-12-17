@@ -109,7 +109,8 @@ enum kntwr_va_word {
 #define KNTWR_LOCO_CW_SHADOW 0x800u /* kntwr_config::loco_flags bit (launcher --loco-cw-shadow): class-wrapper phase 2 in shadow. 0x132BA04 wrappers whose children are all World agents (vtable 0x1333714, no pre-step, state != 9, <= 8 children) are computed on workers with proxy children; the owner still runs the wrapper natively and compares receiver footprint and child relocations (loco_cw_words). Requires KNTWR_LOCO_OWNED_SERVICES; exclusive with KNTWR_LOCO_CW_WORKERS. Zero gameplay effect. */
 #define KNTWR_LOCO_CW_WORKERS 0x1000u /* kntwr_config::loco_flags bit (launcher --loco-cw-workers): class-wrapper phase 2 live: the worker result is committed and each child relocation is replayed on the owner through native 0x80BAC0 in ordinal order. Same requirements as KNTWR_LOCO_CW_SHADOW; exclusive with it. */
 #define KNTWR_LOCO_SPATIAL_CENSUS 0x2000u /* Explicit --loco-spatial-census: observation only, never implied by --features all. Requires LOCO_OWNED_SERVICES; incompatible with battle-dod (no owned replay seam). */
-#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS)
+#define KNTWR_LOCO_REPLAY_PHASES 0x4000u /* --loco-replay-phases: sample owned replay, excluding battle-dod. */
+#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS | KNTWR_LOCO_REPLAY_PHASES)
 /* Brain profiling geometry (see kntwr_status::brain_words). Families, in entry-site order 46..50:
    0 slot +0x0C = 0x66CE00 (11 vtables), 1 = 0x6F50F0 thunk (1), 2 = 0x6F4660 wrapper (6), 3 = 0x602EB0 wrapper (1), 4 = 0x5FCEB0 wrapper (4). */
 #define KNTWR_BRAIN_FAMILIES 5u
@@ -224,6 +225,7 @@ enum { KNTWR_BRAIN_STAGE_FIELDS(KNTWR_STAGE_INDEX) KNTWR_BRAIN_STAGE_WORDS };
 #define KNTWR_LOCO_CW_WORDS 32u /* loco_cw_words; labels KNTWR_LOCO_CW_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_GRID_BUILD_WORDS 16u /* loco_grid_build_words; labels KNTWR_LOCO_GRID_BUILD_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_SPATIAL_WORDS 24u /* loco_spatial_words; version 1, labels KNTWR_LOCO_SPATIAL_LABELS in src/loco/native_loco.h */
+#define KNTWR_LOCO_REPLAY_PHASE_WORDS (13u * 4u) /* KNTWR_LOCO_REPLAY_PHASE_LABELS: uint64 records and QPC ticks per row. */
 #define KNTWR_RENDER_DIAGNOSTIC_WORDS 213u /* Version 1: header + renderer/mode rows in render/native_render_diagnostics.h. */
 #define KNTWR_COLLIDE_SOURCE_WORDS 4u
 #define KNTWR_CAPACITY_WORDS 9u
@@ -570,9 +572,24 @@ enum kntwr_soldier_tail_reason {
 #define KNTWR_UNIT_PHASES(X) \
     X(command_pop) X(command_check) X(preparation) X(post_preparation) X(fsm) X(commands) X(driver_remove) \
     X(formations) X(attachment_remove) X(unit_flags) X(controller_dc8) X(controller_dcc) X(engagement) X(bookkeeping) X(other)
+#define KNTWR_PREPARATION_PHASES(X) \
+    X(regroup) X(bounds) X(candidates) X(controller_c78) X(transition) X(controller_c00) \
+    X(reset_formation) X(order) X(command) X(attachment) X(other)
+#define KNTWR_FORMATIONS_PHASES(X) \
+    X(list_ab4) X(list_ad0) X(infantry) X(dirty_a) X(dirty_b) X(aggregate) X(fsm) X(command_predicate) \
+    X(command_constructor) X(queue) X(tail) X(recorder) X(geometry)
 #define KNTWR_UNIT_PHASE_ID(name) KNTWR_UNIT_PHASE_##name,
-enum kntwr_unit_phase { KNTWR_UNIT_PHASES(KNTWR_UNIT_PHASE_ID) KNTWR_UNIT_PHASE_COUNT };
+#define KNTWR_PREP_PHASE_ID(name) KNTWR_PREP_PHASE_##name,
+#define KNTWR_FORM_PHASE_ID(name) KNTWR_FORM_PHASE_##name,
+enum kntwr_unit_phase {
+    KNTWR_UNIT_PHASES(KNTWR_UNIT_PHASE_ID)
+    KNTWR_PREPARATION_PHASES(KNTWR_PREP_PHASE_ID)
+    KNTWR_FORMATIONS_PHASES(KNTWR_FORM_PHASE_ID)
+    KNTWR_UNIT_PHASE_COUNT
+};
 #undef KNTWR_UNIT_PHASE_ID
+#undef KNTWR_PREP_PHASE_ID
+#undef KNTWR_FORM_PHASE_ID
 #define KNTWR_UNIT_PHASE_WORDS (6u * KNTWR_UNIT_PHASE_COUNT) /* uint64 pairs: calls, total QPC ticks, max single-call QPC ticks */
 #define KNTWR_FORMATION_RANK_LABELS \
     "version", "policy_version", "effective", "assignment_entries", "solve_entries", "eligible", "refused", "commits", \
@@ -1413,6 +1430,7 @@ typedef struct kntwr_status {
     uint32_t army_regroup_words[KNTWR_ARMY_REGROUP_WORDS]; /* Ordinary owner memo route only. */
     uint32_t soldier_tail_words[KNTWR_SOLDIER_TAIL_WORDS];
     uint32_t unit_update_phase_words[KNTWR_UNIT_PHASE_WORDS];
+    uint32_t loco_replay_phase_words[KNTWR_LOCO_REPLAY_PHASE_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1932,7 +1950,8 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_BRAIN_STAGE_WORDS == 71u && KNTWR_ARMY_REGROUP_WORDS == 4u &&
               offsetof(kntwr_status,army_regroup_words) + KNTWR_ARMY_REGROUP_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_tail_words) &&
               offsetof(kntwr_status,soldier_tail_words) + KNTWR_SOLDIER_TAIL_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,unit_update_phase_words) &&
-              offsetof(kntwr_status,unit_update_phase_words) + KNTWR_UNIT_PHASE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,unit_update_phase_words) + KNTWR_UNIT_PHASE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,loco_replay_phase_words) &&
+              offsetof(kntwr_status,loco_replay_phase_words) + KNTWR_LOCO_REPLAY_PHASE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&

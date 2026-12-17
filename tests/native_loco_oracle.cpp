@@ -2651,7 +2651,7 @@ struct OwnedPlan {
     U envRefusals = 0;                     // occurrences refused as env_untested (OwnedNeedsEnv == this)
     std::array<bool, kOwnedSlots> owner{}; // only this occurrence stays on the serial owner path
     U foreignTransforms = 0;
-    bool quiet = false, grid = false, spatial = false;
+    bool quiet = false, grid = false, spatial = false, replayPhases = false;
     U relink = 0, relinkMin = 1; // 0 off / 1 shadow / 2 live; parallel-apply threshold in cell operations
     U stagingRefusals = 0, classRefusals = 0, alternateRefusals = 0, unitRefusals = 0;
     U cw = 0;                              // class-wrapper phase 2: 0 off / 1 shadow / 2 live
@@ -2741,6 +2741,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
     binding.use_cw_shadow = plan.cw == 1; binding.use_cw_workers = plan.cw == 2;
     static_assert(KNTWR_LOCO_SPATIAL_WORDS == 24 && loco::SpatialWordCount == 24, "spatial census contract");
     binding.use_spatial_census = plan.spatial;
+    binding.use_replay_phases = plan.replayPhases;
     reverseChunks = plan.reversed; dispatchLanes = plan.lanes; dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
     concurrentChunks = plan.concurrent;
     Require(loco::Start(binding), "owned-services oracle starts through public binding");
@@ -2935,7 +2936,15 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
         result.insert(result.end(), csr.begin(), csr.end());
     }
     std::array<U, loco::SpatialWordCount> completedSpatial{};
-    Require(loco::SampleSpatial(completedSpatial.data()), "final owner-drain spatial sample is available");
+    std::array<U, loco::ReplayPhaseWordCount> replay{};
+    Require(loco::SampleSpatial(completedSpatial.data(), replay.data()), "final owner-drain diagnostics are available");
+    if (plan.replayPhases) {
+        EqU("profiled loop counts all ordinals", replay[4 * loco::ReplayProfiled], n);
+        for (U phase : {loco::ReplayLookup, loco::ReplayGuard, loco::ReplayCount, loco::ReplayFields,
+                        loco::ReplayUnlinkGrid, loco::ReplayUnlinkOwner, loco::ReplayInsertOwner, loco::ReplayInsertGrid,
+                        loco::ReplayBookkeeping, loco::ReplayClock})
+            EqU("one sample per 64 active ordinals", replay[4 * phase], (n + 63) / 64);
+    } else Require(replay == decltype(replay){}, "disabled replay timing exposes no stale records or ticks");
     CallStop(); Require(loco::ReadGrid() == nullptr, "owned Stop invalidates view");
     {
         std::array<U, loco::SpatialWordCount> stopped{};
@@ -3167,6 +3176,14 @@ static void OwnedAdmissionCases() {
     currentCase = "owned and explicit grid option coexist";
     OwnedPlan grid; grid.lanes = 4; grid.concurrent = true; grid.grid = true;
     OwnedStageOnce(OwnedScenario(24, true), grid);
+    currentCase = "sampled replay preserves serial record bytes and grid chains across worker counts";
+    const auto timedScenario = OwnedScenario(129, true);
+    OwnedPlan timed; timed.grid = timed.quiet = true;
+    const auto baselineReplay = OwnedStageOnce(timedScenario, timed);
+    for (U workers : {1u, 3u}) {
+        timed.lanes = workers + 1; timed.concurrent = timed.reversed = timed.replayPhases = true;
+        Require(OwnedStageOnce(timedScenario, timed) == baselineReplay, "sampled bytes and grid match unprofiled replay");
+    }
     for (bool wrapper : {false, true}) {
         std::vector<U> baseline;
         for (U lanes : {1u, 4u, 8u}) for (bool reversed : {false, true}) {
@@ -3509,6 +3526,7 @@ static void OwnedNoTickPreparationOnce(U lanes, bool wrapper) {
     auto binding = MakeBinding(); binding.use_parallel = binding.use_owned_services = true;
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = lanes - 1;
     reverseChunks = false; dispatchLanes = lanes; concurrentChunks = lanes > 1; dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
+    binding.use_replay_phases = true;
     Require(loco::Start(binding), "no-tick-preparation oracle starts");
     Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, n)), "no-tick-preparation arena activates");
     const auto activated = OwnedLoad();
@@ -3524,6 +3542,12 @@ static void OwnedNoTickPreparationOnce(U lanes, bool wrapper) {
         CheckOwnedLoad(activated);
         const auto phase = OwnedPhase(), ps = ParallelStatus(), os = OwnedStatus();
         EqU("one owned dispatch per tick", phase[loco::OwnedPhaseDispatches], tick + 1);
+        std::array<U, loco::SpatialWordCount> spatial{};
+        std::array<U, loco::ReplayPhaseWordCount> replay{};
+        Require(loco::SampleSpatial(spatial.data(), replay.data()), "completed replay row available");
+        EqU("alternate loops profiled", replay[4 * loco::ReplayProfiled], (tick / 2 + 1) * n);
+        EqU("control stages time the loop only", replay[4 * loco::ReplayControl], (tick + 1) / 2 * n);
+        EqU("control stages add no component samples", replay[4 * loco::ReplayGuard], tick / 2 + 1);
         EqU("no worker fault or sticky failure", ps[loco::ParallelFaults] + os[loco::OwnedFaults] + ps[loco::ParallelSticky], 0);
         Require(os[loco::OwnedWorkerDirect] + os[loco::OwnedWorkerBattle] != 0, "activated Stage really runs worker occurrences");
     }

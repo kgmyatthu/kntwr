@@ -112,12 +112,27 @@ def main():
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
             if flags:
+                phases = ('lookup guard count fields unlink_grid unlink_owner insert_owner insert_grid '
+                          'children bookkeeping clock control profiled').split()
+                assert receipt['loco']['replay_phases'] == {
+                    name: dict(records=(1 << 32) + i, us=(5000 + i) * 1000000) for i, name in enumerate(phases)
+                }
+            else:
+                assert 'replay_phases' not in receipt['loco']
+            if flags:
                 names = ('command_pop command_check preparation post_preparation fsm commands driver_remove formations '
                          'attachment_remove unit_flags controller_dc8 controller_dcc engagement bookkeeping other').split()
-                assert receipt['unit_update_phases'] == {
-                    name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
-                    for i, name in enumerate(names)
-                }
+                prep = ('regroup bounds candidates controller_c78 transition controller_c00 reset_formation '
+                        'order command attachment other').split()
+                forms = ('list_ab4 list_ad0 infantry dirty_a dirty_b aggregate fsm command_predicate '
+                         'command_constructor queue tail recorder geometry').split()
+                def rows(labels, start):
+                    return {name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
+                            for i, name in enumerate(labels, start)}
+                expected = rows(names, 0)
+                expected['preparation'].update(rows(prep, len(names)))
+                expected['formations'].update(rows(forms, len(names) + len(prep)))
+                assert receipt['unit_update_phases'] == expected
             else:
                 assert 'unit_update_phases' not in receipt
             if flags:
