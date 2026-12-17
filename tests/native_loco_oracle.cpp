@@ -4611,13 +4611,68 @@ static void StepWorldMix(World& world, U stage) {
     PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
     CallStageModule(world.mgr.p()); FpOk();
 }
+// Hold a real pool dispatch for the observed ~0.7ms visual workload,
+// starting the interval only once the movement kernel has been refused.
+struct ContendedMix {
+    static inline thread_local ContendedMix* active;
+    ntw_pool& pool;
+    bool timed;
+    HANDLE held = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE refused = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE holder = nullptr;
+    U prefixes = 0, rejoined = 0;
+    ContendedMix(Pool& team, bool bench, bool disabled) : pool(team.value), timed(bench) {
+        active = this;
+        pool.busy_observer = Fn(&Observe);
+        pool.no_rejoin = disabled;
+    }
+    ~ContendedMix() {
+        pool.busy_observer = pool.no_rejoin = 0;
+        active = nullptr;
+        CloseHandle(held); CloseHandle(refused);
+    }
+    static void __stdcall Observe(ntw_pool_busy* event, U finished) {
+        if (finished) {
+            active->prefixes += event->inline_chunks;
+            active->rejoined += event->acquired;
+            return;
+        }
+        SetEvent(active->refused);
+        // In the byte oracle force release before the first chunk boundary.
+        // The original refusal still guarantees chunk zero runs inline.
+        if (!active->timed)
+            Require(WaitForSingleObject(active->holder, 10000) == WAIT_OBJECT_0, "release before the first boundary");
+    }
+    static void __fastcall Hold(void* context, U) {
+        auto& job = *static_cast<ContendedMix*>(context);
+        SetEvent(job.held);
+        if (WaitForSingleObject(job.refused, 10000) != WAIT_OBJECT_0) Fail("movement never conflicted with held team");
+        if (!job.timed) return;
+        LARGE_INTEGER t, end, hz;
+        QueryPerformanceFrequency(&hz);
+        QueryPerformanceCounter(&end);
+        end.QuadPart += hz.QuadPart * 7 / 10000;
+        do QueryPerformanceCounter(&t); while (t.QuadPart < end.QuadPart);
+    }
+    static DWORD WINAPI Run(void* context) {
+        ntw_pool_dispatch(A(&static_cast<ContendedMix*>(context)->pool), Fn(&Hold), 1, context);
+        return 0;
+    }
+    void Step(World& world, U stage) {
+        holder = CreateThread(nullptr, 0, &Run, this, 0, nullptr);
+        Require(holder && WaitForSingleObject(held, 10000) == WAIT_OBJECT_0, "holder acquires real dispatcher");
+        StepWorldMix(world, stage);
+        Require(WaitForSingleObject(holder, 10000) == WAIT_OBJECT_0, "holder released");
+        CloseHandle(holder);
+    }
+};
 static void WorldMixBench() {
     StageGatherPatch gather;
     constexpr U count = 32768, stages = 16;
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {141u, 13u, 13u, 141u, 141u, 13u, 13u, 141u, 141u, 13u, 13u, 141u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4644,7 +4699,11 @@ static void WorldMixBench() {
         loco::SampleTail(prior);
         loco::SampleOwnedPhase(phase, nullptr, tick[0], nullptr, repeat[0], reason[0]);
         const auto start = bulk::BuildWords();
-        for (U i = 0; i < stages; ++i) StepWorldMix(world, i);
+        if (mode & 256) {
+            ContendedMix mix(pool, true, (mode & 512) != 0);
+            for (U i = 0; i < stages; ++i) mix.Step(world, i);
+            std::printf("contended: %u rejoined, %u inline kernel chunks; ", mix.rejoined, mix.prefixes);
+        } else for (U i = 0; i < stages; ++i) StepWorldMix(world, i);
         const auto end = bulk::BuildWords();
         loco::SampleOwnedPhase(phase, nullptr, tick[1], nullptr, repeat[1], reason[1]);
         const auto ns = [](U delta) { return delta * 1000. / (stages * count); };
@@ -4798,7 +4857,12 @@ static void WorkerStoreCases() {
                 // A count change with an old node in another 8x8 tile must
                 // fall back to the owner even if the new footprint fits.
                 if (stage == 1) Put(world.agents[17]->b.p(), 0x48, 4.f);
-                StepWorldMix(world, stage);
+                if (stage == 1) {
+                    ContendedMix mix(pool, false, disabled);
+                    mix.Step(world, stage);
+                    EqU("formerly refused movement rejoins the team", mix.rejoined, disabled ? 0 : 1);
+                    EqU("only the unavailable prefix is serial", mix.prefixes, disabled ? 4 : 1);
+                } else StepWorldMix(world, stage);
                 CheckGrid(registry);
                 auto bytes = Canon(world);
                 const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
@@ -4817,13 +4881,30 @@ static void WorkerStoreCases() {
             U stalls[loco::StallWordCount]{}, clocks[loco::ClockWordCount]{};
             loco::SampleStalls(stalls);
             loco::SampleClocks(clocks);
+            U worst[loco::WorstWordCount]{};
+            loco::SampleWorst(worst);
             if (disabled) {
+                EqU("disabled sampling retains no ranked phases", worst[0], 0);
                 EqU("stall sampling can be disabled", stalls[loco::StallSamples], 0);
                 EqU("disabled cycle sampling issues no dispatch probes", clocks[loco::ClockDispatches], 0);
             } else {
                 Require(stalls[loco::TileHeadUses] && stalls[loco::TileHeadCrossings],
                         "a batched changed count crossing tiles is replayed on the owner");
                 EqU("three measured stages", stalls[loco::StallSamples], 3);
+                EqU("ranked stage agrees with peak", worst[loco::WorstStage], stalls[loco::StallStage]);
+                for (U i = 0; i < 3; ++i) {
+                    const U* row = worst + i * loco::WorstStride;
+                    EqU("worklist size at retained stage", row[loco::WorstRecords], 128);
+                    Require(row[loco::WorstStage] && row[loco::WorstUs] >= row[loco::WorstStride + loco::WorstUs],
+                            "retained stages descend by wall time");
+                    uint64_t total = 0, cycles;
+                    for (U p = loco::WorstPhases; p < loco::WorstStride; p += 3) {
+                        memcpy(&cycles, row + p + 1, sizeof cycles);
+                        total += cycles;
+                    }
+                    memcpy(&cycles, row + loco::WorstCycles, sizeof cycles);
+                    Require(cycles && total == cycles, "phase cycle pairs partition the ranked owner stage exactly");
+                }
                 EqU("peak matches whole stage maximum", stalls[loco::StallWallUs], tail[loco::TailPhaseBase]);
                 auto bins = [&](U base) {
                     U n = 0;

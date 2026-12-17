@@ -41,12 +41,14 @@ struct RowDispatch {
     static void Search(void* context,ntw_solver::Workspace& workspace,U groups) {
         const auto& route=*static_cast<RowDispatch*>(context);
         Fill job{&workspace,groups,_mm_getcsr()&~63u};
-        route.dispatch(route.pool,reinterpret_cast<U>(&Group),groups,&job);
+        namespace sm=kntwr_army_samples;
+        sm::DispatchMeasured(route.dispatch,route.pool,&Group,groups,&job,sm::ExchangeTeam);
     }
     static bool Run(void* context, ntw_solver::Workspace& workspace, U blocks) {
         const auto& route = *static_cast<RowDispatch*>(context);
         Fill job{&workspace,blocks,_mm_getcsr() & ~63u};
-        route.dispatch(route.pool,reinterpret_cast<U>(&Rows),(blocks+3)/4,&job);
+        namespace sm=kntwr_army_samples;
+        sm::DispatchMeasured(route.dispatch,route.pool,&Rows,(blocks+3)/4,&job,sm::FillTeam);
         return true; // SolveImpl checks all rowDone bits before publishing.
     }
 };
@@ -437,7 +439,7 @@ inline void BeginBatch(U army, Dispatch dispatch, U pool) {
         while (first<unit.formEnd) Gather(sm::formKeys[first++]-0x62C);
         unit.slotEnd=count;
     }
-    dispatch(pool,reinterpret_cast<U>(&Combined),sm::unitCount,jobs);
+    sm::DispatchMeasured(dispatch,pool,&Combined,sm::unitCount,jobs,sm::SamplesTeam);
     U ready=0;
     for (U i=0; i<count; ++i) ready+=jobs[i].ready;
     Add(Precomputed,ready);
@@ -456,7 +458,7 @@ inline void Begin(U army, Dispatch dispatch, U pool) {
         }
     }
     if (!count) return;
-    dispatch(pool, reinterpret_cast<U>(&Compute), count, jobs);
+    kntwr_army_samples::DispatchMeasured(dispatch,pool,&Compute,count,jobs,kntwr_army_samples::SamplesTeam);
     U ready = 0;
     for (U i = 0; i < count; ++i) ready += jobs[i].ready;
     Add(Precomputed, ready);

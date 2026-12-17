@@ -727,7 +727,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const bool running = live && !stationary && b(0x2c4) == 1 && !b(0x234);
     const bool idle = running && node == 0x133405c && !mounted;
     const bool move = running && (node == 0x1348b44 || node == 0x1347270);
-    bool beginIdle = idle && !b(0x23c);
+    const bool replacingMove = reissue && !stage->acquired;
+    bool beginIdle = idle && !b(0x23c) && !replacingMove;
     bool attachedDriver = false;
     bool watcherStop = false;
     U deferred = 0;
@@ -747,7 +748,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         if (mounted && (d(0x674) || d(0x684) || b(0x69c) == 1 ||
             (b(0xec) == 1 && ((!b(0xb4) && !d(0x628) && !d(0x224) && (d(0x6a0) || b(0x6a6) == 1)) ||
                                (b(0x69d) == 1 && d(0x6a8)))))) return Reason::ForeignEntry;
-        if (!stationary) {
+        if (!stationary && !replacingMove) {
             if (running && d(0x230) != a) { stage->refusal = KNTWR_COMMIT_node_receiver; return Reason::WrongNode; }
             if (running && !b(0x23c) && !beginIdle) {
                 if (stage->noLeaves || (!LocalBegin(node, d(0x1d8)) && (stage->noCompact || node != 0x1348d2c)))
@@ -1132,7 +1133,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 const auto reason = Idle(a, root, unit, 0, order, special, delta, out, !stage->noCompact);
                 if (reason != Reason::LocalQuiet) return reason;
             }
-        } else if (idle && !replaceNode) {
+        } else if (idle && !replaceNode && !replacingMove) {
             const auto reason = Idle(a, root, unit, mode, order, special, delta, out, !stage->noCompact);
             if (reason != Reason::LocalQuiet) return reason;
         }

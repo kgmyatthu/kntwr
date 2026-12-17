@@ -414,8 +414,10 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
     static U __fastcall Gate(void* self, void* edx, Args... args) {
         U table = 0, men = 0, type = 0;
         SolveCost before{};
+        uint64_t children=0;
         if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
             before = solves;
+            children=samples::current[samples::Slots]+samples::current[samples::Reissue];
             const U state = reinterpret_cast<U>(self);
             // 580990: inactive storage has no live vtable. Never read it
             // after dispatch; the native state may delete itself.
@@ -439,7 +441,8 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
             if (!timingEnabled) return result;
         }
         if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
-            samples::current[samples::Fsm] += elapsed;
+            const auto nested=samples::current[samples::Slots]+samples::current[samples::Reissue]-children;
+            samples::current[samples::Fsm] += elapsed-nested;
             if (table) Peak(1, table, type, men, 0, elapsed, before);
             if (!timingEnabled) return result;
         }
@@ -654,26 +657,97 @@ inline __declspec(naked) void RebuildEntry() {
     }
 }
 constexpr U ordersOffset = relayoutOffset + 0x380;
-inline U submit, submissions;
+inline U submit, submissions, fastSubmissions;
 inline uint64_t orderBegin;
 inline void __fastcall BeginOrders(U n) {
     samples::Add(samples::Reissues);
     samples::counts[samples::ReissueMen].fetch_add(n,std::memory_order_relaxed);
-    submissions = 0;
+    submissions = fastSubmissions = 0;
     orderBegin = Clock();
 }
-// 5850E3 is reached once, only for a non-empty loop. ESI is zero.
+inline U orderDone;
+// 6533E0, 7E40F0 and 7E3A50 immediately replace a movement request.
+// 7EDF70(1) only writes a vtable that the constructor overwrites again.
+// Other request types still own their destructor and stay fully native.
+inline U __fastcall SubmitEntry(U man,U edx,U order) {
+    ++submissions;
+    auto* bytes=reinterpret_cast<uint8_t*>(man);
+    auto* request=reinterpret_cast<U*>(man+0x2D4);
+    if (!samples::settled || (bytes[0x35B]==1 && *request!=0x13493B8+imageDelta)) {
+        return reinterpret_cast<U(__fastcall*)(U,U,U)>(submit)(man,edx,order);
+    }
+    ++fastSubmissions;
+    const U latch=man+0x2CC;
+    const U model=samples::D(samples::D(latch)+0x28);
+    auto& sequence=*reinterpret_cast<U*>(samples::D(model+8)+0x5C);
+    request[0]=0x13493B8+imageDelta; request[1]=sequence++;
+    request[2]=latch; request[3]=samples::D(latch+4);
+    bytes[0x2E4]=0; request[5]=0; request[6]=model; request[7]=0;
+    // Leave the native padding following request+10 and +34 untouched.
+    memcpy(request+8,reinterpret_cast<void*>(order),0x16);
+    memcpy(request+14,reinterpret_cast<void*>(order+0x18),0x12);
+    bytes[0x35B]=1; bytes[0x35C]=0;
+    return reinterpret_cast<U>(request);
+}
+// Consume only a straight run with no callbacks or path-list writes.
+// Resume at the first region lookup, request virtual, diagnostic display
+// or command+20 assignment path. Keep the selected cursor move in order.
+inline U __fastcall StraightOrders(U command,U* frame) {
+    const U n=frame[0x8C/4];
+    BeginOrders(n);
+    const auto* c=reinterpret_cast<const uint8_t*>(command);
+    if (!samples::settled || samples::D(command+0x20) ||
+        *reinterpret_cast<uint8_t*>(samples::D(samples::D(samples::D(command+0x14)+8)+0xB0)+0x23A0)) return 0;
+    const U selected=c[0x3C] ? n : samples::D(command+0x30);
+    const bool force=(frame[0xF8/4]&255)!=0;
+    const auto* men=reinterpret_cast<const U*>(samples::D(samples::D(command+4)+0x1C));
+    U order[11]{};
+    order[5]=frame[0x70/4]; order[7]=samples::D(command+0x24);
+    order[8]=frame[0xE0/4]; order[9]=frame[0x60/4];
+    order[10]=0x100;
+    if (c[0x28] && frame[0xD0/4] && !samples::D(frame[0xD0/4]+8) && samples::F(reinterpret_cast<U>(frame)+0xD4)>=1)
+        order[10]=0x101;
+    U i=0;
+    for (;i<n;++i) {
+        const U man=men[i];
+        const auto* m=reinterpret_cast<const uint8_t*>(man);
+        if (!force) {
+            if (m[0x35B]==1 && m[0x2E4]!=1) {
+                if (samples::D(man+0x224)) break; // 8118F0 may call virtual +2C
+            } else if (c[0x3C] || !m[0x35B] || samples::D(man+0x2F0)!=1) continue;
+        }
+        const U slot=frame[0x48/4]+i*36;
+        if (!*reinterpret_cast<const uint8_t*>(slot) || samples::D(slot+0x14) ||
+            (m[0x35B]==1 && samples::D(man+0x2D4)!=imageDelta+0x13493B8)) break;
+        memcpy(order,reinterpret_cast<const void*>(slot+4),20);
+        SubmitEntry(man,0,reinterpret_cast<U>(order));
+        if (i==selected) {
+            // 58565A..5856F2. With no parent frame the transformed point
+            // is the slot itself. 7E3AA0 just set the request mode to 0.
+            const float x=samples::F(slot+4)-samples::F(man+0x48);
+            const float z=samples::F(slot+12)-samples::F(man+0x50);
+            const float radius=samples::F(reinterpret_cast<U>(frame)+0x5C)*0.25f;
+            if (radius*radius>x*x+z*z)
+                reinterpret_cast<void (__thiscall*)(U,U,U)>(imageDelta+0x7F0790)(command+0x34,order[8],0);
+        }
+    }
+    return i;
+}
 inline __declspec(naked) void OrderEntry() {
     __asm {
-        mov [esp+0xdc], esi
-        mov ecx, [esp+0x90]
-        jmp BeginOrders
-    }
-}
-inline __declspec(naked) void SubmitEntry() {
-    __asm {
-        inc dword ptr [submissions]
-        jmp dword ptr [submit]
+        mov ecx,edi
+        lea edx,[esp+4]
+        call StraightOrders
+        mov esi,eax
+        mov [esp+0xf0],eax
+        cmp eax,[esp+0x90]
+        je done
+        imul eax,eax,36
+        mov [esp+0xdc],eax
+        ret
+    done:
+        add esp,4
+        jmp dword ptr [orderDone]
     }
 }
 inline U __cdecl EndOrders(U data) {
@@ -683,6 +757,8 @@ inline U __cdecl EndOrders(U data) {
         samples::reissueTicks += q;
         samples::current[samples::Reissue] += q;
         samples::counts[samples::Requests].fetch_add(submissions,std::memory_order_relaxed);
+        samples::Accumulate(samples::OrderFast,fastSubmissions);
+        samples::Accumulate(samples::OrderNative,submissions-fastSubmissions);
     }
     return reinterpret_cast<U(__cdecl*)(U)>(0xFF7EF0+imageDelta)(data);
 }
@@ -698,11 +774,32 @@ inline void BindOrders(const Body& r2) {
                    0x58537Fu,0x585482u,0x58551Eu,0x58554Eu,0x585613u,0x58565Au,0x5856A5u,0x5856F2u})
         b.Redirect(site,b.Target(site));
     submit = b.Target(0x585602);
+    orderDone=reinterpret_cast<U>(b.copy)+0x58571B-0x584E10;
     orderBegin = 0;
     memcpy(b.copy+0x2D3,"\xE8\0\0\0\0\x90\x90",7);
     b.Redirect(0x5850E3,reinterpret_cast<U>(&OrderEntry));
     b.Redirect(0x585602,reinterpret_cast<U>(&SubmitEntry));
     b.Redirect(0x585724,reinterpret_cast<U>(&EndOrders));
+}
+// The first reissue is in 51A530 itself, before the R2 queue gets a
+// turn. Rebase its three authenticated, immutable solver bodies privately.
+constexpr U enterOffset=ordersOffset+0x930;
+inline void BindEnter(U enter) {
+    const Body state{0x617510,enter,code+enterOffset};
+    const Body start{0x65D740,state.Target(0x61751D),state.copy+0x20};
+    const Body ctor{0x51A530,start.Target(0x65D7C2),state.copy+0xB0};
+    memcpy(state.copy,reinterpret_cast<void*>(state.source),0x15);
+    memcpy(start.copy,reinterpret_cast<void*>(start.source),0x8C);
+    memcpy(ctor.copy,reinterpret_cast<void*>(ctor.source),0x3DC);
+    state.Redirect(0x61751D,reinterpret_cast<U>(start.copy));
+    for (U site:{0x65D74Du,0x65D75Fu,0x65D773u,0x65D780u,0x65D78Bu,0x65D79Au,0x65D7A7u})
+        start.Redirect(site,start.Target(site));
+    start.Redirect(0x65D7C2,reinterpret_cast<U>(ctor.copy));
+    for (U site:{0x51A544u,0x51A5D0u,0x51A606u,0x51A637u,0x51A673u,0x51A713u,0x51A721u,0x51A797u,
+                 0x51A7CBu,0x51A872u,0x51A87Fu,0x51A8ADu,0x51A8F4u})
+        ctor.Redirect(site,ctor.Target(site));
+    ctor.Redirect(0x51A8E3,reinterpret_cast<U>(code+pathOffset));
+    ctor.Redirect(0x51A8FD,reinterpret_cast<U>(code+ordersOffset));
 }
 inline bool BindQueue(U solver, bool timed, U forced, U distance) {
     // Follow the authenticated solver chain when present: retain its 584E10
@@ -1110,8 +1207,9 @@ inline void BindProjections(uint8_t* base) {
     nearScan.Redirect(0x53B9AB,reinterpret_cast<U>(&ControllerList<false>));
     controller=reinterpret_cast<U>(prefix.copy);
 }
-inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0) {
-    constexpr U geometryOffset = ordersOffset + 0x930;
+inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0,
+               U enter=0) {
+    const U geometryOffset = enterOffset+(enter ? 0x490 : 0);
     const U extra=geometryOffset+samples::geometrySize;
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
     const U projection=planner+(samples::bidCache ? bids::bytes : 0);
@@ -1128,6 +1226,7 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     solves = {};
     consume = slots;
     if ((timed || slots || samples::storage) && !BindQueue(solver, timed, forced, distance)) { Stop(); return 0; }
+    if (enter) BindEnter(enter);
     DWORD old;
     if (!timed && !samples::storage) {
         if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), code, size)) {

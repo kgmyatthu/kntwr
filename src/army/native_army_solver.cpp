@@ -3,6 +3,8 @@
 #include "native_army_solver.h"
 #include "native_army_solver_workers.h"
 #include "native_army_queue_slots.h"
+#include "native_army_settled.h"
+#include "worker/kntwr_pool_census.h"
 #include "native_unit_update_phases.h"
 #include "formation/native_formation_solver.h"
 #include "formation/experimental_formation_rank.h"
@@ -394,9 +396,16 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     // memo: the kernel replaces the native solver; kFallback wrote nothing, so the native solver runs on pristine state
     U eax = 0;
     const LONGLONG t0 = Now();
-    const ntw_solver::Outcome out = ntw_solver::SolveWith(SearchPolicy(),
+    namespace sm=kntwr_army_samples;
+    const bool consumed=kntwr_army_settled::Consume(g_curFormation,g_env,ctx,begin,m,thr,eax,c);
+    const auto out=consumed ? ntw_solver::kSolved : ntw_solver::SolveWith(SearchPolicy(),
         true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
+    if (c.seedResult==ntw_solver::SeedHigher) {
+        sm::Accumulate(sm::FormationHigher);
+        sm::Accumulate(sm::FormationHigherUs,U(sm::Micros(t1-t0)));
+        if (sm::insideUnit) { ++sm::cost.high; sm::cost.highQ+=t1-t0; }
+    }
     if (g_env.searchGroups && m>=384) kntwr_army_samples::Note(c.grouped ?
         kntwr_army_samples::LocalSearch : kntwr_army_samples::LocalMiss);
     if (g_env.steep && m>=128) kntwr_army_samples::Count(c.steep ?
@@ -405,7 +414,7 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
         kntwr_army_samples::Add(c.seeded ? kntwr_army_samples::Seed : kntwr_army_samples::SeedFallback);
         kntwr_army_samples::SeedOutcome(false,c.seedResult);
     }
-    if (g_env.rows && m>=128) kntwr_army_samples::Add(out==ntw_solver::kSolved ?
+    if (!consumed && g_env.rows && m>=128) kntwr_army_samples::Add(out==ntw_solver::kSolved ?
         kntwr_army_samples::ParallelRows : kntwr_army_samples::SerialRows);
     if (out == ntw_solver::kSolved) {
         ++g_total.kernel;
@@ -647,6 +656,11 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
     }
     if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
     const auto elapsed=Now()-start;
+    if (c.seedResult==ntw_solver::SeedTooFew) {
+        sm::Accumulate(sm::RangedFew);
+        sm::Accumulate(sm::RangedFewUs,U(sm::Micros(elapsed)));
+        if (sm::insideUnit) { ++sm::cost.few; sm::cost.fewQ+=elapsed; }
+    }
     kntwr_unit_phases::solves.q+=elapsed;
     sm::SolveElapsed(sm::RangedSolve,elapsed,c.iterations);
     kntwr_unit_phases::solves.iterations += c.iterations;
@@ -923,6 +937,14 @@ bool Start(const Binding& binding) {
     g_env.listGuard = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(V(0x14a40b0)));
     g_env.tlsIndex = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(V(0x1841bb8)));
     namespace qs = kntwr_army_queue_slots;
+    kntwr_pool_census::Name(&kntwr_army_samples::Claims::Run,"armymeas");
+    kntwr_pool_census::Name(&kntwr_army_samples::Compute,"armysamp");
+    kntwr_pool_census::Name(&qs::Combined,"armycomb");
+    kntwr_pool_census::Name(&qs::Compute,"armyslot");
+    kntwr_pool_census::Name(&qs::RowDispatch::Rows,"armyrows");
+    kntwr_pool_census::Name(&qs::RowDispatch::Group,"armygrp");
+    kntwr_pool_census::Name(&kntwr_unit_phases::bids::Evaluate,"armybids");
+    kntwr_pool_census::Name(&kntwr_army_settled::Execute,"armyfsm");
     g_wide = binding.targets && binding.mode == ModeMemo && qs::solverRows.dispatch;
     g_env.spatialSeed = binding.spatialSeed && binding.mode == ModeMemo;
     static_assert(ntw_solver::SeedRecovered+1==kntwr_army_samples::seedKinds);
@@ -955,12 +977,64 @@ bool Start(const Binding& binding) {
     return true;
 }
 bool CommandRouteInstalled() { return _InterlockedCompareExchange(&g_cmdInstalled, 0, 0) != 0; }
+namespace staged=kntwr_army_settled;
+unsigned long long SettledBytes(U workers) {
+    return sizeof(staged::Batch)+(staged::Lanes(workers)-1)*ntw_solver::WorkspaceBytes();
+}
+static void ReleaseSettled() {
+    auto* b=staged::batch;
+    if (!b) return;
+    for (U i=1;i<b->lanes;++i) if (b->workspace[i]) ntw_solver::DestroyWorkspace(b->workspace[i]);
+    VirtualFree(b,0,MEM_RELEASE);
+    staged::batch=nullptr;
+}
+bool StartSettled(U workers) {
+    if (!g_ws || g_mode!=ModeMemo || staged::batch) return false;
+    auto* b=staged::batch=static_cast<staged::Batch*>(VirtualAlloc(nullptr,sizeof(staged::Batch),
+        MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    if (!b) return false;
+    // The owner cannot enter RunSolve until after this batch has joined.
+    b->workspace[0]=g_ws;
+    b->lanes=staged::Lanes(workers);
+    for (U i=1;i<b->lanes;++i) if (!(b->workspace[i]=ntw_solver::CreateWorkspace())) {
+        ReleaseSettled(); return false;
+    }
+    b->policy=SearchPolicy(); b->env=g_env;
+    b->env.rows=nullptr; b->env.rowContext=nullptr;
+    if (b->env.searchGroups) b->env.searchGroups=&staged::Groups;
+    return true;
+}
+void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
+    namespace sm=kntwr_army_samples;
+    auto* b=staged::batch;
+    if (!b || !sm::settled) return;
+    b->count=0;
+    for (U k=0;k<sm::formCount && b->count<staged::maxBatch;++k)
+        if (staged::Select(b->jobs[b->count],sm::formKeys[k]-0x62C)) ++b->count;
+    if (!b->count) return;
+    const auto start=Now();
+    b->active=b->count<b->lanes ? b->count : b->lanes;
+    sm::DispatchMeasured(dispatch,pool,&staged::Execute,b->active,b,sm::SettledTeam);
+    sm::cost.solveBatch+=Now()-start;
+    for (U k=0;k<b->count;++k) {
+        if (b->jobs[k].ready) { sm::Accumulate(sm::Prepared); ++sm::cost.prepared; }
+        else sm::Accumulate(sm::BuildFailed);
+    }
+}
+void EndSettled() {
+    auto* b=staged::batch;
+    if (!b) return;
+    for (U k=0;k<b->count;++k)
+        if (b->jobs[k].ready && !b->jobs[k].consumed) kntwr_army_samples::Accumulate(kntwr_army_samples::Unused);
+    b->count=0;
+}
 bool Stop() {
     // Called from StopModules (src/core/kntwr_runtime.cpp), which first waits until tickOwner == 0, so no gate/assign occurrence is live here.
     const bool restored = RemoveCommandRoute();   // first: the native bytes return before the clone chain's gates are retired
     g_started = false;
     g_admissionCensus = false;
     g_limitedSink = nullptr;
+    ReleaseSettled();
     if (g_ws) ntw_solver::DestroyWorkspace(g_ws);
     g_ws = nullptr;
     g_assignDepth = 0;
@@ -1011,7 +1085,10 @@ void RankRoute2Enter() {
     }
 }
 void RankRoute2Leave() { if (t_rankDepth) --t_rankDepth; }
-unsigned long long StorageBytes() { return !g_ws ? 0ull : g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes(); }
+unsigned long long StorageBytes() {
+    const auto extra=staged::batch ? SettledBytes(staged::batch->lanes-1) : 0ull;
+    return !g_ws ? 0ull : extra+(g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes());
+}
 void NoteRoute(Route route) {
     if (!g_started) return;
     if (route == RouteR1) ++g_total.r1; else if (route == RouteR1b) ++g_total.r1b; else ++g_total.r2;

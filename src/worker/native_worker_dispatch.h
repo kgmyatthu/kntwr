@@ -45,10 +45,10 @@
  * can return. Bodies of different chunk indices run concurrently. The calling thread's MXCSR and x87
  * control word are saved/restored around dispatch; startup is NOT run on the calling thread.
  *
- * Legacy ntw_pool_dispatch lifecycle misuse is never reported as completion. A dispatch that cannot own the team (called from inside
- * a body, from a second thread while a dispatch is in flight, on an uninitialised / shut down / failed pool,
- * or with chunks > NTW_POOL_MAX_CHUNKS) executes all of its chunks serially on the calling thread, so the
- * exact-once / returns-after-completion guarantee holds in every case (st_inline counts them).
+ * A busy ntw_pool_dispatch makes forward progress on the caller. Between chunks it can acquire the
+ * released team for the remaining suffix; it never waits for its holder. Nested calls therefore stay
+ * entirely inline, as do uninitialised / shut down / failed pools and chunks > NTW_POOL_MAX_CHUNKS.
+ * st_inline counts fully inline fallbacks. Strict try_dispatch never runs a prefix on refusal.
  * ntw_pool_init on a live pool returns NTW_POOL_E_STATE without touching it; ntw_pool_shutdown during a
  * dispatch returns NTW_POOL_E_BUSY without touching it.  A dispatch with body == 0 and chunks != 0 is a
  * caller bug (it faults); pool storage freed while a dispatch is in flight is a caller bug.
@@ -73,6 +73,16 @@ typedef unsigned __int64 ntw_u64;
 #define NTW_POOL_CONTRACT_WORDS 8u
 #define NTW_POOL_CENSUS_KEYED_ROWS 24u
 #define NTW_POOL_CENSUS_ROWS 25u        /* fixed overflow row at index 24, body == 0                       */
+
+/* Optional observer, installed while quiescent after init. The same stack record is passed on
+ * refusal and after the inline prefix, before any acquired suffix runs. Never retain its address. */
+typedef struct ntw_pool_busy {
+    ntw_u32 caller, holder, holder_thread, chunks, strict;
+    ntw_u32 inline_chunks, acquired;
+    ntw_u32 tick_thread; /* observer scratch */
+    ntw_u64 start;
+} ntw_pool_busy;
+typedef void (__stdcall* ntw_pool_busy_fn)(ntw_pool_busy* event, ntw_u32 finished);
 
 /* ntw_pool_init / ntw_pool_shutdown results */
 #define NTW_POOL_OK 0u
@@ -174,7 +184,10 @@ typedef struct ntw_pool {
     ntw_u32 init_failed;   /* 0x4C workers whose startup callback returned nonzero (atomic)             */
     ntw_u32 spin_barrier;  /* 0x50 constant after init; barrier PAUSE iteration budget                  */
     ntw_u32 spin_worker_polls; /* 0x54 constant after init; worker pre-park poll budget                 */
-    ntw_u32 pad1[10];      /* 0x58                                                                      */
+    ntw_u32 holder_thread; /* 0x58 zero outside an acquired dispatch                                    */
+    ntw_u32 busy_observer; /* 0x5C optional ntw_pool_busy_fn                                             */
+    ntw_u32 no_rejoin;     /* 0x60 retain legacy fully serial fallback on contention                    */
+    ntw_u32 pad1[7];
     /* line 2: atomic chunk claim counter */
     ntw_u32 next;          /* 0x80 next unclaimed chunk (may exceed chunks by < participants)           */
     ntw_u32 pad2[15];
@@ -203,7 +216,7 @@ typedef struct ntw_pool {
 } ntw_pool;
 
 /* Strict acquisition for owned battle schedules. No serial fallback is hidden in this entry.
- * The legacy dispatch entry retains its original exact-once serial fallback contract.
+ * The legacy dispatch entry guarantees exact-once completion even on contention.
  * Bodies must contain their own faults; escaping a body violates the pool barrier contract. */
 #ifdef __cplusplus
 extern "C" {

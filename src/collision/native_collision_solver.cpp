@@ -283,6 +283,7 @@ U pipelineWords[PipelineWordCount];
 U tailWords[TailWordCount];
 U orderWords[OrderWordCount];
 U stallWords[StallWordCount],stageStalls[StallWordCount/2];
+U worstWords[WorstWordCount],stageRecord[WorstStride],stageInline[13],stageTick;
 // Cost hints only. Packet lengths and stable outgoing prefixes are always
 // measured afresh. No remembered count can admit, skip or duplicate a row.
 constexpr U kBlock=64;
@@ -1008,6 +1009,7 @@ void Dispatch(Job& j,U phase) {
     auto lastOwner=begin,lastBody=begin,lastWake=begin;
     ULONGLONG bodies=0,longestBody=0;
     U* const stalls=stageStalls+phase*StallStride;
+    const U priorLanes=stalls[StallLanes];
     for (U n=0;n<chunks;++n) {
         j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks];
         if (!j.chunkWorker[n]) lastOwner=(std::max)(lastOwner,j.chunkEnd[n]);
@@ -1026,6 +1028,12 @@ void Dispatch(Job& j,U phase) {
     ++pipelineWords[Dispatches];
     const U elapsed=static_cast<U>((end-begin)*1000000/frequency.QuadPart);
     pipelineWords[DispatchUs]+=elapsed;
+    const U helpers=stalls[StallLanes]-priorLanes, ordinal=stageRecord[4]++;
+    if (!helpers) { ++stageInline[phase]; ++stageRecord[5]; }
+    if (ordinal<WorstDispatches) {
+        U* const row=stageRecord+6+ordinal*4;
+        row[0]=phase; row[1]=helpers; row[2]=elapsed; row[3]=chunks;
+    }
     U* detail=pipelineWords+DispatchDetail+3*phase;
     ++detail[0]; detail[1]+=elapsed; detail[2]+=chunks;
     // Owner tail includes the pool join/return. If no chunk ran inline the
@@ -2204,6 +2212,8 @@ bool Start(const Binding& value) {
     memset(tailWords,0,sizeof(tailWords));
     memset(orderWords,0,sizeof(orderWords));
     memset(stallWords,0,sizeof stallWords);
+    memset(worstWords,0,sizeof worstWords);
+    stageTick=0;
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
@@ -2293,6 +2303,8 @@ void SamplePipeline(U out[PipelineWordCount]) { memcpy(out,pipelineWords,sizeof(
 void SampleTail(U out[TailWordCount]) { memcpy(out,tailWords,sizeof(tailWords)); }
 void SampleOrder(U out[OrderWordCount]) { memcpy(out,orderWords,sizeof(orderWords)); }
 void SampleStalls(U out[StallWordCount]) { memcpy(out,stallWords,sizeof(stallWords)); }
+void BeginTick(U tick) { stageTick=tick; }
+void SampleWorst(U out[WorstWordCount]) { memcpy(out,worstWords,sizeof(worstWords)); }
 void RegistryMapOperations(U& builds,U& hits) { builds=registryMapBuilds; hits=registryMapHits; }
 const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;
@@ -2302,6 +2314,8 @@ namespace {
 U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
     memset(stageStalls,0,sizeof stageStalls);
+    memset(stageInline,0,sizeof stageInline);
+    stageRecord[4]=stageRecord[5]=0;
     U before[PipelineWordCount];
     memcpy(before,pipelineWords,sizeof(before));
     const U dispatchBefore=pipelineWords[DispatchUs];
@@ -2356,6 +2370,17 @@ U StageImpl(void* manager,bool nativeOnly) {
     ownerClock.Finish(elapsed);
     pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
     U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
+    for (U i=0;i<13;++i) worstWords[(elapsed>18000?13:0)+i]+=stageInline[i];
+    U* worst=worstWords+WorstCounts;
+    if (elapsed>worst[(WorstRows-1)*WorstStride+1]) {
+        U i=WorstRows-1;
+        while (i && elapsed>worst[(i-1)*WorstStride+1]) --i;
+        U* const row=worst+i*WorstStride;
+        if (i+1<WorstRows) memmove(row+WorstStride,row,(WorstRows-1-i)*sizeof stageRecord);
+        stageRecord[0]=stageTick; stageRecord[1]=elapsed;
+        stageRecord[2]=job.totalPairs; stageRecord[3]=job.acceptedTotal;
+        memcpy(row,stageRecord,(6+4*(std::min)(stageRecord[4],static_cast<U>(WorstDispatches)))*sizeof(U));
+    }
     for (U i=0;i<_countof(stageStalls);i+=StallStride) if (stageStalls[i]) {
         for (U field=0;field<StallWakeMax;++field) cohort[i+field]+=stageStalls[i+field];
         for (U field=StallWakeMax;field<StallStride;++field)

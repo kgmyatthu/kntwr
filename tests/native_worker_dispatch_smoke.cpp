@@ -704,6 +704,59 @@ static void test_misuse() {
     std::puts("ok: reentrant dispatch/shutdown/init and concurrent second-thread dispatch handled without false completion");
 }
 
+struct Rejoin {
+    Hold held;
+    Plain plain{8, 17};
+    Rdv team{5};
+    HANDLE released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD owner = 0;
+    bool disabled;
+};
+static ntw_pool_busy observed;
+static void __stdcall observe_busy(ntw_pool_busy* event, uint32_t finished) {
+    if (!finished) event->start = 123;
+    else observed = *event;
+}
+static void __fastcall body_rejoin(void* ctx, uint32_t i) {
+    auto& job = *static_cast<Rejoin*>(ctx);
+    body_plain(&job.plain, i);
+    if (i < 3 || job.disabled)
+        require(GetCurrentThreadId() == job.plain.main_tid, "prefix not executed inline");
+    if (i == 2) {
+        job.held.other_done = true;
+        require(WaitForSingleObject(job.released, 15000) == WAIT_OBJECT_0, "holder did not return");
+    } else if (i > 2 && !job.disabled) body_rdv(&job.team, i - 3);
+}
+static void test_rejoin() {
+    for (bool disabled : {false, true}) {
+        reset_counters();
+        pool_init_ok(4);
+        P->no_rejoin = disabled;
+        P->busy_observer = reinterpret_cast<uint32_t>(&observe_busy);
+        Rejoin job;
+        job.disabled = disabled;
+        job.plain.main_tid = GetCurrentThreadId();
+        std::thread holder([&] {
+            job.owner = GetCurrentThreadId();
+            run(&job.held, body_hold, 5);
+            SetEvent(job.released);
+        });
+        require(WaitForSingleObject(job.held.started, 15000) == WAIT_OBJECT_0, "holder did not start");
+        run(&job, body_rejoin, 8);
+        holder.join();
+        verify_plain(job.plain, "prefix and suffix completion");
+        require(observed.start == 123 && observed.holder_thread == job.owner &&
+                observed.holder == reinterpret_cast<uint32_t>(&body_hold) &&
+                observed.caller == reinterpret_cast<uint32_t>(&body_rejoin) &&
+                observed.inline_chunks == (disabled ? 8u : 3u) && observed.acquired == !disabled &&
+                observed.chunks == 8 && !observed.strict, "busy observation and suffix range");
+        require(P->st_inline == disabled && P->st_team == (disabled ? 1u : 2u), "rejoin accounting");
+        CloseHandle(job.held.started);
+        CloseHandle(job.released);
+        pool_shutdown_clean(4);
+    }
+}
+
 static void test_abi_state_preservation() {
     const uint32_t W = 3;
     reset_counters();
@@ -1383,6 +1436,7 @@ int wmain(int argc, wchar_t** argv) {
     test_exact_once_and_reuse();
     test_concurrency();
     test_misuse();
+    test_rejoin();
     test_abi_state_preservation();
     test_thread_init_success();
     test_thread_init_failure();

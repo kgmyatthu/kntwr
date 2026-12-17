@@ -874,6 +874,7 @@ kntwr_note_registered(kntwr_sweep_oracle)
 if(TARGET kntwr_runtime)
   kntwr_harness(native_runtime_lifecycle STD 20 FP strict SOURCES native_runtime_lifecycle.cpp
     "${KNTWR_SRC}/army/native_formation_queue.cpp"
+    OBJECTS kntwr_formation_layout
     INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
   add_dependencies(native_runtime_lifecycle kntwr_runtime)
   if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")

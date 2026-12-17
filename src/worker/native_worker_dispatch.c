@@ -363,7 +363,7 @@ static void ntw_census(ntw_pool* p, ntw_u32 body, ntw_u32 chunks, ntw_u64 wall,
 }
 
 /* One scheduling implementation for measured and unmeasured owning dispatches. */
-static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, void* ctx,
+static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_u32 chunks, void* ctx,
                                ntw_u64* main_sum, ntw_u64* main_max)
 {
     ntw_fn_body fn = (ntw_fn_body)body;
@@ -372,21 +372,20 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, voi
     ntw_u32 woken = 0u;
     ntw_u32 main_count = 0u;
     pool->st_calls++;
-    k = chunks - 1u;
+    k = chunks - first - 1u;
     if (k > pool->workers) {
         k = pool->workers;
     }
     if (k == 0u) {
         pool->st_serial++;
-        for (i = 0; i < chunks; ++i) {
+        for (i = first; i < chunks; ++i) {
             ntw_body(fn, ctx, i, pool->census_enabled, &main_count, main_sum, main_max);
         }
-        pool->st_main_chunks += chunks;
+        pool->st_main_chunks += chunks - first;
     } else {
-        pool->body = body;
         pool->ctx = (ntw_u32)ctx;
         pool->chunks = chunks;
-        AXCHG(pool->next, 0u);
+        AXCHG(pool->next, first);
         AXCHG(pool->outstanding, 1u); /* dispatching thread's token */
         for (i = 0; i < pool->workers && woken < k; ++i) {
             ntw_pool_slot* s = &pool->slots[i];
@@ -427,9 +426,12 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, voi
 
 /* Called only after READY -> BUSY ownership. Both public entries share exactly
  * the same jobs, barrier, and optional census; refusal never reaches this body. */
-static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, void* ctx)
+static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_u32 chunks, void* ctx)
 {
     ntw_u32 i;
+    pool->body = body;
+    _ReadWriteBarrier();
+    RD(pool->holder_thread) = __readfsdword(0x24); /* Win32 TEB.ClientId.UniqueThread */
     /* One census branch per owning dispatch. Disabled dispatches initialize no timing totals and
      * touch neither timestamps nor census storage; the chunk path has its own single opt-in branch. */
     if (pool->census_enabled != 0u) {
@@ -445,7 +447,7 @@ static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, 
             pool->slots[i].dispatch_chunk_sum = 0u;
             pool->slots[i].dispatch_chunk_max = 0u;
         }
-        ntw_dispatch_owned(pool, body, chunks, ctx, &main_sum, &main_max);
+        ntw_dispatch_owned(pool, first, body, chunks, ctx, &main_sum, &main_max);
         _ReadWriteBarrier();
         wall = __rdtsc() - wall_start;
         _ReadWriteBarrier();
@@ -455,11 +457,48 @@ static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, 
                 main_max = pool->slots[i].dispatch_chunk_max;
             }
         }
-        ntw_census(pool, body, chunks, wall, main_sum, main_max);
+        ntw_census(pool, body, chunks - first, wall, main_sum, main_max);
     } else {
-        ntw_dispatch_owned(pool, body, chunks, ctx, 0, 0);
+        ntw_dispatch_owned(pool, first, body, chunks, ctx, 0, 0);
     }
+    RD(pool->holder_thread) = 0u;
     AXCHG(pool->state, NTW_POOL_S_READY);
+}
+
+/* Recheck only at useful chunk boundaries, never spin on a possibly nested owner. The
+ * prefix is complete before publishing [first,chunks), with the original indices and ctx. */
+static void ntw_busy(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, void* ctx, ntw_u32 strict)
+{
+    ntw_pool_busy event;
+    ntw_pool_busy_fn observe = (ntw_pool_busy_fn)pool->busy_observer;
+    ntw_u32 first = 0u;
+    if (observe) {
+        event.caller = body;
+        event.holder_thread = RD(pool->holder_thread);
+        event.holder = RD(pool->body);
+        /* A handoff racing the snapshot is unknown, not the previous job. */
+        if (event.holder_thread == 0u || event.holder_thread != RD(pool->holder_thread)) {
+            event.holder = event.holder_thread = 0u;
+        }
+        event.chunks = chunks;
+        event.strict = strict;
+        event.inline_chunks = event.acquired = 0u;
+        observe(&event, 0u);
+    }
+    if (!strict) {
+        do {
+            ((ntw_fn_body)body)(ctx, first++);
+            if (first == chunks) break;
+        } while (pool->no_rejoin || RD(pool->state) != NTW_POOL_S_READY ||
+                 ACAS(pool->state, NTW_POOL_S_BUSY, NTW_POOL_S_READY) != NTW_POOL_S_READY);
+        if (first == chunks) AINC(pool->st_inline);
+    }
+    if (observe) {
+        event.inline_chunks = first;
+        event.acquired = !strict && first < chunks;
+        observe(&event, 1u);
+    }
+    if (!strict && first < chunks) ntw_dispatch_acquired(pool, first, body, chunks, ctx);
 }
 
 ntw_u32 __stdcall ntw_pool_try_dispatch(ntw_u32 user, ntw_u32 body, ntw_u32 chunks, void* ctx)
@@ -472,11 +511,13 @@ ntw_u32 __stdcall ntw_pool_try_dispatch(ntw_u32 user, ntw_u32 body, ntw_u32 chun
     if (pool == 0 || body == 0u || chunks > NTW_POOL_MAX_CHUNKS ||
         (user & (NTW_POOL_ALIGN - 1u)) != 0u) return NTW_POOL_E_ARG;
     state = ACAS(pool->state, NTW_POOL_S_BUSY, NTW_POOL_S_READY);
-    if (state != NTW_POOL_S_READY)
+    if (state != NTW_POOL_S_READY) {
+        if (state == NTW_POOL_S_BUSY && pool->busy_observer) ntw_busy(pool, body, chunks, ctx, 1u);
         return state == NTW_POOL_S_BUSY ? NTW_POOL_E_BUSY : NTW_POOL_E_STATE;
+    }
     csr = (ntw_u32)_mm_getcsr();
     __asm fnstcw cw
-    ntw_dispatch_acquired(pool, body, chunks, ctx);
+    ntw_dispatch_acquired(pool, 0u, body, chunks, ctx);
     __asm fldcw cw
     _mm_setcsr(csr);
     return NTW_POOL_OK;
@@ -488,6 +529,7 @@ void __stdcall ntw_pool_dispatch(ntw_u32 user, ntw_u32 body, ntw_u32 chunks, voi
     ntw_pool* pool = (ntw_pool*)user;
     ntw_fn_body fn = (ntw_fn_body)body;
     ntw_u32 i;
+    ntw_u32 state;
     ntw_u32 csr;
     unsigned short cw;
 
@@ -496,22 +538,21 @@ void __stdcall ntw_pool_dispatch(ntw_u32 user, ntw_u32 body, ntw_u32 chunks, voi
     }
     csr = (ntw_u32)_mm_getcsr();
     __asm fnstcw cw
-    if (pool == 0 || chunks > NTW_POOL_MAX_CHUNKS ||
-        ACAS(pool->state, NTW_POOL_S_BUSY, NTW_POOL_S_READY) != NTW_POOL_S_READY) {
-        /* The team is not ours (reentrant, concurrent, not ready, oversize): still honour the contract. */
+    state = pool && chunks <= NTW_POOL_MAX_CHUNKS ?
+        ACAS(pool->state, NTW_POOL_S_BUSY, NTW_POOL_S_READY) : NTW_POOL_S_UNINIT;
+    if (state == NTW_POOL_S_READY) {
+        ntw_dispatch_acquired(pool, 0u, body, chunks, ctx);
+    } else if (state == NTW_POOL_S_BUSY) {
+        ntw_busy(pool, body, chunks, ctx, 0u);
+    } else {
         if (pool != 0) {
             AINC(pool->st_inline);
         }
         for (i = 0; i < chunks; ++i) {
             fn(ctx, i);
         }
-        __asm fldcw cw
-        _mm_setcsr(csr);
-        return;
     }
-    ntw_dispatch_acquired(pool, body, chunks, ctx);
     __asm fldcw cw
-
     _mm_setcsr(csr);
 }
 

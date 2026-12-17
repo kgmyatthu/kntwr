@@ -131,6 +131,14 @@ enum StallWord : uint32_t {
     StallCalls, StallWall, StallCpu, StallLanes, StallWake, StallWait, StallJoin, StallBodies,
     StallOwnerIdle, StallWakeMax, StallWaitMax, StallBodyMax, StallStride, StallWordCount=2*13*StallStride
 };
+// Helperless dispatch counts per phase/cohort, then the longest solver calls.
+// The retained prefix is in invocation order, including repeated phases.
+enum WorstWord : uint32_t {
+    WorstCounts=26, WorstRows=16, WorstDispatches=16, WorstStride=6+WorstDispatches*4,
+    WorstWordCount=WorstCounts+WorstRows*WorstStride
+};
+void BeginTick(uint32_t tick);
+void SampleWorst(uint32_t out[WorstWordCount]);
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
 // Exact planned reservation (base + contact seed) after Start, without allocation;

@@ -17,9 +17,9 @@ struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U heavy[KNTWR_SOLDIER_HEAVY_WORDS];
     U watcher[KNTWR_SOLDIER_WATCHER_WORDS];
     U batch[KNTWR_SOLDIER_BATCH_WORDS], compact[KNTWR_SOLDIER_COMPACT_WORDS], melee[KNTWR_SOLDIER_MELEE_WORDS];
-    U paths[KNTWR_SOLDIER_PATH_WORDS];
+    U paths[KNTWR_SOLDIER_PATH_WORDS], bursts[KNTWR_SOLDIER_BURST_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -803,6 +803,51 @@ void LinkedBegins() {
             prior = fresh;
             continue;
         }
+        phase = "formation starts and far replacements across boundary cells";
+        // Every 2x2 stencil requires containment, with the invalid ID
+        // before or after the valid one according to the starting cell.
+        for (U j = 3; j < std::size(lookup); j += 4) lookup[j] = 0xffff;
+        const auto firstRoot = prior[0];
+        const auto startFormation = [&] {
+            prepare();
+            for (U i = 0; i < n; ++i) {
+                auto* a = actors[i].a;
+                Put(a,0x22c,A(At(0x133405c)));
+                if (i & 1) Put(a,0x39c,0u);
+                else {
+                    Put(a,0x39c,A(&prior[0]));
+                    Put(prior[0].data(),0x3c,100.f);
+                }
+            }
+            prior[0][2] = n + 1;
+        };
+        startFormation();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+        const auto moved = actors;
+        const auto replacements = fresh;
+        assert(Get<U>(paths,0x6e8) == n && !Get<U>(paths,0x6f8));
+        for (U workers : {1u,3u}) {
+            startFormation();
+            StartPool(workers);
+            kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,nullptr,false);
+            kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+            Stats words{}; words.Read();
+            const U* top = words.bursts + 4*KNTWR_BURST_COUNT;
+            const U* work = top + KNTWR_WORST_COUNT + 2*KNTWR_TAIL_REASON_COUNT;
+            assert(top[KNTWR_WORST_admitted] == n && !top[KNTWR_WORST_serial]);
+            assert(work[KNTWR_BURST_fresh_uses] == n && work[KNTWR_BURST_prefix_uses] == n);
+            assert(work[KNTWR_BURST_boundary_uses] == n);
+            assert(work[KNTWR_BURST_units] == 1 && work[KNTWR_BURST_largest_unit] == n);
+            assert(fresh == replacements && prior[0][2] == n+1-(n+1)/2);
+            for (U i = 0; i < n; ++i) {
+                for (U pad : {0x16eu,0x432u,0x421u})
+                    std::memcpy(actors[i].a+pad,moved[i].a+pad,pad == 0x421 ? 3 : 2);
+                CompareBytes(&moved[i],&actors[i],sizeof(Actor),phase);
+            }
+            assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        }
+        std::memset(lookup,0,sizeof(lookup));
+        prior[0] = firstRoot;
         phase = "one shared root, alternating children and unlinked first submissions";
         for (U workers : {1u, 3u}) {
             prepare();
@@ -1244,6 +1289,87 @@ void __fastcall KillTarget(void*, void*) {
     victim[0xec] = 0;
 }
 
+void FireVolley() {
+    phase = "fire watcher blocked by a friendly soldier";
+    DWORD old;
+    for (const U va : {0x1307178u,0x1841bb8u,0x14deca0u})
+        assert(VirtualProtect(At(va),64,PAGE_READWRITE,&old));
+    assert(VirtualProtect(At(0x14d0a80),0xc0b0,PAGE_READWRITE,&old));
+    assert(VirtualProtect(At(0x15afe84),0xc0d0,PAGE_READWRITE,&old));
+    Put(At(0x1307178),0,reinterpret_cast<U>(&GetCurrentThreadId));
+    Put(At(0x1841bb8),0,U(_tls_index));
+    nodeTls[0] = 1;
+    for (U va : {0x14decb0u,0x14d4aa8u,0x14d8ad8u,0x14dcb08u,0x14dcb2cu,
+                 0x15afeb8u,0x15b3ee8u,0x15b7f18u,0x15bbf48u,0x15afe94u})
+        Put(At(va),0,0x80000000u);
+    U bitmap[8]{}, raster[256]{}, hits[7*8]{};
+    Put(At(0x14d0a80),0x2008,8u); Put(At(0x14d0a80),0x2010,A(bitmap));
+    Put(At(0x14dcb0c),4,128u); Put(At(0x14dcb0c),12,A(raster));
+    Put(At(0x14deca0),4,8u); Put(At(0x14deca0),12,A(hits));
+    Actor blocker{};
+    Init(blocker,1);
+    blocker.a[0x30] = 1;
+    Put(blocker.a,0x34,8u); Put(blocker.a,0x48,10.f); Put(blocker.a,0x50,18.f);
+    Put(blocker.a,0x4c,0.f); Put(blocker.a,0x54,12.f); Put(blocker.a,0x58,1.f);
+    U entry[]{8,17,0,A(blocker.a),0,0}, grid[16]{}, cells[256]{};
+    for (auto& v : cells) v = A(entry);
+    U staticRoot[9]{}, spatial[20]{}, service[0x2a00/4]{};
+    spatial[0] = A(world->root.data());
+    spatial[0x24/4] = A(spatial);
+    spatial[0x1c/4] = A(staticRoot);
+    for (U k = 1; k <= 6; ++k) Put(staticRoot,4*k,100.f);
+    Put(grid,0,A(cells)); Put(grid,8,4u); Put(grid,12,16u); Put(grid,0x14,15u);
+    Put(grid,0x20,2.f); Put(grid,0x24,.5f);
+    Put(grid,0x30,32.f); Put(grid,0x34,32.f); Put(grid,0x38,A(world->root.data()));
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
+    Put(world->root.data(),4,U(owner));
+    Put(world->model.data(),0xa4,A(grid)); Put(world->model.data(),0xbc,A(spatial));
+    std::memcpy(service,world->manager.data(),world->manager.size());
+    service[0] = A(world->root.data());
+    Put(world->model.data(),0xb0,A(service));
+    for (U k : {0x7cu,0x80u,0x84u}) Put(world->clip.data(),k,0u);
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
+    constexpr U n = 257;
+    std::vector<Actor> actors(n);
+    U entries[n], list[0x268/4]{};
+    Put(list,0x260,n); Put(list,0x264,A(entries));
+    for (U i = 0; i < n; ++i) {
+        Init(actors[i],i);
+        auto* a = actors[i].a;
+        entries[i] = A(a);
+        a[0x30] = 1;
+        Put(a,0x390,0u); Put(a,0x3bc,0u); Put(a,0x3e0,0u);
+        Put(a,0x1d8,8u); Put(a,0x48,10.f); Put<W16>(a,0x64,0);
+        Put(a,0x2cc,A(a)); Put(a,0x2d0,A(a+0x228));
+        Put(a,0x2d4,A(At(0x1348640))); Put(a,0x2d8,i+1); Put(a,0x2dc,A(a+0x2cc));
+        Put(a,0x2e0,A(a+0x228)); Put(a,0x2ec,A(world->root.data()));
+        Put(a,0x2f8,10.f); Put(a,0x2fc,4.5f); Put(a,0x300,26.f);
+        Put(a,0x314,2u);
+        a[0x35b] = a[0x619] = a[0x117] = 1;
+    }
+    const auto initial = actors;
+    ResetFp();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+    const auto expected = actors;
+    assert(Get<U>(actors[0].a,0x494) == A(entry));
+    for (U workers : {1u,3u}) for (U legacy : {0u,1u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
+        std::memcpy(actors.data(),initial.data(),initial.size()*sizeof(Actor));
+        StartPool(workers);
+        pool.no_rejoin = legacy;
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,flags,A(At(0x553420)),nullptr,nullptr,false);
+        kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+        Stats stats{}; stats.Read();
+        const auto* top = stats.bursts + 4*KNTWR_BURST_COUNT;
+        const auto* detail = top + KNTWR_WORST_COUNT + 2*KNTWR_TAIL_REASON_COUNT;
+        assert(detail[KNTWR_BURST_fire_uses] == (flags ? 0 : n));
+        assert(detail[KNTWR_BURST_fire_fallbacks] == (flags ? n : 0));
+        assert(detail[KNTWR_BURST_fire_candidates] == (flags ? 0 : n));
+        assert(top[KNTWR_WORST_fire] == n && top[KNTWR_WORST_COUNT+2*KNTWR_TAIL_watcher_begin] == n);
+        assert(!Get<U>(At(0x14deca0),8));
+        for (U i = 0; i < n; ++i) CompareBytes(&expected[i],&actors[i],sizeof(Actor),phase);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+}
 void Combat() {
     phase = "combat node";
     DWORD old;
@@ -1727,7 +1853,7 @@ int main(int argc, char** argv) {
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
-    if (combat) { Combat(); std::puts("PASS combat node: native targets, ties, scratch fallback, 1 and 3 workers"); return 0; }
+    if (combat) { Combat(); FireVolley(); std::puts("PASS combat node and fire volley, 1 and 3 workers"); return 0; }
     Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); SpanChanges(); FormationMembers(); LinkedBegins();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;

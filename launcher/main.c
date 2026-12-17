@@ -324,6 +324,7 @@ typedef struct Options {
     BOOL no_tick_pcore;      /* --no-tick-pcore: opt out of tick placement under --features all */
     BOOL tick_core_ab;       /* --tick-core-ab: measurement; even ticks on P, odd ticks on E cores (va_watch_flags KNTWR_TICK_CORE_AB) */
     BOOL no_tick_clocks;
+    BOOL no_pool_rejoin;
     BOOL tick_spin_assist;   /* --tick-spin-assist: explicit scheduling-only wait assistance; never implied by --features all */
     BOOL pool_census;        /* --pool-census: explicit measurement-only pool dispatch/chunk timing; never implied by --features all */
     BOOL snapshot_workers;   /* --snapshot-workers: experimental chunked render snapshot dispatch; never implied by --features all */
@@ -345,7 +346,7 @@ typedef struct Options {
     BOOL army_samples, no_army_samples;
     BOOL no_army_search, no_army_limited, no_army_targets, no_army_index;
     BOOL no_army_batch, no_army_rows, no_army_seed, no_army_reads;
-    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed;
+    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -5593,6 +5594,24 @@ static void sb_brain_hot(Sb *b, const Run *r)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_brain_hot_names[i], (unsigned long)r->last.brain_hot_words[i]);
     sb_fmt(b, "}},\n");
 }
+static void sb_pool_busy(Sb *b, const Run *r)
+{
+    const uint32_t *w = r->last.pool_busy_words;
+    sb_fmt(b, "  \"pool_busy\": {\"rejoin_enabled\": %s, \"busy_fallbacks\": %u, \"inline_chunks\": %u, \"inline_us\": %u, "
+              "\"uses\": %u, \"fallbacks\": %u, \"strict_refusals\": %u, \"overflow\": %u, \"rows\": [",
+           r->opt.no_pool_rejoin ? "false" : "true", w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+    for (unsigned i = 0; i < w[7] && i < KNTWR_POOL_BUSY_ROWS; ++i) {
+        const uint32_t *p = w + 8 + i*KNTWR_POOL_BUSY_STRIDE;
+        sb_fmt(b, "%s{\"caller\": \"%.8s\", \"caller_rva\": %u, \"last_caller_thread\": %u, \"caller_is_tick\": %s, "
+                  "\"holder\": \"%.8s\", \"holder_rva\": %u, \"holder_thread\": %u, \"holder_is_tick\": %s, \"same_thread\": %s, "
+                  "\"busy_fallbacks\": %u, \"inline_chunks\": %u, \"inline_us\": %u, \"uses\": %u, \"suffix_chunks\": %u, "
+                  "\"strict_refusals\": %u, \"max_inline_us\": %u}",
+               i ? "," : "", (const char *)(p+1), p[0], p[7], p[8]&1 ? "true" : "false",
+               (const char *)(p+4), p[3], p[6], p[8]&2 ? "true" : "false", p[8]&4 ? "true" : "false",
+               p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+    }
+    sb_fmt(b, "]},\n");
+}
 static void sb_pool_census(Sb *b, const Run *r)
 {
     const uint32_t *w = r->last.pool_census;
@@ -5930,6 +5949,23 @@ static void sb_loco_gap(Sb *b, const uint32_t *p)
     sb_fmt(b, "{\"phase\": \"%s\", \"interval\": \"%s\", \"chunk\": %d, \"wall_us\": %u, \"cycles\": %llu, \"call_boundary\": \"%s\"}",
         loco_phase_name(p[0]), p[1] < _countof(kind) ? kind[p[1]] : "unknown", (int)p[2], p[3], s0_u64(p+4), boundary);
 }
+static void sb_loco_worst(Sb *b, const uint32_t *p)
+{
+    sb_fmt(b, ", \"worst_stages\": [");
+    for (unsigned i = 0; i < 16 && p[0]; ++i, p += 72) {
+        sb_fmt(b, "%s{\"stage\": %u, \"wall_us\": %u, \"tick_cycles\": %llu, \"thread\": %u, \"participants\": %u, "
+                  "\"chunks\": %u, \"owner_chunks\": %u, \"records\": %u, \"closed\": %u, \"child_relocations\": %u, "
+                  "\"opaque\": %u, \"unwinds\": %u, \"full_grids\": %u, \"clamps\": %u, \"relinks\": %u, "
+                  "\"sticky\": %u, \"computed\": %u, \"phases\": {", i ? "," : "", p[0], p[1], s0_u64(p+2),
+               p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17]);
+        for (unsigned j = 1; j < _countof(loco_phase); ++j) {
+            const uint32_t *v = p+18+3*(j-1);
+            sb_fmt(b, "%s\"%s\": {\"wall_us\": %u, \"tick_cycles\": %llu}", j > 1 ? "," : "", loco_phase[j], v[0], s0_u64(v+1));
+        }
+        sb_fmt(b, "}}");
+    }
+    sb_fmt(b, "]");
+}
 static void sb_loco_clocks(Sb *b, const uint32_t *p)
 {
     sb_fmt(b, ", \"clocks\": {\"samples\": %u, \"read_failures\": %u, \"dispatches\": %u, \"process_priority_class\": %u, "
@@ -6112,6 +6148,7 @@ static void sb_loco(Sb *b, const Run *r)
                   "\"stage_process_faults\": %u, \"faults_valid\": %u, \"stage_tick_cpu_us\": %u}",
                stalls[33], stalls[34], stalls[35], stalls[36], stalls[37], stalls[38]);
         sb_loco_clocks(b, r->last.loco_clock_words);
+        sb_loco_worst(b, r->last.loco_worst_words);
         sb_fmt(b, "}, \"tail\": {\"slow_clamps\": %u, \"slow_opaque\": %u, \"slow_full_grids\": %u, \"slow_participant_cpu_us\": %u, \"phases\": {",
                tail[1], tail[2], tail[3], tail[4]);
         static const char *phases[] = {
@@ -6379,10 +6416,23 @@ static void sb_collide(Sb *b, const Run *r)
                 sb_fmt(b, "%s\"%s\":{", phase ? "," : "", stall_names[phase]);
                 for (unsigned j = 0; j < _countof(stall_keys); ++j)
                     sb_fmt(b, "%s\"%s\":%lu", j ? "," : "", stall_keys[j], (unsigned long)*stalls++);
-                sb_fmt(b, "}");
+                sb_fmt(b, ",\"helperless\":%u}", r->last.collide_worst_words[13*cohort+phase]);
             }
             sb_fmt(b, "}");
         }
+        const uint32_t *worst = r->last.collide_worst_words + 26;
+        sb_fmt(b, ",\"worst\":[");
+        for (unsigned n=0; n<KNTWR_COLLIDE_WORST_ROWS && worst[1]; ++n, worst+=KNTWR_COLLIDE_WORST_STRIDE) {
+            sb_fmt(b, "%s{\"tick\":%u,\"wall_us\":%u,\"pairs\":%u,\"contacts\":%u,\"dispatches\":%u,\"helperless\":%u,\"prefix\":[",
+                   n ? "," : "", worst[0], worst[1], worst[2], worst[3], worst[4], worst[5]);
+            for (unsigned j=0; j<worst[4] && j<KNTWR_COLLIDE_WORST_DISPATCHES; ++j) {
+                const uint32_t *d=worst+6+4*j;
+                sb_fmt(b, "%s{\"phase\":\"%s\",\"helpers\":%u,\"wall_us\":%u,\"chunks\":%u}", j ? "," : "",
+                       d[0]<_countof(stall_names) ? stall_names[d[0]] : "unknown", d[1],d[2],d[3]);
+            }
+            sb_fmt(b, "]}");
+        }
+        sb_fmt(b, "]");
         static const char *const contact_labels[KNTWR_COLLIDE_CONTACT_WORDS] = { KNTWR_COLLIDE_CONTACT_WORD_LABELS };
         sb_fmt(b, "}, \"contact\": {\"requested_shadow\": %s, \"requested_workers\": %s, \"metrics\": {",
                r->opt.collide_contact_shadow ? "true" : "false", r->opt.collide_contact_workers ? "true" : "false");
@@ -6927,13 +6977,35 @@ static BOOL write_receipt(Run *r, int exit_code)
             "formation_calls","formation_us","formation_iterations","ranged_calls","ranged_us","ranged_iterations",
             "limited_calls","limited_us","projected_calls","projected_us","fsm_6488e0_calls","fsm_6488e0_outside_us",
             "command_564870_outside_us","r2_outside_us","other_callbacks_outside_us","unit_rest_us","stage_rest_us"};
-        sb_fmt(&b,"\"slow_ticks\":[");
+        const uint32_t *st=r->last.army_settled_words;
+        sb_fmt(&b,"\"settled\":{\"enabled\":%s,\"prepared\":%u,\"uses\":%u,\"fallbacks\":%u,"
+               "\"missing\":%u,\"command\":%u,\"membership\":%u,\"pose\":%u,\"slots\":%u,\"policy\":%u,"
+               "\"build_failed\":%u,\"unused\":%u,\"path\":%u,\"layout\":%u,\"queue\":%u},"
+               "\"order_copy\":{\"uses\":%u,\"fallbacks\":%u},"
+               "\"formation_higher\":{\"calls\":%u,\"owner_us\":%u},\"ranged_too_few\":{\"calls\":%u,\"owner_us\":%u},"
+               "\"dispatch_overflow\":%u,\"slow_ticks\":[",
+               !r->opt.no_army_settled && (r->cfg.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS) &&
+               (r->cfg.scheduling_flags&KNTWR_ARMY_SAMPLES) && (r->cfg.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO) ? "true":"false",
+               st[0],st[1],st[2]+st[3]+st[4]+st[5]+st[6]+st[7],st[2],st[3],st[4],st[5],st[6],st[7],
+               st[8],st[9],st[10],st[11],st[12],st[13],st[14],st[15],st[16],st[17],st[18],st[19]);
         for (unsigned i=0;i<KNTWR_ARMY_COST_ROWS;++i) {
             const uint32_t *v=costs+KNTWR_ARMY_COST_BASE+i*KNTWR_ARMY_COST_STRIDE;
             if (!v[1]) break;
             sb_fmt(&b,"%s{",i ? "," : "");
             for (unsigned k=0;k<_countof(cost_fields);++k)
                 sb_fmt(&b,"%s\"%s\":%u",k ? "," : "",cost_fields[k],v[k]);
+            const uint32_t *d=st+KNTWR_ARMY_SETTLED_BASE+i*KNTWR_ARMY_SETTLED_STRIDE;
+            if (d[0]==v[0]) {
+                static const char *const kinds[]={"samples","rows","exchange","settled"};
+                sb_fmt(&b,",\"prepared\":%u,\"published\":%u,\"solve_batch_us\":%u,"
+                       "\"higher\":%u,\"higher_owner_us\":%u,\"too_few\":%u,\"too_few_owner_us\":%u,"
+                       "\"owner_formation_calls\":%u,\"dispatches\":[",d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[9]);
+                for (unsigned j=0;j<d[8] && j<128;++j) {
+                    const unsigned claim=(d[10+j/4]>>(8*(j%4)))&255;
+                    sb_fmt(&b,"%s{\"kind\":\"%s\",\"helpers\":%u}",j ? "," : "",kinds[claim>>6],claim&63);
+                }
+                sb_fmt(&b,"]");
+            }
             sb_fmt(&b,"}");
         }
         sb_fmt(&b,"],");
@@ -6985,6 +7057,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_wounded(&b, r);
     sb_defer(&b, r);
     sb_tick_spin(&b, r);
+    sb_pool_busy(&b, r);
     sb_pool_census(&b, r);
     sb_snapshot_workers(&b, r);
     sb_render_diagnostics(&b, r);
@@ -7038,8 +7111,6 @@ static BOOL write_receipt(Run *r, int exit_code)
             if (probe) sb_fmt(&b, "}");
         }
         sb_fmt(&b, "},\n");
-    }
-    if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
         const uint32_t *node_words = r->last.soldier_node_words;
         const uint32_t *worker = r->last.soldier_watcher_words + KNTWR_SOLDIER_WORKER_BASE;
         sb_fmt(&b, "  \"soldier_search_workers\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u},\n",
@@ -7129,6 +7200,33 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, "}");
         }
         sb_fmt(&b, "},\n");
+#define KNTWR_BURST_NAME(name) #name,
+        static const char *burst_names[] = { KNTWR_SOLDIER_BURST_FIELDS(KNTWR_BURST_NAME) };
+        static const char *stage_names[] = { KNTWR_SOLDIER_WORST_FIELDS(KNTWR_BURST_NAME) };
+#undef KNTWR_BURST_NAME
+        const uint32_t *burst = r->last.soldier_burst_words;
+        sb_fmt(&b, "  \"soldier_bursts\": {\"enabled\":%s",
+               r->opt.soldier_opt_out & KNTWR_NO_SOLDIER_COMPACT ? "false" : "true");
+        for (unsigned heavyRow = 0; heavyRow < 2; ++heavyRow) {
+            sb_fmt(&b, ",\"%s\":{", heavyRow ? "heavy" : "light");
+            for (unsigned i = 0; i < _countof(burst_names); ++i, burst += 2)
+                sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", burst_names[i], s0_u64(burst));
+            sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, ",\"worst\":[");
+        for (unsigned n = 0; n < KNTWR_SOLDIER_WORST_ROWS && burst[KNTWR_WORST_ordinal]; ++n) {
+            sb_fmt(&b, "%s{", n ? "," : "");
+            for (unsigned i = 0; i < _countof(stage_names); ++i)
+                sb_fmt(&b, "%s\"%s\":%u", i ? "," : "", stage_names[i], *burst++);
+            sb_fmt(&b, ",\"classes\":{");
+            for (unsigned i = 0; i < _countof(reasons); ++i, burst += 2)
+                sb_fmt(&b, "%s\"%s\":{\"steps\":%u,\"us\":%u}", i ? "," : "", reasons[i], burst[0], burst[1]);
+            sb_fmt(&b, "},\"work\":{");
+            for (unsigned i = 0; i < _countof(burst_names); ++i)
+                sb_fmt(&b, "%s\"%s\":%u", i ? "," : "", burst_names[i], *burst++);
+            sb_fmt(&b, "}}");
+        }
+        sb_fmt(&b, "]},\n");
         sb_fmt(&b, "  \"soldier_node_1333e3c\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u",
                r->opt.no_soldier_node ? "false" : "true", s0_u64(node_words), s0_u64(node_words + 2));
         if (r->opt.soldier_node_phases) {
@@ -7208,6 +7306,22 @@ static BOOL write_receipt(Run *r, int exit_code)
                    (unsigned long)r->last.ai_completion_words[ai_index]);
         sb_fmt(&b, "}},\n");
     } else sb_fmt(&b, "  \"ai_completion\": null,\n");
+    if (r->have_status) {
+        static const char *const names[KNTWR_PLANNER_TAIL_STRIDE] = {"tick","residual_us","army_us","units_us","ai_us","roster_us",
+            "controller_us","planner_us","objective_us","rosters","controllers","planners","objectives","inline_calls",
+            "worker_calls","think_us","barrier_us","walks","gathers"};
+        const uint32_t *planner = r->last.planner_tail_words;
+        sb_fmt(&b, "  \"ai_planner_inline\": {\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u,\"inline_us\":%u,\"max_us\":%u,\"worst\":[",
+               (r->opt.mask & KNTWR_AI_ASYNC) && !(r->opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE) ? "true" : "false",
+               planner[0],planner[1],planner[2],planner[3]);
+        planner+=4;
+        for (unsigned n=0;n<KNTWR_PLANNER_TAIL_ROWS && planner[1];++n,planner+=KNTWR_PLANNER_TAIL_STRIDE) {
+            sb_fmt(&b, "%s{",n ? "," : "");
+            for (unsigned k=0;k<KNTWR_PLANNER_TAIL_STRIDE;++k) sb_fmt(&b, "%s\"%s\":%u",k ? "," : "",names[k],planner[k]);
+            sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, "]},\n");
+    } else sb_fmt(&b, "  \"ai_planner_inline\": null,\n");
     if (r->have_status && (r->opt.mask & KNTWR_AI_ASYNC2)) {
         unsigned ai2_index;
         sb_fmt(&b, "  \"ai_async2\": {\"metrics\": {");
@@ -7403,6 +7517,8 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "soldier_path_words", s->soldier_path_words, KNTWR_SOLDIER_PATH_WORDS);
             sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "soldier_burst_words", s->soldier_burst_words, KNTWR_SOLDIER_BURST_WORDS);
+            sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "avoidance_words", s->avoidance_words, KNTWR_AVOIDANCE_WORDS);
@@ -7412,6 +7528,10 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_u32_array(&b, "avoidance_tracker_words", s->avoidance_tracker_words, KNTWR_AVOIDANCE_TRACKER_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "collide_stall_words", s->collide_stall_words, KNTWR_COLLIDE_STALL_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "collide_worst_words", s->collide_worst_words, KNTWR_COLLIDE_WORST_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "planner_tail_words", s->planner_tail_words, KNTWR_PLANNER_TAIL_WORDS);
             if (r->opt.brain_stage_census) {
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "brain_stage_words", s->brain_stage_words, KNTWR_BRAIN_STAGE_WORDS);
@@ -8434,6 +8554,7 @@ static int install_runtime(Run *r)
                                (r->opt.no_army_steep ? KNTWR_NO_ARMY_STEEP : 0u) |
                                (r->opt.no_army_projection ? KNTWR_NO_ARMY_PROJECTION : 0u) |
                                (r->opt.no_army_joint_seed ? KNTWR_NO_ARMY_JOINT_SEED : 0u) |
+                               (r->opt.no_army_settled ? KNTWR_NO_ARMY_SETTLED : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -8476,7 +8597,8 @@ static int install_runtime(Run *r)
                             (r->opt.deferred_tick_join ? KNTWR_DEFERRED_TICK_JOIN : 0u) |
                             (r->opt.no_avoidance ? KNTWR_NO_AVOIDANCE : 0u) |
                             (r->opt.no_avoidance_trackers ? KNTWR_NO_AVOIDANCE_TRACKERS : 0u) |
-                            (r->opt.no_tick_clocks ? KNTWR_NO_TICK_CLOCKS : 0u);
+                            (r->opt.no_tick_clocks ? KNTWR_NO_TICK_CLOCKS : 0u) |
+                            (r->opt.no_pool_rejoin ? KNTWR_NO_POOL_REJOIN : 0u);
     memcpy(local, &r->cfg, sizeof r->cfg);
     memcpy(local + sizeof r->cfg, r->dll_path, plen_bytes);
     {
@@ -9437,6 +9559,7 @@ static void usage(void)
         L"                        hard-pinned to the P cores (highest efficiency class) for the tick body and restored afterwards.\n"
         L"                        Placement only; inert on a non-hybrid host. Every tick-log entry carries the core census (flags).\n"
         L"  --no-tick-clocks      skip tick/stage cycle and process page-fault sampling in the receipt\n"
+        L"  --no-pool-rejoin      run refused pool dispatches entirely inline\n"
         L"  --no-tick-pcore       opt out of tick P-core placement only; conflicts with --tick-pcore and --tick-core-ab\n"
         L"  --tick-core-ab        measurement only, exclusive with --tick-pcore: even model ticks pinned to P, odd ticks to E cores,\n"
         L"                        so neighbouring ticks measure the in-run E-core penalty (tick-log flags bits 6/7).\n"
@@ -9468,6 +9591,7 @@ static void usage(void)
         L"  --no-army-steep       always exchange with the first improving partner.\n"
         L"  --no-army-projection disable stage scans, worker bids and grouped assignment.\n"
         L"  --no-army-joint-seed skip the alternate rank split on rejected assignment seeds.\n"
+        L"  --no-army-settled keep ready formation solves and order construction on their original paths.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -9504,6 +9628,7 @@ static void usage(void)
         L"  --ai-ctrl-histogram   the node scorer's seven-counter histogram is computed once per scoring batch and served from a copy\n"
         L"  --ai-ctrl-geometry    identity/pose/region-distance reuse inside a scoring batch\n"
         L"  --no-ai-ctrl-memo     skip exact score reuse across rounds (default with histogram + geometry)\n"
+        L"  --no-ai-planner-inline  keep the synchronous planner worker handoff before site 35\n"
         L"  --ai-ctrl-phases      measure planner calls, sampled scorer/top-two time and pair changes\n"
         L"  --ai-ctrl-verify      with --ai-ctrl-histogram/-geometry: recompute native for every served value; a mismatch returns the\n"
         L"                        native value and latches the feature off\n"
@@ -9766,6 +9891,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--ai-ctrl-histogram")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_HISTOGRAM;
         else if (!wcscmp(name, L"--ai-ctrl-geometry")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_GEOMETRY;
         else if (!wcscmp(name, L"--no-ai-ctrl-memo")) o->no_ai_ctrl_memo = TRUE;
+        else if (!wcscmp(name, L"--no-ai-planner-inline")) o->ai_ctrl_flags |= KNTWR_NO_AI_PLANNER_INLINE;
         else if (!wcscmp(name, L"--ai-ctrl-phases")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_PHASES;
         else if (!wcscmp(name, L"--ai-ctrl-verify")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_VERIFY;
         else if (!wcscmp(name, L"--ai-prepass-census")) o->ai_prepass_flags |= KNTWR_AI_PREPASS_CENSUS;
@@ -9795,6 +9921,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-tick-pcore")) o->no_tick_pcore = TRUE;
         else if (!wcscmp(name, L"--tick-core-ab")) o->tick_core_ab = TRUE;
         else if (!wcscmp(name, L"--no-tick-clocks")) o->no_tick_clocks = TRUE;
+        else if (!wcscmp(name, L"--no-pool-rejoin")) o->no_pool_rejoin = TRUE;
         else if (!wcscmp(name, L"--tick-spin-assist")) o->tick_spin_assist = TRUE;
         else if (!wcscmp(name, L"--pool-census")) o->pool_census = TRUE;
         else if (!wcscmp(name, L"--snapshot-workers")) o->snapshot_workers = TRUE;
@@ -9818,6 +9945,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-army-steep")) o->no_army_steep = TRUE;
         else if (!wcscmp(name, L"--no-army-projection")) o->no_army_projection = TRUE;
         else if (!wcscmp(name, L"--no-army-joint-seed")) o->no_army_joint_seed = TRUE;
+        else if (!wcscmp(name, L"--no-army-settled")) o->no_army_settled = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -10218,7 +10346,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
     }
     if (((o->ai_ctrl_flags & KNTWR_AI_CTRL_CENSUS) && (o->ai_ctrl_flags & (KNTWR_AI_CTRL_HISTOGRAM | KNTWR_AI_CTRL_GEOMETRY))) ||
         ((o->ai_ctrl_flags & KNTWR_AI_CTRL_VERIFY) && !(o->ai_ctrl_flags & (KNTWR_AI_CTRL_HISTOGRAM | KNTWR_AI_CTRL_GEOMETRY))) ||
-        (o->ai_ctrl_flags && (o->mask & (KNTWR_AI_CTRL | KNTWR_AI_ASYNC2)))) {
+        ((o->ai_ctrl_flags & ~KNTWR_NO_AI_PLANNER_INLINE) && (o->mask & (KNTWR_AI_CTRL | KNTWR_AI_ASYNC2)))) {
         errsay(L"--ai-ctrl-census is shadow-only (excludes -histogram/-geometry); --ai-ctrl-verify needs -histogram or -geometry; "
                L"every --ai-ctrl-* excludes the ai_ctrl and ai_async2 features.\n");
         return -1;
@@ -10645,6 +10773,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                                (r->opt.no_army_steep ? KNTWR_NO_ARMY_STEEP : 0u) |
                                (r->opt.no_army_projection ? KNTWR_NO_ARMY_PROJECTION : 0u) |
                                (r->opt.no_army_joint_seed ? KNTWR_NO_ARMY_JOINT_SEED : 0u) |
+                               (r->opt.no_army_settled ? KNTWR_NO_ARMY_SETTLED : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -10687,7 +10816,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                             (r->opt.deferred_tick_join ? KNTWR_DEFERRED_TICK_JOIN : 0u) |
                             (r->opt.no_avoidance ? KNTWR_NO_AVOIDANCE : 0u) |
                             (r->opt.no_avoidance_trackers ? KNTWR_NO_AVOIDANCE_TRACKERS : 0u) |
-                            (r->opt.no_tick_clocks ? KNTWR_NO_TICK_CLOCKS : 0u);
+                            (r->opt.no_tick_clocks ? KNTWR_NO_TICK_CLOCKS : 0u) |
+                            (r->opt.no_pool_rejoin ? KNTWR_NO_POOL_REJOIN : 0u);
     say(L"Effective config: mask=0x%08lX workers=%lu loco_flags=0x%08lX collide_flags=0x%08lX va_watch_flags=0x%08lX scheduling_flags=0x%08lX\n",
         (unsigned long)r->cfg.enabled_mask, (unsigned long)r->cfg.workers, (unsigned long)r->cfg.loco_flags,
         (unsigned long)r->cfg.collide_flags, (unsigned long)r->cfg.va_watch_flags, (unsigned long)r->cfg.scheduling_flags);

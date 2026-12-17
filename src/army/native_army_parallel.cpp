@@ -3,6 +3,7 @@
 #include "native_army_unit.h"
 #include "brain2/native_region_table.h"
 #include "core/kntwr_guard.h"
+#include "worker/kntwr_pool_census.h"
 #include <windows.h>
 #include <intrin.h>
 #include <xmmintrin.h>
@@ -393,6 +394,7 @@ bool Start(const Binding& binding) {
         RefuseStartup(StartFailure::Binding); return false;
     }
     g.binding = binding;
+    kntwr_pool_census::Name(&Chunk,"armyunit");
     U detail = 0;
     if (!priv::Initialize(binding.imageBase, &detail)) { RefuseStartup(StartFailure::Kernel, detail); return false; }
     g.storage = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));

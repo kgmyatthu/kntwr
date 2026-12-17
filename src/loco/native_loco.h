@@ -304,6 +304,12 @@ enum ClockWord : uint32_t {
     ClockLanes = ClockLastGap + 6, ClockRows = ClockLanes + 32 * 5,
     ClockSlowGaps = ClockRows + ClockStores * 7, ClockWordCount = ClockSlowGaps + ClockPhaseCount
 };
+enum WorstWord : uint32_t {
+    WorstStage, WorstUs, WorstCycles, WorstThread = WorstCycles + 2, WorstParticipants, WorstChunks, WorstInline,
+    WorstRecords, WorstClosed, WorstChildren, WorstOpaque, WorstUnwinds, WorstFull, WorstClamps, WorstRelinks,
+    WorstSticky, WorstComputed, WorstPhases,
+    WorstStride = WorstPhases + 3 * (ClockPhaseCount - 1), WorstCount = 16, WorstWordCount = WorstStride * WorstCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -452,6 +458,7 @@ void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 void SampleTail(uint32_t words[TailWordCount]);
 void SampleStalls(uint32_t words[StallWordCount]);
 void SampleClocks(uint32_t words[ClockWordCount]);
+void SampleWorst(uint32_t words[WorstWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

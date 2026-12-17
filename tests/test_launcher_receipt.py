@@ -194,6 +194,11 @@ def main():
                     for phase in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split()
                     for key in names]
             assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
+            assert stalls['slow']['packet']['helperless'] == 7
+            assert stalls['worst'][0]['prefix'] == [dict(phase='packet', helpers=0, wall_us=16000, chunks=32)]
+            ai = receipt['ai_planner_inline']
+            assert (ai['uses'], ai['fallbacks'], ai['inline_us'], ai['max_us']) == (10, 3, 2700, 800)
+            assert ai['worst'][0]['tick'] == 2825 and ai['worst'][0]['barrier_us'] == 74226
             parts = ('entry call_6063c0 model_c8 model_cc call_6f73c0 spatial_817d20 call_6f3d00 call_600910 '
                      'curve_57e052 curve_57e0a4 cavalry_scan cavalry_sweep reclaim ai_start ai_publish final_hold '
                      'battle_begin battle_finish unattributed').split()
@@ -242,6 +247,18 @@ def main():
             assert loco['owned']['batch_heads'] == dict(enabled=not flags, uses=333, fallbacks=334, changed=335)
             assert loco['owned']['batch_tiles'] == dict(enabled=not flags, uses=411, fallbacks=412, crossings=413)
             stalls = loco['owned']['stalls']
+            ranked = stalls['worst_stages']
+            assert [row['stage'] for row in ranked] == [5029, 412]
+            assert ranked[0]['tick_cycles'] == (2 << 32) + 123 and ranked[0]['owner_chunks'] == 499
+            assert ranked[0]['records'] == 127713 and ranked[0]['child_relocations'] == 6075
+            assert ranked[0]['phases']['kernel'] == dict(wall_us=59300, tick_cycles=(1 << 32) + 77)
+            assert ranked[0]['phases']['cleanup']['wall_us'] == 9
+            busy = receipt['pool_busy']
+            assert busy['rejoin_enabled'] is (not flags) and busy['uses'] == 2 and busy['fallbacks'] == 1
+            assert busy['rows'] == [dict(caller='locoown', caller_rva=1000, last_caller_thread=33, caller_is_tick=True,
+                                        holder='visual', holder_rva=2000, holder_thread=22, holder_is_tick=False,
+                                        same_thread=False, busy_fallbacks=3, inline_chunks=12, inline_us=950,
+                                        uses=2, suffix_chunks=120, strict_refusals=4, max_inline_us=712)]
             assert stalls['samples'] == 414 and stalls['slow_overlapping_stages'] == 419
             peak = stalls['worst']
             assert (peak['stage'], peak['owner_cpu_us'], peak['chunk_thread'], peak['chunks']) == (420, 425, 430, 432)
@@ -315,6 +332,12 @@ def main():
                 assert melee['uses'] == 3 << 32 and melee['unchanged'] == 207
                 routes = receipt['soldier_paths']
                 assert routes['enabled'] and routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
+                bursts = receipt['soldier_bursts']
+                assert bursts['light']['fire_uses'] == 5 << 32
+                worst, = bursts['worst']
+                assert worst['tick'] == 2721 and worst['b_participants'] == 7
+                assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
+                assert worst['work']['fresh_uses'] == 357
                 commit = receipt['soldier_commit']
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
@@ -372,6 +395,10 @@ def main():
                 assert summaries['dominant']['100us_to_1ms']==[dict(command_type_va=19,calls=20,
                     sum_us=(22<<32)+21,solve_us=(24<<32)+23,men=25)]
                 slow,=summaries['slow_ticks']
+                assert summaries['settled']['uses']==7 and summaries['settled']['fallbacks']==13
+                assert slow['dispatches']==[dict(kind='samples',helpers=0),dict(kind='exchange',helpers=2),
+                                             dict(kind='settled',helpers=3)]
+                assert (slow['published'],slow['solve_batch_us'],slow['higher_owner_us'])==(7,408,45)
                 assert (slow['tick'],slow['formation_us'],slow['ranged_us'],slow['fsm_6488e0_outside_us'],
                         slow['stage_rest_us'])==(200,208,211,218,223)
                 base = 65 + 2 * 16 * 7

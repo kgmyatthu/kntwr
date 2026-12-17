@@ -423,7 +423,7 @@ struct OwnedParticipant {
     U computed = 0, refused = 0, chunks = 0, inlineChunks = 0, chunkTimeUs = 0, histogram[8] = {};
     U hits = 0, misses = 0, narrow = 0;
     LONGLONG started = 0, finished = 0;
-    ULONGLONG runCpu = 0;
+    ULONGLONG firstCpu = 0, runCpu = 0;
     U lane = 0;
     bool isOwner = false;
     volatile LONG storeHead = 0; // 1-based stack of this participant's kernel chunks
@@ -456,7 +456,6 @@ struct OwnedArena {
     unsigned char repeat[kMaxPrimary]{};
     bool reuse = false;
     U inputs[18]{};
-    alignas(64) volatile LONG nextChunk = 0;
     // One bit per 1 KiB of x86 address space. Aliases can only cause an extra full guard.
     U touched[1u << 17];
     U excluded[1u << 17]; // repeated receivers during kernels; add relocation targets only after the join
@@ -604,10 +603,17 @@ struct StageClock {
     U phase;
     volatile LONG claims, failures;
     ClaimClock lanes[kParallelChunks];
+    Stamp elapsed[ClockPhaseCount];
+    void Account(U which, Stamp a, Stamp b) {
+        elapsed[which].wall += b.wall - a.wall;
+        if (a.cycles && b.cycles >= a.cycles) elapsed[which].cycles += b.cycles - a.cycles;
+    }
 };
 StageClock g_clock;
 U g_clocks[ClockWordCount], g_clockSnapshot[ClockWordCount];
 volatile LONG g_clockSequence;
+U g_worst[WorstWordCount];
+volatile LONG g_worstSequence;
 bool g_measure;
 ULONGLONG g_dispatchSerial;
 __declspec(thread) ULONGLONG g_claimSerial;
@@ -627,6 +633,7 @@ void Priority(U& priority, U& disabled) {
 void MarkPhase(U phase) {
     if (!g_measure) return;
     const Stamp at = ReadStamp();
+    g_clock.Account(phase, g_clock.edge, at);
     g_clock.gap.Observe(g_clock.edge, at, phase, PhaseBody);
     g_clock.edge = at;
 }
@@ -638,8 +645,7 @@ void PostDispatch(U phase, U preceding) {
     MarkPhase(preceding);
     g_clock.post = g_clock.edge;
 }
-// Only the first claim on a lane reserves a row. Measure the actual kernel
-// chunks inside OwnedPump, not its outer participant-capacity tasks.
+// Only the first claim on a lane reserves a row.
 inline void BeginClaim(U chunk) {
     if (!g_measure) return;
     const Stamp at = ReadStamp();
@@ -675,6 +681,7 @@ void FinishDispatch() {
     g_clock.edge = end;
     const U phase = g_clock.phase, us = Microseconds(end.wall - post.wall);
     const ULONGLONG cycles = Cycles(post, end);
+    g_clock.Account(phase, post, end);
     U* row = g_clocks + ClockRows + 7 * (phase - 1);
     ++row[0]; row[1] += us; AddCycles(row + 2, cycles);
     if (row[0] == 1 || us > row[4]) { row[4] = us; memcpy(row + 5, &cycles, sizeof(cycles)); }
@@ -2957,11 +2964,13 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     g_ownedOccurrence = &participant->current;
     U computed = 0, refused = 0;
     const bool timed = !g_quiet;
-    // QPC alone suffices to locate outliers. Keep the expensive thread-time
-    // calls at pump boundaries in quiet runs.
     const bool track = timed || !g_binding.no_stall_sampling;
-    const LONGLONG start = track ? Now() : 0;
-    const ULONGLONG cpuStart = timed ? ThreadCpu100ns() : 0;
+    const LONGLONG start = track || arena.fused ? Now() : 0;
+    const ULONGLONG cpuStart = timed || (arena.fused && !participant->started) ? ThreadCpu100ns() : 0;
+    if (arena.fused && !participant->started) {
+        participant->started = start;
+        participant->firstCpu = cpuStart;
+    }
     __try {
         // Full controls, not just rounding: FTZ, DAZ and x87 precision all participate in the native arithmetic.
         _mm_setcsr(arena.mxcsr);
@@ -3001,8 +3010,15 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     participant->computed += computed; participant->refused += refused;
     ++(participant->isOwner ? participant->inlineChunks : participant->chunks);
     EndClaim();
+    if (!track && !arena.fused) return;
+    const LONGLONG finish = Now();
+    const ULONGLONG cpuEnd = timed || arena.fused ? ThreadCpu100ns() : 0;
+    if (arena.fused) {
+        participant->finished = finish;
+        if (cpuEnd >= participant->firstCpu) participant->runCpu = cpuEnd - participant->firstCpu;
+    }
     if (!track) return;
-    const LONGLONG ticks = Now() - start;
+    const LONGLONG ticks = finish - start;
     const bool longest = ticks > participant->maximum || !participant->longestStart;
     if (longest) {
         participant->maximum = ticks;
@@ -3010,7 +3026,6 @@ void __fastcall OwnedChunk(void* context, U chunk) {
         participant->longestIndex = chunk;
     }
     if (!timed) return;
-    const ULONGLONG cpuEnd = ThreadCpu100ns();
     const ULONGLONG cpu = cpuStart && cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0;
     participant->cpu100ns += cpu;
     const U us = Microseconds(ticks);
@@ -3018,27 +3033,6 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     ++participant->histogram[us <= 16 ? 0 : us <= 32 ? 1 : us <= 64 ? 2 : us <= 128 ? 3 :
         us <= 256 ? 4 : us <= 512 ? 5 : us <= 1024 ? 6 : 7];
     if (longest) participant->cpuAtMaximum100ns = cpu;
-}
-// The pool runs one pump per participant capacity. Each claims dynamic contiguous
-// chunks until empty; no thread identity enters movement, ordering or the cache.
-// Measure CPU and completion once per pump, never once per chunk or entity.
-void __fastcall OwnedPump(void* context, U) {
-    OwnedArena& arena = *static_cast<OwnedArena*>(context);
-    U chunk = static_cast<U>(_InterlockedIncrement(&arena.nextChunk) - 1);
-    if (chunk >= arena.chunks || g_parallelWords[ParallelSticky]) return;
-    const LONGLONG entered = Now();
-    const ULONGLONG start = ThreadCpu100ns();
-    do {
-        OwnedChunk(context, chunk);
-        chunk = static_cast<U>(_InterlockedIncrement(&arena.nextChunk) - 1);
-    } while (chunk < arena.chunks && !g_parallelWords[ParallelSticky]);
-    const LONGLONG done = Now();
-    const ULONGLONG end = ThreadCpu100ns();
-    if (g_ownedEpoch == arena.epoch && g_ownedParticipant) {
-        if (!g_ownedParticipant->started) g_ownedParticipant->started = entered;
-        g_ownedParticipant->finished = done;
-        if (end >= start) g_ownedParticipant->runCpu += end - start;
-    }
 }
 // Activation only: full scene/catalog construction and participant scratch preparation.
 struct OwnedCapture {
@@ -3580,13 +3574,10 @@ void PrepareOwned(U manager) {
     const LONGLONG kernel = Now();
     g_parallelInFlight = 1;
     // Grid chains, child operations and service publication remain behind the join.
-    arena.nextChunk = 0;
     PostDispatch(ClockKernel, ClockPrepare);
-    if (arena.fused) {
-        if (g_binding.dispatch) g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&OwnedPump)),
-            (std::min)(participants, arena.chunks), &arena);
-        else OwnedPump(&arena, 0);
-    } else if (g_binding.dispatch)
+    // Publish the actual chunks. An outer pump draining the arena on its
+    // first inline claim leaves no suffix when a contended pool becomes free.
+    if (g_binding.dispatch)
         g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&OwnedChunk)), arena.chunks, &arena);
     else for (U i = 0; i < arena.chunks; ++i) OwnedChunk(&arena, i);
     g_parallelInFlight = 0;
@@ -4381,6 +4372,7 @@ bool Start(const Binding& binding) {
     memset(g_stalls, 0, sizeof(g_stalls));
     memset(g_clocks, 0, sizeof(g_clocks));
     memset(g_clockSnapshot, 0, sizeof(g_clockSnapshot));
+    memset(g_worst, 0, sizeof(g_worst));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -4406,6 +4398,7 @@ bool Start(const Binding& binding) {
     kntwr_pool_census::Name(&GridChunk, "locogrid");
     kntwr_pool_census::Name(&ParallelChunk, "locopar");
     kntwr_pool_census::Name(&OwnedChunk, "locoown");
+    kntwr_pool_census::Name(&RelinkAndBucket, "locobuck");
     kntwr_pool_census::Name(&RelinkTiles, "locotile");
     RegisterRelinkPoolBody();
     g_relinkWindow = g_relinkLogging = false; g_relinkSeq = 0; g_relinkMinCells = kRelinkParallelMinCells;
@@ -4611,7 +4604,7 @@ static U NamedStageUs() {
 // is modulo 2^32. The slow-stage cohort also captures smaller contributing phases.
 struct StageTimes {
     U phase[TailPhases];
-    U clamps, opaque, full, cpu;
+    U clamps, opaque, full, cpu, closed, children, relinks, computed;
 };
 static StageTimes StageSnapshot() {
     return {{
@@ -4624,11 +4617,12 @@ static StageTimes StageSnapshot() {
         g_gridV2Words[GridV2BuildUs], Microseconds(g_gridBuildTicks[0]), Microseconds(g_gridBuildTicks[1]),
         Microseconds(g_gridBuildTicks[2]), Microseconds(g_gridBuildTicks[3]), g_gridV2Words[GridV2VerifyUs],
         g_tickPass[TickOtherUs]
-    }, g_ownedDetails[OwnedDetailClampCallback], g_tickPass[TickOpaque], g_gridBuildWords[GridBuildFull], g_repeat[RepeatCpuUs]};
+    }, g_ownedDetails[OwnedDetailClampCallback], g_tickPass[TickOpaque], g_gridBuildWords[GridBuildFull], g_repeat[RepeatCpuUs],
+        g_tickPass[TickClosed], g_cwWords[CwEvents], g_tickPass[TickRelinks], g_ownedPhase[OwnedPhaseComputed]};
 }
 struct StallStart {
     ULONGLONG cpu;
-    U dispatches, faults;
+    U dispatches, faults, records;
     bool valid;
 };
 static bool PageFaults(U& out) {
@@ -4645,7 +4639,8 @@ static void RecordStall(const StallStart& start, const StageTimes& before, const
     const bool peak = !g_stalls[StallStage] || us > g_stalls[StallWallUs];
     const bool gridPeak = capture > g_stalls[StallGridMaxUs];
     ++g_stalls[StallSamples];
-    if (us <= 20000 && !peak && !gridPeak) return;
+    const bool retain = !g_worst[WorstWordCount - WorstStride] || us > g_worst[WorstWordCount - WorstStride + WorstUs];
+    if (us <= 20000 && !peak && !gridPeak && !retain) return;
     const ULONGLONG cpu = ThreadCpu100ns();
     const U tickCpu = cpu >= start.cpu ? static_cast<U>((cpu - start.cpu) / 10) : 0;
     U faults = 0;
@@ -4660,7 +4655,7 @@ static void RecordStall(const StallStart& start, const StageTimes& before, const
         g_stalls[StallGridFaultsValid] = valid;
         g_stalls[StallGridCpuUs] = tickCpu;
     }
-    if (!peak && us <= 20000) return;
+    if (!peak && us <= 20000 && !retain) return;
     const U used = g_owned && start.dispatches != g_ownedPhase[OwnedPhaseDispatches] ?
         (std::min)(g_owned->participantsCount, static_cast<U>(g_owned->nextParticipant)) : 0;
     const OwnedParticipant *owner = nullptr, *longest = nullptr;
@@ -4675,6 +4670,29 @@ static void RecordStall(const StallStart& start, const StageTimes& before, const
         growth += ScratchBytes(p) > p.scratchBytes;
         unwinds += p.unwinds;
         unwindMax = (std::max)(unwindMax, p.unwindMax);
+    }
+    if (retain) {
+        U index = 0;
+        while (g_worst[index] && g_worst[index + WorstUs] >= us) index += WorstStride;
+        U* row = g_worst + index;
+        _InterlockedIncrement(&g_worstSequence);
+        memmove(row + WorstStride, row, (WorstWordCount - WorstStride - index) * sizeof(U));
+        row[WorstStage] = g_words[Calls]; row[WorstUs] = us;
+        const auto cycles = Cycles(g_clock.start, g_clock.edge);
+        memcpy(row + WorstCycles, &cycles, sizeof(cycles));
+        row[WorstThread] = g_words[OwnerThread]; row[WorstParticipants] = used;
+        row[WorstChunks] = chunks; row[WorstInline] = owner ? owner->inlineChunks : 0;
+        row[WorstRecords] = start.records; row[WorstClosed] = after.closed - before.closed;
+        row[WorstChildren] = after.children - before.children; row[WorstOpaque] = after.opaque - before.opaque;
+        row[WorstUnwinds] = unwinds; row[WorstFull] = after.full - before.full;
+        row[WorstClamps] = after.clamps - before.clamps; row[WorstRelinks] = after.relinks - before.relinks;
+        row[WorstSticky] = g_parallelWords[ParallelSticky]; row[WorstComputed] = after.computed - before.computed;
+        for (U phase = 1; phase < ClockPhaseCount; ++phase) {
+            U* out = row + WorstPhases + 3 * (phase - 1);
+            out[0] = Microseconds(g_clock.elapsed[phase].wall);
+            memcpy(out + 1, &g_clock.elapsed[phase].cycles, sizeof(ULONGLONG));
+        }
+        _InterlockedIncrement(&g_worstSequence);
     }
     // Count other participants whose longest chunk overlapped the worst
     // chunk by >=10ms. Distinguishes a team-wide stall from a single late lane.
@@ -4757,6 +4775,8 @@ U __fastcall Stage(void* manager) {
     g_measure = g_binding.use_owned_services && !g_binding.no_stall_sampling;
     if (g_measure) {
         g_clock.gap = {};
+        memset(g_clock.elapsed, 0, sizeof(g_clock.elapsed));
+        stall.records = D(m + 0x260);
         g_clock.failures = 0;
         g_clock.start = g_clock.edge = ReadStamp();
         stall.dispatches = g_ownedPhase[OwnedPhaseDispatches];
@@ -5031,6 +5051,16 @@ void SampleClocks(U words[ClockWordCount]) {
         memcpy(words, g_clockSnapshot, sizeof(g_clockSnapshot));
         _ReadWriteBarrier();
         if (sequence == g_clockSequence) return;
+    }
+}
+void SampleWorst(U words[WorstWordCount]) {
+    for (;;) {
+        const LONG sequence = g_worstSequence;
+        if (sequence & 1) continue;
+        _ReadWriteBarrier();
+        memcpy(words, g_worst, sizeof(g_worst));
+        _ReadWriteBarrier();
+        if (sequence == g_worstSequence) return;
     }
 }
 U StorageBytes() { return g_storageBytes; }

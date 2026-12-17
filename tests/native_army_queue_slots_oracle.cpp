@@ -41,7 +41,7 @@ void __cdecl TrackFree(void* p) {
 }
 struct Fixture {
     Mock m;
-    uint8_t node[0xB0]{}, path[0x60]{}, height[0x28]{};
+    uint8_t node[0xB0]{}, path[0x90]{}, height[0x28]{};
     U world[0xB8/4]{}, map[2]{}, link[4]{}, terrain[0xA0/4]{};
     float samples[2*16*16]{};
     U formation;
@@ -86,7 +86,7 @@ struct Fixture {
         Put<U>(m.cmdObj, 0x24, Addr(m.unit));
         Put<uint8_t>(m.formation, 0x278C, 1);
     }
-    void Run(U entry, DumpResult& result, bool warm = false, U moved = UINT32_MAX) {
+    uint64_t Run(U entry, DumpResult& result, bool warm = false, U moved = UINT32_MAX) {
         ResetList();
         std::vector<U> list;
         if (warm) {
@@ -101,7 +101,9 @@ struct Fixture {
         generated.clear();
         const U csr = _mm_getcsr() & ~0x3Fu, cw = qs::Control();
         s_argCount = 0; s_F = Addr(m.cmdObj); s_fn = entry;
+        const auto start=phases::Clock();
         ChainStub();
+        const auto elapsed=phases::Clock()-start;
         result.ebx = s_ebx; result.edi = s_edi; result.esi = s_esi; result.ebp = s_ebp;
         result.espDelta = s_espBefore - s_espAfter;
         result.csr = (_mm_getcsr() & ~0x3Fu) ^ csr; result.cw = qs::Control() ^ cw;
@@ -120,6 +122,7 @@ struct Fixture {
             reinterpret_cast<void (__thiscall*)(void*)>(NativeAddress(0x623BD0))(container);
             HostFree(container);
         }
+        return elapsed;
     }
 };
 // Use the original loop (no relative calls) with only its unrelated tail cut.
@@ -787,6 +790,7 @@ __declspec(naked) void __fastcall Issue(U loop, U command, U force) {
         mov eax,[edi+0x80]
         mov [esp+0x48],eax
         mov dword ptr [esp+0xe0],0x3f800000
+        mov dword ptr [esp+0x5c],0
         mov dword ptr [esp+0x60],0x40000000
         mov dword ptr [esp+0x70],42
         jmp ecx
@@ -799,7 +803,8 @@ void Reissue(U workers,U n) {
     U display[0x23a4/4]{}, model[0xb8/4]{};
     model[0xb0/4]=Addr(display);
     Put<U>(m.tickObj,8,Addr(model));
-    Put<uint8_t>(m.cmdObj,0x3c,1);
+    Put<uint8_t>(m.cmdObj,0x3c,n==790 ? 0 : 1);
+    Put<U>(m.cmdObj,0x30,0);
     for(auto* p:m.men) {
         Put<U>(p,0x2cc,Addr(p));
         Put<U>(p,0x28,Addr(m.tickObj));
@@ -808,6 +813,7 @@ void Reissue(U workers,U n) {
     }
     std::vector<uint8_t> expected(n*0x90);
     const U before=sm::counts[sm::Requests];
+    sm::settled=true;
     for(U loop : {NativeAddress(0x5850cd),Addr(phases::code+phases::ordersOffset+(0x5850cd-0x584e10))}) {
         uint64_t best=UINT64_MAX;
         for(U rep=0;rep<8;++rep) {
@@ -834,6 +840,7 @@ void Reissue(U workers,U n) {
         printf("reissue workers=%u men=%u stock=%u us=%llu\n",workers,n,U(loop==NativeAddress(0x5850cd)),sm::Micros(best));
     }
     Check(sm::counts[sm::Requests]==before+8*n,"per-loop request tally");
+    sm::settled=false;
 }
 void Bids(U workers) {
     namespace b=phases::bids;
@@ -1020,6 +1027,81 @@ void BatchCost(ntw_pool& pool, U workers, U n) {
     ResetList();
     qs::limited=false;
 }
+// Use an actual 7F2D70 container, then execute the private 57AFC0 ->
+// 555CA0 -> 5373F0 chain. Dispatch order must not affect output, and
+// changes between the two passes must leave the original solve authoritative.
+void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
+    constexpr U count=4;
+    Fixture live[count];
+    U roster[count],army[0x1B0/4]{},query[0x4C/4]{};
+    for (U i=0;i<count;++i) {
+        auto& f=live[i];
+        f.Init(n,i%2!=0);
+        f.Forced();
+        roster[i]=Addr(f.m.unit);
+        if (i==0) continue;
+        auto* p=f.m.formation;
+        Put<U>(p,0x508,1);
+        Put<U>(p,0x480,Addr(p));
+        Put<U>(p,0x488,NativeAddress(0x1333D6C));
+        Put<U>(p,0x490,Addr(p+0x480));
+        Put<U>(p,0x4CC,Get<U>(f.m.cmdObj,0x18));
+        Put<float>(p,0x4D0,72);
+        if (i==2) {
+            Put<U>(p,0x4B0,Addr(f.path));
+            Put<U>(f.path,0x84,Addr(f.node));
+            Put<U>(f.path,0x8C,1);
+        } else if (i==3) {
+            query[2]=1;
+            query[0x48/4]=Get<U>(f.m.cmdObj,0x18);
+            Put<U>(p,0x4CC,0);
+            Put<U>(p,0x4DC,Addr(query));
+            Put<U>(p,0x4A8,NativeAddress(0x1452400));
+            Put<uint8_t>(p,0x509,1);
+        }
+    }
+    army[0xF0/4]=count; army[0xF4/4]=Addr(roster);
+    sm::Prepare(Addr(army)); sm::settled=true;
+    sm::cost={};
+    const auto start=phases::Clock();
+    as::PrepareSettled(&ntw_pool_dispatch,callerOnly ? 0 : Addr(&pool));
+    const auto barrier=phases::Clock();
+    const U expected=n>800 ? 0 : count;
+    Check(sm::cost.prepared==expected,"settled direct, queued and path layouts solved at stage entry");
+    if (expected) Check(sm::cost.dispatches==1 && (!callerOnly || sm::cost.teams[0]==(sm::SettledTeam<<6)),
+                        "busy-pool equivalent recorded with zero helpers");
+    uint64_t owner=0,reference=0;
+    for (U i=0;i<count;++i) {
+        Fixture stock;
+        stock.Init(n,i%2!=0);
+        stock.Forced();
+        auto& f=live[i];
+        if (i) Put<U>(f.m.formation,0x4A8,NativeAddress(i==2 ? 0x1452404 : 0x1452408));
+        if (stale) for (auto* a:{&stock,&f}) {
+            auto& m=a->m;
+            if (!i) Put<float>(m.men[n-1],0x48,12345);
+            if (i==1) Put<float>(m.layout,8,1.5f);
+            if (i==2) Put<U>(m.formation,0x48C,27);
+            if (i==3) std::swap(reinterpret_cast<U*>(m.menArray)[4],reinterpret_cast<U*>(m.menArray)[5]);
+        }
+        if (i) {
+            memcpy(stock.m.formation+0x480,f.m.formation+0x480,0x90);
+            Put<U>(stock.m.formation,0x480,Addr(stock.m.formation));
+            Put<U>(stock.m.formation,0x490,Addr(stock.m.formation+0x480));
+        }
+        DumpResult a,b;
+        reference+=stock.Run(Addr(phases::code+phases::relayoutOffset),a,true);
+        sm::insideUnit=true;
+        owner+=f.Run(Addr(phases::code+phases::relayoutOffset),b,true);
+        sm::insideUnit=false;
+        const auto diff=Diff(a,b);
+        Check(diff.empty(),diff.c_str());
+    }
+    printf("settled workers=%u men=%u inline=%u stale=%u used=%u baseline_us=%llu batch_us=%llu owner_us=%llu\n",
+        workers,n,U(callerOnly),U(stale),sm::cost.published,sm::Micros(reference),sm::Micros(barrier-start),sm::Micros(owner));
+    Check(sm::cost.published==(stale ? 0u : expected),"only pristine solves published");
+    as::EndSettled(); sm::End(); sm::settled=false;
+}
 void Stage(U workers, bool timed) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
@@ -1137,6 +1219,9 @@ void Stage(U workers, bool timed) {
             qs::End(); qs::limited=false;
             SetUnitPredicate(0);
         }
+        for (U n:{200u,790u,801u}) Settled(pool,workers,n,false,false);
+        Settled(pool,workers,200,true,false);
+        Settled(pool,workers,200,false,true);
         for (bool batch : {true,false}) {
             if (!batch) {
                 phases::Stop();
@@ -1176,6 +1261,7 @@ int main(int argc, char** argv) {
     binding.targets = binding.indexSearch = true;
     binding.queuePack = true;
     Check(as::Start(binding), "solver start");
+    Check(as::StartSettled(3),"bounded per-lane solver workspace");
     for (U workers : {1u, 3u}) for (bool timed : {false, true}) Stage(workers, timed);
     Fixture stock, routed;
     stock.Init(80, false); routed.Init(80, false);

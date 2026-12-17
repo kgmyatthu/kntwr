@@ -48,6 +48,18 @@ enum Part : U { CheckBounds, CheckFatigue, Geometry, Slots, R2, Fsm, Command, Re
 inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
 inline bool batch, reads, stageRows, bidCache, steep;
 inline bool projected, jointSeed;
+inline bool settled;
+enum StageWord : U { Prepared, Published, Missing, Replaced, Membership, PoseChanged, SlotsChanged,
+    PolicyChanged, BuildFailed, Unused, PathHit, LayoutHit, QueueHit, OrderFast, OrderNative,
+    FormationHigher, FormationHigherUs, RangedFew, RangedFewUs, Overflow, StageWords };
+enum Team : U { SamplesTeam, FillTeam, ExchangeTeam, SettledTeam };
+constexpr U teamLimit=128, stageStride=10+teamLimit/4;
+inline std::atomic<U> stageWords[StageWords+32*stageStride];
+inline void Accumulate(StageWord k,U n=1) {
+    auto& a=stageWords[k];
+    const U old=a.load(std::memory_order_relaxed);
+    a.store(n>UINT32_MAX-old ? UINT32_MAX : old+n,std::memory_order_relaxed);
+}
 // Only owner time inside the unit gate belongs to these solve buckets.
 // Site 18 also contains an army prepass, the worker barrier and list traversal.
 enum SolvePart : U { FormationSolve, RangedSolve, NativeStep, ProjectedStep, SolveParts };
@@ -58,9 +70,47 @@ struct TickCost {
     SolveTime solves[SolveParts];
     uint64_t callback[4];
     U fsmCalls;
+    uint64_t solveBatch, highQ, fewQ;
+    U prepared, published, high, few, dispatches;
+    uint8_t teams[teamLimit];
 };
 inline TickCost cost;
 inline bool insideUnit;
+// Record claims, not the configured pool size. Each chunk is single-writer
+// even when a busy pool executes the entire dispatch on this thread.
+using BodyFn = void (__fastcall*)(void*,U);
+struct Claims {
+    BodyFn body;
+    void* context;
+    U tid[512];
+    static void __fastcall Run(void* p,U i) {
+        auto& c=*static_cast<Claims*>(p);
+        c.tid[i]=GetCurrentThreadId();
+        c.body(c.context,i);
+    }
+};
+inline void DispatchMeasured(Dispatch dispatch,U pool,BodyFn body,U n,void* context,Team team) {
+    if (!n) return;
+    Claims c;
+    if (n>_countof(c.tid) || cost.dispatches>=teamLimit) {
+        Accumulate(Overflow);
+        dispatch(pool,reinterpret_cast<U>(body),n,context);
+        return;
+    }
+    c.body=body;
+    c.context=context;
+    const U owner=GetCurrentThreadId();
+    dispatch(pool,reinterpret_cast<U>(&Claims::Run),n,&c);
+    U helpers=0;
+    for (U i=0;i<n;++i) {
+        const U id=c.tid[i];
+        if (id==owner) continue;
+        U k=0;
+        while (k<helpers && c.tid[k]!=id) ++k;
+        if (k==helpers) c.tid[helpers++]=id;
+    }
+    cost.teams[cost.dispatches++]=uint8_t((team<<6)|helpers);
+}
 constexpr U seedKinds=9, tickRows=32, tickStride=24;
 constexpr U mediumBase=2*seedKinds, tickBase=mediumBase+KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE;
 inline std::atomic<U> costs[tickBase+tickStride*tickRows];
@@ -104,6 +154,18 @@ inline void PublishTick() {
     put(U(Micros(cost.units>=spent ? cost.units-spent : 0)));
     const auto work=cost.units+cost.prepare;
     put(U(Micros(cost.stage>=work ? cost.stage-work : 0)));
+    auto* extra=stageWords+StageWords+smallest*stageStride;
+    extra[0]=tick; extra[1]=cost.prepared; extra[2]=cost.published;
+    extra[3]=U(Micros(cost.solveBatch));
+    extra[4]=cost.high; extra[5]=U(Micros(cost.highQ));
+    extra[6]=cost.few; extra[7]=U(Micros(cost.fewQ));
+    extra[8]=cost.dispatches;
+    extra[9]=cost.solves[FormationSolve].n-cost.published;
+    for (U k=0;k<cost.dispatches;k+=4) {
+        U word;
+        memcpy(&word,cost.teams+k,sizeof word);
+        extra[10+k/4]=word;
+    }
     for (U i=0;i<tickRows;++i) if (ranks[i]<ranks[smallest]) smallest=i;
 }
 enum Projection : U {
@@ -294,7 +356,8 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(duration, 0, sizeof duration);
     memset(slow, 0, sizeof slow);
     cost={};
-    insideUnit=jointSeed=false;
+    insideUnit=jointSeed=settled=false;
+    for (auto& w:stageWords) w.store(0,std::memory_order_relaxed);
     smallest=0;
     memset(ranks,0,sizeof ranks);
     for (auto& w:costs) w.store(0,std::memory_order_relaxed);
@@ -617,7 +680,7 @@ inline void Prepare(U army) {
 }
 inline void Begin(U army, Dispatch dispatch, U pool) {
     Prepare(army);
-    if (unitCount) dispatch(pool, reinterpret_cast<U>(&Compute), unitCount + formCount, storage);
+    DispatchMeasured(dispatch,pool,&Compute,unitCount+formCount,storage,SamplesTeam);
 }
 inline Unit* FindUnit(U u) {
     for (U i = 0; i < unitCount; ++i) if (unitKeys[i] == u) return &storage->units[i];

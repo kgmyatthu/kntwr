@@ -6,6 +6,7 @@
 #include <string.h>
 #include "kntwr_runtime.h"
 #include "worker/native_worker_dispatch.h"
+#include "worker/kntwr_pool_census.h"
 #include "collision/native_contact.h"
 #include "collision/native_query_identity.h"
 #include "collision/native_exclusion_identity.h"
@@ -99,7 +100,10 @@ inline void Charge(Phase phase,U count,Q& start) {
     if(elapsed>row.peak) { row.peak=elapsed; row.itemsAtPeak=count; }
     start=end;
 }
+template<bool move> static void __fastcall Work(void* context,U chunk);
 inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWorkers) {
+    kntwr_pool_census::Name(&Work<false>,"avcheck");
+    kntwr_pool_census::Name(&Work<true>,"avmove");
     batchTrackers=trackerWorkers;
     delta=imageDelta; pool=team; workers=workerCount; enabled=selected;
     authenticated=enabled && ImageMatches();
