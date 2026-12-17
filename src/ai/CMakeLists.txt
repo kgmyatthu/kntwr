@@ -4,6 +4,7 @@ kntwr_runtime_sources(
   kntwr_ai_census.cpp
   kntwr_ai_ctrl_batch.cpp
   kntwr_ai_ctrl_geometry.cpp
+  kntwr_ai_ctrl_phases.cpp
   kntwr_ai_deferred.cpp
   kntwr_claim_once.cpp
   kntwr_engage_census.cpp

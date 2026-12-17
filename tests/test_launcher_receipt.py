@@ -103,6 +103,7 @@ def main():
             node[part] = dict(samples=k + 1, us=(5000 + k) * 1000000, items=(1 << 32) + k)
         assert probe['soldier_node_1333e3c'] == node
         assert not probe['soldier_search_workers']['enabled'] and not probe['soldier_span_cache']['enabled']
+        assert not probe['soldier_linked_begin']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -179,6 +180,15 @@ def main():
                 assert receipt['soldier_node_1333e3c'] == dict(enabled=True, uses=21, fallbacks=5)
                 assert receipt['soldier_search_workers'] == dict(enabled=True, uses=(1 << 32) + 17, fallbacks=4)
                 assert receipt['soldier_span_cache'] == dict(enabled=True, uses=32, fallbacks=2)
+                fields = ('steps repeated same_watcher reissued adjusted installed not_installed reused allocated '
+                          'released succeeded pending failed no_submission uses fallbacks').split()
+                def linked(row):
+                    return {name: (1 << 32) + row * len(fields) + i for i, name in enumerate(fields)}
+                assert receipt['soldier_linked_begin'] == dict(linked(0), enabled=True, heavy=linked(1), last=linked(2))
+                after = dict(uses=13, fallbacks=7)
+                for i, name in enumerate(('validate', 'path', 'visited', 'contacts', 'continuation')):
+                    after[name] = dict(samples=i + 1, us=(i + 2)*1000000, items=(1 << 32) + i)
+                assert receipt['soldier_after_search'] == after
                 samples = {k: dict(samples=0, us=0) for k in rejected}
                 heavy = dict(stages=1, admitted=777, phase_c_us=4000000,
                              rejected=dict(dict.fromkeys(rejected, 0), inactive=3),
@@ -194,12 +204,29 @@ def main():
             assert receipt['army_queue_pack'] == dict(enabled=True, uses=147 * flags, fallbacks=23 * flags)
             assert receipt['army_queue_slots'] == dict(enabled=True, precomputed=141 * flags, consumed=128 * flags,
                 mismatched=3 * flags, unused=10 * flags, fallbacks=6 * flags, forced_uses=7 * flags, forced_fallbacks=2 * flags)
+            if not flags:
+                summaries = receipt['army_samples']
+                assert summaries['enabled']
+                for j, part in enumerate(('bounds', 'fatigue', 'aggregate', 'r2_distance', 'path_assignment')):
+                    assert summaries[part] == dict(uses=2*j+1, fallbacks=2*j+2)
+                assert summaries['peak_other'] == dict(vtable=11, men=12, slot=13, solve_us=18, iterations=19)
+                assert summaries['peak_fsm'] == dict(vtable=14, men=15, solve_us=20, iterations=21)
+                assert summaries['peak_relayout'] == dict(vtable=16, men=17, solve_us=22, iterations=23)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup
             assert regroup['saturated'] is bool(flags)
             census = receipt['ai_prepass_census']
             assert (census['requested_flags'], census['flags']) == (72, flags), census
+            phases = receipt['ai_ctrl_phases']
+            if not flags:
+                assert receipt['ai_ctrl_score'] == dict(enabled=True, uses=2, fallbacks=3)
+                assert phases['enabled'] and phases['ticks'] == 6 and phases['moved_pairs'] == 10
+                for j, name in enumerate(('rebuild', 'greedy', 'scorer', 'top_two', 'assignment')):
+                    base = 13 + 4*j
+                    assert phases[name] == dict(calls=base, samples=base+1, sample_qpc=((base+3) << 32) | (base+2))
+            else:
+                assert phases is None
             geometry = receipt['ai_ctrl_geometry']
             if not flags or not status:
                 assert geometry is None, geometry

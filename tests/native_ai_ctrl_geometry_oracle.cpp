@@ -16,6 +16,8 @@
 #include "ai/kntwr_ai_ctrl_batch.h"
 #include "clones/kntwr_clones.h"
 #include "ai/kntwr_ai_ctrl_geometry.h"
+#include "ai/kntwr_ai_ctrl_phases.h"
+#include "native_ai_ctrl_stage.h"
 #pragma comment(lib,"bcrypt.lib")
 #pragma fenv_access(on)
 namespace G = kntwr_ai_ctrl_geometry;
@@ -378,7 +380,7 @@ static U slots[G::kCapacity + 1], otherSlots[G::kCapacity + 1];
 static B node[2][0x150], owner[0x240], type[0x30];
 static U regionPtr, nodeVtable[13];
 static Region otherRegion;
-static U scoreTarget, scoreUnit, scoreContext, scoreNode, mxIn, mxOut, cwIn, cwOut;
+static U scoreTarget, scoreUnit, scoreContext, scoreNode, scoreOrdinal, mxIn, mxOut, cwIn, cwOut;
 
 __declspec(naked) static void Decline() { __asm { mov eax, -1
                                                   ret } }
@@ -441,6 +443,7 @@ static void RunScore() {
         mov esi, 56789012h
         mov edi, 78901234h
         mov ecx, scoreNode
+        mov edx, scoreOrdinal
         push scoreContext
         push scoreUnit
         call dword ptr [scoreTarget]
@@ -607,6 +610,44 @@ static void TestScorer() {
     ai_ctrl_batch_end(AI_CTRL_END_EXIT);
 }
 
+static void TestScoreMemo() {
+    World(12);
+    const U entry = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], true);
+    U members[] = {slots[6],slots[6],slots[3],slots[4],slots[7],slots[7],slots[1],slots[6],slots[5]};
+    Put(node[0], 0x2C, A(members));
+    Put(node[0], 0x144, 1);
+    Put(node[0], 0x140, 3);
+    Put(list[9].frame, 0x6EC, A(list[9].parent));
+    Put(list[9].parent, 0x9C, Bits(1.f));
+    for (U round = 0; round < 7; ++round) {
+        ai_ctrl_batch_end(AI_CTRL_END_ASSIGN);
+        Put(node[0], 0x28, round & 1 ? 9 : 0);
+        Put(node[0], 0x138, round & 1 ? 0xfffffff0u : 0x80000000u);
+        Put(node[0], 0x12C, round & 1 ? 10 : 0);
+        Put(type, 0x20, round & 1 ? 8 : 0);
+        list[6].frame[0x278D] = static_cast<B>(round & 1);
+        if (round == 2) Put(region.raw, 0x20, Bits(209.f));
+        if (round == 3) SetPose(list[0], 209.f, 3.f);
+        if (round == 4) Put(list[9].parent, 0x80, Bits(202.f));
+        if (round == 5) Put(list[7].raw, 4, 0);
+        ai_ctrl_batch_begin(nullptr, node[0], listObj);
+        U counts[3];
+        G::ScoreCounts(counts);
+        const U before = counts[1];
+        for (scoreOrdinal = 0; scoreOrdinal < 12; ++scoreOrdinal) {
+            scoreUnit = slots[scoreOrdinal];
+            const U expected = Score(A(At(0x7B1270))), sw = h_fswAfter, mx = mxOut;
+            const U actual = Score(entry);
+            Require(actual == expected && sw == h_fswAfter && mx == mxOut, "memo matches each native score, x87 and MXCSR across mutable inputs");
+            mxIn = mx;
+        }
+        G::ScoreCounts(counts);
+        if (round == 1 || round == 6) Require(counts[1] > before, "stable geometry serves scores with changed demand and duplicate members");
+    }
+    Put(type, 0x20, 0);
+    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
+}
+
 // The mapped 749090 and its clone both execute the real candidate filters, 7CDFC0 top two,
 // 7C7580 runner fallback and 749210 winner loop. Substitute only scratch ownership and the
 // external assignment side effect in the private mapping, after both clones are built.
@@ -639,6 +680,64 @@ template<class Fn> static void Redirect(U va, Fn fn) {
     p[0] = 0xe9;
     Put(p, 1, reinterpret_cast<U>(fn) - A(p + 5));
     Require(FlushInstructionCache(GetCurrentProcess(), p, 5) != 0, "private fixture redirect");
+}
+static U __cdecl Backup(U n, U) { return A(HeapAlloc(GetProcessHeap(), 0, n * sizeof(U))); }
+static void __cdecl ReleaseBackup(void* p) { Require(HeapFree(GetProcessHeap(), 0, p) != 0, "release planner backup"); }
+static void TestRebuild(bool bench) {
+    namespace P = kntwr_ai_ctrl_phases;
+    Redirect(0x453680, &ctrl_stage::Allocate);
+    Redirect(0x453A60, &ctrl_stage::Release);
+    Redirect(0x444B40, &Backup);
+    Redirect(0xFF7EF0, &ReleaseBackup);
+    const U n = bench ? ctrl_stage::kUnits : 24, passes = bench ? 12 : 4;
+    U status[KNTWR_AI_CTRL_SCORE_WORDS] = {};
+    const U clone = ranked.entries[KNTWR_CLONE_AI_CTRL_REBUILD];
+    P::Reset();
+    auto bad = ranked;
+    bad.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] += 1;
+    P::Build(bad, delta);
+    P::Snapshot(status);
+    Require(!status[3] && status[4] == 1 && P::Rebuild(clone) == clone, "unmatched greedy target installs nothing");
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    for (bool clocks : {true, false}) for (bool reuse : {false, true}) {
+        P::Reset();
+        if (clocks) P::Build(ranked, delta);
+        G::Reset();
+        const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse);
+        AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, P::Scorer(scorer));
+        G::Configure(false, true, false);
+        const U target = P::Rebuild(clone);
+        uint64_t elapsed = 0;
+        for (U t = 0; t < passes; ++t) {
+            ctrl_stage::Result expected, actual;
+            Require(ctrl_stage::Run(delta, A(At(0x7492F0)), t, n, expected), "native moving planner rebuild");
+            P::Tick();
+            LARGE_INTEGER begin, end;
+            QueryPerformanceCounter(&begin);
+            const bool ok = ctrl_stage::Run(delta, target, t, n, actual);
+            QueryPerformanceCounter(&end);
+            elapsed += end.QuadPart - begin.QuadPart;
+            Require(ok && ctrl_stage::Equal(expected, actual), "moving planner matches every winner, assignment and top-two score");
+        }
+        G::ScoreCounts(status); P::Snapshot(status);
+        Require(status[0] == U(reuse) && (reuse ? status[1] && status[2] : !status[1] && !status[2]), "memo uses and cold fallbacks");
+        const U pairs = ctrl_stage::kNodes * n, scores = pairs * (n + 1) / 2;
+        if (clocks) {
+            Require(status[3] && !status[4] && status[5] == passes && status[6] == pairs * passes &&
+                    status[7] == pairs * (passes - 1) && status[8] && status[9] && !status[10] && !status[11], "first score and movement per pair per tick");
+            Require(status[12] == passes && status[16] == passes && status[20] == scores * passes &&
+                    status[24] == scores * passes && status[28] == n * passes, "all five native phase counts");
+        } else Require(!status[3] && !status[12] && target == clone, "diagnostic-free clone restored");
+        if (bench) {
+            std::printf("stage n=%u ticks=%u clocks=%u reuse=%u ms/tick=%.4f hits=%u misses=%u pairs=%u retained=%u changed=%u moved=%u\n",
+                        n, passes, clocks, reuse, 1000. * elapsed / freq.QuadPart / passes, status[1], status[2], status[6], status[7], status[8], status[9]);
+            if (clocks) for (U i = 12; i < 32; i += 4) {
+                const double ns = 1.e9 * (status[i+2] + 4294967296. * status[i+3]) / freq.QuadPart / status[i+1];
+                std::printf("  phase=%u calls=%u samples=%u ns/call=%.2f ms/tick=%.4f\n", (i - 12) / 4, status[i], status[i+1], ns, ns * status[i] / passes / 1.e6);
+            }
+        }
+    }
 }
 static void TestAssignments() {
     Redirect(0x453680, &AllocateRows);
@@ -736,6 +835,8 @@ int main(int argc, char** argv) {
     TestCensus();
     BuildClones(bindings);
     TestScorer();
+    TestScoreMemo();
+    TestRebuild(argc == 3);
     TestAssignments();
     if (argc == 3) Benchmark();
     std::printf("native_ai_ctrl_geometry_oracle: %u checks, 0 failures\n", checks);

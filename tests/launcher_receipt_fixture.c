@@ -19,12 +19,16 @@ int wmain(int argc, wchar_t **argv)
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack", L"--no-army-queue-slots", L"--no-loco-worker-stores",
-                          L"--no-loco-tile-relinks", L"--no-loco-parked-workers"};
+                          L"--no-loco-tile-relinks", L"--no-loco-parked-workers", L"--no-army-samples"};
     if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
-        g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || !g_run.opt.army_solver_memo ||
+        g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || g_run.opt.army_samples || !g_run.opt.army_solver_memo ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_TILE_RELINKS) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_PARKED_WORKERS) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
+    wchar_t *diagnostics[] = {L"kntwr", L"--features", L"all", L"--no-ai-ctrl-memo", L"--ai-ctrl-phases"};
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args((int)_countof(diagnostics), diagnostics, &g_run.opt) ||
+        !g_run.opt.no_ai_ctrl_memo || !(g_run.opt.ai_ctrl_flags & KNTWR_AI_CTRL_PHASES)) return 1;
     g_run.have_status = TRUE;
     g_run.cfg.ai_prepass_flags = 72;
     for (int i = 1; i <= 2; ++i) {
@@ -46,6 +50,17 @@ int wmain(int argc, wchar_t **argv)
             LARGE_INTEGER frequency;
             if (!QueryPerformanceFrequency(&frequency)) return 1;
             const uint64_t hz = frequency.QuadPart;
+            uint32_t *linked = g_run.last.soldier_watcher_words + KNTWR_SOLDIER_LINKED_BASE;
+            for (unsigned j = 0; j < 3*KNTWR_LINKED_COUNT; ++j) {
+                linked[2*j] = j;
+                linked[2*j + 1] = 1;
+            }
+            uint32_t *after = g_run.last.soldier_watcher_words + KNTWR_SOLDIER_AFTER_SEARCH_BASE;
+            after[0] = 13; after[2] = 7;
+            for (unsigned j = 0; j < KNTWR_AFTER_COUNT; ++j) {
+                const uint64_t part[] = {j + 1, hz*(j + 2), (1ULL << 32) + j};
+                memcpy(after + 4 + 6*j, part, sizeof(part));
+            }
             const uint64_t phase[] = {2, 10*hz, 2049, hz, 2*hz, 3*hz, 4*hz};
             memcpy(two, phase, sizeof(phase));
             uint32_t *heavy = g_run.last.soldier_heavy_words;
@@ -78,8 +93,13 @@ int wmain(int argc, wchar_t **argv)
         copy.work[0].searches = 42;
         g_run.tick_log.written = KNTWR_TRACE_ENTRIES - 1;
         append_tick_log(&g_run, &copy);
+        for (uint32_t j = 0; j < KNTWR_ARMY_SAMPLE_WORDS; ++j) g_run.last.army_sample_words[j] = j + 1;
         if (!write_tick_log(&g_run)) return 1;
         g_run.cfg.ai_ctrl_flags = g_run.opt.ai_ctrl_flags | KNTWR_AI_TARGET_CULL;
+        if (i == 1) {
+            g_run.cfg.ai_ctrl_flags |= KNTWR_AI_CTRL_PHASES;
+            for (uint32_t j = 0; j < KNTWR_AI_CTRL_SCORE_WORDS; ++j) g_run.last.ai_ctrl_score_words[j] = j + 1;
+        } else ZeroMemory(g_run.last.ai_ctrl_score_words, sizeof(g_run.last.ai_ctrl_score_words));
         if (wcscpy_s(g_run.opt.receipt, _countof(g_run.opt.receipt), argv[i])) return 1;
         if (i == 2 && argc == 6) {
             FILE *file = NULL;
@@ -141,7 +161,7 @@ int wmain(int argc, wchar_t **argv)
         if (!write_receipt(&g_run, 0)) return 1;
         if (i == 1) {
             wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe", L"--no-soldier-node", L"--soldier-node-phases",
-                                L"--no-soldier-search-workers", L"--no-soldier-span-cache"};
+                                L"--no-soldier-search-workers", L"--no-soldier-span-cache", L"--no-soldier-linked-prefix"};
             LARGE_INTEGER frequency;
             ZeroMemory(&g_run.opt, sizeof(g_run.opt));
             if (parse_args((int)_countof(probe), probe, &g_run.opt) || !g_run.opt.soldier_tail_probe ||

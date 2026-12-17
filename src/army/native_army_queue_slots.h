@@ -2,6 +2,7 @@
 #include "formation/native_formation_batch.h"
 #include "formation/native_formation_solver.h"
 #include "native_army_solver.h"
+#include "native_army_samples.h"
 #include "kntwr_runtime.h"
 #include <windows.h>
 #include <atomic>
@@ -24,6 +25,9 @@ struct Job {
     nf::Piece pieces[maxPieces];
     nf::Result result;
     nf::Slot slots[ntw_solver::kMaxM];
+    kntwr_army_samples::Roster roster;
+    U included, vector;
+    float distance;
     bool ready;
 };
 constexpr U bytes = sizeof(Job) * maxJobs;
@@ -158,6 +162,22 @@ inline void __fastcall Compute(void* context, U index) {
     const U saved = _mm_getcsr();
     _mm_setcsr(j.mxcsr);
     j.ready = nf::Generate(j.input, j.slots, j.input.men, &j.result) == nf::kOk;
+    j.vector = 0;
+    if (j.ready && kntwr_army_samples::storage && j.result.count == j.input.men && j.roster.Read(j.formation + 0x18)) {
+        __m128 total = _mm_setzero_ps();
+        j.included = 0;
+        for (U k = 0; k < j.roster.n; ++k) {
+            const U m = j.roster.men[k];
+            if (*reinterpret_cast<const uint8_t*>(m + 0x1A8)) continue;
+            const auto& s = j.slots[k];
+            const auto dx = _mm_sub_ss(_mm_load_ss(reinterpret_cast<float*>(m + 0x48)), _mm_set_ss(s.x));
+            const auto dz = _mm_sub_ss(_mm_load_ss(reinterpret_cast<float*>(m + 0x50)), _mm_set_ss(s.z));
+            total = _mm_add_ss(total, _mm_sqrt_ss(_mm_add_ss(_mm_mul_ss(dx, dx), _mm_mul_ss(dz, dz))));
+            ++j.included;
+        }
+        j.distance = _mm_cvtss_f32(total);
+        j.vector = UINT32_MAX;
+    }
     _mm_setcsr(saved);
 }
 inline void Begin(U army, Dispatch dispatch, U pool) {
@@ -226,11 +246,33 @@ inline U __fastcall Generate(void* layout, void* edx, U out, U container, U widt
         }
         vector[2] = j.result.count;
         vector[4] = j.result.mark;
+        if (j.vector) j.vector = out;
         Add(Consumed);
         return out;
     }
     Add(Fallbacks);
     return reinterpret_cast<decltype(&Generate)>(D(D(l) + 0x24))(layout, edx, out, container, width, men);
+}
+// Assignment at 555CEB can reorder the same data array. Only reuse the
+// distance for the actual vector just emitted and the exact post-rebuild order.
+inline U __fastcall Distance(void* formation, void* edx, U vector, U threshold) {
+    namespace sample = kntwr_army_samples;
+    const U f = reinterpret_cast<U>(formation);
+    for (U i = 0; i < count; ++i) {
+        auto& j = jobs[i];
+        if (j.command != command || j.formation != f || j.vector != vector) continue;
+        j.vector = 0;
+        if (!j.roster.Matches(f + 0x18) || (_mm_getcsr() & ~63u) != j.mxcsr) break;
+        float limit;
+        memcpy(&limit, &threshold, 4);
+        const bool close = !j.included || limit > j.distance / static_cast<float>(j.included);
+        const U result = close ? D(D(D(f + 4) + 8) + 0x58) : 0;
+        *reinterpret_cast<U*>(f + 0x2784) = result;
+        sample::Add(sample::Distance);
+        return result;
+    }
+    sample::Add(sample::DistanceFallback);
+    return reinterpret_cast<decltype(&Distance)>(delta + 0x557C80)(formation, edx, vector, threshold);
 }
 inline U __fastcall Forced(void* self, void* edx, U container, U width, U flag, U selected) {
     kntwr_army_solver::CensusSnapshot before, after;

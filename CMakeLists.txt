@@ -238,7 +238,7 @@ if(KNTWR_BUILD_RUNTIME)
     army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp army/native_army_solver_workers.cpp
     formation/native_formation_solver.cpp formation/experimental_formation_rank.cpp
     brain2/native_brain_s0.cpp brain2/native_brain_locality.cpp brain2/native_unit_posture_engage.cpp
-    ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp ai/kntwr_planner_prepass.cpp
+    ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp ai/kntwr_ai_ctrl_phases.cpp ai/kntwr_planner_prepass.cpp
     loco/native_sweep.cpp loco/native_resolve.cpp loco/native_env.cpp
     brain2/native_unit_select.cpp brain2/native_unit_policy.cpp brain2/native_unit_fatigue.cpp ai/kntwr_planner_search.cpp
     ai/kntwr_spiral.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp

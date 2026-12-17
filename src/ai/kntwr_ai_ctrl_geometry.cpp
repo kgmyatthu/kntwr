@@ -25,19 +25,25 @@ struct ById {
         return id < b.id || (id == b.id && distance < b.distance);
     }
 };
-// Keep sorted ranks, not scores: the candidate rectangle threshold and dynamic bonuses remain native.
+// Only the geometric addend survives a refresh. The histogram, membership and shifts can change every round.
 constexpr U kRoundUnits = 256, kRoundRegions = 16;
 struct RoundRank {
     U pass, c, list, count, r, rx, rz, cw, mxControl, sticky;
     struct Input { U v, id, px, pz; } inputs[kRoundUnits];
     U sorted[kRoundUnits];
     ById byId[kRoundUnits];
+    U rectangle[9]; // R+20 through R+40, inclusive
+    U addend[kRoundUnits]; // zero = unobserved; minimum valid value is 20
+    U scoreSticky;
 };
 RoundRank g_rounds[kRoundRegions];
+U g_scorer, g_ordinal, g_hits, g_misses;
+bool g_memo;
 struct Rank {
     U list, count, cw, mxControl, sticky, gathered, expected;
     bool ready, rejected, scanning, checking, bypass;
     RoundRank* reused;
+    RoundRank* scoreRow;
     U excluded;
     bool tried, deferred;
 };
@@ -133,7 +139,7 @@ void Region(U r) {
     g_r = r; g_rx = rx; g_rz = rz; g_rValid = 1;
     if (++g_dgen == 0) { std::memset(g_e, 0, sizeof g_e); g_dgen = 1; }
     g_rank.gathered = 0; g_rank.ready = g_rank.rejected = false;
-    g_rank.reused = nullptr; g_rank.tried = false;
+    g_rank.scoreRow = g_rank.reused = nullptr; g_rank.tried = false;
 }
 
 // Positive normal binary32 has unsigned bit order; both zero encodings have the same rank.
@@ -163,7 +169,19 @@ struct alignas(16) Fx {
 static_assert(sizeof(Fx) == 512 && offsetof(Fx, mx) == 24, "FXSAVE layout");
 
 RoundRank& RoundSlot(U r) {
-    return g_rounds[((r >> 4) * 2654435761u) >> 28];
+    const U start = ((r >> 4) * 2654435761u) >> 28;
+    if (!g_memo) return g_rounds[start];
+    const U pass = ai_ctrl_batch_current()->pass;
+    for (U i = 0; i < kRoundRegions; ++i) {
+        RoundRank& row = g_rounds[(start + i) % kRoundRegions];
+        if (!row.count || row.pass != pass || row.r == r) return row;
+    }
+    return g_rounds[start];
+}
+void ResetAddends(RoundRank& row) {
+    std::memcpy(row.rectangle, reinterpret_cast<void*>(row.r + 0x20), sizeof row.rectangle);
+    std::memset(row.addend, 0, row.count * sizeof(U));
+    row.scoreSticky = 0;
 }
 void SaveRound(U c) {
     if (g_rank.count > kRoundUnits) return;
@@ -178,6 +196,11 @@ void SaveRound(U c) {
     }
     std::memcpy(row.sorted, g_sorted, row.count * sizeof(U));
     std::memcpy(row.byId, g_byId, row.count * sizeof(ById));
+    if (g_memo) {
+        ResetAddends(row);
+        g_rank.scoreRow = &row;
+        g_rank.deferred = false; // a complete new gather supersedes a partially matched row
+    }
 }
 // 7B1495 skips equal IDs before touching V+ADC. Validate those poses only when first needed.
 bool MatchRound(const RoundRank& row, U id, bool deferred) {
@@ -205,7 +228,7 @@ void TryRound(U c, U id, U sticky) {
         if (g_rank.reused && g_rank.deferred && id != g_rank.excluded) {
             g_rank.deferred = false;
             if (!MatchRound(*g_rank.reused, id, true)) {
-                g_rank.reused = nullptr;
+                g_rank.scoreRow = g_rank.reused = nullptr;
                 ++g_st.round_misses;
             }
         }
@@ -225,6 +248,11 @@ void TryRound(U c, U id, U sticky) {
     }
     g_rank.reused = &row;
     g_rank.sticky |= row.sticky;
+    if (g_memo) {
+        if (std::memcmp(row.rectangle, reinterpret_cast<void*>(row.r + 0x20), sizeof row.rectangle))
+            ResetAddends(row);
+        g_rank.scoreRow = &row;
+    }
 }
 U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
     const U count = c && c == reinterpret_cast<U>(ai_ctrl_batch_current()->C) ? Rd(c + 0xC) : 0;
@@ -266,6 +294,12 @@ U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
     const ById* begin = std::lower_bound(byId, byId + count, ById{id, 0});
     const ById* end = std::lower_bound(begin, byId + count, ById{id, t});
     const U result = count - closer + static_cast<U>(end - begin);
+    RoundRank* row = g_rank.scoreRow;
+    if (row && !g_rank.deferred && g_ordinal < count && row->inputs[g_ordinal].v == uThis - 0x10) {
+        // 7B1430/40: ordered T > 40000, else T > 10000. Save flags raised by this rectangle too.
+        row->addend[g_ordinal] = result + (t > 0x471c4000u ? 20 : t > 0x461c4000u ? 40 : 60);
+        row->scoreSticky |= Sticky(fx.sw, fx.mx);
+    }
     if (g_mode & kModeVerify) {
         g_rank.expected = result; g_rank.checking = true;
         return kScan;
@@ -275,7 +309,57 @@ U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
     ai_ctrl_batch_set_region(reinterpret_cast<void*>(r));
     return result;
 }
+
+// 7B12CA..7B13E6 and 7B1514..7B154C. Match the native modular additions (including
+// duplicate members), signed comparisons and logical shifts, not a signed C++ sum.
+U Score(U n, U u, const U* hist, U addend) {
+    U score = Rd(n + 0x138) + addend;
+    const U count = Rd(n + 0x28);
+    for (U i = 0; i < count; ++i)
+        score += Rd(Rd(n + 0x2C) + 4 * i) == u ? 60u : 0u;
+    const U a = Rd(n + 0x144), b = Rd(n + 0x140), x = Rd(n + 0x12C), y = Rd(n + 0x130);
+    using Eligible = unsigned char(__thiscall*)(U);
+    if (int32_t(a) > int32_t(x) && (hist[4] || hist[5]) &&
+        reinterpret_cast<Eligible>(g_imageBase + 0x15ABF0)(u)) score += 40;
+    if (int32_t(b) > int32_t(y) && (hist[6] || hist[2]) && Rd(Rd(u + 0x2C) + 0x20) == 8) score += 40;
+    if (*reinterpret_cast<const unsigned char*>(Rd(u + 0xADC) + 0x278D)) score >>= 2;
+    if (int32_t(x + y) > int32_t(2 * (a + b))) score >>= 2;
+    return score;
+}
+
+U __fastcall MemoScore(U n, U ordinal, U u, U c) {
+    // After each refresh the first native clone call resolves R and validates every slot.
+    // A different ID must also have forced validation of the excluded poses. From then to
+    // the next retire the only intervening calls are read-only filters and private top-two.
+    const RoundRank* row = g_rank.scoreRow;
+    if (row && !g_rank.deferred && !g_rank.rejected && !g_off && ordinal < row->count &&
+        row->addend[ordinal] && row->inputs[ordinal].v == u && ai_ctrl_batch_current()->N == reinterpret_cast<void*>(n)) {
+        Fx fx;
+        _fxsave(reinterpret_cast<unsigned char*>(&fx));
+        if (!fx.tags && !(fx.sw & 0x3a40u) && fx.cw == row->cw && (fx.mx & ~0x3fu) == row->mxControl &&
+            !((row->sticky | row->scoreSticky) & ~Sticky(fx.sw, fx.mx))) {
+            if (const U* hist = kntwr_ai_ctrl::CurrentHistogram(c)) {
+                ++g_hits;
+                return Score(n, u, hist, row->addend[ordinal]);
+            }
+        }
+    }
+    ++g_misses;
+    g_ordinal = ordinal;
+    return reinterpret_cast<U(__thiscall*)(U,U,U)>(g_scorer)(n, u, c);
+}
 }  // namespace
+
+uint32_t Scorer(U clone, bool memo) {
+    g_scorer = clone;
+    g_memo = memo;
+    return memo ? reinterpret_cast<U>(&MemoScore) : clone;
+}
+void ScoreCounts(volatile U* row) {
+    row[0] = g_memo;
+    row[1] = g_hits;
+    row[2] = g_misses;
+}
 
 uint32_t __fastcall RankStep(uint32_t c, uint32_t uThis, uint32_t r, uint32_t thresholdBits) {
     if (!(g_mode & kModeLive) || g_off) return kScan;
@@ -460,6 +544,7 @@ void Configure(bool census, bool live, bool verify) {
     if (g_mode) ai_ctrl_batch_register_retire(&Retire);
 }
 void Reset() {
+    g_hits = g_misses = 0; g_memo = false;
     std::memset(&g_st, 0, sizeof g_st); std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs);
     g_off = 0; g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
     for (auto& row : g_rounds) row.count = 0;

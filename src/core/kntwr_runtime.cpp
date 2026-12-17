@@ -23,6 +23,7 @@
 #include "ai/kntwr_ai_async2.h"
 #include "ai/kntwr_ai_ctrl_batch.h"
 #include "ai/kntwr_ai_ctrl_geometry.h"
+#include "ai/kntwr_ai_ctrl_phases.h"
 #include "kntwr_guard.h"
 #include "kntwr_entry_patch.h"
 #include "native_workload.h"
@@ -1204,11 +1205,17 @@ bool ArmyBoundsRoute() {
 }
 bool ArmyBoundsEpoch() { return ArmyBoundsRoute() && SolverEpoch() && (epochMask&kSimulation); }
 U armyUnitEntry; // resident ARMY_UNIT or its private, timed copy; only reached inside an owner epoch
+void SampleArmy() {
+    if(kntwr_army_samples::pending && ArmyBoundsEpoch())
+        kntwr_army_samples::Begin(kntwr_army_samples::pending,&ntw_pool_dispatch,Address(&pool));
+}
 U __fastcall PhaseUnitGate(void* unit) {
+    SampleArmy();
     const U entry=Epoch(kManagerRouted) ? armyUnitEntry : V(0x581f30);
     return reinterpret_cast<kntwr_army_unit::Native>(entry)(unit);
 }
 U __fastcall ArmyBoundsUnitGate(void* unit) {
+    SampleArmy();
     const U entry=ArmyBoundsEpoch() ? clones.entries[KNTWR_CLONE_ARMY_UNIT] : V(0x581f30);
     return reinterpret_cast<kntwr_army_unit::Native>(entry)(unit);
 }
@@ -1244,6 +1251,8 @@ U __fastcall ArmyStageGate(void* container) {
     kntwr_army_solver_workers::PrefetchArmy(container);
     const bool slots=(config.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS) && SolverEpoch();
     if(slots) kntwr_army_queue_slots::Begin(Address(container),&ntw_pool_dispatch,Address(&pool));
+    const bool samples=kntwr_army_samples::storage && ArmyBoundsEpoch();
+    if(samples) kntwr_army_samples::pending=Address(container); // after 580390's preparation passes, at the first unit gate
     const auto native=reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UPDATE]);
     const bool parallel=ArmyParallelEpoch();
     // Only active interference blocks Stage B. Dormant --battle-dod solver request bits
@@ -1251,6 +1260,7 @@ U __fastcall ArmyStageGate(void* container) {
     if (parallel) kntwr_army_parallel::BeginStage(container,world.model,StormEpoch() || WorkerRoute2Epoch());
     const U result=Epoch(KNTWR_ARMY_UNIT_SHADOW) ? kntwr_army_unit::Stage(container,world.model,native) : native(container);
     if (parallel) kntwr_army_parallel::EndStage();
+    if(samples) kntwr_army_samples::End();
     if(slots) kntwr_army_queue_slots::End();
     return result;
 }
@@ -1283,12 +1293,12 @@ U __fastcall StormUnitGateAlternate(void* unit) {
 }
 U __fastcall ArmyPrepGate(void* unit) {
     const U entry=ArmyBoundsEpoch() ? clones.entries[KNTWR_CLONE_ARMY_PREP_BOUNDS] : V(0x57f070);
-    const auto native=kntwr_unit_phases::timingEnabled ? kntwr_unit_phases::Preparation(entry) :
+    const auto native=(kntwr_unit_phases::timingEnabled || kntwr_army_samples::storage) ? kntwr_unit_phases::Preparation(entry) :
         reinterpret_cast<kntwr_army_storm::Native>(entry);
     return StormEpoch() ? kntwr_army_storm::Call(kntwr_army_storm::BPrep,unit,native) : native(unit);
 }
 U __fastcall ArmyFormationGate(void* unit) {
-    const auto native=kntwr_unit_phases::timingEnabled ? &kntwr_unit_phases::Formation :
+    const auto native=(kntwr_unit_phases::timingEnabled || kntwr_army_samples::storage) ? &kntwr_unit_phases::Formation :
         reinterpret_cast<kntwr_army_storm::Native>(V(0x585d50));
     // Census epoch: the residual module's exact port of 0x585D50 runs instead of the original (still one inclusive BFormation
     // bracket of the same native work; the port brackets every [vtbl+0xC] callee, native_formation_residual.h).
@@ -4140,6 +4150,7 @@ U __fastcall TickGateBody(void* model, void* edx, U a, U b) {
     kntwr_grid_census_site=0;
     if (currentMask&KNTWR_GRID_CENSUS) kntwr_grid_census_tick(modelTick);
     if (currentMask&KNTWR_AI_CENSUS) kntwr_ai_census::Tick();
+    if (config.ai_ctrl_flags&KNTWR_AI_CTRL_PHASES) kntwr_ai_ctrl_phases::Tick();
     if (currentMask&KNTWR_BRAIN) BrainStateBeginTick();
     // Tick core census (trace flags bits 3..31) and opt-in placement (KNTWR_TICK_PCORE / KNTWR_TICK_CORE_AB): a hard affinity for the
     // tick body only, restored first thing in the __finally below. Placement never touches engine state or order.
@@ -5106,6 +5117,7 @@ void SnapshotArmySolver() {
     kntwr_army_regroup::Snapshot(kntwr_state.army_regroup_words);
     kntwr_army_solver::QueuePackSnapshot(kntwr_state.queue_pack_words);
     kntwr_army_queue_slots::Snapshot(kntwr_state.army_queue_words);
+    kntwr_army_samples::Snapshot(kntwr_state.army_sample_words);
     U words[KNTWR_ARMY_SOLVER_WORDS];
     if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) {
         const U sequence=rankSnapshotSequence.load(std::memory_order_acquire);
@@ -5133,6 +5145,8 @@ void SnapshotAiCtrl() {
     kntwr_claim_once::Snapshot(row+24);
     static_assert(kntwr_ai_ctrl_geometry::kStatusWords==KNTWR_AI_CTRL_GEOMETRY_WORDS, "geometry snapshot fills its own row");
     kntwr_ai_ctrl_geometry::FillStatus(const_cast<U*>(kntwr_state.ai_ctrl_geometry_words));
+    kntwr_ai_ctrl_geometry::ScoreCounts(kntwr_state.ai_ctrl_score_words);
+    kntwr_ai_ctrl_phases::Snapshot(kntwr_state.ai_ctrl_score_words);
     static_assert(kntwr_prepass::kCensusWords==KNTWR_AI_PREPASS_CENSUS_WORDS, "census snapshot writes exactly the status row");
     kntwr_prepass::CensusSnapshot(kntwr_state.ai_prepass_census_words); // --ai-prepass-*: same three poll/stop sites; all zero without the flags
     static_assert(kntwr_poly::kWords==KNTWR_AI_POLY_WORDS && kntwr_record_test::kWords==KNTWR_AI_RECORD_TEST_WORDS, "poly + record-test rows fill the prepass status row");
@@ -5146,6 +5160,7 @@ bool BuildClones() {
     if (clones.allocation) {
         privateSystemBody=clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY];
         if ((config.enabled_mask&KNTWR_GRID_CENSUS) && !clonesCensus) { RecordError(CloneError,0x7f000001u); return false; }
+        if (config.ai_ctrl_flags&KNTWR_AI_CTRL_PHASES) kntwr_ai_ctrl_phases::Build(clones,delta);
         return true;
     }
     U bindings[KNTWR_BIND_COUNT]={};
@@ -5281,6 +5296,7 @@ bool BuildClones() {
         RecordError(CloneError,detail);
         return false;
     }
+    if (config.ai_ctrl_flags&KNTWR_AI_CTRL_PHASES) kntwr_ai_ctrl_phases::Build(clones,delta);
     bitmapImage=imageBase;
     if(!BitmapCloneHash(bitmapCloneHash)) { RecordError(CloneError,KNTWR_CLONE_AVOID_51F150); return false; }
     privateSystemBody=clones.entries[KNTWR_CLONE_AVOID_5A8A60_BODY];
@@ -5716,6 +5732,7 @@ void SampleMemoryStorage() {
         kntwr_unit_neighbors::StorageBytes()+
         kntwr_army_regroup::StorageBytes()+
         (kntwr_army_queue_slots::jobs ? kntwr_army_queue_slots::bytes : 0)+
+        (kntwr_army_samples::storage ? sizeof(kntwr_army_samples::Storage) : 0)+
         static_cast<U>(kntwr_army_solver::StorageBytes())+ // solver workspace (allocated at kntwr_army_solver::Start, freed at Stop)
         static_cast<U>(kntwr_army_solver_workers::StorageBytes())+ // opt-in batch arena plus per-participant workspaces
         kntwr_alloc_census::StorageBytes()+ // alloc census open-addressing tables (allocated at Start, freed at Stop)
@@ -5786,11 +5803,15 @@ bool StartModules() {
     if(!kntwr_army_queue_slots::Start(delta,slots,clones.entries[KNTWR_CLONE_SOLVER_57AFC0])) {
         RecordError(StorageError,KNTWR_ARMY_QUEUE_SLOTS); return false;
     }
-    if(timed || slots) {
+    const bool samples=(config.scheduling_flags&KNTWR_ARMY_SAMPLES)!=0;
+    if(samples && !VirtualBudget(sizeof(kntwr_army_samples::Storage))) return false;
+    if(!kntwr_army_samples::Start(delta,samples)) { RecordError(StorageError,KNTWR_ARMY_SAMPLES); return false; }
+    if(timed || slots || samples) {
         const bool solver=!BattleDod() && ((config.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) ||
             (config.army_solver_flags&(KNTWR_ARMY_SOLVER_WORKERS|KNTWR_FORMATION_RANK_FLAGS)));
         armyUnitEntry=kntwr_unit_phases::Start(armyUnitEntry,delta,solver ? clones.entries[KNTWR_CLONE_SOLVER_581AE0] : 0,
-            timed,slots ? &kntwr_army_queue_slots::Generate : nullptr,slots ? FnAddress(&kntwr_army_queue_slots::Forced) : 0);
+            timed,slots ? &kntwr_army_queue_slots::Generate : nullptr,slots ? FnAddress(&kntwr_army_queue_slots::Forced) : 0,
+            samples && slots ? FnAddress(&kntwr_army_queue_slots::Distance) : 0);
         if(!armyUnitEntry) { RecordError(CloneError,KNTWR_CLONE_ARMY_UNIT); return false; }
     }
     const U mask=(config.enabled_mask&~static_cast<U>(Load(&budgetDisabledMask)))&
@@ -5804,7 +5825,7 @@ bool StartModules() {
     const bool snapshotWorkers=(config.scheduling_flags&KNTWR_SNAPSHOT_WORKERS)!=0;
     const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
     const U poolMask=KNTWR_PATH|KNTWR_BALLISTICS|KNTWR_VISUAL|KNTWR_COLLIDE|KNTWR_LOCO|KNTWR_SOLDIER_TAIL;
-    const ULONGLONG stacks=(((mask&poolMask) || brainParallel || brainUnitPool || solverWorkers || slots || snapshotWorkers || armyParallel) ? static_cast<ULONGLONG>(config.workers)*
+    const ULONGLONG stacks=(((mask&poolMask) || brainParallel || brainUnitPool || solverWorkers || slots || samples || snapshotWorkers || armyParallel) ? static_cast<ULONGLONG>(config.workers)*
         defaultStackBytes : 0)+((mask&KNTWR_AI_ASYNC) ? 1u<<20 : 0);
     if(!VirtualBudget(stacks)) return false;
     if (mask&KNTWR_SOLDIER_TAIL) kntwr_soldier_tail::Reset();
@@ -5817,7 +5838,7 @@ bool StartModules() {
         !kntwr_brain_locality::StorageBytes() &&
         !VirtualBudget(kntwr_brain_locality::RequiredStorageBytes())) return false;
     if ((mask & KNTWR_BRAIN2) && !Brain2Start()) return false;
-    if (((mask & poolMask) || brainParallel || brainUnitPool || solverWorkers || slots || snapshotWorkers || armyParallel) &&
+    if (((mask & poolMask) || brainParallel || brainUnitPool || solverWorkers || slots || samples || snapshotWorkers || armyParallel) &&
         !StartPool()) return false;
     if (snapshotWorkers) {
         const kntwr_snapshot_workers::Binding binding={delta,&ntw_pool_dispatch,&pool,0,0};
@@ -5870,7 +5891,7 @@ bool StartModules() {
                                                  (config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) ? &kntwr_form_residual::NoteLimitedSolve : nullptr,
                                                  formationRank ? 0u : clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted,
                                                  (config.army_solver_flags&KNTWR_FORMATION_RANK_ADMISSION_CENSUS) ? 1u : 0u,
-                                                 (config.army_solver_flags&KNTWR_ARMY_QUEUE_PACK)!=0};
+                                                 (config.army_solver_flags&KNTWR_ARMY_QUEUE_PACK)!=0,samples};
         if (!kntwr_army_solver::Start(binding)) {
             const U solverFlag = config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW);
             RecordError(ModuleError,solverFlag ? solverFlag : config.army_solver_flags);
@@ -6461,6 +6482,7 @@ bool StopModules() {
     SampleCounters();
     kntwr_unit_phases::Stop();
     kntwr_army_queue_slots::Stop();
+    kntwr_army_samples::Stop();
     PublishSnapshotWorkers();
     kntwr_snapshot_workers::Stop(); // tick and visual owners drained; final counters remain published
     if(BattleDod()) {
@@ -6682,6 +6704,7 @@ void ConfigureTimerRoutes() {
         routes[13]=dod ? 8u : (config.enabled_mask&KNTWR_LOCO) ? 7u : 1u;
         routes[18]=((config.enabled_mask&KNTWR_ARMY_UNIT_SHADOW) ||
                     (config.scheduling_flags&KNTWR_ARMY_PARALLEL) ||
+                    (config.scheduling_flags&KNTWR_ARMY_SAMPLES) ||
                     (config.army_solver_flags&(KNTWR_ARMY_SOLVER_WORKERS|KNTWR_ARMY_QUEUE_SLOTS))) ? 9u : 1u;
         routes[33]=(config.enabled_mask&KNTWR_AI_CTRL) ? 10u : ai2 ? 11u : 1u;
         routes[34]=ai2 ? 14u : async ? 13u : 12u;
@@ -6740,10 +6763,13 @@ bool Activate(const World& candidate) {
     // --ai-ctrl-*: site 33 runs the AI_CONTROLLER clone, whose rebuild gate is retargeted to the AI_CTRL_REBUILD clone (the census
     // gate keeps counting). Reset -> geometry Configure (registers its retire) precede the first batch.
     const U aiCtrl=config.ai_ctrl_flags&KNTWR_AI_CTRL_MODE_MASK; // bit 8 is --ai-claim-once, not an --ai-ctrl mode
-    kntwr_ai_ctrl::Reset(aiCtrl,delta,clones.entries[KNTWR_CLONE_AI_CTRL_SCORER]);
     kntwr_ai_ctrl_geometry::Reset();
+    const U reuse=KNTWR_AI_CTRL_GEOMETRY|KNTWR_AI_CTRL_HISTOGRAM;
+    const bool memo=(aiCtrl&(reuse|KNTWR_AI_CTRL_VERIFY))==reuse && !(config.scheduling_flags&KNTWR_NO_AI_CTRL_MEMO);
+    const U scorer=kntwr_ai_ctrl_geometry::Scorer(clones.entries[KNTWR_CLONE_AI_CTRL_SCORER],memo);
+    kntwr_ai_ctrl::Reset(aiCtrl,delta,kntwr_ai_ctrl_phases::Scorer(scorer));
     kntwr_ai_ctrl_geometry::Configure((aiCtrl&KNTWR_AI_CTRL_CENSUS)!=0,(aiCtrl&KNTWR_AI_CTRL_GEOMETRY)!=0,(aiCtrl&KNTWR_AI_CTRL_VERIFY)!=0);
-    kntwr_ai_census::Retarget(6,aiCtrl ? clones.entries[KNTWR_CLONE_AI_CTRL_REBUILD] : V(0x7492F0));
+    kntwr_ai_census::Retarget(6,aiCtrl ? kntwr_ai_ctrl_phases::Rebuild(clones.entries[KNTWR_CLONE_AI_CTRL_REBUILD]) : V(0x7492F0));
     aiControllerOriginal=((config.enabled_mask&KNTWR_AI_CENSUS) || aiCtrl) ? clones.entries[KNTWR_CLONE_AI_CONTROLLER] : V(0x7C8BD0);
     siteCallees[33]=(config.enabled_mask&KNTWR_AI_CTRL) ? FnAddress(&ControllerGate) :
         (config.enabled_mask&KNTWR_AI_ASYNC2) ? FnAddress(&Ai2ControllerGate) : aiControllerOriginal;
@@ -6815,7 +6841,8 @@ bool Activate(const World& candidate) {
     const bool armyParallel=(config.scheduling_flags&KNTWR_ARMY_PARALLEL)!=0;
     const bool solverWorkers=(config.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS)!=0;
     const bool armyStorm=(config.va_watch_flags&KNTWR_ARMY_STORM_CENSUS)!=0; // exclusive with armyUnit (validated)
-    siteCallees[18]=(armyUnit || solverWorkers || armyParallel || (config.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS)) ?
+    siteCallees[18]=(armyUnit || solverWorkers || armyParallel || (config.scheduling_flags&KNTWR_ARMY_SAMPLES) ||
+                     (config.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS)) ?
         FnAddress(&ArmyStageGate) : clones.entries[KNTWR_CLONE_ARMY_UPDATE];
     const U ordinaryUnit=(config.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) ? FnAddress(&PhaseUnitGate) :
         ArmyBoundsRoute() ? FnAddress(&ArmyBoundsUnitGate) : V(0x581f30);
@@ -7623,7 +7650,7 @@ static U StartImpl(void* raw) {
         ((next.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) &&
          !(next.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW))) ||
         ((next.scheduling_flags&(KNTWR_SOLDIER_TAIL_PROBE|KNTWR_SOLDIER_NODE_PHASES|KNTWR_NO_SOLDIER_NODE|
-                                 KNTWR_NO_SOLDIER_SEARCH_WORKERS|KNTWR_NO_SOLDIER_SPAN_CACHE)) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
+                                 KNTWR_NO_SOLDIER_SEARCH_WORKERS|KNTWR_NO_SOLDIER_SPAN_CACHE|KNTWR_NO_SOLDIER_LINKED_PREFIX)) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
         ((next.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) && (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id)) ||
         ((next.enabled_mask&KNTWR_SOLDIER_TAIL) &&
          ((next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2|KNTWR_AI_ASYNC2|KNTWR_FORMATION)) || next.brain_flags ||
@@ -7639,6 +7666,10 @@ static U StartImpl(void* raw) {
         ((next.army_solver_flags&KNTWR_ARMY_SOLVER_WORKERS) &&
             (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id || !next.workers)) ||
         ((next.army_solver_flags&(KNTWR_ARMY_QUEUE_PACK|KNTWR_ARMY_QUEUE_SLOTS)) && !(next.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO)) ||
+        ((next.scheduling_flags&KNTWR_ARMY_SAMPLES) &&
+            (!next.workers || !(next.enabled_mask&kSimulation) || !(next.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO) ||
+             (next.enabled_mask&KNTWR_ARMY_UNIT_SHADOW) || (next.va_watch_flags&KNTWR_ARMY_STORM_CENSUS) ||
+             (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
         ((next.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS) &&
             (!next.workers || (next.scheduling_flags&KNTWR_BATTLE_DOD) || (next.enabled_mask&KNTWR_FORMATION))) ||
         ((next.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS)==KNTWR_FORMATION_RANK_FLAGS) ||
@@ -7748,6 +7779,7 @@ static U StartImpl(void* raw) {
     kntwr_ai_census::Reset((config.enabled_mask&KNTWR_AI_CENSUS)!=0,imageBase,imageSize,delta,config.main_thread_id,&tickInProgress,&aiThreadId,&kntwr_grid_census_site);
     kntwr_ai_async2::Reset(false,delta,&tickOwner,&aiThreadId); // zero row until a generation activates
     kntwr_ai_ctrl::Reset(0,delta,0); kntwr_ai_ctrl_geometry::Reset(); // zero rows until a generation activates (Activate configures)
+    kntwr_ai_ctrl_phases::Reset();
     { const kntwr_prepass::Targets none={}; kntwr_prepass::CensusReset(0,none,1); } // zero row until a generation activates
     memset(memoryWords,0,sizeof(memoryWords));
     memoryWords[KNTWR_MEM_VERSION]=4;
@@ -7836,6 +7868,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_BRAIN_UNIT_POLICY_WORDS;++i) kntwr_state.brain_unit_policy_words[i]=0;
     for (U i=0;i<KNTWR_AI_CTRL_REUSE_WORDS;++i) kntwr_state.ai_ctrl_reuse_words[i]=0;
     for (U i=0;i<KNTWR_AI_CTRL_GEOMETRY_WORDS;++i) kntwr_state.ai_ctrl_geometry_words[i]=0;
+    for (U i=0;i<KNTWR_AI_CTRL_SCORE_WORDS;++i) kntwr_state.ai_ctrl_score_words[i]=0;
     for (U i=0;i<KNTWR_RENDER_DIAGNOSTIC_WORDS;++i) kntwr_state.render_diagnostic_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_STAGE_WORDS;++i) kntwr_state.brain_stage_words[i]=0;
     if(config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::Reset();
@@ -7870,6 +7903,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_QUEUE_PHASE_WORDS;++i) kntwr_state.queue_phase_words[i]=0;
     for (U i=0;i<KNTWR_QUEUE_PACK_WORDS;++i) kntwr_state.queue_pack_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_QUEUE_WORDS;++i) kntwr_state.army_queue_words[i]=0;
+    for (U i=0;i<KNTWR_ARMY_SAMPLE_WORDS;++i) kntwr_state.army_sample_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_NODE_WORDS;++i) kntwr_state.soldier_node_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_HOT_WORDS;++i) kntwr_state.brain_hot_words[i]=0;
     if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {

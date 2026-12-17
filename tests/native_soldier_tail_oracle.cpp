@@ -464,6 +464,175 @@ void WatcherReleases() {
     assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
 }
 
+void __fastcall MoveNext(B* actor, void*) {
+    assert(GetCurrentThreadId() == owner);
+    Put(reinterpret_cast<B*>(Get<U>(actor, 4)), 0x48, 14.5f);
+}
+
+void LinkedBegins() {
+    phase = "linked watcher reissue and rejected route";
+    constexpr U n = 513;
+    std::vector<Actor> actors(n);
+    U entries[n], paths[0x710/4]{}, grid[16]{}, polygons[24]{}, request[0x70/4]{};
+    B list[0x268]{};
+    Put(list, 0x260, n); Put(list, 0x264, A(entries));
+    paths[0] = request[1] = A(world->root.data());
+    Put(grid, 0x38, paths[0]); Put(grid, 0x3c, A(polygons));
+    DWORD old;
+    for (U va : {0x1841bb8u, 0x14d0a6cu}) assert(VirtualProtect(At(va), 32, PAGE_READWRITE, &old));
+    nodeTls[0] = 1;
+    Put(At(0x1841bb8), 0, U(_tls_index));
+    Put(At(0x14d0a7c), 0, 0x80000000u);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->model.data(), 0xb4, A(paths)); Put(world->model.data(), 0xb8, A(grid));
+    for (U i = 0; i < n; ++i) {
+        Init(actors[i], i);
+        auto* a = actors[i].a;
+        entries[i] = A(a);
+        a[0x30] = 1;
+        Put(a, 0x44, A(paths)); Put(a, 0x394, paths[0]); Put(a, 0x39c, A(request));
+        Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u);
+        Put(a, 0x2cc, A(a)); Put(a, 0x2d0, A(a + 0x228));
+        a[0x35d] = i & 1;
+        B descriptor[0x2c]{};
+        Put(descriptor, 0, 12.25f); Put(descriptor, 4, 4.f); Put(descriptor, 8, 11.f);
+        Put(descriptor, 0x14, 0x1234u); Put(descriptor, 0x18, 4u); Put(descriptor, 0x1c, i & 1);
+        Put(descriptor, 0x20, 1.f); Put(descriptor, 0x24, 5.f); descriptor[0x28] = (i >> 1) & 1;
+        reinterpret_cast<void(__thiscall*)(B*,B*)>(At(0x6533e0))(a, descriptor);
+    }
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    const auto initial = actors;
+    const auto reset = [&] {
+        std::memcpy(actors.data(), initial.data(), sizeof(Actor)*n);
+        request[2] = n + 1;
+        Put(paths, 0x6e4, 0u); Put(paths, 0x700, 0u);
+        ResetFp();
+    };
+    reset();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+    const auto expected = actors;
+    assert(request[2] == 1 && Get<U>(paths, 0x700) == n && Get<U>(actors[0].a, 0x390) == 7);
+    assert(actors[0].a[0x35c] == 1 && actors[0].a[0x234] == 1);
+    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_NO_SOLDIER_LINKED_PREFIX}) {
+        StartPool(workers);
+        volatile LONG depth = 0;
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        for (U stage = 0; stage < 3; ++stage) {
+            reset();
+            if (stage == 1) {
+                Put(actors[0].a, 0x2d8, n + 1);
+                Put(actors[1].a, 0x2c, n + 2);
+            }
+            kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
+            Stats words{};
+            words.Read();
+            const auto* w = words.watcher + KNTWR_SOLDIER_LINKED_BASE + 4*KNTWR_LINKED_COUNT;
+            assert(w[2*KNTWR_LINKED_steps] == n && w[2*KNTWR_LINKED_installed] == n);
+            assert(w[2*KNTWR_LINKED_repeated] == (stage ? n-1 : 0));
+            assert(w[2*KNTWR_LINKED_reissued] == (stage ? 1u : 0u));
+            assert(w[2*KNTWR_LINKED_same_watcher] == (stage ? n-2 : 0));
+            assert(w[2*KNTWR_LINKED_uses] == (flags ? 0 : n) && w[2*KNTWR_LINKED_fallbacks] == (flags ? n : 0));
+            assert(w[2*KNTWR_LINKED_failed] == n && w[2*KNTWR_LINKED_released] == n && !w[2*KNTWR_LINKED_allocated]);
+            assert(request[2] == 1 && Get<U>(paths, 0x700) == n && Get<U>(paths, 0x6e4) == n);
+            for (U i = stage == 1 ? 2 : 0; i < n; ++i) {
+                // 816A05 defines only the low byte of the final options word.
+                std::memcpy(actors[i].a + 0x421, expected[i].a + 0x421, 3);
+                CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+            }
+        }
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+    // A preceding opaque call can change a request input after phase A
+    // without changing the soldier serial or the watcher's generation.
+    U table[]{0, 0, 0, reinterpret_cast<U>(&MoveNext)};
+    for (U workers : {1u, 3u}) {
+        reset();
+        Put(actors[0].a, 0, A(table)); Put(actors[0].a, 4, entries[1]);
+        StartPool(workers);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, nullptr);
+        kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
+        Stats words{};
+        words.Read();
+        const auto* w = words.watcher + KNTWR_SOLDIER_LINKED_BASE;
+        assert(w[2*KNTWR_LINKED_uses] == n-2 && w[2*KNTWR_LINKED_fallbacks] == 1);
+        assert(actors[1].a[0x35c] && Get<U>(paths, 0x700) == n-1 && request[2] == 2);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+    // Native 67A790 lookup, 7FD070 projection and 8022B5 same-cell
+    // allocation. A second stock pass reuses the first pass's requests.
+    phase = "linked adjusted destination, allocation and reuse";
+    U queue[1]{}, dirty{}, hits[4]{}, lookup[32*32*2]{}, ring[24]{}, polygon[48]{}, cell=A(polygon);
+    U methods[] = {A(At(0x7ff170))}, coefficient[4]{}, classes[32]{};
+    assert(VirtualProtect(At(0x15adb74), 0x2030, PAGE_READWRITE, &old));
+    Put(At(0x15adb74), 0, 1u); Put(At(0x15adb78), 0, A(queue));
+    Put(At(0x15afb94), 0, 1u); Put(At(0x15afb9c), 0, A(&dirty));
+    Put(At(0x15adb88), 0, 0x80000000u); Put(At(0x15afba0), 0, 0x80000000u);
+    Put(At(0x14d0a70), 0, 4u); Put(At(0x14d0a78), 0, A(hits));
+    Put(grid, 0, A(lookup)); Put(grid, 8, 5u); Put(grid, 12, 32u);
+    Put(grid, 0x10, 16u); Put(grid, 0x14, 31u); Put(grid, 0x24, 0.25f);
+    Put(polygon, 8, A(ring)); Put(polygon, 12, A(methods)); Put(polygon, 16, 1u);
+    Put(ring, 8, A(ring)); Put(polygons, 0x4c, 1u); Put(polygons, 0x50, A(&cell));
+    Put(coefficient, 12, 1.75f); Put(classes, 0x5c + Get<U>(world->group.data(), 0x194)*4, A(coefficient));
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->animation.data(), 0x6bc, A(classes));
+    Put(world->model.data(), 0x7c, 64.f); Put(world->model.data(), 0x80, 64.f);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    using Wrapper = std::array<U, 0x70/4>;
+    std::vector<Wrapper> fresh(n), prior(n);
+    for (bool reuse : {false, true}) {
+        const auto prepare = [&] {
+            reset();
+            std::memset(paths + 1, 0, sizeof(paths) - 4);
+            Put(paths, 0x170, A(fresh.data()));
+            for (U i = 0; i < n; ++i) {
+                auto* a = actors[i].a;
+                a[0x31d] = 1;
+                Put(a, 0x5d0, 2.5f);
+                fresh[i] = {};
+                fresh[i][0] = i + 1 < n ? A(&fresh[i+1]) : 0;
+                if (reuse) Put(a, 0x39c, A(&prior[i]));
+            }
+        };
+        prepare();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+        const auto submitted = actors;
+        const auto requests = fresh;
+        assert(Get<U>(paths, 0x708) == n && Get<U>(paths, reuse ? 0x6f8 : 0x6e8) == n);
+        assert(Get<float>(actors[0].a, 0x3f4) != 12.25f && Get<U>(actors[0].a, 0x390) != 7);
+        for (U workers : {1u, 3u}) {
+            StartPool(workers);
+            prepare();
+            kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, nullptr);
+            kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
+            Stats words{};
+            words.Read();
+            const auto* w = words.watcher + KNTWR_SOLDIER_LINKED_BASE;
+            assert(w[2*KNTWR_LINKED_adjusted] == n && w[2*KNTWR_LINKED_uses] == n);
+            assert(w[2*KNTWR_LINKED_succeeded] == n && w[2*KNTWR_LINKED_released] == n);
+            assert(w[2*KNTWR_LINKED_allocated] == (reuse ? 0 : n) && w[2*KNTWR_LINKED_reused] == (reuse ? n : 0));
+            assert(Get<U>(paths, 0x15c) == A(&fresh.front()) && Get<U>(paths, 0x160) == A(&fresh.back()));
+            assert(Get<U>(paths, 0x708) == n && request[2] == (reuse ? n+1 : 1));
+            assert(fresh == requests);
+            for (U i = 0; i < n; ++i) {
+                // 80DB77 and 816A05 leave padding undefined on stock's
+                // stack; the worker path always initializes it.
+                for (U pad : {0x16eu, 0x432u, 0x421u}) {
+                    const U bytes = pad == 0x421 ? 3 : 2;
+                    for (U j = 0; j < bytes; ++j) assert(!actors[i].a[pad + j]);
+                    std::memcpy(actors[i].a + pad, submitted[i].a + pad, bytes);
+                }
+                CompareBytes(&submitted[i], &actors[i], sizeof(Actor), phase);
+            }
+            assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        }
+        if (!reuse) prior = fresh;
+    }
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->model.data(), 0xb4, 0u); Put(world->model.data(), 0xb8, 0u);
+    Put(world->animation.data(), 0x6bc, 0u);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+}
+
 void __fastcall SlowStock(B* a, void*) {
     assert(GetCurrentThreadId() == owner);
     Sleep(75);
@@ -871,6 +1040,12 @@ void Combat() {
         const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
         assert(worker[0] == (off || flags == KNTWR_NO_SOLDIER_SEARCH_WORKERS ? 0 : high ? n : n-1));
         assert(worker[0] + worker[2] == n);
+        const U* after = stats.watcher + KNTWR_SOLDIER_AFTER_SEARCH_BASE;
+        assert(after[0] == worker[0] && !after[2]);
+        for (U j = 0; j < KNTWR_AFTER_COUNT; ++j) assert(after[4 + 6*j] == (worker[0] + 15)/16);
+        assert(after[8 + 6*KNTWR_AFTER_visited] == 5 * after[4]);
+        assert(after[8 + 6*KNTWR_AFTER_contacts] == 5 * after[4]);
+        assert(Get<W16>(touched, 0) == 1 && Get<W16>(touched, 2) == (high ? 1 : 2));
         const U samples = high ? 17 : flags & KNTWR_SOLDIER_NODE_PHASES ? 16 : 0;
         assert(words[4] == samples && words[8] == samples*5);
         assert(words[8 + 6*KNTWR_NODE_reach] == samples*(off ? 5 : 1));
@@ -912,7 +1087,7 @@ int main(int argc, char** argv) {
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
     if (combat) { Combat(); std::puts("PASS combat node: native targets, ties, scratch fallback, 1 and 3 workers"); return 0; }
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); SpanChanges();
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); SpanChanges(); LinkedBegins();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

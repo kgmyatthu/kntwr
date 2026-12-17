@@ -121,6 +121,7 @@ __declspec(naked) void ScorerGate() {
         jne foreign
         inc dword ptr [g_words + 4]   // WScorerCalls
         inc dword ptr [g_batchScorer]
+        mov edx, edi                  // 749163: list ordinal for the exact fastcall scorer
         jmp dword ptr [g_scorerClone]
     foreign:
         push eax
@@ -227,6 +228,14 @@ void Histogram(U C, U filter, U out[7], U* eligible) {
         else if (cls == 0) ++out[sub == 4 ? 5 : sub == 8 ? 6 : 4];
     }
     if (eligible) *eligible = kept;
+}
+
+const U* CurrentHistogram(U c) {
+    if (!g_cache.valid || !g_batch.open || c != Addr(g_batch.C) || g_cache.count != Load32(Bytes(c) + 0xC) ||
+        g_cache.list != Load32(Bytes(c) + 0x10)) return nullptr;
+    ++g_words[WHistCalls];
+    ++g_words[WHistServed];
+    return g_cache.out;
 }
 
 void Reset(U flags, U delta, U scorerClone) {

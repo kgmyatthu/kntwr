@@ -327,12 +327,14 @@ typedef struct Options {
     BOOL no_soldier_node;
     BOOL no_soldier_search_workers;
     BOOL no_soldier_span_cache;
+    BOOL no_soldier_linked_prefix;
     BOOL soldier_node_phases;
     BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
     BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
     BOOL army_queue_pack, no_army_queue_pack;
     BOOL army_queue_slots, no_army_queue_slots;
+    BOOL army_samples, no_army_samples;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -395,7 +397,8 @@ typedef struct Options {
     BOOL ai_deferred;        /* --ai-deferred: ai_async2 deferred sliced thinks (kntwr_config::ai_deferred) */
     uint32_t ai_deferred_k;  /* --ai-deferred-k K, 1..KNTWR_AI_DEFERRED_MAX_K (default KNTWR_AI_DEFERRED_DEFAULT_K) */
     uint32_t ai_deferred_budget; /* --ai-deferred-budget B, 1..65535 (default KNTWR_AI_DEFERRED_DEFAULT_BUDGET) */
-    uint32_t ai_ctrl_flags;  /* --ai-ctrl-census/-histogram/-geometry/-verify: KNTWR_AI_CTRL_* (kntwr_config::ai_ctrl_flags bits 0..3) */
+    uint32_t ai_ctrl_flags;  /* KNTWR_AI_CTRL_* (kntwr_config::ai_ctrl_flags bits 0..4) */
+    BOOL no_ai_ctrl_memo;
     BOOL ai_claim_once;      /* --ai-claim-once: kntwr_config::ai_ctrl_flags bit 8 (KNTWR_AI_CLAIM_ONCE) */
     BOOL ai_claim_once_census; /* --ai-claim-once-census: bit 9 (KNTWR_AI_CLAIM_ONCE_CENSUS) */
     BOOL brain_target_cull_shadow; /* --brain-target-cull-shadow: bit 10 (KNTWR_AI_TARGET_CULL_SHADOW) */
@@ -6437,6 +6440,19 @@ static BOOL write_receipt(Run *r, int exit_code)
                (unsigned long)q[3], (unsigned long)q[4], (unsigned long)q[5], (unsigned long)q[6]);
     } else sb_fmt(&b, "  \"army_queue_slots\": null,\n");
     if (r->have_status) {
+        const uint32_t *q = r->last.army_sample_words;
+        const char *parts[] = {"bounds", "fatigue", "aggregate", "r2_distance", "path_assignment"};
+        sb_fmt(&b, "  \"army_samples\": {\"enabled\": %s", r->opt.army_samples ? "true" : "false");
+        for (unsigned i = 0; i < _countof(parts); ++i)
+            sb_fmt(&b, ", \"%s\": {\"uses\": %lu, \"fallbacks\": %lu}", parts[i], (unsigned long)q[2*i], (unsigned long)q[2*i+1]);
+        sb_fmt(&b, ", \"peak_other\": {\"vtable\": %lu, \"men\": %lu, \"slot\": %lu, \"solve_us\": %lu, \"iterations\": %lu}, "
+                   "\"peak_fsm\": {\"vtable\": %lu, \"men\": %lu, \"solve_us\": %lu, \"iterations\": %lu}, "
+                   "\"peak_relayout\": {\"vtable\": %lu, \"men\": %lu, \"solve_us\": %lu, \"iterations\": %lu}},\n",
+               (unsigned long)q[10], (unsigned long)q[11], (unsigned long)q[12], (unsigned long)q[17], (unsigned long)q[18],
+               (unsigned long)q[13], (unsigned long)q[14], (unsigned long)q[19], (unsigned long)q[20],
+               (unsigned long)q[15], (unsigned long)q[16], (unsigned long)q[21], (unsigned long)q[22]);
+    } else sb_fmt(&b, "  \"army_samples\": null,\n");
+    if (r->have_status) {
         const uint32_t *regroup = r->last.army_regroup_words;
         sb_fmt(&b, "  \"army_regroup\": {\"invocations\": %lu, \"optimized_components\": %lu, \"native_components\": %lu, \"saturated\": %s},\n",
                (unsigned long)regroup[0], (unsigned long)regroup[1], (unsigned long)regroup[2], regroup[3] ? "true" : "false");
@@ -6512,6 +6528,29 @@ static BOOL write_receipt(Run *r, int exit_code)
                r->opt.no_soldier_node || r->opt.no_soldier_search_workers ? "false" : "true", s0_u64(worker), s0_u64(worker + 2));
         sb_fmt(&b, "  \"soldier_span_cache\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u},\n",
                r->opt.no_soldier_span_cache ? "false" : "true", s0_u64(worker + 4), s0_u64(worker + 6));
+#define KNTWR_SERIAL_NAME(name) #name,
+        static const char *linked_names[] = { KNTWR_SOLDIER_LINKED_FIELDS(KNTWR_SERIAL_NAME) };
+        static const char *after_names[] = { KNTWR_SOLDIER_AFTER_SEARCH_PARTS(KNTWR_SERIAL_NAME) };
+#undef KNTWR_SERIAL_NAME
+        const uint32_t *linked = r->last.soldier_watcher_words + KNTWR_SOLDIER_LINKED_BASE;
+        sb_fmt(&b, "  \"soldier_linked_begin\": {\"enabled\":%s", r->opt.no_soldier_linked_prefix ? "false" : "true");
+        for (unsigned row = 0; row < 3; ++row) {
+            if (row) sb_fmt(&b, ",\"%s\":{", row == 1 ? "heavy" : "last");
+            for (unsigned i = 0; i < _countof(linked_names); ++i, linked += 2)
+                sb_fmt(&b, "%s\"%s\":%I64u", i || !row ? "," : "", linked_names[i], s0_u64(linked));
+            if (row) sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, "},\n");
+        const uint32_t *after = r->last.soldier_watcher_words + KNTWR_SOLDIER_AFTER_SEARCH_BASE;
+        LARGE_INTEGER after_hz;
+        QueryPerformanceFrequency(&after_hz);
+        sb_fmt(&b, "  \"soldier_after_search\": {\"uses\":%I64u,\"fallbacks\":%I64u", s0_u64(after), s0_u64(after + 2));
+        for (unsigned i = 0; i < _countof(after_names); ++i) {
+            const uint32_t *part = after + 4 + 6*i;
+            sb_fmt(&b, ",\"%s\":{\"samples\":%I64u,\"us\":%I64u,\"items\":%I64u}",
+                   after_names[i], s0_u64(part), tail_us(part + 2, after_hz.QuadPart), s0_u64(part + 4));
+        }
+        sb_fmt(&b, "},\n");
         sb_fmt(&b, "  \"soldier_node_1333e3c\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u",
                r->opt.no_soldier_node ? "false" : "true", s0_u64(node_words), s0_u64(node_words + 2));
         if (r->opt.soldier_node_phases) {
@@ -6584,6 +6623,26 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, "%s\"%s\": %lu", i ? ", " : "", k_ai_ctrl_geometry_metrics[i], (unsigned long)r->last.ai_ctrl_geometry_words[i]);
         sb_fmt(&b, "},\n");
     } else sb_fmt(&b, "  \"ai_ctrl_geometry\": null,\n");
+    if (r->have_status && (r->cfg.ai_ctrl_flags & KNTWR_AI_CTRL_MODE_MASK)) {
+        const uint32_t *w = r->last.ai_ctrl_score_words;
+        sb_fmt(&b, "  \"ai_ctrl_score\": {\"enabled\": %s, \"uses\": %lu, \"fallbacks\": %lu},\n",
+               w[0] ? "true" : "false", (unsigned long)w[1], (unsigned long)w[2]);
+    } else sb_fmt(&b, "  \"ai_ctrl_score\": null,\n");
+    if (r->have_status && (r->cfg.ai_ctrl_flags & KNTWR_AI_CTRL_PHASES)) {
+        static const char *const names[] = {"rebuild", "greedy", "scorer", "top_two", "assignment"};
+        const uint32_t *w = r->last.ai_ctrl_score_words;
+        sb_fmt(&b, "  \"ai_ctrl_phases\": {\"enabled\": %s, \"install_fallbacks\": %lu, \"ticks\": %lu,"
+               " \"distinct_pairs\": %lu, \"retained_pairs\": %lu, \"changed_scores\": %lu, \"moved_pairs\": %lu,"
+               " \"pair_drops\": %lu, \"untracked\": %lu", w[3] ? "true" : "false", (unsigned long)w[4],
+               (unsigned long)w[5], (unsigned long)w[6], (unsigned long)w[7], (unsigned long)w[8],
+               (unsigned long)w[9], (unsigned long)w[10], (unsigned long)w[11]);
+        for (unsigned j = 0; j < _countof(names); ++j) {
+            const uint32_t *t = w + 12 + 4*j;
+            sb_fmt(&b, ", \"%s\": {\"calls\": %lu, \"samples\": %lu, \"sample_qpc\": %llu}", names[j],
+                   (unsigned long)t[0], (unsigned long)t[1], ((unsigned long long)t[3] << 32) | t[2]);
+        }
+        sb_fmt(&b, "},\n");
+    } else sb_fmt(&b, "  \"ai_ctrl_phases\": null,\n");
     if (r->have_status && (r->cfg.ai_ctrl_flags & KNTWR_AI_CLAIM_BITS)) {
         const uint32_t *cw = r->last.ai_ctrl_reuse_words;
         sb_fmt(&b, "  \"ai_claim_once\": {\"mode\": \"%s\", \"calls\": %lu, \"entries\": %lu, \"masked_recomputes\": %lu, \"calls_masked\": %lu, \"refused_state\": %lu, "
@@ -7720,6 +7779,9 @@ static int install_runtime(Run *r)
                               (r->opt.no_soldier_node && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_NODE : 0u) |
                               (r->opt.no_soldier_search_workers && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_SEARCH_WORKERS : 0u) |
                               (r->opt.no_soldier_span_cache && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_SPAN_CACHE : 0u) |
+                              (r->opt.no_ai_ctrl_memo ? KNTWR_NO_AI_CTRL_MEMO : 0u) |
+                              (r->opt.army_samples ? KNTWR_ARMY_SAMPLES : 0u) |
+                              (r->opt.no_soldier_linked_prefix && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_LINKED_PREFIX : 0u) |
                               (r->opt.soldier_node_phases ? KNTWR_SOLDIER_NODE_PHASES : 0u) |
                               (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
@@ -8669,6 +8731,7 @@ static void usage(void)
         L"  --no-soldier-node     keep native melee neighbor checks in soldier_tail\n"
         L"  --no-soldier-search-workers  search melee neighbors on the tick thread\n"
         L"  --no-soldier-span-cache      rebuild actor and timer overlap checks every stage\n"
+        L"  --no-soldier-linked-prefix   keep linked movement begins on the tick thread\n"
         L"  --soldier-node-phases sample one melee search step in 16; needs soldier_tail. Timings in receipt.\n"
         L"  --unit-update-phases  Time direct calls in each unit update on the tick thread. Needs a manager route (e.g. profile).\n"
         L"  --army-storm-census   requires profile or a simulation feature; exclusive with --army-unit-shadow: opt-in site-18 storm\n"
@@ -8698,6 +8761,7 @@ static void usage(void)
         L"                        Unmeasured live; receipt/status counters report dispatches, items, chunks, fallbacks and wall time.\n"
         L"  --no-army-queue-pack  use native formation assignment packing instead of the exact fast path implied by all.\n"
         L"  --no-army-queue-slots disable stage-entry formation slots and forced relayout memoization implied by all.\n"
+        L"  --no-army-samples     disable worker unit summaries and path-command memoization implied by all.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -8733,6 +8797,8 @@ static void usage(void)
         L"                        a batch); native always executes (ai_ctrl and ai_ctrl_geometry counters)\n"
         L"  --ai-ctrl-histogram   the node scorer's seven-counter histogram is computed once per scoring batch and served from a copy\n"
         L"  --ai-ctrl-geometry    identity/pose/region-distance reuse inside a scoring batch\n"
+        L"  --no-ai-ctrl-memo     skip exact score reuse across rounds (default with histogram + geometry)\n"
+        L"  --ai-ctrl-phases      measure planner calls, sampled scorer/top-two time and pair changes\n"
         L"  --ai-ctrl-verify      with --ai-ctrl-histogram/-geometry: recompute native for every served value; a mismatch returns the\n"
         L"                        native value and latches the feature off\n"
         L"  --ai-prepass-census   needs a routed tick (profile or a simulation feature, ai recommended); excludes ai_async2: AI planner think census on the\n"
@@ -8962,6 +9028,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-soldier-node")) o->no_soldier_node = TRUE;
         else if (!wcscmp(name, L"--no-soldier-search-workers")) o->no_soldier_search_workers = TRUE;
         else if (!wcscmp(name, L"--no-soldier-span-cache")) o->no_soldier_span_cache = TRUE;
+        else if (!wcscmp(name, L"--no-soldier-linked-prefix")) o->no_soldier_linked_prefix = TRUE;
         else if (!wcscmp(name, L"--soldier-node-phases")) o->soldier_node_phases = TRUE;
         else if (!wcscmp(name, L"--soldier-work-trace")) o->soldier_work_trace = TRUE;
         else if (!wcscmp(name, L"--brain-timing")) o->brain_timing = TRUE;
@@ -8987,6 +9054,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--ai-ctrl-census")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_CENSUS;
         else if (!wcscmp(name, L"--ai-ctrl-histogram")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_HISTOGRAM;
         else if (!wcscmp(name, L"--ai-ctrl-geometry")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_GEOMETRY;
+        else if (!wcscmp(name, L"--no-ai-ctrl-memo")) o->no_ai_ctrl_memo = TRUE;
+        else if (!wcscmp(name, L"--ai-ctrl-phases")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_PHASES;
         else if (!wcscmp(name, L"--ai-ctrl-verify")) o->ai_ctrl_flags |= KNTWR_AI_CTRL_VERIFY;
         else if (!wcscmp(name, L"--ai-prepass-census")) o->ai_prepass_flags |= KNTWR_AI_PREPASS_CENSUS;
         else if (!wcscmp(name, L"--ai-presize")) o->ai_prepass_flags |= KNTWR_AI_PRESIZE;
@@ -9015,6 +9084,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--army-solver-memo")) o->army_solver_memo = TRUE;
         else if (!wcscmp(name, L"--no-army-queue-pack")) o->no_army_queue_pack = TRUE;
         else if (!wcscmp(name, L"--no-army-queue-slots")) o->no_army_queue_slots = TRUE;
+        else if (!wcscmp(name, L"--no-army-samples")) o->no_army_samples = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -9285,6 +9355,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         o->army_solver_memo = TRUE;
         o->army_queue_pack = !o->no_army_queue_pack && !o->battle_dod;
         o->army_queue_slots = !o->no_army_queue_slots && !o->battle_dod && !(o->mask & KNTWR_FORMATION);
+        o->army_samples = !o->no_army_samples && !o->battle_dod && !o->army_storm_census && !(o->mask & KNTWR_ARMY_UNIT_SHADOW);
     }
     /* The shipping set also implies the two planner-tail levers (dx-gate, perf bad: tick p99 132 -> 88 ms, max 618 -> 283, ticks >150 ms
        28 -> 6, planner sum 26.9 -> 13.7 s; borodino unchanged):
@@ -9823,6 +9894,9 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.no_soldier_node && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_NODE : 0u) |
                               (r->opt.no_soldier_search_workers && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_SEARCH_WORKERS : 0u) |
                               (r->opt.no_soldier_span_cache && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_SPAN_CACHE : 0u) |
+                              (r->opt.no_ai_ctrl_memo ? KNTWR_NO_AI_CTRL_MEMO : 0u) |
+                              (r->opt.army_samples ? KNTWR_ARMY_SAMPLES : 0u) |
+                              (r->opt.no_soldier_linked_prefix && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_LINKED_PREFIX : 0u) |
                               (r->opt.soldier_node_phases ? KNTWR_SOLDIER_NODE_PHASES : 0u) |
                               (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |

@@ -100,6 +100,7 @@ struct Binding {
     U routedMask;
     U admissionCensus = 0; // Diagnostic only; valid with either rank policy.
     bool queuePack = false;
+    bool pathAssignments = false;
 };
 // Fills KNTWR_BIND_SOLVER_ASSIGN / _SOLVE / _SHIM / _CACHE_ASSIGN with host gate addresses and records the native targets; the
 // gates run the native originals until Start. Called before kntwr_build_clones.

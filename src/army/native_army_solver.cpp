@@ -46,6 +46,12 @@ volatile U g_cmdGateNative;    // gate entries that ran the native 555CA0
 volatile LONG g_cmdInstalled;
 U g_cmdSite;
 unsigned char g_cmdPatch[8];
+volatile LONG g_pathInstalled;
+U g_pathReturn;
+unsigned char g_pathPatch[8];
+volatile LONG g_pathCacheInstalled;
+U g_cacheReturn, g_cacheNative;
+unsigned char g_pathCachePatch[8];
 volatile U g_gateAddress;
 Entry12 g_shadowCopy[ntw_solver::kMaxM];
 U g_rank[kRankWords], g_rankSlots, g_rankEntries, g_rankFlag, g_rankSelected;
@@ -197,6 +203,10 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
         if (flags & 2u) ++g_total.cmdSolvedKernel;
     }
     g_total.nativeQ += nativeQ; g_total.kernelQ += kernelQ;
+    if (kntwr_unit_phases::timingEnabled) {
+        kntwr_unit_phases::solves.us += Us(nativeQ + kernelQ);
+        kntwr_unit_phases::solves.iterations += c.iterations;
+    }
     g_total.evals += c.evals; g_total.distinct += c.distinct; g_total.iterations += c.iterations;
     g_total.swaps += c.swaps; g_total.removals += c.removals;
     if (m) ++g_total.hist[Bucket(m)];
@@ -496,20 +506,28 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
 }
 // 555CEB: ECX = formation, four stack arguments, ret 0x10.
 U __fastcall AssignGate(void* formation, void* edx, U a1, U a2, U a3, U a4) {
-    const bool command = g_pendingCommand != 0;   // set by CommandAssignGate on this thread for exactly the 555CA0 that is entered next
+    const U command = g_pendingCommand; // 57B021 or the explicit-selection 57AFF3 path
     g_pendingCommand = 0;
     if (!g_started) return reinterpret_cast<NativeAssign>(g_nativeAssign)(formation, edx, a1, a2, a3, a4);
     // R2's 0x576B3D container and native 0x555CD5 layout generation have completed at this existing 0x555CEB hook.
     // Only the assignment solves are parked; PrepareRoute2 returns false outside the exact 0x581AE0 scope.
     const bool workerR2 = !RankMode() && kntwr_army_solver_workers::PrepareRoute2(formation, a1, a2, a3, static_cast<int32_t>(a4));
-    return RunAssign(formation, edx, a1, a2, a3, a4, g_cloneAssign, command ? Origin::Command : Origin::Ordinary, workerR2);
+    const auto before = g_total.kernel;
+    const U result = RunAssign(formation, edx, a1, a2, a3, a4, g_cloneAssign, command ? Origin::Command : Origin::Ordinary, workerR2);
+    if (command == 2) kntwr_army_samples::Add(g_total.kernel != before ?
+        kntwr_army_samples::Assignment : kntwr_army_samples::AssignmentFallback);
+    return result;
 }
 // 57AC3B: replay the fully pinned 539C90 wrapper. Run 15 selects its stock 5373F0 or overlaid 18F0A00 target.
 // Keep the native 4B4A50 call and argument order; neither the cache vector nor its allocation/free lifetime is changed here.
 U __fastcall CacheAssignGate(void* cache, void* edx, U slots, U flag, U entries) {
     if (!g_started) return reinterpret_cast<NativeCacheAssign>(V(0x539C90))(cache, edx, slots, flag, entries);
     void* formation = reinterpret_cast<NativeFormation>(V(0x4B4A50))(cache, edx);
-    return RunAssign(formation, edx, slots, flag, entries, 0xFFFFFFFFu, g_cacheCloneAssign, Origin::Cache);
+    const auto before = g_total.kernel;
+    const U result = RunAssign(formation, edx, slots, flag, entries, 0xFFFFFFFFu, g_cacheCloneAssign, Origin::Cache);
+    if (FnAddress(_ReturnAddress()) == g_cacheReturn) kntwr_army_samples::Add(g_total.kernel != before ?
+        kntwr_army_samples::Assignment : kntwr_army_samples::AssignmentFallback);
+    return result;
 }
 // 53765A: the call of the .aistbl trampoline 18F0D00, replayed instruction for instruction (same pushes, same frame offsets); only the
 // compared return address differs: the SOLVER_18F0A00 clone's. Suppression returns with EAX and EFLAGS restored; otherwise the registers,
@@ -537,9 +555,9 @@ __declspec(naked) void SolveShim() {
     }
 }
 
-// 57B021 (rewritten call site inside the native 57B000): ECX = formation, five stack arguments (a0, a1, float, flag, -1), ret 0x14 to 57B026.
-// Registers, flags and arguments are untouched on both paths: the gate only tail-jumps. Tick owner inside a routed epoch (the SolverEpoch test,
-// supplied by the runtime) -> CLONE_SOLVER_555CA0 (its 555CEB AssignGate consumes g_pendingCommand); any other thread or epoch -> native 555CA0.
+// 57B021/57AFF3 call 555CA0 (five arguments); 57AC3B calls 539C90 (three).
+// Tail-jump on the tick owner to the corresponding private solver entry.
+// Outside that epoch, including during disarm, keep the original call ABI.
 __declspec(naked) void CommandAssignGate() {
     __asm {
         cmp dword ptr [g_commandClone], 0
@@ -554,15 +572,33 @@ __declspec(naked) void CommandAssignGate() {
         mov eax, dword ptr [eax]
         test eax, dword ptr [g_routedMask]
         jz foreign
+        mov eax, [esp + 8]
+        cmp eax, dword ptr [g_cacheReturn]
+        je cache
         mov dword ptr [g_pendingCommand], 1
+        cmp eax, dword ptr [g_pathReturn]
+        jne selected
+        mov dword ptr [g_pendingCommand], 2
+    selected:
         pop edx
         pop eax
         jmp dword ptr [g_commandClone]
+    cache:
+        pop edx
+        pop eax
+        jmp CacheAssignGate
     foreign:
         pop edx
         pop eax
         lock inc dword ptr [g_cmdGateNative]
     native:
+        push eax
+        mov eax, [esp + 4]
+        cmp eax, dword ptr [g_cacheReturn]
+        pop eax
+        jne commandNative
+        jmp dword ptr [g_cacheNative]
+    commandNative:
         jmp dword ptr [g_commandNative]   // 6 bytes: FF 25 <g_commandNative>
         _emit 0x4B                        // tail marker (never executed)
         _emit 0xD1
@@ -581,6 +617,19 @@ constexpr unsigned char kCmdBodyBytes[0x29] = {   // 57B000..57B028: call 4B4A50
     0xF3,0x0F,0x11,0x04,0x24, 0x8B,0xC8, 0xFF,0x74,0x24,0x14, 0xFF,0x74,0x24,0x14,
     0xE8,0x7A,0xAC,0xFD,0xFF, 0xC2,0x10,0x00};
 constexpr unsigned char kCmdTailMarker[8] = {0x4B,0xD1,0x92,0x6E,0x35,0xA8,0x07,0xF2};
+// 57AFC0 is the other 555CA0 caller (51A9A0 path-ready, 576B30 path
+// creation, 581200 relayout and 583185). Preserve its explicit fifth arg.
+constexpr unsigned char kPathBody[] = {
+    0x56,0x57,0x8B,0xF1,0xE8,0x87,0x9A,0xF3,0xFF,0x8B,0xCE,0x8B,0xF8,0xE8,0x7E,0x9A,0xF3,0xFF,
+    0xFF,0x74,0x24,0x18,0xF3,0x0F,0x10,0x44,0x24,0x14,0xFF,0x74,0x24,0x18,0x8B,0x88,0x28,0x06,
+    0,0,0x51,0xF3,0x0F,0x11,0x04,0x24,0xFF,0x74,0x24,0x18,0x51,0x8B,0xCF,0xE8,0xA8,0xAC,0xFD,
+    0xFF,0x5F,0x5E,0xC2,0x10,0};
+// Path-ready 51A530 can also enter 584E10 outside the routed R1/R2
+// clones. Catch its lazy 585269 map fill; leave writeback and free native.
+constexpr unsigned char kCachePrefix[] = {
+    0x83,0xEC,0x10,0x53,0x55,0x57,0x8B,0xD9,0xC7,0x44,0x24,0x10,0,0,0,0,
+    0x8D,0x44,0x24,0x0C,0xC7,0x44,0x24,0x14,0,0,0,0,0x50,0x6A,1,0x8D,
+    0x43,0x48,0xC7,0x44,0x24,0x20,0,0,0,0,0x50,0xE8,0x50,0xF0,0xFB,0xFF};
 
 U ResolveThunk(U fn) {
     for (U hop = 0; hop < 4; ++hop) {
@@ -629,6 +678,9 @@ bool InstallCommandRoute(const Binding& b) {
     memcpy(to + 1, &rel, 4);
     memcpy(g_cmdPatch, to, 8);
     g_cmdSite = site;
+    g_pathReturn = V(0x57AFF8);
+    g_cacheReturn = V(0x57AC40);
+    g_cacheNative = V(0x539C90);
     g_commandNative = V(0x555CA0);
     g_tickOwnerPtr = static_cast<U>(reinterpret_cast<uintptr_t>(b.tickOwner));
     g_epochMaskPtr = static_cast<U>(reinterpret_cast<uintptr_t>(b.epochMask));
@@ -636,6 +688,21 @@ bool InstallCommandRoute(const Binding& b) {
     g_pendingCommand = 0; g_cmdGateNative = 0;
     const kntwr_entry_patch::Guard drain(gateBegin, gateEnd, nullptr);
     if (!kntwr_entry_patch::Swap8(site, kCmdBodyBytes + (kCmdSite - kCmdBody), to, kCmdSpan, drain, [] { _InterlockedExchange(&g_cmdInstalled, 1); })) return false;
+    if (b.pathAssignments) {
+        if (!BytesAre(V(0x57AFC0), kPathBody, sizeof kPathBody) ||
+            !BytesAre(V(0x57AC10), kCachePrefix, sizeof kCachePrefix)) return false;
+        memcpy(g_pathPatch, kPathBody + 0x33, 8);
+        const U pathRel = gateBegin - g_pathReturn;
+        memcpy(g_pathPatch + 1, &pathRel, 4);
+        if (!kntwr_entry_patch::Swap8(V(0x57AFF3), kPathBody + 0x33, g_pathPatch, kCmdSpan, drain,
+                                      [] { _InterlockedExchange(&g_pathInstalled, 1); })) return false;
+        // Keep the 8-byte exchange aligned, preserving the three bytes before the call.
+        memcpy(g_pathCachePatch, kCachePrefix + 0x28, 8);
+        const U cacheRel = gateBegin - g_cacheReturn;
+        memcpy(g_pathCachePatch + 4, &cacheRel, 4);
+        if (!kntwr_entry_patch::Swap8(V(0x57AC38), kCachePrefix + 0x28, g_pathCachePatch, 8, drain,
+                                      [] { _InterlockedExchange(&g_pathCacheInstalled, 1); })) return false;
+    }
     g_commandClone = b.cloneCommandAssign;   // armed last: until now the patched call ran the native 555CA0
     return true;
 }
@@ -645,6 +712,12 @@ bool RemoveCommandRoute() {
     U gateBegin, gateEnd;
     if (!CommandGateRange(gateBegin, gateEnd)) return false;
     const kntwr_entry_patch::Guard drain(gateBegin, gateEnd, nullptr);
+    if (_InterlockedCompareExchange(&g_pathCacheInstalled, 0, 0) &&
+        !kntwr_entry_patch::Swap8(g_cacheReturn - 8, g_pathCachePatch, kCachePrefix + 0x28, 8, drain,
+                                  [] { _InterlockedExchange(&g_pathCacheInstalled, 0); })) return false;
+    if (_InterlockedCompareExchange(&g_pathInstalled, 0, 0) &&
+        !kntwr_entry_patch::Swap8(g_pathReturn - 5, g_pathPatch, kPathBody + 0x33, kCmdSpan, drain,
+                                  [] { _InterlockedExchange(&g_pathInstalled, 0); })) return false;
     return kntwr_entry_patch::Swap8(g_cmdSite, g_cmdPatch, kCmdBodyBytes + (kCmdSite - kCmdBody), kCmdSpan, drain, [] { _InterlockedExchange(&g_cmdInstalled, 0); });
 }
 

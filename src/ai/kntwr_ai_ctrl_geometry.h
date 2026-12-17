@@ -9,7 +9,7 @@
 //                           In EBX=i, caller [ESP+0x24]=V, [ESP+0x18]=R.  Out ST(0)=float32 distance (as native `fld dword`).
 // Everything native computes per (candidate U, list unit V) pair that depends only on V (identity, pose) or on (R, V) (center
 // distance) is gathered by list index in an open batch (src/ai/kntwr_ai_ctrl_batch.h). Only after every slot has been observed
-// can an exact rank replace the scan. The region-boundary distance and all subsequent integer scoring stay native.
+// can an exact rank replace the scan. A validated round can also reuse the rank + rectangle bonus at the scorer slot.
 // Outside an open batch, with the flags off, or after a verify mismatch, run the native work. Owner thread only; no allocation.
 #pragma once
 #include <cstdint>
@@ -34,6 +34,8 @@ bool Bind(uint32_t imageBase, uint32_t* bindings);
 // ai_ctrl_batch_reset.  All false = bindings are pure native.
 void Configure(bool census, bool live, bool verify);
 void Reset();                                     // zero counters, clear latch and caches
+uint32_t Scorer(uint32_t clone, bool memo);
+void ScoreCounts(volatile uint32_t* row);
 void FillStatus(uint32_t words[kStatusWords]);
 bool Latched();
 // Oracle probe: the pose cached for list slot i / unit v in the current batch generation.

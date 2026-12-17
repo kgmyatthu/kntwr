@@ -470,7 +470,7 @@ kntwr_harness(native_record_test_oracle STD 20 FP strict
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_ai_ctrl_geometry_oracle STD 20 FP strict
   SOURCES native_ai_ctrl_geometry_oracle.cpp "${KNTWR_SRC}/ai/kntwr_ai_ctrl_geometry.cpp" "${KNTWR_SRC}/ai/kntwr_ai_ctrl_batch.cpp"
-          "${KNTWR_SRC}/clones/kntwr_clones.cpp"
+          "${KNTWR_SRC}/ai/kntwr_ai_ctrl_phases.cpp" "${KNTWR_SRC}/clones/kntwr_clones.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_ai_ctrl_oracle STD 20 FP strict
   SOURCES native_ai_ctrl_oracle.cpp "${KNTWR_SRC}/ai/kntwr_ai_ctrl_batch.cpp"

@@ -45,6 +45,7 @@ enum Word : U {
 // Exact port of the 181-byte leaf 0x749D90 (`ECX=out[7]`, stack C, stack byte filter, RET 8): out[0..6] = other(2), (2,4), (2,8),
 // (2,13), other(0), (0,4), (0,8). `eligible` (optional) counts the list units that pass the filter (all when filter == 0).
 void Histogram(U C, U filter, U out[7], U* eligible);
+const U* CurrentHistogram(U c); // already served by HistogramGate for this batch and descriptor
 // Per-batch operation. `delta` is the image relocation; `scorerClone` the AI_CTRL_SCORER clone entry. Clears counters, the cache and
 // the retire callbacks: runtime order is Reset -> geometry Configure (registers its retire) -> geometry Bind.
 void Reset(U flags, U delta, U scorerClone);

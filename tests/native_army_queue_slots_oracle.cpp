@@ -16,6 +16,7 @@ U __stdcall ntw_pool_worker_start(void*);
 namespace {
 namespace qs = kntwr_army_queue_slots;
 namespace phases = kntwr_unit_phases;
+namespace sm = kntwr_army_samples;
 void Check(bool ok, const char* message) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
 }
@@ -109,6 +110,125 @@ struct Fixture {
         }
     }
 };
+// Use the original loop (no relative calls) with only its unrelated tail cut.
+__declspec(naked) void __fastcall Fatigue(void*, U) {
+    __asm {
+        push ebx
+        push edi
+        push esi
+        push ebp
+        mov ebx, ecx
+        mov edi, [ebx+0x2CC]
+        sub esp, 0x14
+        call edx
+        add esp, 0x14
+        pop ebp
+        pop esi
+        pop edi
+        pop ebx
+        ret
+    }
+}
+__declspec(naked) void __fastcall Aggregate(void*, U) {
+    __asm {
+        // Same nonzero temporary padding in both runs.
+        mov word ptr [esp-0x16], 0xBEEF
+        push 1
+        call edx
+        ret
+    }
+}
+U navigations;
+void __fastcall Navigation(void*, void*, U vector) {
+    Check(vector == NativeAddress(0x14A3ED8) && sm::D(vector+8), "navigation receives the native nonempty vector");
+    ++navigations;
+}
+void Summaries(ntw_pool& pool, U n, bool changed) {
+    Fixture f;
+    f.Init(n, false);
+    auto& m = f.m;
+    U army[0x1B0/4]{}, manager[0x2B48/4]{}, unit = Addr(m.unit);
+    army[0xF0/4] = 1; army[0xF4/4] = Addr(&unit);
+    Put<U>(m.unit, 0x14, Addr(m.tickObj));
+    Put<U>(m.unit, 0xAA0, 1);
+    Put<U>(m.unit, 0x2CC, n); Put<U>(m.unit, 0x2D0, Addr(m.menArray));
+    Put<U>(m.tickObj2, 0xB0, Addr(manager));
+    for (U k = 0; k < 4; ++k) Put<float>(m.tickObj2, 0x84+4*k, k < 2 ? -10000.0f : 10000.0f);
+    auto* agg = m.formation + 0x62C;
+    Put<U>(agg, 0, Addr(m.tickObj)); Put<U>(agg, 4, Addr(m.formation+12));
+    Put<U>(agg, 0x8C, 7); Put<U>(agg, 0x90, 4);
+    for (U k = 0; k < n; ++k) {
+        Put<U>(m.men[k], 0x370, 0xA0000000u + k*311);
+        Put<U>(m.men[k], 0x374, 7000-k);
+        Put<float>(m.men[k], 0x58, 0.5f);
+        Put<float>(m.men[k], 0x620, 1.25f);
+        Put<U>(m.men[k], 0x10, k+1); Put<U>(m.men[k], 0x18, k*3);
+        Put<uint8_t>(m.men[k], 0x1A8, static_cast<uint8_t>(k%4 == 0));
+    }
+    std::vector<sm::Record> records(n);
+    std::vector<float> distances(n);
+    auto* scratch = reinterpret_cast<U*>(NativeAddress(0x14A3ED8));
+    scratch[1] = n; scratch[2] = 0; scratch[3] = Addr(records.data()); scratch[4] = 0x80000000;
+    auto* dist = reinterpret_cast<U*>(NativeAddress(0x14A3EC4));
+    dist[1] = n; dist[2] = 0; dist[3] = Addr(distances.data()); dist[4] = 0x80000000;
+    manager[0x14/4] = 2;
+    Put<U>(agg, 8, Get<U>(m.tickObj2, 0x58) ^ 1u);
+    sm::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    Check(!sm::storage->formations[0].ready, "off-parity formation skips speculative geometry");
+    Put<U>(agg, 8, Get<U>(m.tickObj2, 0x58));
+    sm::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    Check(sm::formCount == 1 && sm::unitCount == 1 && qs::count == 1, "real stage sample");
+    U before[sm::Words], after[sm::Words];
+    sm::Snapshot(before);
+    if (changed) std::swap(reinterpret_cast<U*>(m.menArray)[0], reinterpret_cast<U*>(m.menArray)[n-1]);
+    uint8_t saved[0x1000];
+    std::memcpy(saved, m.unit, sizeof saved);
+    reinterpret_cast<void (__fastcall*)(void*)>(NativeAddress(0x5857A0))(m.unit);
+    Check(!std::memcmp(saved, m.unit, sizeof saved) && sm::Inside(unit) == !changed, "bounds bytes and roster admission");
+    auto* end = reinterpret_cast<uint8_t*>(NativeAddress(0x57F1F9));
+    const auto op = *end;
+    *end = 0xC3;
+    Fatigue(m.unit, NativeAddress(0x57F15E));
+    const U a = Get<U>(m.unit, 0xC74), b = Get<U>(m.unit, 0xC70);
+    std::memcpy(m.unit, saved, sizeof saved);
+    if (!sm::Average(unit)) Fatigue(m.unit, NativeAddress(0x57F15E));
+    *end = op;
+    Put<U>(saved, 0xC74, a); Put<U>(saved, 0xC70, b);
+    Check(!std::memcmp(saved, m.unit, sizeof saved), "native wrapped getter means and write footprint");
+    uint8_t original[0x100], expected[0x100];
+    std::memcpy(original, agg, sizeof original);
+    navigations = 0;
+    Aggregate(agg, NativeAddress(0x53C180));
+    std::memcpy(expected, agg, sizeof expected);
+    const auto gathered = records;
+    std::memcpy(agg, original, sizeof original);
+    std::memset(records.data(), 0xDD, n * sizeof(sm::Record));
+    Aggregate(agg, phases::Aggregate());
+    Check(navigations == 2 && !scratch[2] && !dist[2] && !std::memcmp(expected, agg, sizeof expected),
+          "aggregate geometry/history bytes and exactly one navigation/clear");
+    Check(!std::memcmp(records.data(), gathered.data(), n * sizeof(sm::Record)), "native gather including stack padding");
+    // A distance consumes the generated vector after assignment. Exercise an
+    // unchanged order and a same-pointer permutation at the post-assignment gate.
+    auto& job = qs::jobs[0];
+    Check(job.vector == UINT32_MAX, "worker distance ready");
+    qs::command = job.command;
+    for (U k = 0; k < n; ++k) std::memcpy(m.slotRecs+36*k+4, &job.slots[k].x, 12);
+    for (U limit : {0u, 0x47000000u}) {
+        job.vector = Addr(m.slotVec);
+        const auto stock = reinterpret_cast<decltype(&qs::Distance)>(NativeAddress(0x557C80));
+        const U value = stock(m.formation, nullptr, job.vector, limit);
+        const U stamp = Get<U>(m.formation, 0x2784);
+        Put<U>(m.formation, 0x2784, 12345);
+        Check(qs::Distance(m.formation, nullptr, job.vector, limit) == value && Get<U>(m.formation, 0x2784) == stamp,
+              "native R2 distance result and tick stamp");
+    }
+    sm::Snapshot(after);
+    for (U k = 0; k <= sm::Distance; k += 2)
+        Check(after[k+changed] == before[k+changed] + (k == sm::Distance ? 2 : 1) && after[k+!changed] == before[k+!changed],
+              "every precompute hits only the unchanged ordered roster");
+    qs::End(); sm::End();
+}
 void Stage(U workers, bool timed) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
@@ -116,9 +236,10 @@ void Stage(U workers, bool timed) {
         reinterpret_cast<U>(&SetEvent), reinterpret_cast<U>(&WaitForSingleObject),
         reinterpret_cast<U>(&CreateThread), reinterpret_cast<U>(&ntw_pool_worker_start)}};
     Check(ntw_pool_init(&pool, &cfg) == NTW_POOL_OK, "pool start");
+    Check(sm::Start(g_delta, true), "worker summaries");
     Check(qs::Start(g_delta, true, g_clones.entries[KNTWR_CLONE_SOLVER_57AFC0]), "queue workspace");
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
-                        timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced)) != 0, "private routes");
+                        timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance)) != 0, "private routes");
     U army[0x1B0/4]{}, units[6]{};
     Fixture live[6];
     constexpr U sizes[] = {760, 96, 77, 92, 16, 80};
@@ -163,7 +284,10 @@ void Stage(U workers, bool timed) {
             Check(phases::totals[phase].calls == 4, "one phase per real R2 command");
         Check(phases::totals[KNTWR_FORM_PHASE_queue_relayout_forced].calls == 1, "one forced assignment");
     }
-    phases::Stop(); qs::Stop();
+    Summaries(pool, 96, false);
+    Summaries(pool, 760, false);
+    Summaries(pool, 96, true);
+    phases::Stop(); qs::Stop(); sm::Stop();
     Check(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "pool stop");
 }
 }
@@ -176,8 +300,35 @@ int main(int argc, char** argv) {
     PatchJump(0xFF7F20, reinterpret_cast<const void*>(&TrackAlloc));
     PatchJump(0xFF7EF0, reinterpret_cast<const void*>(&TrackFree));
     SetUnitPredicate(0);
-    Check(as::Start(CommandBinding(as::ModeMemo, false)), "solver start");
+    PatchJump(0x53C3D0, reinterpret_cast<const void*>(&Navigation));
+    auto binding = CommandBinding(as::ModeMemo, true);
+    binding.pathAssignments = true;
+    Check(as::Start(binding), "solver start");
     for (U workers : {1u, 3u}) for (bool timed : {false, true}) Stage(workers, timed);
-    Check(as::Stop(), "solver stop");
+    Fixture stock, routed;
+    stock.Init(80, false); routed.Init(80, false);
+    stock.Forced(); routed.Forced();
+    DumpResult a, b;
+    stock.Run(NativeAddress(0x581200), a);
+    g_cmdTickOwner = GetCurrentThreadId(); g_cmdEpochMask = kCmdRouted;
+    routed.Run(NativeAddress(0x581200), b);
+    Check(Diff(a, b).empty() && sm::counts[sm::Assignment] == 1, "explicit-selection 57AFF3 owner memo matches native");
+    const Case c = HandCase("path-cache", {kOfficer, kNormal, kNormal, kNormal}, 0, 1, -1, 0);
+    auto cache = [&](U owner, DumpResult& result) {
+        Mock fixture;
+        Build(c, fixture);
+        ResetList();
+        g_cmdTickOwner = owner;
+        Check(RunStub(NativeAddress(0x57AC10), fixture, c, result, 1), "path-ready indexed cache writeback");
+    };
+    DumpResult cached, native;
+    as::Reset();
+    cache(0, native);
+    cache(GetCurrentThreadId(), cached);
+    U words[KNTWR_ARMY_SOLVER_WORDS];
+    as::Snapshot(words);
+    Check(Diff(native, cached).empty() && words[as::CacheSolvedKernel] == 1 && sm::counts[sm::Assignment] == 2,
+          "path-ready cache owner matches native");
+    Check(as::Stop() && CheckCall(0x57AFF3, 0x555CA0) && CheckCall(0x57AC3B, 0x539C90), "solver stop restores path calls");
     return 0;
 }
