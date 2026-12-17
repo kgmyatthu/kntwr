@@ -342,13 +342,31 @@ void LiveGuard() {
     check(Reason::Watcher);
     Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u); check(Reason::LocalQuiet);
     Put(a, 0x178, 1u); check(Reason::Watcher);
-    Put(a, 0x178, 0u); Put(a, 0x39c, 1u); check(Reason::Watcher);
+    Put(a, 0x178, 0u); Put(a, 0x39c, A(extra)); assert(check(Reason::LocalQuiet).flags & guard::DeferRequest);
     Put(a, 0x39c, 0u); a[0x35d] = 1; check(Reason::Watcher);
     Put(a, 0x2d0, A(a + 0x228)); check(Reason::LocalQuiet);
     Put(a, 0x398, A(world->group.data())); Put(a, 0x3bc, 4u);
     assert(check(Reason::LocalQuiet).flags & guard::DeferSubjects);
     Put(a, 0x3c8, 1u); check(Reason::Watcher);
-    Put(a, 0x3c8, 0u); Put(a, 0x39c, 1u); check(Reason::Watcher);
+    Put(a, 0x3cc, A(extra)); Put(a, 0x39c, A(extra));
+    assert((check(Reason::LocalQuiet).flags & (guard::DeferSubjects | guard::DeferRequest)) ==
+           (guard::DeferSubjects | guard::DeferRequest));
+    Put(a, 0x3c8, 0u); Put(a, 0x39c, 0u);
+    for (U type : {0x1349250u, 0x1349298u}) {
+        Put(a, 0x2d4, A(At(type))); Put(a, 0x1d8, 9u); Put(a, 0x2f4, 9u);
+        assert(check(Reason::LocalQuiet).flags & guard::DeferSubjects);
+        Put(a, 0x1d8, 4u); assert(check(Reason::Watcher).flags & guard::BeginOrder);
+    }
+    Put(a, 0x3bc, 1u); Put(a, 0x3e0, 1u);
+    Put(a, 0x2d4, A(At(0x13472a4))); a[0x31d] = 1;
+    Put(a, 0x308, 4u); Put(a, 0x30c, 4u);
+    Put(a, 0x2f4, Get<float>(a, 0x48)); Put(a, 0x2fc, Get<float>(a, 0x50));
+    check(Reason::Watcher); // cold radius metadata
+    U radii[24]{}; radii[23] = A(extra); Put(extra, 0xc, 1.5f);
+    Put(world->animation.data(), 0x6bc, A(radii));
+    check(Reason::LocalQuiet);
+    Put(a, 0x2f4, Get<float>(a, 0x48) + 1.5f); check(Reason::Watcher);
+    Put(world->animation.data(), 0x6bc, 0u);
     Put(a, 0x39c, 0u); Put(a, 0x2d4, A(At(0x1348ea4))); Put(a, 0x2f4, 2u);
     check(Reason::Watcher);
     Put(a, 0x1d8, 0u); check(Reason::Watcher);

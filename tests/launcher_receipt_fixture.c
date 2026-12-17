@@ -15,6 +15,9 @@ int wmain(int argc, wchar_t **argv)
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    invalid[1] = L"--soldier-node-phases";
+    if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack", L"--no-army-queue-slots", L"--no-loco-worker-stores"};
     if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
         g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || !g_run.opt.army_solver_memo ||
@@ -32,6 +35,9 @@ int wmain(int argc, wchar_t **argv)
             !!g_run.opt.brain_stage_census != (i == 2) || !!g_run.opt.unit_update_phases != (i == 2)) return 1;
         if (i == 1) {
             if (g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL) || g_run.opt.soldier_tail_probe) return 1;
+            if (g_run.opt.no_soldier_node || g_run.opt.soldier_node_phases) return 1;
+            g_run.last.soldier_node_words[0] = 21;
+            g_run.last.soldier_node_words[2] = 5;
             uint32_t *two = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_MODE_WORDS;
             LARGE_INTEGER frequency;
             if (!QueryPerformanceFrequency(&frequency)) return 1;
@@ -48,6 +54,11 @@ int wmain(int argc, wchar_t **argv)
             uint32_t *rejected = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_REJECT_BASE;
             for (unsigned j = 0; j < KNTWR_SOLDIER_TAIL_BASE_REASONS; ++j) rejected[2*j] = j + 1;
             heavy[KNTWR_SOLDIER_EXTRA_REJECT_BASE] = 33;
+            for (unsigned j = KNTWR_SOLDIER_HEAVY_REASONS; j < KNTWR_TAIL_REASON_COUNT; ++j) {
+                const uint64_t watcher[] = {(1ULL << 32) + j, j - 30, j, hz * j, j + 1, hz * (j + 1)};
+                memcpy(g_run.last.soldier_watcher_words + KNTWR_SOLDIER_WATCHER_STRIDE*(j - KNTWR_SOLDIER_HEAVY_REASONS),
+                       watcher, sizeof(watcher));
+            }
             rejected[2*KNTWR_TAIL_idle_rng + 1] = 1;
             rejected[2*KNTWR_TAIL_driver_setup + 1] = 2;
             rejected[2*KNTWR_TAIL_node_1347270 + 1] = 3;
@@ -123,11 +134,16 @@ int wmain(int argc, wchar_t **argv)
         }
         if (!write_receipt(&g_run, 0)) return 1;
         if (i == 1) {
-            wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe"};
+            wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe", L"--no-soldier-node", L"--soldier-node-phases"};
             LARGE_INTEGER frequency;
             ZeroMemory(&g_run.opt, sizeof(g_run.opt));
             if (parse_args((int)_countof(probe), probe, &g_run.opt) || !g_run.opt.soldier_tail_probe ||
                 !(g_run.opt.mask & KNTWR_SOLDIER_TAIL) || !QueryPerformanceFrequency(&frequency)) return 1;
+            if (!g_run.opt.no_soldier_node || !g_run.opt.soldier_node_phases) return 1;
+            for (unsigned k = 0; k < KNTWR_NODE_PART_COUNT; ++k) {
+                uint64_t part[] = {k + 1, frequency.QuadPart * (5000 + k), (1ULL << 32) + k};
+                memcpy(g_run.last.soldier_node_words + 4 + 6*k, part, sizeof(part));
+            }
             for (unsigned k = 0; k < 2; ++k) {
                 uint64_t fields[] = {k + 1, frequency.QuadPart * (5000 + k), k ? (1ULL << 32) + k : 0,
                                      frequency.QuadPart * k, frequency.QuadPart * 2 * k,

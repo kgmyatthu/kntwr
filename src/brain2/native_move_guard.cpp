@@ -216,6 +216,32 @@ bool LocalNode(U a, U node, U delta) noexcept {
     }
 }
 
+// 7FF680 -> 816080/8163C0: only a close unframed destination without
+// a heading completes before the route submission or controller change.
+bool CloseDescriptor(U a, U unit, U root, U table, U delta) noexcept {
+    const auto d = [a](U o) { return Load<U>(a, o); };
+    const auto b = [a](U o) { return Load<B>(a, o); };
+    const U order = d(0x1d8);
+    if (!unit || b(0x31d) != 1 || b(0x31a) == 1 || d(0x304) || d(0x310) > 1 ||
+        (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117))) || !d(0x308)) return false;
+    if (!b(0x31c) && order - 0x3e <= 2) {
+        if (Load<U>(table, 0x194) != delta + 0x650900) return false;
+    } else if (Load<U>(table, 0x150) != delta + 0x650860 || order == 10 ||
+               order != d(0x308) || order != d(0x30c) || Load<B>(unit, 0xda4) != 1) return false;
+    // 57E1F0 reads the unit's mode list and radius. E1BBD0 must not lazy-load it.
+    const U owner = Load<U>(root, 0x2804c);
+    if (Load<U>(unit, 0x14) != root || !owner || !Load<U>(owner, 0x10) ||
+        !Load<U>(Load<U>(owner, 0x10), 0x6bc)) return false;
+    const float radius = reinterpret_cast<float(__thiscall*)(U)>(delta + 0x57e1f0)(unit);
+    float squared;
+    __asm fld radius
+    __asm fmul radius
+    __asm fstp squared
+    const float x = g::Sub(Load<float>(a, 0x2f4), Load<float>(a, 0x48));
+    const float z = g::Sub(Load<float>(a, 0x2fc), Load<float>(a, 0x50));
+    return Above(squared, g::Add(Mul(z, z), Mul(x, x)));
+}
+
 // 66E780: +8 observer reads this actor's node, not another soldier's.
 // Deleting with flag 1 only restores 1321210 in these embedded destructors.
 bool LocalWatcher(U a, U base, U delta) noexcept {
@@ -447,7 +473,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const bool move = running && (node == 0x1348b44 || node == 0x1347270);
     bool beginIdle = idle && !b(0x23c);
     bool watcherStop = false;
-    bool deferSubjects = false;
+    U deferred = 0;
     bool replaceNode = false;
     bool queueKind = false;
     if constexpr (live) {
@@ -584,21 +610,38 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 }
                 out.flags = NativeStep;
             } else if (primary) {
-                // 7FF5C0 -> 650600 constructs 1334028. 63CDD0 can first
-                // destroy the same embedded node, but only via the self holder.
-                // Not 1348EA4: 61D411 copies two uninitialized bytes from 7FF460.
-                if (wt == delta + 0x1349054 && !b(0x35c) && !b(0x2e4) &&
-                    (b(0x35d) != 1 || d(0x2d0) == a + 0x228) &&
-                    d(0x2dc) && Load<U>(d(0x2dc)) == a && d(0x2e0) == a + 0x228 &&
-                    (move || idle) && !leader && Load<U>(table, 0x134) == delta + 0x650600) {
-                    // 665E48 stops only if 665E42 didn't already finish the node.
-                    watcherStop = !Stopped(a, delta);
+                const U kind = wt - delta;
+                if (!b(0x35c) && !b(0x2e4) && (kind == 0x1349054 || kind == 0x1349250 ||
+                    kind == 0x1349298 || kind == 0x13472a4)) {
+                    const auto refuse = [&](U flag) { out.flags = flag; return Reason::Watcher; };
+                    // 63CDD0 and the installer can both destroy the old embedded node.
+                    if ((b(0x35d) == 1 && d(0x2d0) != a + 0x228) || !d(0x2dc) ||
+                        Load<U>(d(0x2dc)) != a || d(0x2e0) != a + 0x228) return refuse(BeginReceiver);
+                    if (leader || (b(0x2c4) == 1 && (d(0x230) != a || (node != 0x1348b44 &&
+                        node != 0x1347270 && node != 0x133405c && node != 0x1334028)))) return refuse(BeginNode);
+                    if (kind == 0x13472a4) {
+                        if (!CloseDescriptor(a, unit, root, table, delta)) return Reason::Watcher;
+                    } else if (kind == 0x1349054) {
+                        if (Load<U>(table, 0x134) != delta + 0x650600) return refuse(BeginReceiver);
+                        watcherStop = !Stopped(a, delta); // 665E42 can finish before 665E48.
+                    } else {
+                        // 7FF800/820 -> 650C30/80 -> 665E60. 818E93 must retain
+                        // the order; 818F32 finishes order 9 without submitting one.
+                        if (kind == 0x1349250) {
+                            if (Load<U>(table, 0x174) != delta + 0x650c30) return refuse(BeginReceiver);
+                            if (!d(0x2f4) || d(0x2f4) == 10 || d(0x2f4) != d(0x1d8)) return refuse(BeginOrder);
+                        } else {
+                            if (Load<U>(table, 0x178) != delta + 0x650c80) return refuse(BeginReceiver);
+                            if (d(0x1d8) != 9) return refuse(BeginOrder);
+                        }
+                        watcherStop = true;
+                    }
                     if (watcherStop) {
-                        if (d(0x39c) || d(0x3c8) || d(0x178) || !d(0xf8) || d(0x444) || d(0x170)) return Reason::Watcher;
-                        // 8120F0 -> 811970: inline subjects and labels are
-                        // cleared locally; only 6E8810's two decrements escape.
-                        if (d(0x3bc) > 4 || (d(0x3bc) && !d(0x398))) return Reason::Watcher;
-                        deferSubjects = d(0x3bc) != 0;
+                        if (d(0x178) || !d(0xf8) || d(0x444) || d(0x170)) return refuse(BeginController);
+                        if (d(0x3bc) > 4 || (d(0x3bc) && !d(0x398)) ||
+                            (d(0x3c8) && (!d(0x3bc) || !d(0x3cc)))) return refuse(BeginSubjects);
+                        if (d(0x3bc)) deferred |= DeferSubjects;
+                        if (d(0x39c)) deferred |= DeferRequest;
                     }
                     replaceNode = true;
                     beginIdle = false;
@@ -792,7 +835,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             const auto reason = Idle(a, root, unit, mode, order, special, delta, out);
             if (reason != Reason::LocalQuiet) return reason;
         }
-        if (deferSubjects) out.flags |= DeferSubjects;
+        out.flags |= deferred;
         if (!same) {
             stage->unit = unit;
             stage->root = root;

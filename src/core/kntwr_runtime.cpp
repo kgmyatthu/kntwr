@@ -5074,8 +5074,11 @@ bool LoadEntries() {
 }
 // The S0 row is shared with --brain-locality (mutually exclusive): the configured feature's module fills it.
 void SnapshotBrainRow() {
-    if (config.enabled_mask&KNTWR_SOLDIER_TAIL)
-        kntwr_soldier_tail::Snapshot(kntwr_state.soldier_tail_words,kntwr_state.soldier_heavy_words);
+    if (config.enabled_mask&KNTWR_SOLDIER_TAIL) {
+        kntwr_soldier_tail::Snapshot(kntwr_state.soldier_tail_words,kntwr_state.soldier_heavy_words,
+                                     kntwr_state.soldier_watcher_words);
+        kntwr_soldier_tail::NodeSnapshot(kntwr_state.soldier_node_words);
+    }
     U* row=const_cast<U*>(kntwr_state.brain_s0_words);
     if (config.brain_flags&KNTWR_BRAIN_LOCALITY) kntwr_brain_locality::Snapshot(row);
     else kntwr_brain_s0::Snapshot(row);
@@ -6064,7 +6067,7 @@ bool BuildSlots() {
         AddSlot(kntwr_spiral::kControllerSlot,kntwr_spiral::kControllerOriginal,FnAddress(&kntwr_spiral::ControllerGate));
     } else if (config.ai_ctrl_flags & KNTWR_AI_CLAIM_BITS) AddSlot(kntwr_claim_once::kFallbackSlot,kntwr_claim_once::kFallbackOriginal,FnAddress(&kntwr_claim_once::Gate));
     // --brain-target-cull* / --brain-retarget-jitter: the combat node step slot (0x1333E44 = 0x66D750) -> NodeStepGate (the clone runs only on the tick thread inside site 6).
-    if ((config.ai_ctrl_flags & KNTWR_AI_BRAIN_STEP_BITS) || (config.enabled_mask & KNTWR_CAVALRY_ORBIT))
+    if ((config.ai_ctrl_flags & KNTWR_AI_BRAIN_STEP_BITS) || (config.enabled_mask & (KNTWR_CAVALRY_ORBIT|KNTWR_SOLDIER_TAIL)))
         AddSlot(kntwr_retarget_jitter::kVtableSlot,kntwr_retarget_jitter::kThunk,FnAddress(&NodeStepGate));
     if (config.enabled_mask & KNTWR_CAVALRY_ORBIT) {
         AddSlot(0x132ba04 + 0x188, 0x5dd450, FnAddress(&CavalryMoveGate));
@@ -6772,8 +6775,9 @@ bool Activate(const World& candidate) {
     {
         // The mirror's search call: --brain-target-cull(-shadow) substitutes its 0x553420 replacement here (same ABI).
         const bool cull=(config.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL_SHADOW|KNTWR_AI_TARGET_CULL))!=0;
+        const U search=cull ? FnAddress(&kntwr_target_cull::Search) : V(kntwr_retarget_jitter::kSearch);
         const kntwr_retarget_jitter::Targets targets={V(kntwr_retarget_jitter::kValid),V(kntwr_retarget_jitter::kClear),
-                                                     cull ? FnAddress(&kntwr_target_cull::Search) : V(kntwr_retarget_jitter::kSearch),
+                                                     (config.scheduling_flags&KNTWR_SOLDIER_NODE_PHASES) ? FnAddress(&kntwr_soldier_tail::NodeSearch) : search,
                                                      V(kntwr_retarget_jitter::kSecond),V(kntwr_retarget_jitter::kThird),V(kntwr_retarget_jitter::kAssign)};
         namespace tc=kntwr_target_cull;
         const tc::Targets cullTargets={V(tc::kSearch),V(tc::kLoop),V(tc::kFlagState),V(tc::kAlive),V(tc::kReach),V(tc::kScore),V(tc::kKindDist),V(tc::kSettings),
@@ -6782,6 +6786,11 @@ bool Activate(const World& candidate) {
         tc::Configure((config.ai_ctrl_flags&KNTWR_AI_TARGET_CULL) ? tc::ModeLive : (config.ai_ctrl_flags&KNTWR_AI_TARGET_CULL_SHADOW) ? tc::ModeShadow : tc::ModeOff,cullTargets);
         kntwr_retarget_jitter::Configure((config.ai_ctrl_flags&KNTWR_AI_RETARGET_JITTER)!=0,targets);
         nodeStepClone=clones.entries[KNTWR_CLONE_STEP_676FD0]; nodeStepOriginal=V(kntwr_retarget_jitter::kThunk);
+        if (config.enabled_mask&KNTWR_SOLDIER_TAIL) {
+            kntwr_soldier_tail::BindNode(delta,nodeStepClone,config.scheduling_flags,search,
+                                        cull ? tc::words+tc::WCandidates : nullptr,&capacityQueryDepth);
+            nodeStepClone=FnAddress(&kntwr_soldier_tail::CombatStep);
+        }
     }
     if (config.enabled_mask & KNTWR_CAVALRY_ORBIT) kntwr_cavalry::Bind(imageBase);
     // Site 6 (the ACTIVE clone's call of the entity loop 0x585D10) stays timed either way; only its callee changes with the feature.
@@ -7596,7 +7605,7 @@ static U StartImpl(void* raw) {
         (next.scheduling_flags&~KNTWR_SCHEDULING_FLAGS_VALID) ||
         ((next.scheduling_flags&KNTWR_SOLDIER_WORK_TRACE) &&
          !(next.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW))) ||
-        ((next.scheduling_flags&KNTWR_SOLDIER_TAIL_PROBE) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
+        ((next.scheduling_flags&(KNTWR_SOLDIER_TAIL_PROBE|KNTWR_SOLDIER_NODE_PHASES|KNTWR_NO_SOLDIER_NODE)) && !(next.enabled_mask&KNTWR_SOLDIER_TAIL)) ||
         ((next.scheduling_flags&KNTWR_UNIT_UPDATE_PHASES) && (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id)) ||
         ((next.enabled_mask&KNTWR_SOLDIER_TAIL) &&
          ((next.enabled_mask&(KNTWR_BRAIN|KNTWR_BRAIN2|KNTWR_AI_ASYNC2|KNTWR_FORMATION)) || next.brain_flags ||
@@ -7837,10 +7846,12 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) kntwr_state.pool_census[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_TAIL_WORDS;++i) kntwr_state.soldier_tail_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_HEAVY_WORDS;++i) kntwr_state.soldier_heavy_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_WATCHER_WORDS;++i) kntwr_state.soldier_watcher_words[i]=0;
     for (U i=0;i<KNTWR_UNIT_PHASE_WORDS;++i) kntwr_state.unit_update_phase_words[i]=0;
     for (U i=0;i<KNTWR_QUEUE_PHASE_WORDS;++i) kntwr_state.queue_phase_words[i]=0;
     for (U i=0;i<KNTWR_QUEUE_PACK_WORDS;++i) kntwr_state.queue_pack_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_QUEUE_WORDS;++i) kntwr_state.army_queue_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_NODE_WORDS;++i) kntwr_state.soldier_node_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_HOT_WORDS;++i) kntwr_state.brain_hot_words[i]=0;
     if (config.brain_flags&KNTWR_BRAIN_HOT_MASK) {
         kntwr_state.brain_hot_words[kntwr_brain_hot::Version]=kntwr_brain_hot::kVersion;

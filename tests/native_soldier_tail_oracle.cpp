@@ -1,17 +1,21 @@
 #include "native_existing_route_fixture.h"
 #include "brain2/native_soldier_tail.h"
+#include "collision/native_query_identity.h"
 #include "worker/native_worker_dispatch.h"
 #include "kntwr_runtime.h"
 
 extern "C" ntw_u32 __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 extern "C" ntw_u32 __stdcall ntw_pool_shutdown(ntw_pool*);
 extern "C" ntw_u32 __stdcall ntw_pool_worker_start(void*);
+extern "C" unsigned long _tls_index;
+__declspec(thread) static volatile U nodeTls[16];
 
 namespace {
 alignas(64) ntw_pool pool{};
 struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U heavy[KNTWR_SOLDIER_HEAVY_WORDS];
-    void Read() { kntwr_soldier_tail::Snapshot(data(), heavy); }
+    U watcher[KNTWR_SOLDIER_WATCHER_WORDS];
+    void Read() { kntwr_soldier_tail::Snapshot(data(), heavy, watcher); }
 };
 constexpr U Two = KNTWR_SOLDIER_TAIL_MODE_WORDS;
 DWORD owner;
@@ -376,6 +380,23 @@ void WatcherReleases() {
     constexpr U count = 515;
     std::vector<Actor> actors(count);
     U entries[count+1], subject[0xa0/4]{}, refs[3]{}, holders[2][5]{};
+    U overflow[]{A(subject), A(subject)}, radii[24]{};
+    float radius[4]{0, 0, 0, 1.5f};
+    radii[23] = A(radius);
+    DWORD old;
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    const U oldKind = Get<U>(world->group.data(), 0x194);
+    Put(world->group.data(), 0x194, 0u);
+    Put(world->animation.data(), 0x6bc, A(radii));
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    struct Path {
+        U root[3], model[0xb8/4], manager[0x70c/4], requests[2][0x70/4];
+    } path{};
+    path.root[2] = A(path.model); Put(path.model, 0xb4, A(path.manager));
+    Put(path.manager, 0x708, 2u);
+    Put(path.manager, 0x15c, A(path.requests[0])); Put(path.manager, 0x160, A(path.requests[1]));
+    Put(path.requests[0], 0x14, A(path.requests[1])); Put(path.requests[1], 0x10, A(path.requests[0]));
+    for (auto& request : path.requests) request[1] = A(path.root);
     B manager[0x268]{};
     Put(manager, 0x264, A(entries));
     Put(subject, 0x98, A(refs));
@@ -386,7 +407,21 @@ void WatcherReleases() {
         entries[i] = A(a);
         a[0x30] = a[0x35b] = 1; a[0x35d] = (i >> 2) & 1;
         Put(a, 0x2d0, A(a + 0x228)); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(a + 0x228));
-        Put(a, 0x2d4, A(At(0x1349054)));
+        if (i % 5 >= 3) {
+            Put(a, 0x2d4, A(At(0x13472a4))); a[0x31d] = 1;
+            Put(a, 0x308, 4u); Put(a, 0x30c, 4u);
+            Put(a, 0x2f4, Get<float>(a, 0x48) + 0.5f); Put(a, 0x2fc, Get<float>(a, 0x50));
+            if (i % 5 == 3) Put(a, 0x1d8, 0x3eu);
+            continue;
+        }
+        Put(a, 0x2d4, A(At(i % 5 == 0 ? 0x1349250 : i % 5 == 1 ? 0x1349054 : 0x1349298)));
+        if (i % 5 == 2) Put(a, 0x1d8, 9u);
+        Put(a, 0x2f4, 4u);
+        if (i != 1) {
+            auto& request = path.requests[i & 1];
+            ++request[2]; Put(a, 0x39c, A(request));
+        }
+        if (i % 4 == 3) { Put(a, 0x3c8, 2u); Put(a, 0x3cc, A(overflow)); }
         Put(a, 0x398, A(holders[i & 1]));
         Put(a, 0x3bc, i % 4 + 1); Put(a, 0x3e0, i % 4 + 1);
         for (U j = 0; j <= i % 4; ++j) Put(a, 0x3ac + 4*j, A(subject));
@@ -394,7 +429,8 @@ void WatcherReleases() {
     entries[count] = entries[1];
     const auto initial = actors;
     phase = "shared watcher releases";
-    const auto reset = [&] { refs[1] = refs[2] = 2000; Put(subject, 0x9c, 4000u); };
+    const auto initialPath = path;
+    const auto reset = [&] { path = initialPath; refs[1] = refs[2] = 2000; Put(subject, 0x9c, 4000u); };
     reset();
     Put(manager, 0x260, count);
     ResetFp();
@@ -403,6 +439,11 @@ void WatcherReleases() {
     const U first = refs[1], second = refs[2];
     assert(first < 2000 && second < 2000 && Get<U>(subject, 0x9c) == first + second);
     assert(Get<U>(actors[1].a, 0x22c) == A(At(0x1334028)) && !Get<U>(actors[1].a, 0x3bc));
+    const auto expectedPath = path;
+    assert(!Get<U>(path.manager, 0x708) && !Get<U>(path.manager, 0x15c) && !Get<U>(path.manager, 0x160));
+    assert(Get<U>(actors[0].a, 0x22c) == A(At(0x1348920)) && Get<U>(actors[2].a, 0x22c) == A(At(0x1348954)));
+    assert(Get<U>(actors[3].a, 0x22c) == A(At(0x1347358)) && actors[3].a[0x234]);
+    assert(Get<U>(actors[4].a, 0x22c) == A(At(0x1347270)) && actors[4].a[0x234]);
     for (U workers : {1u, 3u}) for (U duplicate : {0u, 1u}) {
         std::memcpy(actors.data(), initial.data(), count * sizeof(Actor));
         reset();
@@ -414,8 +455,13 @@ void WatcherReleases() {
         assert(words[Two+4] == count - duplicate);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         assert(first == refs[1] && second == refs[2] && Get<U>(subject, 0x9c) == first + second);
+        CompareBytes(&expectedPath, &path, sizeof(Path), phase);
         for (U i = 0; i < count; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
     }
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->group.data(), 0x194, oldKind);
+    Put(world->animation.data(), 0x6bc, 0u);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
 }
 
 void __fastcall SlowStock(B* a, void*) {
@@ -427,7 +473,7 @@ void __fastcall SlowStock(B* a, void*) {
 
 void HeavySamples() {
     phase = "phase C serial sample attribution";
-    constexpr U count = 130;
+    constexpr U count = 194;
     std::vector<Actor> actors(count);
     U entries[count], slow[]{0, 0, 0, reinterpret_cast<U>(&SlowStock)};
     const U action[]{2, A(world->clip.data()), 0};
@@ -445,6 +491,10 @@ void HeavySamples() {
             Put(a, 0x2d4, A(At(0x1348ea4))); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(a + 0x228));
             Put(a, 0x1d8, 0u); Put(a, 0x2f4, 2u); Put(a, 0x218, A(animations));
             Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u);
+        } else if (i == 193) {
+            a[0x35b] = 1;
+            Put(a, 0x2d4, A(At(0x1349054))); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(actors[0].a + 0x228));
+            Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u);
         } else if (i) Put(a, 0x220, 2u);
     }
     StartPool(3);
@@ -454,7 +504,10 @@ void HeavySamples() {
     const U* h = words.heavy;
     const U* serial = h + KNTWR_SOLDIER_HEAVY_SERIAL_BASE;
     assert(h[0] == 1 && h[2] == 1 && h[4] == words[Two+12]);
-    assert(h[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_order] == 126);
+    assert(h[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_order] == 189);
+    const U* foreign = words.watcher + KNTWR_SOLDIER_WATCHER_STRIDE *
+        (KNTWR_TAIL_watcher_begin_foreign_call - KNTWR_SOLDIER_HEAVY_REASONS);
+    assert(foreign[0] == 1 && foreign[2] == 1 && foreign[4] == 1 && !foreign[8]);
     assert(h[KNTWR_SOLDIER_EXTRA_REJECT_BASE] == 1 && h[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_watcher_begin_1348ea4] == 1);
     assert(serial[4*KNTWR_TAIL_foreign_entry] == 1 && serial[4*KNTWR_TAIL_watcher_begin_1348ea4] == 1);
     assert(Get<U>(actors[129].a, 0x444) == A(action));
@@ -465,6 +518,7 @@ void HeavySamples() {
     kntwr_soldier_tail::Reset();
     words.Read();
     for (U word : words.heavy) assert(!word);
+    for (U word : words.watcher) assert(!word);
     assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
 }
 // A disallowed owner, a foreign node receiver and a nonlocal frame are all
@@ -674,15 +728,106 @@ void Draws() {
             CompareBytes(&expected[i], &drawing[i], sizeof(DrawingActor), phase);
     }
 }
+
+void Combat() {
+    phase = "combat node";
+    DWORD old;
+    for (U va : {0x1841bb8u,0x14def78u,0x14dec74u,0x14dcc60u,0x14ddc60u,0x14525a4u,0x14d0840u,0x1333e44u})
+        assert(VirtualProtect(At(va), 128, PAGE_READWRITE, &old));
+    nodeTls[0] = 1;
+    Put(At(0x1841bb8), 0, U(_tls_index));
+    for (U va : {0x14def78u,0x14def7cu,0x14dec74u,0x14dec9cu}) Put(At(va), 0, 0x80000000u);
+    Put<W16>(At(0x14d0840), 0, 0x8000);
+    U neighbors[16]{}, expanded[4]{}, touched[16]{}, coords[128]{};
+    Put(At(0x14525a4), 8, 16u); Put(At(0x14525a4), 16, A(neighbors));
+    Put(At(0x14525b8), 8, 4u); Put(At(0x14525b8), 16, A(expanded));
+    Put(At(0x14dec64), 4, 16u); Put(At(0x14dec64), 12, A(touched));
+    Put(At(0x14dec8c), 4, 64u); Put(At(0x14dec8c), 12, A(coords));
+    Actor targets[5]{};
+    U links[5][6]{}, cells[256]{}, grid[16]{}, path[20]{};
+    path[16] = A(path);
+    for (U i = 0; i < 5; ++i) {
+        Init(targets[i], 0x200+i);
+        B* c = targets[i].a;
+        c[0xb4] = 1;
+        Put(c, 0x34, 3u); Put(c, 0x44, U(i != 0)); Put(c, 0x1f0, 0u);
+        Put(c, 0x48, i == 1 || i == 2 ? 11.f : 12.f); Put(c, 0x54, 3.f); Put(c, 0x504, A(path));
+        Put(links[i], 0, 8u); Put(links[i], 4, i+1); Put(links[i], 12, A(c));
+        if (i < 4) Put(links[i], 20, A(links[i+1]));
+    }
+    for (auto& cell : cells) cell = A(links);
+    Put(grid, 0, A(cells)); Put(grid, 8, 4u); Put(grid, 0x14, 15u);
+    Put(grid, 0x20, 2.f); Put(grid, 0x24, .5f);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->model.data(), 0xa4, A(grid));
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    constexpr U n = 257;
+    std::vector<Actor> actors(n);
+    U entries[n]{};
+    for (U i = 0; i < n; ++i) {
+        Init(actors[i], i);
+        B* a = actors[i].a;
+        a[0x30] = a[0xb4] = a[0x4b4] = a[0x2c4] = a[0x29c] = 1;
+        Put(a, 0x34, 3u); Put(a, 0x48, 10.f); Put(a, 0x54, 3.f); Put(a, 0x504, A(path));
+        Put(a, 0x22c, A(At(0x1333e3c))); Put(a, 0x230, A(a)); Put(a, 0x240, A(world->root.data()));
+        Put(a, 0x248, 1u); Put(a, 0x178, 1u); Put(a, 0x390, 0u);
+        entries[i] = A(a);
+    }
+    B combatManager[0x268]{};
+    Put(combatManager, 0x260, n); Put(combatManager, 0x264, A(entries));
+    const auto initial = actors;
+    const auto reset = [&] {
+        std::memcpy(actors.data(), initial.data(), n*sizeof(Actor));
+        for (auto& t : targets) Put(t.a, 0x474, 0u);
+        // Nonempty scratch on first occurrence must take the original body.
+        expanded[0] = A(targets[4].a);
+        Put(At(0x14525c4), 0, 1u);
+        ResetFp();
+    };
+    reset();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(combatManager);
+    const auto expected = actors;
+    assert(Get<U>(targets[1].a, 0x474) == n && Get<U>(actors[0].a, 0x284) == A(targets[1].a));
+    Put(At(0x1333e44), 0, reinterpret_cast<U>(&kntwr_soldier_tail::CombatStep));
+    volatile LONG depth = 0;
+    kntwr_query_identity::SetManager(combatManager);
+    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_SOLDIER_NODE_PHASES, KNTWR_SOLDIER_NODE_PHASES | KNTWR_NO_SOLDIER_NODE}) {
+        reset(); StartPool(workers);
+        // Real full-serial domain: the first enemy and the friendly share
+        // their low word. Stock with distinct IDs above is the reference.
+        const bool high = flags == KNTWR_SOLDIER_NODE_PHASES;
+        Put(combatManager, 0x1f0, high ? 120000u : 10u);
+        links[1][1] = high ? 0x10001u : 2u;
+        if (high) Put(At(0x14525c4), 0, 0u);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        U words[KNTWR_SOLDIER_NODE_WORDS]{};
+        kntwr_soldier_tail::NodeSnapshot(words);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        const bool off = flags & KNTWR_NO_SOLDIER_NODE;
+        assert(depth == 0 && !Get<U>(At(0x14dec64), 8) && !Get<U>(At(0x14dec8c), 8));
+        assert(words[0] == (off ? 0 : high ? n : n-1) && words[2] == (off ? n : high ? 0 : 1));
+        const U samples = high ? 17 : flags ? 16 : 0;
+        assert(words[4] == samples && words[8] == samples*5);
+        assert(words[8 + 6*KNTWR_NODE_reach] == samples*(off ? 5 : 1));
+        assert(words[8 + 6*KNTWR_NODE_path] == samples);
+        assert(!Get<U>(At(0x14525b0), 0) && !Get<U>(At(0x14525c4), 0) && expanded[0] == A(targets[4].a));
+        for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+        for (U i = 0; i < 5; ++i) assert(Get<U>(targets[i].a, 0x474) == (i == 1 ? n : 0));
+    }
+    kntwr_query_identity::Stop();
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3) Map(argv[1], KNTWR_IMAGE_SHA256);
+    const bool combat = argc == 4 && !std::strcmp(argv[3], "--combat");
+    if (argc == 3 || combat) Map(argv[1], KNTWR_IMAGE_SHA256);
     else if (argc == 4 && !std::strcmp(argv[3], "--stock")) Map(argv[1]);
     else return 2;
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
+    if (combat) { Combat(); std::puts("PASS combat node: native targets, ties, scratch fallback, 1 and 3 workers"); return 0; }
     Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;

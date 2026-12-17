@@ -85,6 +85,10 @@ def main():
                         path_gather=(4 << 32) + 21, driver_secondary=22, path_unlink=23, node_move=24,
                         node_idle=25, node_1347270=(3 << 32) + 26, node_1333e3c=27, path_release=28,
                         watcher_begin=29, tail_controller=30, foreign_mounted=31, foreign_group=32, watcher_begin_1348ea4=33)
+        watchers = {f'watcher_begin_{suffix}': i for i, suffix in enumerate((
+            '13493b8_allocate', '13493b8_linked', '13472a4_route', 'foreign_call',
+            'old_node', 'stop_order', 'stop_subjects', 'stop_controller'), 33)}
+        rejected.update({name: (1 << 32) + i for name, i in watchers.items()})
         assert probe['soldier_tail']['rejected'] == rejected
         assert probe['soldier_tail']['idle_abandoned'] == rejected['idle_rng']
         modes = probe['soldier_tail']['modes']
@@ -94,6 +98,10 @@ def main():
                               phase_a_us=1000000, duplicate_check_us=2000000, phase_b_us=3000000, phase_c_us=4000000)
         }, modes
         assert probe['soldier_tail']['phase'] == modes['two_phase']
+        node = dict(enabled=False, uses=21, fallbacks=5)
+        for k, part in enumerate(('grid', 'neighbors', 'reach', 'path', 'roster', 'finish')):
+            node[part] = dict(samples=k + 1, us=(5000 + k) * 1000000, items=(1 << 32) + k)
+        assert probe['soldier_node_1333e3c'] == node
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -154,13 +162,18 @@ def main():
             else:
                 assert 'unit_update_phases' not in receipt
             if flags:
-                assert 'soldier_tail' not in receipt
+                assert 'soldier_tail' not in receipt and 'soldier_node_1333e3c' not in receipt
             else:
+                assert receipt['soldier_node_1333e3c'] == dict(enabled=True, uses=21, fallbacks=5)
                 samples = {k: dict(samples=0, us=0) for k in rejected}
                 heavy = dict(stages=1, admitted=777, phase_c_us=4000000,
                              rejected=dict(dict.fromkeys(rejected, 0), inactive=3),
                              serial=dict(samples, inactive=dict(samples=2, us=3000000)))
                 light = dict(serial=dict(samples, watcher_begin=dict(samples=1, us=1000000)))
+                for name, i in watchers.items():
+                    heavy['rejected'][name] = i - 30
+                    heavy['serial'][name] = dict(samples=i, us=i * 1000000)
+                    light['serial'][name] = dict(samples=i + 1, us=(i + 1) * 1000000)
                 assert receipt['soldier_tail'] == dict(stages=2, admitted=2049, idle_abandoned=rejected['idle_rng'],
                     rejected=rejected, heavy=heavy, light=light,
                     phase=dict(modes['two_phase'], admitted=2049, stage_us=10000000))

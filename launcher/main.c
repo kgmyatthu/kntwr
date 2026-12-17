@@ -322,6 +322,8 @@ typedef struct Options {
     BOOL brain_stage_census;
     BOOL no_soldier_tail;
     BOOL soldier_tail_probe;
+    BOOL no_soldier_node;
+    BOOL soldier_node_phases;
     BOOL battle_dod;         /* --battle-dod: divergent shared battle architecture; explicit opt-in */
     BOOL army_parallel;      /* --army-parallel: explicit frozen-stage unit compute/native-ordinal commit; requires battle_dod */
     BOOL army_solver_memo;   /* --army-solver-memo: bit-exact memoised flag=1 slot solver (kntwr_config::va_watch_flags KNTWR_ARMY_SOLVER_MEMO) */
@@ -6432,9 +6434,11 @@ static BOOL write_receipt(Run *r, int exit_code)
                s0_u64(tail) + s0_u64(two), s0_u64(two + 4),
                s0_u64(tail + KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng));
         const uint32_t *heavy = r->last.soldier_heavy_words;
+        const uint32_t *watcher = r->last.soldier_watcher_words;
         for (unsigned i = 0; i < _countof(reasons); ++i) {
             const uint32_t *count = i < KNTWR_SOLDIER_TAIL_BASE_REASONS ? tail + KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*i :
-                heavy + KNTWR_SOLDIER_EXTRA_REJECT_BASE + 2*(i - KNTWR_SOLDIER_TAIL_BASE_REASONS);
+                i < KNTWR_SOLDIER_HEAVY_REASONS ? heavy + KNTWR_SOLDIER_EXTRA_REJECT_BASE + 2*(i - KNTWR_SOLDIER_TAIL_BASE_REASONS) :
+                watcher + KNTWR_SOLDIER_WATCHER_STRIDE*(i - KNTWR_SOLDIER_HEAVY_REASONS);
             sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(count));
         }
         LARGE_INTEGER frequency;
@@ -6442,14 +6446,20 @@ static BOOL write_receipt(Run *r, int exit_code)
         const uint64_t hz = frequency.QuadPart;
         sb_fmt(&b, "},\"heavy\":{\"stages\":%I64u,\"admitted\":%I64u,\"phase_c_us\":%I64u,\"rejected\":{",
                s0_u64(heavy), s0_u64(heavy + 2), tail_us(heavy + 4, hz));
-        for (unsigned i = 0; i < _countof(reasons); ++i)
-            sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(heavy + KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*i));
+        for (unsigned i = 0; i < _countof(reasons); ++i) {
+            const uint32_t *count = i < KNTWR_SOLDIER_HEAVY_REASONS ? heavy + KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*i :
+                watcher + KNTWR_SOLDIER_WATCHER_STRIDE*(i - KNTWR_SOLDIER_HEAVY_REASONS) + 2;
+            sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(count));
+        }
         for (unsigned light = 0; light < 2; ++light) {
             const uint32_t *serial = heavy + (light ? KNTWR_SOLDIER_LIGHT_SERIAL_BASE : KNTWR_SOLDIER_HEAVY_SERIAL_BASE);
             sb_fmt(&b, light ? ",\"light\":{\"serial\":{" : "},\"serial\":{");
-            for (unsigned i = 0; i < _countof(reasons); ++i)
+            for (unsigned i = 0; i < _countof(reasons); ++i) {
+                const uint32_t *sample = i < KNTWR_SOLDIER_HEAVY_REASONS ? serial + 4*i :
+                    watcher + KNTWR_SOLDIER_WATCHER_STRIDE*(i - KNTWR_SOLDIER_HEAVY_REASONS) + 4 + 4*light;
                 sb_fmt(&b, "%s\"%s\":{\"samples\":%I64u,\"us\":%I64u}", i ? "," : "", reasons[i],
-                       s0_u64(serial + 4*i), tail_us(serial + 4*i + 2, hz));
+                       s0_u64(sample), tail_us(sample + 2, hz));
+            }
             sb_fmt(&b, "}}");
         }
         for (unsigned probe = 0; probe <= (unsigned)!!r->opt.soldier_tail_probe; ++probe) {
@@ -6461,6 +6471,24 @@ static BOOL write_receipt(Run *r, int exit_code)
                    s0_u64(two), tail_us(two + 2, hz), s0_u64(two + 4), tail_us(two + 6, hz),
                    tail_us(two + 8, hz), tail_us(two + 10, hz), tail_us(two + 12, hz));
             if (probe) sb_fmt(&b, "}");
+        }
+        sb_fmt(&b, "},\n");
+    }
+    if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
+        const uint32_t *node_words = r->last.soldier_node_words;
+        sb_fmt(&b, "  \"soldier_node_1333e3c\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u",
+               r->opt.no_soldier_node ? "false" : "true", s0_u64(node_words), s0_u64(node_words + 2));
+        if (r->opt.soldier_node_phases) {
+#define KNTWR_NODE_NAME(name) #name,
+            static const char *names[] = { KNTWR_SOLDIER_NODE_PARTS(KNTWR_NODE_NAME) };
+#undef KNTWR_NODE_NAME
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            for (unsigned i = 0; i < _countof(names); ++i) {
+                const uint32_t *part = node_words + 4 + 6*i;
+                sb_fmt(&b, ",\"%s\":{\"samples\":%I64u,\"us\":%I64u,\"items\":%I64u}",
+                       names[i], s0_u64(part), tail_us(part + 2, frequency.QuadPart), s0_u64(part + 4));
+            }
         }
         sb_fmt(&b, "},\n");
     }
@@ -7649,6 +7677,8 @@ static int install_runtime(Run *r)
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
+                              (r->opt.no_soldier_node && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_NODE : 0u) |
+                              (r->opt.soldier_node_phases ? KNTWR_SOLDIER_NODE_PHASES : 0u) |
                               (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |
@@ -8590,6 +8620,8 @@ static void usage(void)
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
         L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
         L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
+        L"  --no-soldier-node     keep native melee neighbor checks in soldier_tail\n"
+        L"  --soldier-node-phases sample one melee search step in 16; needs soldier_tail. Timings in receipt.\n"
         L"  --unit-update-phases  Time direct calls in each unit update on the tick thread. Needs a manager route (e.g. profile).\n"
         L"  --army-storm-census   requires profile or a simulation feature; exclusive with --army-unit-shadow: opt-in site-18 storm\n"
         L"                        census. Times every 0x581F30 call (sites 101/103), counts units taking the command/formation\n"
@@ -8879,6 +8911,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
         else if (!wcscmp(name, L"--no-soldier-tail")) o->no_soldier_tail = TRUE;
         else if (!wcscmp(name, L"--soldier-tail-probe")) o->soldier_tail_probe = TRUE;
+        else if (!wcscmp(name, L"--no-soldier-node")) o->no_soldier_node = TRUE;
+        else if (!wcscmp(name, L"--soldier-node-phases")) o->soldier_node_phases = TRUE;
         else if (!wcscmp(name, L"--soldier-work-trace")) o->soldier_work_trace = TRUE;
         else if (!wcscmp(name, L"--brain-timing")) o->brain_timing = TRUE;
         else if (!wcscmp(name, L"--brain-node-shadow")) o->brain_node_shadow = TRUE;
@@ -9277,8 +9311,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
     } else if ((o->mask & KNTWR_ALL) == KNTWR_ALL) {
         o->mask |= KNTWR_SOLDIER_TAIL;
     }
-    if (o->soldier_tail_probe && !(o->mask & KNTWR_SOLDIER_TAIL)) {
-        errsay(L"--soldier-tail-probe requires the soldier_tail feature.\n");
+    if ((o->soldier_tail_probe || o->soldier_node_phases) && !(o->mask & KNTWR_SOLDIER_TAIL)) {
+        errsay(L"--soldier-tail-probe and --soldier-node-phases require the soldier_tail feature.\n");
         return -1;
     }
     if (o->no_cavalry_orbit)
@@ -9725,6 +9759,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                               (r->opt.brain_stage_census ? KNTWR_BRAIN_STAGE_CENSUS : 0u) |
                               (r->opt.soldier_work_trace ? KNTWR_SOLDIER_WORK_TRACE : 0u) |
                               (r->opt.soldier_tail_probe ? KNTWR_SOLDIER_TAIL_PROBE : 0u) |
+                              (r->opt.no_soldier_node && (r->opt.mask & KNTWR_SOLDIER_TAIL) ? KNTWR_NO_SOLDIER_NODE : 0u) |
+                              (r->opt.soldier_node_phases ? KNTWR_SOLDIER_NODE_PHASES : 0u) |
                               (r->opt.unit_update_phases ? KNTWR_UNIT_UPDATE_PHASES : 0u) |
                               (r->opt.battle_dod ? KNTWR_BATTLE_DOD : 0u) |
                               (r->opt.army_parallel ? KNTWR_ARMY_PARALLEL : 0u) |

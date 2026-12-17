@@ -642,6 +642,7 @@ kntwr_harness(native_brain_hot_dispatch_oracle STD 20 FP strict
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_soldier_tail_oracle STD 20 FP strict
   SOURCES native_soldier_tail_oracle.cpp "${KNTWR_SRC}/brain2/native_soldier_tail.cpp" "${KNTWR_SRC}/brain2/native_move_guard.cpp"
+          "${KNTWR_SRC}/collision/native_query_identity.cpp"
   OBJECTS kntwr_worker_dispatch
   INCLUDES "${KNTWR_SRC}" "${KNTWR_SRC}/brain2" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_move_guard_oracle STD 20 FP strict
@@ -655,8 +656,13 @@ if(KNTWR_HAVE_IMAGE AND _predicate_table)
     COMMAND native_soldier_tail_oracle "${KNTWR_IMAGE_ARG}" "${_predicate_table}")
   set_tests_properties(kntwr_soldier_tail_oracle PROPERTIES LABELS "image" TIMEOUT 30)
   kntwr_note_registered(kntwr_soldier_tail_oracle)
+  add_test(NAME kntwr_soldier_node_oracle
+    COMMAND native_soldier_tail_oracle "${KNTWR_IMAGE_ARG}" "${_predicate_table}" --combat)
+  set_tests_properties(kntwr_soldier_node_oracle PROPERTIES LABELS "image" TIMEOUT 30)
+  kntwr_note_registered(kntwr_soldier_node_oracle)
 else()
   kntwr_note_skipped(kntwr_soldier_tail_oracle "missing patched image or angle table")
+  kntwr_note_skipped(kntwr_soldier_node_oracle "missing patched image or angle table")
 endif()
 if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}" AND _predicate_table)
   add_test(NAME kntwr_soldier_tail_stock_oracle
