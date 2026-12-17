@@ -634,6 +634,43 @@ void LiveChanges() {
     }
 }
 
+void SpanChanges() {
+    phase = "cached spans: subset, new slots, alias and partial overlap";
+    constexpr U n = 258;
+    std::vector<Actor> actors(n);
+    U entries[n];
+    for (U i = 0; i < n; ++i) entries[i] = A(actors[i].a);
+    Put(manager, 0x260, n); Put(manager, 0x264, A(entries));
+    volatile LONG depth = 0;
+    std::vector<Actor> expected;
+    for (U workers : {1u, 3u}) for (U flags : {KNTWR_NO_SOLDIER_SPAN_CACHE, 0u}) {
+        StartPool(workers);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        for (U stage = 0; stage < 6; ++stage) {
+            for (U i = 0; i < n; ++i) {
+                Init(actors[i], i);
+                actors[i].a[0x30] = 1;
+            }
+            if (!stage) actors[n-1].a[0x30] = 0;
+            if (stage == 1) actors[2].a[0x30] = 0;
+            if (stage == 3) Put(actors[n-1].a, 0x518, A(actors[0].timer));
+            if (stage == 5) {
+                std::memcpy(actors[0].a + 0x630, actors[n-1].timer, 0x40);
+                Put(actors[n-1].a, 0x518, A(actors[0].a + 0x630));
+            }
+            kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+            if (workers == 1 && flags) expected.insert(expected.end(), actors.begin(), actors.end());
+            else assert(!std::memcmp(expected.data() + stage*n, actors.data(), n*sizeof(Actor)));
+        }
+        Stats stats{};
+        stats.Read();
+        const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
+        assert(stats[Two+4] == n*6 - 6);
+        assert(worker[4] == (flags ? 0u : 2u) && worker[6] == (flags ? 6u : 4u));
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+}
+
 constexpr U DrawCount = 521;
 struct DrawingActor { Actor actor; U weights[32]; };
 DrawingActor drawing[DrawCount];
@@ -729,6 +766,12 @@ void Draws() {
     }
 }
 
+B* victim;
+void __fastcall KillTarget(void*, void*) {
+    assert(GetCurrentThreadId() == owner && victim[0xec] == 1);
+    victim[0xec] = 0;
+}
+
 void Combat() {
     phase = "combat node";
     DWORD old;
@@ -760,8 +803,15 @@ void Combat() {
     Put(grid, 0x20, 2.f); Put(grid, 0x24, .5f);
     assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
     Put(world->model.data(), 0xa4, A(grid));
+    const U getter = A(At(0x57e910));
+    Put(world->group.data(), 0x10, A(&getter));
     assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
     constexpr U n = 257;
+    struct TrackerImage { B owner[0x2800]; W16 dirty[n+1]; U pairs[3]; };
+    TrackerImage trackers[2]{};
+    Put(targets[0].a, 0x1f0, A(world->group.data()));
+    Put(targets[1].a, 0x1f0, A(world->group.data()));
+    Put(targets[4].a, 0x388, A(trackers[1].owner));
     std::vector<Actor> actors(n);
     U entries[n]{};
     for (U i = 0; i < n; ++i) {
@@ -771,6 +821,7 @@ void Combat() {
         Put(a, 0x34, 3u); Put(a, 0x48, 10.f); Put(a, 0x54, 3.f); Put(a, 0x504, A(path));
         Put(a, 0x22c, A(At(0x1333e3c))); Put(a, 0x230, A(a)); Put(a, 0x240, A(world->root.data()));
         Put(a, 0x248, 1u); Put(a, 0x178, 1u); Put(a, 0x390, 0u);
+        Put(a, 0x388, A(trackers[0].owner));
         entries[i] = A(a);
     }
     B combatManager[0x268]{};
@@ -778,7 +829,13 @@ void Combat() {
     const auto initial = actors;
     const auto reset = [&] {
         std::memcpy(actors.data(), initial.data(), n*sizeof(Actor));
-        for (auto& t : targets) Put(t.a, 0x474, 0u);
+        for (auto& t : targets) { Put(t.a, 0x474, 0u); t.a[0x5ec] = 0; }
+        for (auto& t : trackers) {
+            std::memset(&t, 0, sizeof(t));
+            B* tr = t.owner + 0x74c;
+            Put(tr, 4, 1u); Put(tr, 12, A(t.pairs));
+            Put(tr, 0x2028, n+1); Put(tr, 0x2030, A(t.dirty));
+        }
         // Nonempty scratch on first occurrence must take the original body.
         expanded[0] = A(targets[4].a);
         Put(At(0x14525c4), 0, 1u);
@@ -788,10 +845,12 @@ void Combat() {
     reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(combatManager);
     const auto expected = actors;
     assert(Get<U>(targets[1].a, 0x474) == n && Get<U>(actors[0].a, 0x284) == A(targets[1].a));
+    const auto expectedTrackers = std::array{trackers[0], trackers[1]};
+    assert(Get<U>(trackers[0].owner, 0x74c + 0x202c) == 2 && trackers[0].pairs[1] == 1 && trackers[1].pairs[1] == n);
     Put(At(0x1333e44), 0, reinterpret_cast<U>(&kntwr_soldier_tail::CombatStep));
     volatile LONG depth = 0;
     kntwr_query_identity::SetManager(combatManager);
-    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_SOLDIER_NODE_PHASES, KNTWR_SOLDIER_NODE_PHASES | KNTWR_NO_SOLDIER_NODE}) {
+    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_NO_SOLDIER_SEARCH_WORKERS, KNTWR_SOLDIER_NODE_PHASES, KNTWR_SOLDIER_NODE_PHASES | KNTWR_NO_SOLDIER_NODE}) {
         reset(); StartPool(workers);
         // Real full-serial domain: the first enemy and the friendly share
         // their low word. Stock with distinct IDs above is the reference.
@@ -807,13 +866,38 @@ void Combat() {
         const bool off = flags & KNTWR_NO_SOLDIER_NODE;
         assert(depth == 0 && !Get<U>(At(0x14dec64), 8) && !Get<U>(At(0x14dec8c), 8));
         assert(words[0] == (off ? 0 : high ? n : n-1) && words[2] == (off ? n : high ? 0 : 1));
-        const U samples = high ? 17 : flags ? 16 : 0;
+        Stats stats{};
+        stats.Read();
+        const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
+        assert(worker[0] == (off || flags == KNTWR_NO_SOLDIER_SEARCH_WORKERS ? 0 : high ? n : n-1));
+        assert(worker[0] + worker[2] == n);
+        const U samples = high ? 17 : flags & KNTWR_SOLDIER_NODE_PHASES ? 16 : 0;
         assert(words[4] == samples && words[8] == samples*5);
         assert(words[8 + 6*KNTWR_NODE_reach] == samples*(off ? 5 : 1));
         assert(words[8 + 6*KNTWR_NODE_path] == samples);
         assert(!Get<U>(At(0x14525b0), 0) && !Get<U>(At(0x14525c4), 0) && expanded[0] == A(targets[4].a));
         for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
         for (U i = 0; i < 5; ++i) assert(Get<U>(targets[i].a, 0x474) == (i == 1 ? n : 0));
+        assert(targets[4].a[0x5ec] && !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
+    }
+    U kill[]{0,0,0,reinterpret_cast<U>(&KillTarget)};
+    Actor mutator{};
+    Put(mutator.a, 0, A(kill)); mutator.a[0x30] = 1;
+    entries[0] = A(mutator.a);
+    victim = targets[1].a;
+    for (U workers : {1u, 3u}) {
+        reset(); StartPool(workers);
+        victim[0xec] = 1;
+        Put(At(0x14525c4), 0, 0u);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        Stats stats{};
+        stats.Read();
+        const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
+        assert(!worker[0] && worker[2] == n-1 && !Get<U>(victim, 0x474));
+        assert(Get<U>(targets[2].a, 0x474) == n-1);
+        for (U i = 1; i < n; ++i) assert(Get<U>(actors[i].a, 0x284) == A(targets[2].a));
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
     }
     kntwr_query_identity::Stop();
 }
@@ -828,7 +912,7 @@ int main(int argc, char** argv) {
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
     if (combat) { Combat(); std::puts("PASS combat node: native targets, ties, scratch fallback, 1 and 3 workers"); return 0; }
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws();
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); SpanChanges();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

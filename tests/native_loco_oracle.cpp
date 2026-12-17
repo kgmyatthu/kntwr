@@ -2496,7 +2496,10 @@ static void CheckOwnedPhase(U count, U lanes, U refused, U validation = 0, bool 
         EqU("only independently refused entities leave the worker closure", phase[loco::OwnedPhaseWorkerRefused], refused);
         EqU("computed includes later validation refusals", phase[loco::OwnedPhaseComputed], count - refused);
     }
-    if (owned[loco::OwnedWorkerDirect] + owned[loco::OwnedWorkerBattle] >= 16)
+    if (OwnedDetails()[loco::OwnedDetailQuiet])
+        EqU("quiet replay measures stage parts without per-record clocks",
+            phase[loco::OwnedPhaseReplaySamples] + phase[loco::OwnedPhaseReplayFallbackEstUs], 0);
+    else if (owned[loco::OwnedWorkerDirect] + owned[loco::OwnedWorkerBattle] >= 16)
         Require(phase[loco::OwnedPhaseReplaySamples] != 0, "large replay cohorts retain sampled phase timing");
     EqU("guarded and unguarded commits partition actual publication",
         phase[loco::OwnedPhaseGuardedCommits] + phase[loco::OwnedPhaseUnguardedCommits], ParallelStatus()[loco::ParallelCommitted]);
@@ -2760,6 +2763,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
     // C: owned services.
     auto binding = MakeBinding(); binding.use_parallel = true; binding.use_owned_services = true;
     binding.no_worker_stores = true; // This matrix checks the original per-service observer stream and chain order.
+    binding.no_parked_workers = true; // Serial observer deliberately bypasses parked selectors.
     binding.use_grid = binding.verify_grid = plan.grid;
     binding.use_quiet = plan.quiet; binding.use_shadow = plan.quiet; // quiet must override even an explicit shadow request
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = plan.lanes - 1;
@@ -3273,6 +3277,7 @@ static void SplitReplayCases() {
             binding.use_grid = binding.verify_grid = binding.use_replay_phases = true;
             binding.single_pass = single; binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu;
             binding.no_worker_stores = true; // Compare against native list order, not just membership.
+            binding.no_parked_workers = true; // Exercise a deferred parked receiver in the original-order comparison.
             binding.workers = workers; dispatchLanes = workers + 1; concurrentChunks = true; reverseChunks = workers == 3;
             dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
             Require(loco::Start(binding), "split replay oracle starts");
@@ -4565,23 +4570,35 @@ static void WorkerStoreCases() {
     StageGatherPatch gather;
     currentCase = "split worker stores preserve every receiver and cell; only in-cell links can change";
     Scenario sc = OwnedScenario(96, false);
-    sc.agents[0] = sc.agents[1] = spatialcase::One().agents[0];
-    sc.agents[0].disp[0] = 4.0f;
+    sc.agents[0] = sc.agents[1] = sc.agents[4] = spatialcase::One().agents[0];
+    // (23,24) and (24,23) are in different tiles. Both enter cell (24,24).
+    sc.agents[0].pos[0] = sc.agents[1].pos[2] = 31.0f;
+    sc.agents[0].pos[2] = sc.agents[1].pos[0] = 34.0f;
+    sc.agents[0].disp[0] = sc.agents[1].disp[2] = 4.0f;
+    sc.agents[0].disp[2] = sc.agents[1].disp[0] = 0.0f;
+    sc.agents[4].disp[0] = 4.0f; // same tile, different cell
     sc.agents[3].vt = VtClass; sc.agents[3].kids = {95};
-    sc.agents[94].b628 = 1; sc.agents[94].b62c = 3;
+    sc.agents[92].b628 = sc.agents[93].b628 = sc.agents[94].b628 = 1;
+    sc.agents[92].b62c = 3; sc.agents[93].ec = 1; sc.agents[93].b62c = sc.agents[94].b62c = 4;
     sc.list.push_back(2);
-    std::vector<U> baseline, ordered;
+    std::vector<U> baseline, ordered[4];
     for (U workers : {1u, 3u}) {
         Pool pool(false, workers);
         U controlCalls = 0;
-        for (bool enabled : {false, true}) for (bool quiet : {true, false}) {
+        for (U mode = 0; mode < 4; ++mode) for (bool quiet : {true, false}) {
+            const bool enabled = mode != 0, tiles = mode >= 2, parked = mode == 1 || mode == 2;
             World world(sc);
             GridRegistry registry(world); Register(registry, world);
+            const auto head = [&](U i) { return Get<U>(world.agents[i]->nodes.p(), 0x18); };
+            EqU("first entrant starts west", head(0), A(world.softCells.p() + 4 * (24 * 32 + 23)));
+            EqU("second entrant starts north", head(1), A(world.softCells.p() + 4 * (23 * 32 + 24)));
             auto binding = MakeBinding();
             binding.use_parallel = binding.use_owned_services = binding.use_cw_workers = true;
             binding.use_grid = binding.verify_grid = true;
             binding.use_quiet = quiet; binding.use_spatial_census = !quiet;
             binding.no_worker_stores = !enabled;
+            binding.no_tile_relinks = !tiles;
+            binding.no_parked_workers = !parked;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding), "worker store oracle starts");
             Require(loco::ActivateOwned(world.model.p(), FixtureCapacity(world, U(sc.list.size()))), "worker store arena activates");
@@ -4589,22 +4606,34 @@ static void WorkerStoreCases() {
             PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
             CallStageModule(world.mgr.p()); FpOk();
             if (!enabled) controlCalls = pool.value.st_calls - calls;
-            else EqU("one additional dispatch for the whole stage", pool.value.st_calls - calls, controlCalls + 1);
+            else EqU("one store dispatch and one optional tile dispatch", pool.value.st_calls - calls, controlCalls + 1 + tiles);
             CheckGridMode(registry, true);
-            U phase[loco::OwnedPhaseWordCount]{}, stores[loco::StoreWordCount]{};
-            loco::SampleOwnedPhase(phase, stores);
-            EqU("only disjoint closed receivers can be stored", stores[loco::StoreWorkerRecords], enabled ? 92 : 0);
-            EqU("duplicate and relocating wrapper remain on owner", stores[loco::StoreTickCommits], enabled ? 2 : 94);
+            for (U i : {0u, 1u}) EqU("both entrants reach the same cell", head(i), A(world.softCells.p() + 4 * (24 * 32 + 24)));
+            U phase[loco::OwnedPhaseWordCount]{}, stores[loco::StoreWordCount]{}, tick[loco::TickPassWordCount]{};
+            loco::SampleOwnedPhase(phase, stores, tick);
+            const U closed = parked ? 94 : 92;
+            EqU("only disjoint closed receivers can be stored", stores[loco::StoreWorkerRecords], enabled ? closed - 2 : 0);
+            EqU("duplicate and relocating wrapper remain on owner", stores[loco::StoreTickCommits], enabled ? 2 : closed);
             EqU("stale duplicate and relocated child refuse", phase[loco::OwnedPhaseValidationRefusals], 2);
-            EqU("opaque, duplicate and child each run once", OwnedDetails()[loco::OwnedDetailFinalPassRecords], 3);
+            EqU("opaque, duplicate and child each run once", OwnedDetails()[loco::OwnedDetailFinalPassRecords], 97 - closed);
             EqU("every active commit accounts for its grid pair",
-                stores[loco::StoreGridRelinks] + stores[loco::StoreGridSkipped], 94);
+                stores[loco::StoreGridRelinks] + stores[loco::StoreGridSkipped], closed);
+            EqU("all occurrences stepped", tick[loco::TickStage], 97);
+            EqU("parked direct selector", tick[loco::TickParkedDirect], parked);
+            EqU("battle wrapper wins over alternate test", tick[loco::TickParkedWrap], parked);
+            EqU("closed tick commits", tick[loco::TickClosed], stores[loco::StoreTickCommits]);
+            EqU("opaque tick records", tick[loco::TickOpaque], 97 - closed);
+            EqU("one stored worklist walk", tick[loco::TickWalk], enabled ? 97 : 0);
+            EqU("worker and crossing relinks partition stored records", tick[loco::TickWorkerRelinks] + tick[loco::TickOwnerRelinks],
+                tick[loco::TickRelinks]);
+            EqU("tile ownership covers local relinks only", tick[loco::TickWorkerRelinks] != 0, tiles);
+            if (enabled) Require(tick[loco::TickOwnerRelinks] >= 2, "both boundary crossings stay on owner");
             if (enabled) {
                 Require(stores[loco::StoreGridSkipped] && stores[loco::StoreGridRelinks] > 2,
                     "worker cells include both unchanged and crossing soldiers");
                 auto exact = Canon(world);
-                if (ordered.empty()) ordered = exact;
-                else Require(exact == ordered, "worker count and diagnostics preserve even in-cell order");
+                if (ordered[mode].empty()) ordered[mode] = exact;
+                else Require(exact == ordered[mode], "worker count and diagnostics preserve even in-cell order");
             } else EqU("opt-out retains every native insertion", stores[loco::StoreGridSkipped], 0);
             auto result = Canon(world, false);
             const auto grid = GridCanonical(world, *loco::ReadGrid(), false);

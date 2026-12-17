@@ -102,6 +102,7 @@ def main():
         for k, part in enumerate(('grid', 'neighbors', 'reach', 'path', 'roster', 'finish')):
             node[part] = dict(samples=k + 1, us=(5000 + k) * 1000000, items=(1 << 32) + k)
         assert probe['soldier_node_1333e3c'] == node
+        assert not probe['soldier_search_workers']['enabled'] and not probe['soldier_span_cache']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -120,6 +121,12 @@ def main():
                 assert 'abi' not in receipt['tick_log']
             check_render(receipt, bool(flags))
             check_brain_stage(receipt, bool(flags), bool(status))
+            phases = receipt['collide']['phases']
+            assert phases['dense_redistribution'] is (not flags) and phases['validation_workers'] is (not flags)
+            names = ('registry_us owned_cache_us rank_us plan_dispatch_us overlap_redistribute_us deferred_us '
+                     'dense_stages dense_contacts validation_batches validation_rows validation_refusals '
+                     'tracker_batches tracker_ops remainders deferred_rows').split()
+            assert [phases[name] for name in names] == receipt['last_status']['collide_phase_words'] == list(range(71, 86))
             loco = receipt['loco']
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
@@ -129,6 +136,11 @@ def main():
                 grid_relinks_performed=17, grid_relinks_skipped=0 if flags else 19,
                 dispatch_us=0 if flags else 50, tick_pass_us=81,
                 dispatch_us_per_stage=0 if flags else 12.5, tick_pass_us_per_stage=20.25)
+            tick = loco['owned']['tick_pass']
+            assert tick['tile_relinks'] is (not flags) and tick['parked_workers']
+            assert (tick['parked_direct'], tick['parked_wrap']) == (119, 120)
+            for j, name in enumerate('walk relinks closed opaque stage other worker_relinks owner_relinks mixed'.split()):
+                assert tick[name] == dict(records=101 + 2*j, us=102 + 2*j)
             assert phase['metrics']['guarded_commits'] == 31
             assert phase['metrics']['unguarded_commits'] == (0 if flags else 37)
             assert detail['final_pass_records'] == (0 if flags else 41)
@@ -165,6 +177,8 @@ def main():
                 assert 'soldier_tail' not in receipt and 'soldier_node_1333e3c' not in receipt
             else:
                 assert receipt['soldier_node_1333e3c'] == dict(enabled=True, uses=21, fallbacks=5)
+                assert receipt['soldier_search_workers'] == dict(enabled=True, uses=(1 << 32) + 17, fallbacks=4)
+                assert receipt['soldier_span_cache'] == dict(enabled=True, uses=32, fallbacks=2)
                 samples = {k: dict(samples=0, us=0) for k in rejected}
                 heavy = dict(stages=1, admitted=777, phase_c_us=4000000,
                              rejected=dict(dict.fromkeys(rejected, 0), inactive=3),

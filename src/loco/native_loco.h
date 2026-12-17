@@ -70,7 +70,7 @@
 
 // Per-stage B2 phase breakdown. `dispatches / loco_words.calls` must stay 1.0 per active stage.
 // chunk_us histogram buckets are <=16, <=32, <=64, <=128, <=256, <=512, <=1024, >1024 microseconds.
-// replay_commit_us/replay_fallback_us are x16 estimates from every 16th replayed/fallback occurrence.
+// Outside quiet mode, replay_commit_us/replay_fallback_us estimate x16 from every 16th occurrence.
 #define KNTWR_LOCO_OWNED_PHASE_LABELS \
     "version", "dispatches", "chunks", "list_entities", "max_chunk_entities", \
     "chunk_le16us", "chunk_le32us", "chunk_le64us", "chunk_le128us", "chunk_le256us", "chunk_le512us", "chunk_le1024us", "chunk_gt1024us", \
@@ -251,6 +251,11 @@ enum OwnedPhaseWord : uint32_t {
 enum StoreWord : uint32_t {
     StoreWorkerRecords, StoreTickCommits, StoreGridRelinks, StoreGridSkipped, StoreDispatchUs, StoreTickUs, StoreWordCount
 };
+enum TickPassWord : uint32_t {
+    TickWalk, TickWalkUs, TickRelinks, TickRelinksUs, TickClosed, TickClosedUs, TickOpaque, TickOpaqueUs,
+    TickStage, TickStageUs, TickOther, TickOtherUs, TickWorkerRelinks, TickWorkerRelinksUs,
+    TickOwnerRelinks, TickOwnerRelinksUs, TickMixed, TickMixedUs, TickParkedDirect, TickParkedWrap, TickPassWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -355,6 +360,8 @@ struct Binding {
     bool use_replay_phases;
     bool single_pass; // Original order with a full receiver guard at every computed ordinal.
     bool no_worker_stores; // Keep the split order, but commit all fields and grid pairs on the owner.
+    bool no_tile_relinks;
+    bool no_parked_workers;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -381,7 +388,8 @@ bool SampleSpatial(uint32_t words[SpatialWordCount], uint32_t replay[ReplayPhase
 void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
-void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr);
+void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr,
+                      uint32_t tick[TickPassWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);

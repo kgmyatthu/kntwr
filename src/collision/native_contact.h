@@ -118,6 +118,8 @@ bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original ori
     U& native_callbacks);
 // Legacy solver only: admit before any effects, lend each tracker to one chunk,
 // then publish sparse byte/queue effects on the owner after the join.
+// False when checking a high serial could enter the native heap resolver.
+bool CanValidateOnWorkers(const Stage&);
 bool CanBatch(const Stage&, const Plan&, void* r, void* s);
 struct Tracker {
     U address;

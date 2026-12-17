@@ -71,7 +71,9 @@ extern "C" {
 #define KNTWR_UNIT_UPDATE_PHASES 0x1000u /* --unit-update-phases: direct calls in the owner-thread unit update. */
 #define KNTWR_SOLDIER_NODE_PHASES 0x2000u /* --soldier-node-phases: sample one combat node step in 16. */
 #define KNTWR_NO_SOLDIER_NODE 0x4000u /* --no-soldier-node: retain original neighbor predicate order. */
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_SOLDIER_WORK_TRACE | KNTWR_SOLDIER_TAIL_PROBE | KNTWR_UNIT_UPDATE_PHASES | KNTWR_SOLDIER_NODE_PHASES | KNTWR_NO_SOLDIER_NODE | KNTWR_RECORD_ARENA_SHIFT_MASK)
+#define KNTWR_NO_SOLDIER_SEARCH_WORKERS 0x8000u
+#define KNTWR_NO_SOLDIER_SPAN_CACHE 0x10000000u
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TICK_SPIN_ASSIST | KNTWR_POOL_CENSUS | KNTWR_SNAPSHOT_WORKERS | KNTWR_BATTLE_DOD | KNTWR_ARMY_PARALLEL | KNTWR_RECORD_ARENA | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_BRAIN_STAGE_CENSUS | KNTWR_SOLDIER_WORK_TRACE | KNTWR_SOLDIER_TAIL_PROBE | KNTWR_UNIT_UPDATE_PHASES | KNTWR_SOLDIER_NODE_PHASES | KNTWR_NO_SOLDIER_NODE | KNTWR_NO_SOLDIER_SEARCH_WORKERS | KNTWR_NO_SOLDIER_SPAN_CACHE | KNTWR_RECORD_ARENA_SHIFT_MASK)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_STORM_CENSUS | KNTWR_ARMY_STORM_SAMPLE_MASK | KNTWR_TICK_PCORE | KNTWR_TICK_CORE_AB | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARMY_SOLVER_SHADOW | KNTWR_ALLOC_CENSUS | KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_MOUNTED_OFFICER_WIDEN | KNTWR_ENGAGE_CENSUS | KNTWR_FORMATION_CENSUS | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit (launcher --army-solver-memo): bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id; exclusive with KNTWR_ARMY_SOLVER_SHADOW; compatible with KNTWR_ARMY_STORM_CENSUS. */
 #define KNTWR_ARMY_SOLVER_SHADOW 0x20u /* kntwr_config::va_watch_flags bit (launcher --army-solver-shadow): same chain, but the NATIVE 0x502770 stays authoritative; the kernel re-solves a pre-call copy and the result (entries bytes, EAX) is compared and counted; native/kernel inclusive times are recorded per solve. Same requirements as KNTWR_ARMY_SOLVER_MEMO; exclusive with it. */
@@ -116,7 +118,9 @@ enum kntwr_va_word {
 #define KNTWR_LOCO_REPLAY_PHASES 0x4000u /* --loco-replay-phases: sample owned replay, excluding battle-dod. */
 #define KNTWR_LOCO_SINGLE_PASS 0x8000u /* --no-loco-split-replay: fully guarded, original-order owned replay. */
 #define KNTWR_LOCO_NO_WORKER_STORES 0x10000u /* --no-loco-worker-stores: replay all private fields on the tick thread. */
-#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS | KNTWR_LOCO_REPLAY_PHASES | KNTWR_LOCO_SINGLE_PASS | KNTWR_LOCO_NO_WORKER_STORES)
+#define KNTWR_LOCO_NO_TILE_RELINKS 0x20000u /* --no-loco-tile-relinks: apply stored grid pairs on the owner. */
+#define KNTWR_LOCO_NO_PARKED_WORKERS 0x40000u /* --no-loco-parked-workers: leave +628 selectors on the owner. */
+#define KNTWR_LOCO_FLAGS_VALID (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_SHADOW | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET | KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_VERIFY | KNTWR_LOCO_GRID_PROBATION | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_RELINK_SHADOW | KNTWR_LOCO_RELINK_WORKERS | KNTWR_LOCO_CW_SHADOW | KNTWR_LOCO_CW_WORKERS | KNTWR_LOCO_SPATIAL_CENSUS | KNTWR_LOCO_REPLAY_PHASES | KNTWR_LOCO_SINGLE_PASS | KNTWR_LOCO_NO_WORKER_STORES | KNTWR_LOCO_NO_TILE_RELINKS | KNTWR_LOCO_NO_PARKED_WORKERS)
 /* Brain profiling geometry (see kntwr_status::brain_words). Families, in entry-site order 46..50:
    0 slot +0x0C = 0x66CE00 (11 vtables), 1 = 0x6F50F0 thunk (1), 2 = 0x6F4660 wrapper (6), 3 = 0x602EB0 wrapper (1), 4 = 0x5FCEB0 wrapper (4). */
 #define KNTWR_BRAIN_FAMILIES 5u
@@ -233,6 +237,7 @@ enum { KNTWR_BRAIN_STAGE_FIELDS(KNTWR_STAGE_INDEX) KNTWR_BRAIN_STAGE_WORDS };
 #define KNTWR_LOCO_SPATIAL_WORDS 24u /* loco_spatial_words; version 1, labels KNTWR_LOCO_SPATIAL_LABELS in src/loco/native_loco.h */
 #define KNTWR_LOCO_REPLAY_PHASE_WORDS (13u * 4u) /* KNTWR_LOCO_REPLAY_PHASE_LABELS: uint64 records and QPC ticks per row. */
 #define KNTWR_LOCO_STORE_WORDS 6u /* Worker stores, tick commits, grid relinks, skipped pairs, store and tick wall us. */
+#define KNTWR_LOCO_TICK_PASS_WORDS 20u /* Nine (records, wall us) pairs then parked direct/wrap commits. */
 #define KNTWR_RENDER_DIAGNOSTIC_WORDS 213u /* Version 1: header + renderer/mode rows in render/native_render_diagnostics.h. */
 #define KNTWR_COLLIDE_SOURCE_WORDS 4u
 #define KNTWR_CAPACITY_WORDS 9u
@@ -246,7 +251,10 @@ enum kntwr_capacity_word {
 #define KNTWR_COLLIDE_CONTACT_WORDS 48u /* collide_contact_words; labels/layout KNTWR_COLLIDE_CONTACT_WORD_LABELS in src/collision/native_contact.h */
 #define KNTWR_COLLIDE_CONTACT_SHADOW 0x1u /* kntwr_config::collide_flags (launcher --collide-contact-shadow): plan every solver contact callback on pool workers from stage-entry state and compare each plan with the original callback the owner still runs. Requires KNTWR_COLLIDE; excludes KNTWR_COLLIDE_CONTACT_WORKERS. */
 #define KNTWR_COLLIDE_CONTACT_WORKERS 0x2u /* collide_flags (--collide-contact-workers): same-team LAND contacts are decided on pool workers; the owner replays their tracker/+0x13C/avoidance effects in contact order, every other contact runs the original callback in place. Requires KNTWR_COLLIDE. */
-#define KNTWR_COLLIDE_FLAGS_VALID 0x3u
+#define KNTWR_COLLIDE_NO_DENSE_REDISTRIBUTION 0x4u
+#define KNTWR_COLLIDE_NO_VALIDATION_WORKERS 0x8u
+#define KNTWR_COLLIDE_FLAGS_VALID 0xfu
+#define KNTWR_COLLIDE_PHASE_WORDS 15u
 #define KNTWR_GRID_PROBATION_HEADER_WORDS 32u
 #define KNTWR_GRID_PROBATION_CALLERS 256u
 #define KNTWR_GRID_PROBATION_WORDS (KNTWR_GRID_PROBATION_HEADER_WORDS + KNTWR_GRID_PROBATION_CALLERS * 8u)
@@ -591,7 +599,8 @@ enum kntwr_soldier_tail_reason {
 #define KNTWR_SOLDIER_HEAVY_WORDS (KNTWR_SOLDIER_LIGHT_SERIAL_BASE + 4u * KNTWR_SOLDIER_HEAVY_REASONS)
 /* Appended per reason: rejected, heavy rejected, heavy samples/QPC, light samples/QPC. */
 #define KNTWR_SOLDIER_WATCHER_STRIDE 12u
-#define KNTWR_SOLDIER_WATCHER_WORDS (KNTWR_SOLDIER_WATCHER_STRIDE * (KNTWR_TAIL_REASON_COUNT - KNTWR_SOLDIER_HEAVY_REASONS))
+#define KNTWR_SOLDIER_WORKER_BASE (KNTWR_SOLDIER_WATCHER_STRIDE * (KNTWR_TAIL_REASON_COUNT - KNTWR_SOLDIER_HEAVY_REASONS))
+#define KNTWR_SOLDIER_WATCHER_WORDS (KNTWR_SOLDIER_WORKER_BASE + 8u) /* uint64 search uses/fallbacks, span cache uses/rebuilds */
 #define KNTWR_UNIT_PHASES(X) \
     X(command_pop) X(command_check) X(preparation) X(post_preparation) X(fsm) X(commands) X(driver_remove) \
     X(formations) X(attachment_remove) X(unit_flags) X(controller_dc8) X(controller_dcc) X(engagement) X(bookkeeping) X(other)
@@ -1472,6 +1481,8 @@ typedef struct kntwr_status {
     uint32_t army_queue_words[KNTWR_ARMY_QUEUE_WORDS];
     uint32_t soldier_node_words[KNTWR_SOLDIER_NODE_WORDS];
     uint32_t soldier_watcher_words[KNTWR_SOLDIER_WATCHER_WORDS];
+    uint32_t loco_tick_pass_words[KNTWR_LOCO_TICK_PASS_WORDS];
+    uint32_t collide_phase_words[KNTWR_COLLIDE_PHASE_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -1923,7 +1934,7 @@ static_assert(offsetof(kntwr_status,node_words) + KNTWR_NODE_WORDS * sizeof(uint
               "class shadow and target rows append after the existing fire commit ABI");
 static_assert(offsetof(kntwr_status,collide_contact_words) + KNTWR_COLLIDE_CONTACT_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,grid_probation_words) &&
               KNTWR_COLLIDE_CONTACT_WORDS == 48u && KNTWR_COLLIDE_CONTACT_SHADOW == 0x1u && KNTWR_COLLIDE_CONTACT_WORKERS == 0x2u &&
-              KNTWR_COLLIDE_FLAGS_VALID == 0x3u, "collision contact row appends after brain_unit_words");
+              KNTWR_COLLIDE_FLAGS_VALID == 0xfu, "collision contact row appends after brain_unit_words");
 static_assert(offsetof(kntwr_status,grid_probation_words) + KNTWR_GRID_PROBATION_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,ai_async2_route_words) &&
               KNTWR_GRID_PROBATION_WORDS == 32u + 256u * 8u, "grid probation row appends after collide_contact_words");
 static_assert(offsetof(kntwr_status,ai_async2_route_words) + KNTWR_AI_ASYNC2_ROUTE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_unit_words) &&
@@ -1999,14 +2010,16 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,soldier_heavy_words) + KNTWR_SOLDIER_HEAVY_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,army_queue_words) &&
               offsetof(kntwr_status,army_queue_words) + KNTWR_ARMY_QUEUE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_node_words) &&
               offsetof(kntwr_status,soldier_node_words) + KNTWR_SOLDIER_NODE_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_watcher_words) &&
-              offsetof(kntwr_status,soldier_watcher_words) + KNTWR_SOLDIER_WATCHER_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
+              offsetof(kntwr_status,soldier_watcher_words) + KNTWR_SOLDIER_WATCHER_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,loco_tick_pass_words) &&
+              offsetof(kntwr_status,loco_tick_pass_words) + KNTWR_LOCO_TICK_PASS_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,collide_phase_words) &&
+              offsetof(kntwr_status,collide_phase_words) + KNTWR_COLLIDE_PHASE_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&
               KNTWR_ARMY_PARALLEL == 0x10u && KNTWR_RECORD_ARENA == 0x20u && KNTWR_TIMER_STREAM == 0x40u && KNTWR_SAMPLE_STREAM == 0x80u &&
               KNTWR_RENDER_DIAGNOSTICS == 0x100u && KNTWR_BRAIN_STAGE_CENSUS == 0x200u && KNTWR_SOLDIER_WORK_TRACE == 0x400u &&
-              KNTWR_SOLDIER_TAIL_PROBE == 0x800u && KNTWR_UNIT_UPDATE_PHASES == 0x1000u && KNTWR_SCHEDULING_FLAGS_VALID == 0x0FFF7FFFu &&
+              KNTWR_SOLDIER_TAIL_PROBE == 0x800u && KNTWR_UNIT_UPDATE_PHASES == 0x1000u && KNTWR_SCHEDULING_FLAGS_VALID == 0x1FFFFFFFu &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
               KNTWR_DEFER_WORDS == 16u && KNTWR_DEFERRED_TICK_JOIN == 0x8u &&

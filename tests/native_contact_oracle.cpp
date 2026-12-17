@@ -630,7 +630,7 @@ static void SplitEffects(World& w) {
     Reset(w); InstallFp();
     C::Start(delta, C::ModeWorkers);
     C::Stage st;
-    Require(C::BeginStage(st, w.model), "split effects stage admitted");
+    Require(C::BeginStage(st, w.model) && C::CanValidateOnWorkers(st), "stock bitmap needs only read-only worker validation");
     U appended=0;
     for (U i=0;i<plans.size();++i) {
         const auto& p=plans[i];
@@ -1285,6 +1285,7 @@ static void CheckOpaqueCallbacks(World& w, B* native, B* resident) {
         BindCapacityBits(w, bits);
         C::Stage st;
         Require(C::BeginStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "legacy enlarged stage");
+        Require(C::CanValidateOnWorkers(st)==(bits==resident), "native heap reauthentication stays on the owner");
         for (auto kind : {C::KindForeign, C::KindFault}) {
             // With both LAND tables the first serial read faults on the guard page.
             // The owner then sees the live foreign virtual, not the planner's table.
@@ -1326,7 +1327,8 @@ static void CheckResidentLifecycle(World& w, B* bits, B* r, B* s) {
     U group[3] = {0, 0, A(w.avoid)};
     Require(CapacityWriteFits(A(group), A(r)), "live model owns the writer's manager");
     C::Stage st;
-    Require(C::BeginOwnedStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap, "resident stage admitted");
+    Require(C::BeginOwnedStage(st, w.model) && st.avoidSerialCap == C::kAvoidSerialCap && !C::CanValidateOnWorkers(st),
+        "owned continuation cannot enter the legacy split replay");
     Put<U>(r, 0x388, 0); Put<U>(s, 0x388, 0);
     const U serial = Get<U>(r, 0x2c), bitOffset = (serial >> 5) * 4;
     Put<U>(bits, bitOffset, 0);

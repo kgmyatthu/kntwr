@@ -420,6 +420,9 @@ void LiveGuard() {
     Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) + 911)); check(Reason::Inactive);
     Put(a, 0x62c, 4u); a[0xec] = 0; a[0x37a] = 1; check(Reason::Inactive);
     a[0x18c] = 1; check(Reason::LocalQuiet);
+    Start("stationary acquisition"); a[0xb4] = a[0x4b4] = 1;
+    Put(a, 0x22c, A(At(0x1333e3c))); check(Reason::WrongNode);
+    a[0x29d] = 1; check(Reason::LocalQuiet);
     Start("stationary move order"); a[0xb4] = a[0x4b4] = 1; check(Reason::LocalQuiet);
     Put(a, 0x1d8, 5u); check(Reason::Inactive);
     Start("stationary command"); a[0xa1] = 1; Put(a, 0x628, A(&action)); check(Reason::LocalQuiet);

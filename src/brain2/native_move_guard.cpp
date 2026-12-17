@@ -366,6 +366,7 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
                 if (b(0x2c4) == 1 && !b(0x234)) {
                     if (!b(0x23c) || d(0x230) != a) return Reason::Inactive;
                     const U node = d(0x22c) - delta;
+                    if (node == 0x1333e3c && !b(0x29d)) return Reason::WrongNode; // 66D2CE -> 66C160 -> 66D750
                     if (node == 0x1348b44) {
                         // 55B0AA and 81933D bypass both order submissions.
                         if (d(0x1d8) == 5 || (d(0x1f0) && Load<B>(d(0x1f0), 0xda4) != 1)) return Reason::Inactive;

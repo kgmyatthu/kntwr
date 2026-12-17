@@ -965,66 +965,109 @@ static void LandPlanCases(bool framed) {
         ++cases;
     }
 }
-static B* fenceTracker;
+static B *fenceTracker, *fenceBits;
 static std::vector<U> fenceCounts;
 static void __fastcall TrackerFence(void*, void*, void*) {
     Require(GetCurrentThreadId()==ownerThread,"opaque tracker callback stays on owner");
     fenceCounts.push_back(Get<U>(fenceTracker,0x202c));
     reinterpret_cast<void (__thiscall*)(void*)>(At(0x542aa0))(fenceTracker+0x20);
+    // Invalidate a later queue proposal; validation before this fence would append it anyway.
+    fenceBits[403/8]|=B(1u<<(403%8));
 }
 static void TrackerCases() {
+    namespace C=kntwr_contact;
+    namespace S=kntwr_collide;
     currentCase="ordered pooled tracker replay with a clearing owner callback";
-    const Spec spec=ClusterWorld();
+    Spec spec=ClusterWorld();
+    for (U i=0;i<spec.input.size();++i) {
+        auto& in=spec.input[i];
+        in.flags=0x21; in.vx=float(4-i%5); in.vz=float(i%3); in.label=i+1;
+        in.mass=float(1+i%3); in.inverse=1.f/in.mass;
+    }
+    Fixture f(spec);
     U foreign[18]{};
     foreign[16]=foreign[17]=Fn(&TrackerFence);
     struct Host { B object[0x74c+0x2034]; uint16_t keys[1024]; };
-    std::vector<U> reference;
-    for (U workers : {0u,1u,3u}) {
+    std::vector<Host> hosts(8);
+    for (auto& host:hosts) {
+        Put(host.object,0x74c+0x2028,U(1024));
+        Put(host.object,0x74c+0x2030,A(host.keys));
+    }
+    MakeLand(f);
+    const uint16_t bias=Get<uint16_t>(At(0x150fbc4),0);
+    Put(At(0x150fbc4),0,uint16_t(0x8000));
+    for (U i=0;i<f.records.size();++i) {
+        B* r=f.records[i].bytes;
+        Put(r,0x388,A(hosts[(i/5)%hosts.size()].object));
+        Put(r,0x1f0,A(r));
+        if (i%5>=3) {
+            // Two available agents facing one another emit a real 629240 pair.
+            Put(r,0xec,B(1)); Put(r,0x110,U(1)); Put(r,0x64,uint16_t(i%5==3 ? 0x4000 : 0xc000));
+        }
+    }
+    Put(f.records[2].bytes,0x2c,U(65537));
+    for (auto& node:f.nodes[2]) node.serial=65537;
+    Put(f.records[320].bytes,0,A(foreign));
+    Put(f.manager.data(),0x1f0,U(65538));
+    Put(f.model.data(),0xb0,A(f.manager.data()));
+    B combat[0x100]{};
+    fenceBits=static_cast<B*>(C::TryIssueAvoidBitset(A(f.model.data())));
+    Require(fenceBits!=nullptr,"resident validation bitmap");
+    Put(f.model.data(),0xc4,A(fenceBits)); Put(f.model.data(),0xc8,A(combat));
+    Put(combat,0x90,A(fenceBits)); Put(f.avoid.data(),0x90,A(fenceBits));
+    U page[0x2ee8/4],queue[128];
+    Put(f.avoid.data(),0x10,U(128)); Put(f.avoid.data(),0x18,A(queue));
+    Put(f.avoid.data(),0x1c,A(page)); Put(f.avoid.data(),0x20,A(page)); Put(f.avoid.data(),0x24,U(1));
+    // Restore in place, including pointer-bearing records and queue storage, for a byte-exact diff.
+    const auto records=f.records;
+    const auto initialHosts=hosts;
+    std::vector<B> reference;
+    struct Run { U workers; bool noDense=false,noValidation=false; };
+    for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true}}) {
+        const U workers=run.workers;
         if (workers) StartPool(workers);
-        auto bind=Binding(workers); bind.contact_mode=kntwr_contact::ModeWorkers;
-        Require(kntwr_collide::Start(bind),"tracker stage starts");
-        Fixture f(spec);
-        f.avoidBits.resize(kntwr_contact::kStockAvoidBitsetBytes);
-        Put(f.avoid.data(),0x90,A(f.avoidBits.data()));
-        MakeLand(f);
-        std::vector<Host> hosts(8);
-        for (auto& host:hosts) {
-            Put(host.object,0x74c+0x2028,U(1024));
-            Put(host.object,0x74c+0x2030,A(host.keys));
-        }
-        for (U i=0;i<f.records.size();++i) {
-            B* r=f.records[i].bytes;
-            Put(r,0x388,A(hosts[(i/5)%hosts.size()].object));
-            Put(r,0x1f0,A(r));
-        }
-        Put(f.records[2].bytes,0x2c,U(65537));
-        for (auto& node:f.nodes[2]) node.serial=65537;
-        Put(f.records[320].bytes,0,A(foreign));
+        auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers;
+        bind.no_dense_redistribution=run.noDense;
+        bind.no_contact_validation_workers=run.noValidation;
+        Require(S::Start(bind),"tracker stage starts");
+        std::copy(records.begin(),records.end(),f.records.begin());
+        std::copy(initialHosts.begin(),initialHosts.end(),hosts.begin());
+        std::copy(f.avoidBits.begin(),f.avoidBits.end(),fenceBits);
+        std::memset(page,0,sizeof page); std::memset(queue,0,sizeof queue);
+        Put(f.avoid.data(),0x14,U(0));
         fenceTracker=hosts[0].object+0x74c; fenceCounts.clear();
-        Put(f.manager.data(),0x1f0,U(65538));
         kntwr_query_identity::SetManager(f.manager.data());
         ActivateFixture(f); Execute(f,false);
         U counters[kntwr_contact::WordCount]; kntwr_contact::Sample(counters);
-        Require(counters[kntwr_contact::OwnerCallbacks]==4 && counters[kntwr_contact::Replays]==1276 &&
-            counters[kntwr_contact::PredictedWriteR] && counters[kntwr_contact::PredictedWriteS] &&
-            !counters[kntwr_contact::ReplayFaults],"pooled port replay with ordered byte effects");
+        const U stale=counters[C::ReplayRevalidated];
+        Require(stale && counters[C::OwnerCallbacks]==4+stale && counters[C::Replays]==1276-stale &&
+            counters[C::PredictedWriteR] && counters[C::PredictedWriteS] && counters[C::PredictedAvoid]>1 &&
+            Get<U>(f.avoid.data(),0x14)==counters[C::PredictedAvoid]-1 && !counters[C::ReplayFaults],
+            "pooled replay honors changed availability without a stale avoid or duplicate tracker");
+        U phases[S::PhaseWordCount],metrics[S::WordCount]; S::SamplePhases(phases); S::Sample(metrics);
+        Require(metrics[S::Redistributions]>128 && phases[S::DenseStages]==U(workers && !run.noDense) &&
+            (workers && !run.noValidation ? phases[S::ValidationRows]==1276 && phases[S::ValidationRefusals]>0 :
+             !phases[S::ValidationRows]),"dense velocity chains and post-fence rejection exercised on selected lanes");
         Require(fenceCounts.size()==4 && fenceCounts.front()==40,
             "owner sees all eight preceding clusters, including distinct serials 1 and 65537");
-        std::vector<U> snapshot=fenceCounts;
-        for (auto& host:hosts) {
-            auto* bits=reinterpret_cast<U*>(host.object+0x74c+0x20);
-            snapshot.insert(snapshot.end(),bits,bits+2048);
-            U count=Get<U>(host.object,0x74c+0x202c);
-            snapshot.push_back(count);
-            snapshot.insert(snapshot.end(),host.keys,host.keys+count);
-        }
-        for (const auto& record:f.records) snapshot.push_back(Get<B>(record.bytes,0x13c));
-        if (!workers) reference=snapshot;
-        else Require(reference==snapshot,"tracker bitmaps, ordered clear lists and owner effects match serial");
-        kntwr_collide::Stop(); kntwr_query_identity::Stop();
+        std::vector<B> snapshot;
+        auto append=[&](const void* p,size_t n) {
+            const auto first=static_cast<const B*>(p);
+            snapshot.insert(snapshot.end(),first,first+n);
+        };
+        append(fenceCounts.data(),fenceCounts.size()*sizeof(U));
+        append(f.records.data(),f.records.size()*sizeof(Record));
+        append(hosts.data(),hosts.size()*sizeof(Host));
+        append(fenceBits,C::kAvoidBitsetBytes); append(f.avoid.data(),f.avoid.size()); append(combat,sizeof combat);
+        append(page,sizeof page); append(queue,sizeof queue);
+        if (!workers) reference=std::move(snapshot);
+        else Require(reference==snapshot,"all agent bytes, ordered tracker lists, opaque observations and queue match serial");
+        S::Stop(); kntwr_query_identity::Stop();
         if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"tracker pool drains");
         ++cases;
     }
+    C::FreeBitset(fenceBits,C::kStockAvoidBitsetBytes);
+    Put(At(0x150fbc4),0,bias);
 }
 // Real image-backed geometry and actual large registries/worklists, not a forged count
 // over a tiny vector. High-serial collision arithmetic uses the full-identity audit path.

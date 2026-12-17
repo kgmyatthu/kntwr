@@ -1126,6 +1126,9 @@ static bool AvailabilityMatches(const Stage& st, const Plan& p, U sr, U ss, U ca
     return bits == st.avoidBits && ManagerBit(bits, sr, cap) == ((p.flags & FlagBitR) ? 1u : 0u) &&
         ManagerBit(bits, ss, cap) == ((p.flags & FlagBitS) ? 1u : 0u);
 }
+bool CanValidateOnWorkers(const Stage& st) {
+    return !st.ownedArithmetic && (st.avoidSerialCap == kStockAvoidSerialCap || ResidentAddress(st.avoidBits));
+}
 bool CanBatch(const Stage& st, const Plan& p, void* rp, void* sp) {
     if (p.kind != KindPort || st.ownedArithmetic) return false;
     const U r = reinterpret_cast<U>(rp), s = reinterpret_cast<U>(sp);
