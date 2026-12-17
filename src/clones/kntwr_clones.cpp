@@ -771,6 +771,78 @@ extern "C" uint32_t kntwr_build_loco_participant(uint32_t wrap, uint32_t move, u
     return KNTWR_CLONE_OK;
 }
 
+extern "C" uint32_t kntwr_build_army_projection(const kntwr_clone_set* primary, uint32_t image_base,
+    const uint32_t bindings[KNTWR_BIND_COUNT], const kntwr_army_projection_routes* routes, kntwr_clone_set* out) {
+    if (!primary || !primary->allocation || !out || !image_base || !bindings || !routes ||
+        !routes->flank_allies || !routes->flank_enemies || !routes->controller_allies ||
+        !routes->controller_enemies || !routes->intersects) return KNTWR_CLONE_ERR_BAD_ARGUMENT;
+    constexpr uint32_t members[] = {KNTWR_CLONE_NEIGHBOR_554E40, KNTWR_CLONE_NEIGHBOR_53CBD0,
+        KNTWR_CLONE_NEIGHBOR_53B970, KNTWR_CLONE_NEIGHBOR_7CFA50, KNTWR_CLONE_NEIGHBOR_701140,
+        KNTWR_CLONE_NEIGHBOR_6C9C60};
+    Emit source = {};
+    source.bindings = bindings;
+    source.image.base = image_base;
+    source.image.delta = image_base - kPreferredBase;
+    uint32_t detail = 0, rc = ParseImage(&source.image, &detail);
+    if (rc) return rc;
+    memcpy(source.entries, primary->entries, sizeof source.entries);
+    kntwr_clone_set copy = {};
+    const uint32_t origin = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(primary->allocation));
+    for (uint32_t id : members) {
+        const uint32_t pos = source.entries[id] - origin, size = kntwr_specs[id].size;
+        if (pos >= primary->allocation_bytes || size > primary->allocation_bytes - pos)
+            return KNTWR_CLONE_ERR_CLONE_LAYOUT;
+        copy.entries[id] = copy.allocation_bytes;
+        copy.allocation_bytes += (size + 15u) & ~15u;
+    }
+    auto* region = static_cast<uint8_t*>(VirtualAlloc(nullptr, copy.allocation_bytes,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!region) return KNTWR_CLONE_ERR_ALLOC_FAILED;
+    copy.allocation = region;
+    const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(region));
+    for (uint32_t id : members) copy.entries[id] += base;
+    for (uint32_t id : members) {
+        const auto& spec = kntwr_specs[id];
+        uint8_t* dst = region + (copy.entries[id] - base);
+        if (!CopyGuarded(dst, reinterpret_cast<const void*>(source.entries[id]), spec.size)) {
+            rc = KNTWR_CLONE_ERR_COPY_UNREADABLE; break;
+        }
+        for (uint32_t i = 0; i < spec.operation_count; ++i) {
+            const auto& op = spec.operations[i];
+            if (IsData(op.kind)) continue;
+            if (op.size != 4) { rc = KNTWR_CLONE_ERR_FIXUP_SIZE; break; }
+            uint32_t target, actual;
+            rc = ResolveTarget(source, op, &target);
+            if (rc) break;
+            memcpy(&actual, dst + op.destination, 4);
+            if (op.kind == KNTWR_RELATIVE) actual += source.entries[id] + op.destination + 4;
+            if (!target || actual != target) { rc = KNTWR_CLONE_ERR_FIXUP_TARGET; break; }
+            if (op.source == KNTWR_TARGET_CLONE) {
+                switch (op.offset) {
+                case KNTWR_CLONE_NEIGHBOR_6C9D50: target = routes->flank_allies; break;
+                case KNTWR_CLONE_NEIGHBOR_701260: target = routes->flank_enemies; break;
+                case KNTWR_CLONE_NEIGHBOR_6C9E40: target = routes->controller_allies; break;
+                case KNTWR_CLONE_NEIGHBOR_701310: target = routes->controller_enemies; break;
+                default: target = copy.entries[op.offset]; break;
+                }
+                if (op.addend || !target) { rc = KNTWR_CLONE_ERR_FIXUP_TARGET; break; }
+            } else if (op.source == KNTWR_TARGET_IMAGE && op.offset == 0x55A1B0 &&
+                       (id == KNTWR_CLONE_NEIGHBOR_701140 || id == KNTWR_CLONE_NEIGHBOR_6C9C60)) {
+                target = routes->intersects;
+            }
+            Put32(dst + op.destination, op.kind == KNTWR_RELATIVE ?
+                target - (copy.entries[id] + op.destination + 4) : target);
+        }
+        if (rc) break;
+    }
+    DWORD old;
+    if (!rc && !VirtualProtect(region, copy.allocation_bytes, PAGE_EXECUTE_READ, &old)) rc = KNTWR_CLONE_ERR_PROTECT_FAILED;
+    if (!rc && !FlushInstructionCache(GetCurrentProcess(), region, copy.allocation_bytes)) rc = KNTWR_CLONE_ERR_FLUSH_FAILED;
+    if (rc) { VirtualFree(region, 0, MEM_RELEASE); return rc; }
+    *out = copy;
+    return KNTWR_CLONE_OK;
+}
+
 // Brain worker family: ONE duplicate of the validated BRAIN_W closure whose binding fixups take the supplied table
 // (B2_SERVICE_GATE/B2_OBSERVE select the worker gates). The primary arena is the byte source and keeps every other
 // clone; family-internal CLONE fixups retarget into the duplicate, all others keep the primary entry. The span between

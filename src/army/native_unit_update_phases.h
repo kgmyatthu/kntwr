@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "kntwr_runtime.h"
+#include "clones/kntwr_clones.h"
 #include "native_formation_queue.h"
 #include "native_army_samples.h"
 #include "native_army_queue_slots.h"
@@ -938,6 +939,72 @@ inline bool BindReads(const Body& prep, const Body& agg, uint8_t* extra) {
     }
     return samples::filter && samples::nearest;
 }
+// The 7CFA50 corridor collectors pass (unit box, corridor, 0) to 55A1B0.
+// Keep its four actual corners rather than assuming ideal orthogonal axes.
+// Each lane handles one edge of a cyclic quad in native endpoint order.
+namespace corridor {
+inline std::atomic<U> uses, fallbacks;
+struct Box { float x,z; U angle; float width,depth,ux,uz,vx,vz; };
+struct Quad { __m128 x,z; };
+inline __m128 Corners(float center,float u,float v) {
+    const float nearSide=center+v, farSide=center-v;
+    return _mm_setr_ps(nearSide-u,nearSide+u,farSide+u,farSide-u);
+}
+inline Quad Vertices(const Box& box) {
+    return {Corners(box.x,box.ux*box.width*.5f,box.vx*box.depth*.5f),
+            Corners(box.z,box.uz*box.width*.5f,box.vz*box.depth*.5f)};
+}
+inline __m128 Within(__m128 x,__m128 z,float u,float v,float extent) {
+    const auto dot=_mm_add_ps(_mm_mul_ps(z,_mm_set1_ps(v)),_mm_mul_ps(x,_mm_set1_ps(u)));
+    return _mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),dot),_mm_set1_ps(extent*.5f));
+}
+inline bool Contains(const Box& box,Quad p) {
+    const auto x=_mm_sub_ps(p.x,_mm_set1_ps(box.x)), z=_mm_sub_ps(p.z,_mm_set1_ps(box.z));
+    return _mm_movemask_ps(_mm_and_ps(Within(x,z,box.ux,box.uz,box.width),
+                                     Within(x,z,box.vx,box.vz,box.depth)))!=0;
+}
+inline __m128 Next(__m128 v) { return _mm_shuffle_ps(v,v,_MM_SHUFFLE(0,3,2,1)); }
+inline __m128 UnitInterval(__m128 v) {
+    return _mm_and_ps(_mm_cmpnlt_ps(v,_mm_setzero_ps()),_mm_cmpngt_ps(v,_mm_set1_ps(1.f)));
+}
+inline bool __fastcall Intersects(const Box* self,U unused,const Box* other,float epsilon) {
+    if (epsilon!=0 || (_mm_getcsr()&0x1F80)!=0x1F80) {
+        ++fallbacks;
+        return reinterpret_cast<decltype(&Intersects)>(imageDelta+0x55A1B0)(self,unused,other,epsilon);
+    }
+    ++uses;
+    const Quad a=Vertices(*self), b=Vertices(*other);
+    if (Contains(*self,b) || Contains(*other,a)) return true;
+    const auto bx=_mm_sub_ps(Next(b.x),b.x), bz=_mm_sub_ps(Next(b.z),b.z);
+    // 559C10 rounds 1/determinant before multiplying. Do not divide
+    // either numerator directly or turn the comparisons into an SAT test.
+    Quad p=a;
+    const auto one=_mm_set1_ps(1.f);
+    for (U edge=0;edge<4;++edge) {
+        const Quad q={Next(p.x),Next(p.z)};
+        const auto ax=_mm_set1_ps(_mm_cvtss_f32(_mm_sub_ss(q.x,p.x)));
+        const auto az=_mm_set1_ps(_mm_cvtss_f32(_mm_sub_ss(q.z,p.z)));
+        const auto det=_mm_sub_ps(_mm_mul_ps(bz,ax),_mm_mul_ps(bx,az));
+        const auto valid=_mm_cmpgt_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),det),_mm_setzero_ps());
+        const auto x=_mm_sub_ps(_mm_set1_ps(_mm_cvtss_f32(p.x)),b.x);
+        const auto z=_mm_sub_ps(_mm_set1_ps(_mm_cvtss_f32(p.z)),b.z);
+        const auto inv=_mm_div_ps(one,_mm_or_ps(_mm_and_ps(valid,det),_mm_andnot_ps(valid,one)));
+        const auto t=_mm_mul_ps(_mm_sub_ps(_mm_mul_ps(z,bx),_mm_mul_ps(x,bz)),inv);
+        const auto hit=_mm_and_ps(valid,UnitInterval(t));
+        if (_mm_movemask_ps(hit)) {
+            const auto u=_mm_mul_ps(_mm_sub_ps(_mm_mul_ps(z,ax),_mm_mul_ps(x,az)),inv);
+            if (_mm_movemask_ps(_mm_and_ps(hit,UnitInterval(u)))) return true;
+        }
+        p=q;
+    }
+    return false;
+}
+} // namespace corridor
+
+// Only the ordered owner enters a widened body. Workers build plain
+// per-unit geometry, never a native collector or a depth-bearing frame.
+inline const kntwr_clone_set* widened;
+inline const kntwr_clone_set* nativeLists;
 // 584020 calls both scans at 160 and again at 100. Workers already
 // projected the two distances for 5821B0 and 554E40. Keep the exact
 // live ID exclusion and native order; never call an ID getter on a worker.
@@ -957,11 +1024,11 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
         // Bound the result before calling either virtual ID getter. A
         // refusal must not replay a partially evaluated allied scan.
         bool fits=true;
-        if (n>100) {
+        if (n>samples::resultCapacity) {
             U possible=0;
             for (U i=0;i<n;++i) {
                 const float r=reach+radii[i];
-                if (r*r>dist[i] && ++possible>100) { fits=false; break; }
+                if (r*r>dist[i] && ++possible>samples::resultCapacity) { fits=false; break; }
             }
         }
         if (fits && !memcmp(p,&c.x,4) && !memcmp(p+2,&c.z,4)) {
@@ -975,13 +1042,20 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
                 const float r=reach+radii[i];
                 if (r*r>dist[i]) out[count++]=units[i];
             }
-            out[100]=count;
+            out[samples::resultCapacity]=count;
             samples::Note(samples::Decay);
             return reinterpret_cast<U>(out);
         }
     }
     samples::Note(samples::DecayMiss);
-    return reinterpret_cast<decltype(&ControllerList<Ally>)>(imageDelta+(Ally ? 0x6C9E40 : 0x701310))(self,unused,out,unit,radius);
+    const U fallback=nativeLists ? nativeLists->entries[Ally ? KNTWR_CLONE_NEIGHBOR_6C9E40 : KNTWR_CLONE_NEIGHBOR_701310]
+                                 : imageDelta+(Ally ? 0x6C9E40 : 0x701310);
+    return reinterpret_cast<decltype(&ControllerList<Ally>)>(fallback)(self,unused,out,unit,radius);
+}
+inline kntwr_army_projection_routes ProjectionRoutes() {
+    return {reinterpret_cast<U>(&samples::FlankList<true>),reinterpret_cast<U>(&samples::FlankList<false>),
+            reinterpret_cast<U>(&ControllerList<true>),reinterpret_cast<U>(&ControllerList<false>),
+            reinterpret_cast<U>(&corridor::Intersects)};
 }
 inline U controller;
 inline U __fastcall ControllerTick(void* self,void* edx,U force,U update) {
@@ -993,11 +1067,14 @@ inline void BindProjections(uint8_t* base) {
     const Body flanks{0x554E40,imageDelta+0x554E40,base};
     constexpr uint16_t rel[]={0x65,0xC8,0xD9,0x2B6,0x2CD,0x305,0x32F,0x383,0x39A,0x3D2,
         0x3F7,0x431,0x446,0x638,0x651,0x678,0x6ED,0x706,0x72D,0x78A};
-    if (!flanks.Pin(0x99E,0x1843BA2FE5CB8E22ull,rel,_countof(rel))) return;
-    for (U site:{0x554F69u,0x55507Du,0x55531Eu,0x555402u}) flanks.Redirect(site,flanks.Target(site));
-    flanks.Redirect(0x554F98,reinterpret_cast<U>(&samples::FlankList<true>));
-    flanks.Redirect(0x55534A,reinterpret_cast<U>(&samples::FlankList<false>));
-    samples::classifier=reinterpret_cast<U>(base);
+    if (widened) samples::classifier=widened->entries[KNTWR_CLONE_NEIGHBOR_554E40];
+    else {
+        if (!flanks.Pin(0x99E,0x1843BA2FE5CB8E22ull,rel,_countof(rel))) return;
+        for (U site:{0x554F69u,0x55507Du,0x55531Eu,0x555402u}) flanks.Redirect(site,flanks.Target(site));
+        flanks.Redirect(0x554F98,reinterpret_cast<U>(&samples::FlankList<true>));
+        flanks.Redirect(0x55534A,reinterpret_cast<U>(&samples::FlankList<false>));
+        samples::classifier=reinterpret_cast<U>(base);
+    }
     // Don't replace a controller entry redirected by another binding.
     const Body wrapper{0x582540,imageDelta+0x582540,base+0x10D0};
     if (!wrapper.Pin(0x3F,0xBE234302BECA8CC7ull)) return;
@@ -1005,14 +1082,21 @@ inline void BindProjections(uint8_t* base) {
     const Body farScan{0x53CBD0,imageDelta+0x53CBD0,base+0xA40};
     const Body nearScan{0x53B970,imageDelta+0x53B970,base+0xF00};
     const uint16_t farRel=0x20A;
-    if (!prefix.Pin(0x93,0xFB6F056EF132CB56ull) || !farScan.Pin(0x4BB,0xD405B40A5A40D914ull,&farRel,1) ||
-        !nearScan.Pin(0x1C8,0x96509F801BD0E1B6ull)) return;
+    if (!prefix.Pin(0x93,0xFB6F056EF132CB56ull)) return;
     for (U s:{0x58402Du,0x584068u,0x584073u,0x58408Bu,0x584099u,0x5840A0u,0x5840A7u}) prefix.Redirect(s,prefix.Target(s));
     for (U s:{0x58403Cu,0x584046u,0x584050u,0x58405Au}) prefix.Redirect(s+1,imageDelta+0x58486B);
-    prefix.Redirect(0x584092,reinterpret_cast<U>(farScan.copy));
-    prefix.Redirect(0x5840AE,reinterpret_cast<U>(nearScan.copy));
     prefix.copy[0x93]=0xE9;
     prefix.Redirect(0x5840B3,imageDelta+0x5840B3);
+    if (widened) {
+        prefix.Redirect(0x584092,widened->entries[KNTWR_CLONE_NEIGHBOR_53CBD0]);
+        prefix.Redirect(0x5840AE,widened->entries[KNTWR_CLONE_NEIGHBOR_53B970]);
+        controller=reinterpret_cast<U>(prefix.copy);
+        return;
+    }
+    if (!farScan.Pin(0x4BB,0xD405B40A5A40D914ull,&farRel,1) ||
+        !nearScan.Pin(0x1C8,0x96509F801BD0E1B6ull)) return;
+    prefix.Redirect(0x584092,reinterpret_cast<U>(farScan.copy));
+    prefix.Redirect(0x5840AE,reinterpret_cast<U>(nearScan.copy));
     for (U s:{0x53CC10u,0x53CC17u,0x53CC74u,0x53CC87u,0x53CC93u,0x53CCCFu,0x53CCD8u,
             0x53CD05u,0x53CD11u,0x53CDA4u,0x53CDC2u,0x53CDC9u,0x53CDF7u,0x53CE18u,0x53CE21u,0x53CE57u,
             0x53CE60u,0x53CE77u,0x53CE84u,0x53CE91u,0x53CECBu,0x53CED7u,0x53CF07u,0x53CF13u,0x53CF97u,
@@ -1032,6 +1116,7 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     const U projection=planner+(samples::bidCache ? bids::bytes : 0);
     const U size=projection+(samples::projected ? 0x1110 : 0);
     controller=samples::classifier=0;
+    samples::resultCapacity=nativeLists ? KNTWR_NEIGHBOR_CAPACITY : 100;
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!code) return 0;
     imageDelta = delta;

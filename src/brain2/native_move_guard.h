@@ -43,6 +43,7 @@ struct Stage {
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
     bool noLeaves, leaf, commandLeaf, noCompact, queueNative;
+    bool acquired, clearsHolder, clearsTerrain;
     uint32_t refusal;
 };
 // Live 585D10 occurrence only, before any mutation. NativeStep selects the

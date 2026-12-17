@@ -410,6 +410,8 @@ typedef struct Options {
     BOOL loco_grid_fusion;
     BOOL no_loco_ordinal_map;
     BOOL no_loco_batch_heads;
+    BOOL no_loco_batch_tiles;
+    BOOL no_loco_stall_sampling;
     BOOL no_loco_cw_workers; /* Explicit opt-out of live class-wrapper workers. */
     BOOL ai_deferred;        /* --ai-deferred: ai_async2 deferred sliced thinks (kntwr_config::ai_deferred) */
     uint32_t ai_deferred_k;  /* --ai-deferred-k K, 1..KNTWR_AI_DEFERRED_MAX_K (default KNTWR_AI_DEFERRED_DEFAULT_K) */
@@ -453,7 +455,9 @@ static uint32_t loco_flags_from(const Options *o)
            (o->no_loco_narrow_stores ? KNTWR_LOCO_NO_NARROW_STORES : 0u) |
            (o->loco_grid_fusion ? KNTWR_LOCO_GRID_FUSION : 0u) |
            (o->no_loco_ordinal_map ? KNTWR_LOCO_NO_ORDINAL_MAP : 0u) |
-           (o->no_loco_batch_heads ? KNTWR_LOCO_NO_BATCH_HEADS : 0u);
+           (o->no_loco_batch_heads ? KNTWR_LOCO_NO_BATCH_HEADS : 0u) |
+           (o->no_loco_batch_tiles ? KNTWR_LOCO_NO_BATCH_TILES : 0u) |
+           (o->no_loco_stall_sampling ? KNTWR_LOCO_NO_STALL_SAMPLING : 0u);
 }
 
 /* Quiet overrides owner shadow comparisons even when --loco-shadow is also supplied. */
@@ -5878,6 +5882,25 @@ static void sb_loco(Sb *b, const Run *r)
         const uint32_t *tail = r->last.loco_tail_words;
         sb_fmt(b, ", \"identity\": %u}, \"batch_heads\": {\"enabled\": %s, \"uses\": %u, \"fallbacks\": %u, \"changed\": %u",
                tail[0], fused && !r->opt.no_loco_batch_heads ? "true" : "false", tail[5], tail[6], tail[7]);
+        const uint32_t *stalls = r->last.loco_stall_words;
+        sb_fmt(b, "}, \"batch_tiles\": {\"enabled\": %s, \"uses\": %u, \"fallbacks\": %u, \"crossings\": %u",
+               fused && !r->opt.no_loco_batch_heads && !r->opt.no_loco_batch_tiles && !r->opt.no_loco_tile_relinks ? "true" : "false",
+               stalls[0], stalls[1], stalls[2]);
+        sb_fmt(b, "}, \"stalls\": {\"enabled\": %s, \"samples\": %u, \"fault_read_failures\": %u, \"slow_tick_cpu_us\": %u, "
+                  "\"slow_process_faults\": %u, \"slow_grown_lanes\": %u, \"slow_overlapping_stages\": %u, \"worst\": {",
+               r->opt.loco_owned && !r->opt.battle_dod && !r->opt.no_loco_stall_sampling ? "true" : "false",
+               stalls[3], stalls[4], stalls[5], stalls[6], stalls[7], stalls[8]);
+        static const char *peak_names[] = {
+            "stage", "wall_us", "tick_cpu_us", "pool_us", "owner_us", "owner_cpu_us",
+            "owner_thread", "owner_chunks", "owner_max_chunk_us", "longest_chunk_us", "chunk_thread", "chunk_index",
+            "chunks", "participants", "participant_cpu_us", "overlapping_lanes_10ms", "grown_lanes", "process_faults", "faults_valid",
+            "grid_capture_us", "sticky", "unwinds", "max_unwind_us", "owner_after_last_worker_us"
+        };
+        for (unsigned j = 0; j < _countof(peak_names); ++j)
+            sb_fmt(b, "%s\"%s\": %u", j ? ", " : "", peak_names[j], stalls[9+j]);
+        sb_fmt(b, "}, \"worst_grid_capture\": {\"stage\": %u, \"capture_us\": %u, \"full_builds\": %u, "
+                  "\"stage_process_faults\": %u, \"faults_valid\": %u, \"stage_tick_cpu_us\": %u}",
+               stalls[33], stalls[34], stalls[35], stalls[36], stalls[37], stalls[38]);
         sb_fmt(b, "}, \"tail\": {\"slow_clamps\": %u, \"slow_opaque\": %u, \"slow_full_grids\": %u, \"slow_participant_cpu_us\": %u, \"phases\": {",
                tail[1], tail[2], tail[3], tail[4]);
         static const char *phases[] = {
@@ -6658,6 +6681,8 @@ static BOOL write_receipt(Run *r, int exit_code)
             const uint32_t *p=pr+(i==3?30:14+2*i);
             sb_fmt(&b,"\"%s\":{\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u},",project_names[i],project_on[i]?"true":"false",p[0],p[1]);
         }
+        sb_fmt(&b,"\"planner_corridor\":{\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u},",
+               projected && r->opt.large_battle ? "true" : "false",r->last.army_corridor_words[0],r->last.army_corridor_words[1]);
         sb_fmt(&b,"\"planner\":{\"calls\":%u,\"sum_us\":%I64u,\"max_us\":%u,\"reset_us\":%u,\"generate_us\":%u,"
                "\"locked_us\":%u,\"resolve_us\":%u,\"validate_us\":%u,\"orders_us\":%u},",
                pr[26],s0_u64(pr+27),pr[29],pr[20],pr[21],pr[22],pr[23],pr[24],pr[25]);
@@ -6825,6 +6850,15 @@ static BOOL write_receipt(Run *r, int exit_code)
         for (unsigned i = 0; i < _countof(compact_names); ++i)
             sb_fmt(&b, ",\"%s\":%I64u", compact_names[i], s0_u64(r->last.soldier_compact_words + 2*i));
         sb_fmt(&b, "},\n");
+#define KNTWR_MELEE_NAME(name) #name,
+        static const char *melee_names[] = { KNTWR_SOLDIER_MELEE_FIELDS(KNTWR_MELEE_NAME) };
+#undef KNTWR_MELEE_NAME
+        sb_fmt(&b, "  \"soldier_melee\": {\"enabled\":%s",
+               (r->opt.soldier_opt_out & (KNTWR_NO_SOLDIER_COMPACT|KNTWR_NO_SOLDIER_APPROACH|KNTWR_NO_SOLDIER_BATCH)) ||
+               r->opt.no_soldier_node || r->opt.soldier_node_phases || r->opt.no_soldier_search_workers ? "false" : "true");
+        for (unsigned i = 0; i < _countof(melee_names); ++i)
+            sb_fmt(&b, ",\"%s\":%I64u", melee_names[i], s0_u64(r->last.soldier_melee_words + 2*i));
+        sb_fmt(&b, "},\n");
         sb_fmt(&b, "  \"soldier_node_1333e3c\": {\"enabled\":%s,\"uses\":%I64u,\"fallbacks\":%I64u",
                r->opt.no_soldier_node ? "false" : "true", s0_u64(node_words), s0_u64(node_words + 2));
         if (r->opt.soldier_node_phases) {
@@ -6859,6 +6893,7 @@ static BOOL write_receipt(Run *r, int exit_code)
 #define KNTWR_AVOID_LABEL(name) #name,
         static const char *const counters[] = { KNTWR_AVOIDANCE_COUNTERS(KNTWR_AVOID_LABEL) };
         static const char *const phases[] = { KNTWR_AVOIDANCE_PHASES(KNTWR_AVOID_LABEL) };
+        static const char *const reasons[] = { KNTWR_AVOIDANCE_REFUSALS(KNTWR_AVOID_LABEL) };
 #undef KNTWR_AVOID_LABEL
         LARGE_INTEGER hz;
         QueryPerformanceFrequency(&hz);
@@ -6871,7 +6906,12 @@ static BOOL write_receipt(Run *r, int exit_code)
                        "\"max_items\":%I64u,\"items_at_peak\":%I64u}", phases[i], s0_u64(row),
                    tail_us(row + 2, hz.QuadPart), tail_us(row + 4, hz.QuadPart),
                    s0_u64(row + 6), s0_u64(row + 8), s0_u64(row + 10));
-        sb_fmt(&b, "},\n");
+        row = r->last.avoidance_refusal_words;
+        sb_fmt(&b, ",\"refusals\":{");
+        for (unsigned i = 0; i < _countof(reasons); ++i, row += 2)
+            sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(row));
+        sb_fmt(&b, "},\"fallback_sum_us\":%I64u,\"fallback_max_us\":%I64u},\n",
+               tail_us(row, hz.QuadPart), tail_us(row + 2, hz.QuadPart));
     } else sb_fmt(&b, "  \"avoidance\": null,\n");
     sb_army_parallel(&b, r);
     sb_brain_hot(&b, r);
@@ -7084,9 +7124,13 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "soldier_compact_words", s->soldier_compact_words, KNTWR_SOLDIER_COMPACT_WORDS);
             sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "soldier_melee_words", s->soldier_melee_words, KNTWR_SOLDIER_MELEE_WORDS);
+            sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "avoidance_words", s->avoidance_words, KNTWR_AVOIDANCE_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "avoidance_refusal_words", s->avoidance_refusal_words, KNTWR_AVOIDANCE_REFUSAL_WORDS);
             if (r->opt.brain_stage_census) {
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "brain_stage_words", s->brain_stage_words, KNTWR_BRAIN_STAGE_WORDS);
@@ -9043,6 +9087,8 @@ static void usage(void)
         L"  --loco-grid-fusion       Experimental: project incremental grid changes during worker stores.\n"
         L"  --no-loco-ordinal-map    Rebuild the committed movement map on every grid capture.\n"
         L"  --no-loco-batch-heads    Check old native grid heads inline rather than per worker chunk.\n"
+        L"  --no-loco-batch-tiles    Check changed-count grid tile ownership inline.\n"
+        L"  --no-loco-stall-sampling Disable movement chunk and stage stall snapshots.\n"
         L"  --loco-replay-phases  Time 1 in 64 owned replay records on alternate stages. Requires loco + --loco-owned-services; excludes --battle-dod.\n"
         L"                        Receipt: raw sample totals; clock = empty interval; control/profiled = whole replay loops.\n"
         L"  --loco-spatial-census requires loco + --loco-owned-services: read-only spatial-maintenance counts; explicit opt-in, never implied\n"
@@ -9585,6 +9631,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--loco-grid-fusion")) o->loco_grid_fusion = TRUE;
         else if (!wcscmp(name, L"--no-loco-ordinal-map")) o->no_loco_ordinal_map = TRUE;
         else if (!wcscmp(name, L"--no-loco-batch-heads")) o->no_loco_batch_heads = TRUE;
+        else if (!wcscmp(name, L"--no-loco-batch-tiles")) o->no_loco_batch_tiles = TRUE;
+        else if (!wcscmp(name, L"--no-loco-stall-sampling")) o->no_loco_stall_sampling = TRUE;
         else if (!wcscmp(name, L"--loco-shadow")) o->loco_shadow = TRUE;
         else if (!wcscmp(name, L"--ai-ctrl")) feature_options |= KNTWR_AI_CTRL;
         else if (!wcscmp(name, L"--check") || !wcscmp(name, L"--validate-only")) o->validate_only = TRUE;
@@ -10149,9 +10197,10 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if ((o->no_loco_worker_stores || o->no_loco_tile_relinks || o->no_loco_parked_workers || o->no_loco_fused_stores ||
-         o->loco_repeat || o->no_loco_narrow_stores || o->loco_grid_fusion || o->no_loco_ordinal_map || o->no_loco_batch_heads) &&
+         o->loco_repeat || o->no_loco_narrow_stores || o->loco_grid_fusion || o->no_loco_ordinal_map || o->no_loco_batch_heads ||
+         o->no_loco_batch_tiles || o->no_loco_stall_sampling) &&
         (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
-        errsay(L"--no-loco-worker-stores, --no-loco-tile-relinks, --no-loco-parked-workers, --no-loco-fused-stores, --loco-repeat, --no-loco-narrow-stores, --loco-grid-fusion, --no-loco-ordinal-map and --no-loco-batch-heads require --features loco and --loco-owned-services, and exclude --battle-dod.\n");
+        errsay(L"--no-loco-worker-stores, --no-loco-tile-relinks, --no-loco-parked-workers, --no-loco-fused-stores, --loco-repeat, --no-loco-narrow-stores, --loco-grid-fusion, --no-loco-ordinal-map, --no-loco-batch-heads, --no-loco-batch-tiles and --no-loco-stall-sampling require --features loco and --loco-owned-services, and exclude --battle-dod.\n");
         return -1;
     }
     if (o->no_loco_split_replay && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
@@ -10403,6 +10452,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.loco_grid_fusion) say(L"  loco grid fusion: experimental\n");
         if (r->opt.no_loco_ordinal_map) say(L"  loco ordinal map: OFF\n");
         if (r->opt.no_loco_batch_heads) say(L"  loco batched head checks: OFF\n");
+        if (r->opt.no_loco_batch_tiles) say(L"  loco batched changed-count checks: OFF\n");
+        if (r->opt.no_loco_stall_sampling) say(L"  loco stall sampling: OFF\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
         if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");

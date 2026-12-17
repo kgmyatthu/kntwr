@@ -355,7 +355,7 @@ bool LocalWatcher(U a, U base, U delta) noexcept {
 }
 
 template<class Readable>
-__forceinline Reason Track(U a, U delta, float now, Readable can) noexcept {
+__forceinline Reason Track(U a, U delta, float now, Readable can, Stage* stage = nullptr) noexcept {
     bool changed;
     if (!g::LabelsMatch(a + 0x394, can, changed)) return Reason::Unreadable;
     if (changed) return Reason::LabelsChanged;
@@ -364,7 +364,8 @@ __forceinline Reason Track(U a, U delta, float now, Readable can) noexcept {
         bool blocked;
         if (!g::TerrainProbe(a, Load<float>(delta + 0x1325cac), delta, can, blocked)) return Reason::TerrainUnknown;
         if (blocked && !Above(f(0x5d4), now)) return Reason::TerrainBlocked;
-    }
+        if (stage) stage->clearsTerrain = !blocked;
+    } else if (stage) stage->clearsTerrain = true;
     if (Load<B>(a, 0x174) && !Load<B>(a, 0x117) && (!Load<B>(a, 0x3a4) || !Load<B>(a, 0x13c)))
         return Reason::Reset;
     return Reason::LocalQuiet;
@@ -536,8 +537,9 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
                         if (stage.noLeaves || !LocalBegin(node, d(0x1d8))) return Reason::Inactive;
                         stage.leaf = true;
                     }
-                    if (node == 0x1333e3c && !b(0x29d)) return Reason::WrongNode; // 66D2CE -> 66C160 -> 66D750
-                    if (node == 0x1348b44) {
+                    if (node == 0x1333e3c && !b(0x29d)) {
+                        if (!stage.acquired) return Reason::WrongNode; // 66D2CE -> 66C160 -> 66D750
+                    } else if (node == 0x1348b44) {
                         // 55B0AA and 81933D bypass both order submissions.
                         if (d(0x1d8) == 5 || (d(0x1f0) && Load<B>(d(0x1f0), 0xda4) != 1)) {
                             if (stage.noLeaves) return Reason::Inactive;
@@ -752,7 +754,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                     return Reason::WrongNode;
                 stage->leaf = true;
             }
-            if (node != 0x1348b44 && node != 0x133405c &&
+            if (node != 0x1348b44 && node != 0x133405c && !(stage->acquired && node == 0x1333e3c) &&
                 (running ? !LocalNode(a, node, delta, *stage) : !LocalTailSlot(d(0x22c), delta))) {
                 if (!running) stage->refusal = KNTWR_COMMIT_node_tail;
                 return Reason::WrongNode;
@@ -1019,10 +1021,11 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     // 665E60 resets the route before 659600. 807490 always reads labels,
     // but 659629 discards its result outside routes 4/5; 65975D skips all
     // gather/commit work for zero, completed routes and a pending request.
-    const U path = reissue ? 4 : beginIdle || watcherStop || (running && node == 0x13488ec) ? 0 : route;
+    const U path = reissue ? 4 : beginIdle || watcherStop || (live && stage->clearsHolder) ||
+                   (running && node == 0x13488ec) ? 0 : route;
     const bool tracking = path - 4 <= 1;
     if (tracking) {
-        const auto reason = Track(a, delta, now, can);
+        const auto reason = Track(a, delta, now, can, stage);
         if (reason != Reason::LocalQuiet) return reason;
     } else if (path == 1 || path > 7 || (path == 2 && (!d(0x39c) || Load<B>(d(0x39c), 0x20) == 1))) {
         return Reason::WrongRoute;

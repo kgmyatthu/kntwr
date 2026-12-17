@@ -7,6 +7,7 @@
 #include "kntwr_runtime.h"
 #include "worker/native_worker_dispatch.h"
 #include "collision/native_contact.h"
+#include "collision/native_exclusion_identity.h"
 extern "C" void __stdcall ntw_pool_dispatch(uint32_t,uint32_t,uint32_t,void*);
 
 namespace kntwr_avoidance {
@@ -55,12 +56,23 @@ inline bool ImageMatches() {
             ++index; p+=4;
         } else hash=(hash^At<Byte>(V(p++)))*16777619u;
     }
-    return hash==0x3554181au && !reloc[index];
+    // Full-schema installation changes the PUSH NONE at 672AFF from
+    // 00010000 to FFFFFFFF before activation. Pin the complete installed
+    // variant rather than accepting a stock producer in a large world.
+    const U expected=kntwr_exclusion_identity::FullSchema() ? 0x2f5809c5u : 0x3554181au;
+    return hash==expected && !reloc[index];
 }
 #define KNTWR_NAME(name) name,
 enum Phase : U { KNTWR_AVOIDANCE_PHASES(KNTWR_NAME) PhaseCount };
 #undef KNTWR_NAME
 struct Row { Q calls,ticks,peak,items,maxItems,itemsAtPeak; };
+struct Refusals {
+#define KNTWR_REASON(name) Q name;
+    KNTWR_AVOIDANCE_REFUSALS(KNTWR_REASON)
+#undef KNTWR_REASON
+    Q ticks,peak;
+};
+static_assert(sizeof(Refusals)==4*KNTWR_AVOIDANCE_REFUSAL_WORDS,"avoidance refusal layout");
 struct Totals {
 #define KNTWR_COUNTER(name) Q name;
     KNTWR_AVOIDANCE_COUNTERS(KNTWR_COUNTER)
@@ -69,6 +81,7 @@ struct Totals {
 };
 static_assert(sizeof(Totals)==4*KNTWR_AVOIDANCE_WORDS,"avoidance status layout");
 static Totals totals;
+static Refusals refused;
 static volatile U sequence;
 inline Q Now() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 inline void Charge(Phase phase,U count,Q& start) {
@@ -83,14 +96,19 @@ inline void Reset(U imageDelta,U team,U workerCount,bool selected) {
     delta=imageDelta; pool=team; workers=workerCount; enabled=selected;
     authenticated=enabled && ImageMatches();
     memset(&totals,0,sizeof totals);
+    refused={};
 }
-inline void Snapshot(volatile U* dst) {
+inline void Snapshot(volatile U* dst,volatile U* reasons) {
     const U before=sequence;
     if(before&1) return;
     _ReadWriteBarrier();
     const Totals copy=totals;
+    const Refusals failures=refused;
     _ReadWriteBarrier();
-    if(before==sequence) memcpy(const_cast<U*>(dst),&copy,sizeof copy);
+    if(before==sequence) {
+        memcpy(const_cast<U*>(dst),&copy,sizeof copy);
+        memcpy(const_cast<U*>(reasons),&failures,sizeof failures);
+    }
 }
 
 // Recreate only the two original prologues. The engine's own epilogues restore
@@ -169,7 +187,7 @@ inline void Match(U manager) {
 // 66C250/66E680. Planning never writes game state. +4C is the other
 // participant in a one-member avoidance group, not a second writable member.
 struct Plan { U id[2],host[2]; bool retire; };
-constexpr U NoMember=~0u,Invalid=~1u,MaxGroups=65536,Grain=64;
+constexpr U NoMember=~0u,InvalidGroup=~1u,InvalidMember=~2u,MaxGroups=65536,Grain=64;
 static Plan plans[MaxGroups];
 static U claimed[kntwr_contact::kAvoidBitsetBytes/4];
 struct Batch { const U* groups; U count,csr; unsigned short cw; };
@@ -189,7 +207,7 @@ inline bool Inspect(U group,Plan& p) {
     p.retire=true; p.host[0]=p.host[1]=0;
     const U tick=At(At(At(group,4),8),0x58);
     if(static_cast<float>(tick)*At<float>(V(0x131A7B0))>=At<float>(group,0x30)) return true;
-    if(!KnownMember(a) || !KnownMember(b)) return false;
+    if(!KnownMember(a) || !KnownMember(b)) { p.id[0]=InvalidMember; return true; }
     if(Native<Predicate>(0x808C30)(a)==1 || (!other && Native<Predicate>(0x808C30)(b)==1) ||
        Native<Eligibility>(other ? 0x62F510 : 0x62F1A0)(a,b,At(group,0x2C))==4) return true;
     for(U j=0;j<n;++j) {
@@ -214,7 +232,7 @@ template<bool move> static void __fastcall Work(void* context,U chunk) {
             // 672580 writes only group+34..3F and its members' +628..65E.
             // No transform, predicate, tracker or other group reads these bytes.
             if(!plans[i].retire) Native<Method>(0x672580)(job.groups[i]);
-        } else if(!Inspect(job.groups[i],plans[i])) plans[i].id[0]=Invalid;
+        } else if(!Inspect(job.groups[i],plans[i])) plans[i].id[0]=InvalidGroup;
     }
     _mm_setcsr(saved);
     __asm fldcw before
@@ -244,10 +262,20 @@ inline void Active(U manager,Q& start) {
         memset(claimed,0,sizeof claimed);
         for(U i=0;i<n;++i) {
             const Plan& p=plans[i];
-            if(!Claim(p.id[0]) || (p.id[1]!=NoMember && !Claim(p.id[1]))) { eligible=false; break; }
+            if(!Claim(p.id[0]) || (p.id[1]!=NoMember && !Claim(p.id[1]))) {
+                if(p.id[0]==InvalidGroup) ++refused.active_group;
+                else if(p.id[0]==InvalidMember) ++refused.active_member;
+                else ++refused.active_identity;
+                eligible=false;
+                break;
+            }
             surviving+=!p.retire;
         }
         Charge(active_check,n,start);
+    } else if(n) {
+        if(!workers) ++refused.active_no_workers;
+        else if(n<Grain) ++refused.active_small;
+        else ++refused.active_limit;
     }
     if(!eligible) {
         if(n) ++totals.active_fallbacks;
@@ -275,21 +303,36 @@ inline void Active(U manager,Q& start) {
     totals.retired+=n-surviving;
     Charge(active_commit,n,start);
 }
+inline Q* Refusal(U manager,U table) {
+    if(!authenticated) return &refused.image;
+    if(table!=V(0x1334234)) return &refused.manager_table;
+    if(At(table,4)!=V(0x66E770) || At(table,8)!=V(0x63EB20) ||
+       At(table,0xC)!=V(0x643210) || At(table,0x10)!=V(0x6602D0)) return &refused.manager_slots;
+    const U group=V(0x1334218);
+    if(At(group,0xC)!=V(0x66C250) || At(group,0x10)!=V(0x6291E0) ||
+       At(group,0x14)!=V(0x624670) || At(group,0x18)!=V(0x672580)) return &refused.group_slots;
+    return At(manager,0x88) ? &refused.pending : nullptr;
+}
 inline bool Run(U manager) {
     if(!enabled) return false;
-    const U table=At(manager),group=V(0x1334218);
-    if(!authenticated || table!=V(0x1334234) || At(table,4)!=V(0x66E770) ||
-       At(table,8)!=V(0x63EB20) || At(table,0xC)!=V(0x643210) || At(table,0x10)!=V(0x6602D0) ||
-       At(group,0xC)!=V(0x66C250) || At(group,0x10)!=V(0x6291E0) ||
-       At(group,0x14)!=V(0x624670) || At(group,0x18)!=V(0x672580) ||
-       At(manager,0x88)) {
-        ++sequence; _ReadWriteBarrier(); ++totals.fallbacks; _ReadWriteBarrier(); ++sequence;
-        return false;
-    }
     ++sequence;
     _ReadWriteBarrier();
-    ++totals.uses;
     Q start=Now();
+    const U table=At(manager);
+    if(Q* reason=Refusal(manager,table)) {
+        ++*reason;
+        ++totals.fallbacks;
+        // Unknown virtuals must remain opaque: do not jump into the middle
+        // of a routine whose layout or receiver failed admission.
+        At<Method>(table,4)(manager);
+        const Q elapsed=Now()-start;
+        refused.ticks+=elapsed;
+        if(elapsed>refused.peak) refused.peak=elapsed;
+        _ReadWriteBarrier();
+        ++sequence;
+        return true;
+    }
+    ++totals.uses;
     const U count=At(manager,0x14),pairs=At(manager,0x18);
     if(count>1) Native<void (__cdecl*)(U,U,U,U)>(0x6196D0)(pairs,pairs+4*count,count,0);
     Charge(pair_sort,count,start);

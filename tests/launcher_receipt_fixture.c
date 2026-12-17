@@ -23,6 +23,7 @@ int wmain(int argc, wchar_t **argv)
     wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack", L"--no-army-queue-slots", L"--no-loco-worker-stores",
                           L"--no-loco-tile-relinks", L"--no-loco-parked-workers", L"--no-loco-fused-stores", L"--loco-repeat", L"--no-loco-ordinal-map", L"--no-army-samples",
                           L"--no-loco-narrow-stores", L"--no-loco-batch-heads",
+                          L"--no-loco-batch-tiles", L"--no-loco-stall-sampling",
                           L"--no-army-search", L"--no-army-limited", L"--no-army-targets", L"--no-army-index",
                           L"--no-army-batch", L"--no-army-rows", L"--no-army-seed", L"--no-army-reads",
                           L"--no-army-stage-rows", L"--no-army-bids", L"--no-army-steep", L"--no-army-projection"};
@@ -36,6 +37,7 @@ int wmain(int argc, wchar_t **argv)
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_FUSED_STORES) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_REPEAT) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_ORDINAL_MAP) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_BATCH_HEADS) ||
+        !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_BATCH_TILES) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_STALL_SAMPLING) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_NARROW_STORES) || (loco_flags_from(&g_run.opt) & KNTWR_LOCO_GRID_FUSION) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
@@ -128,6 +130,8 @@ int wmain(int argc, wchar_t **argv)
         for (uint32_t j = 0; j < KNTWR_ARMY_SAMPLE_WORDS; ++j) g_run.last.army_sample_words[j] = j + 1;
         for (uint32_t j = 0; j < KNTWR_ARMY_TAIL_WORDS; ++j) g_run.last.army_tail_words[j] = j + 1;
         for (uint32_t j = 0; j < KNTWR_ARMY_PROJECTION_WORDS; ++j) g_run.last.army_projection_words[j] = j + 1;
+        g_run.last.army_corridor_words[0] = 155;
+        g_run.last.army_corridor_words[1] = 4;
         if (!write_tick_log(&g_run)) return 1;
         g_run.cfg.ai_ctrl_flags = g_run.opt.ai_ctrl_flags | KNTWR_AI_TARGET_CULL;
         if (i == 1) {
@@ -168,6 +172,8 @@ int wmain(int argc, wchar_t **argv)
         g_run.last.soldier_batch_words[2*(KNTWR_BATCH_COUNT+KNTWR_BATCH_prioritized)] = 654;
         g_run.last.soldier_compact_words[2*KNTWR_COMPACT_skipped+1] = 2;
         g_run.last.soldier_compact_words[2*KNTWR_COMPACT_b_other_cycles] = 1234;
+        g_run.last.soldier_melee_words[2*KNTWR_MELEE_uses+1] = 3;
+        g_run.last.soldier_melee_words[2*KNTWR_MELEE_unchanged] = 207;
         /* Distinct words also in the off case: presence must depend on the CLI request. */
         uint32_t *w = g_run.last.render_diagnostic_words;
         for (uint32_t k = 3; k < KNTWR_RENDER_DIAGNOSTIC_WORDS; ++k) w[k] = 1000 + k;
@@ -185,6 +191,7 @@ int wmain(int argc, wchar_t **argv)
         for (unsigned j = 0; j < KNTWR_LOCO_GRID_REASON_WORDS; ++j) g_run.last.loco_grid_reason_words[j] = 321 + j;
         for (unsigned j = 0; j < KNTWR_LOCO_GRID_MAP_WORDS; ++j) g_run.last.loco_grid_map_words[j] = 326 + j;
         for (unsigned j = 0; j < KNTWR_LOCO_TAIL_WORDS; ++j) g_run.last.loco_tail_words[j] = 328 + j;
+        for (unsigned j = 0; j < KNTWR_LOCO_STALL_WORDS; ++j) g_run.last.loco_stall_words[j] = 411 + j;
         g_run.last.loco_owned_phase_words[30] = 31;
         g_run.last.loco_owned_phase_words[31] = i == 1 ? 37 : 0;
         g_run.last.loco_owned_detail_words[14] = i == 1 ? 41 : 0;
@@ -195,6 +202,12 @@ int wmain(int argc, wchar_t **argv)
             memcpy(g_run.last.loco_replay_phase_words + 4*j, fields, sizeof(fields));
         }
         g_run.last.avoidance_words[1] = 7;
+        for (unsigned j = 0; j < KNTWR_AVOIDANCE_REFUSAL_COUNT; ++j) {
+            g_run.last.avoidance_refusal_words[2*j] = j;
+            g_run.last.avoidance_refusal_words[2*j+1] = 1;
+        }
+        uint64_t original[] = {11*phase_frequency.QuadPart, 3*phase_frequency.QuadPart};
+        memcpy(g_run.last.avoidance_refusal_words + 2*KNTWR_AVOIDANCE_REFUSAL_COUNT, original, sizeof original);
         for (unsigned j = 0; j < KNTWR_AVOIDANCE_PHASE_COUNT; ++j) {
             uint64_t row[] = {5+j, phase_frequency.QuadPart * (7+j), phase_frequency.QuadPart * (1+j),
                               (1ULL << 32) + j, 500+j, 400+j};

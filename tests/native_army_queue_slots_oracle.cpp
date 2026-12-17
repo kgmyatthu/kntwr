@@ -174,7 +174,93 @@ U __fastcall LayoutCapacity(void*, U, U, U n) { return n; }
 U __fastcall MarkNearby(U* record, U, U, U) { return record[3]=1; }
 U __fastcall FirstNearby(U* records, U, U, U) { return records[3]; }
 U __fastcall CandidateIndex(U* index) { return index[1]; }
-void Candidates(ntw_pool& pool) {
+void WideQueries(ntw_pool& pool,U unit,U* side,U* army,U* members,U workers) {
+    namespace corridor=phases::corridor;
+    using Box=corridor::Box;
+    const auto routes=phases::ProjectionRoutes();
+    kntwr_clone_set wide{};
+    const U saved=g_bindings[KNTWR_BIND_QUERY_DEPTH];
+    g_bindings[KNTWR_BIND_QUERY_DEPTH]=0;
+    Check(kntwr_build_army_projection(&g_clones,Addr(g_base),g_bindings,&routes,&wide)!=0 &&
+          !wide.allocation,"missing widened lifetime binding refuses before publication");
+    g_bindings[KNTWR_BIND_QUERY_DEPTH]=saved;
+    Check(!kntwr_build_army_projection(&g_clones,Addr(g_base),g_bindings,&routes,&wide),"private widened roots");
+    const U original=sm::classifier;
+    phases::nativeLists=&g_clones;
+    sm::resultCapacity=KNTWR_NEIGHBOR_CAPACITY;
+    sm::classifier=wide.entries[KNTWR_CLONE_NEIGHBOR_554E40];
+    constexpr U capacity=KNTWR_NEIGHBOR_CAPACITY;
+    U dense[capacity];
+    std::fill_n(dense,capacity,members[0]);
+    side[0x48/4]=Addr(dense);
+    U expected[capacity+1], actual[capacity+1];
+    for(U n:{101u,256u,capacity}) {
+        side[0x44/4]=n;
+        sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+        const auto* job=sm::FindUnit(unit);
+        Check(job && (n>sm::maxJobs ? !job->flankSide : job->flankSide==Addr(side)),"bounded worker snapshot");
+        using List=decltype(&phases::ControllerList<true>);
+        for(bool allied:{false,true}) for(float radius:{100.f,160.f}) {
+            memset(expected,0xAB,sizeof expected);
+            memset(actual,0xAB,sizeof actual);
+            const U id=allied ? KNTWR_CLONE_NEIGHBOR_6C9E40 : KNTWR_CLONE_NEIGHBOR_701310;
+            reinterpret_cast<List>(g_clones.entries[id])(0,0,expected,unit,radius);
+            (allied ? &phases::ControllerList<true> : &phases::ControllerList<false>)(0,0,actual,unit,radius);
+            Check(expected[capacity]==(allied ? 0u : n) && !memcmp(expected,actual,sizeof actual),
+                  "widened controller output and untouched tail match at and beyond snapshot bound");
+        }
+        if(n<=sm::maxJobs) {
+            U outputs[2][6]{};
+            const U center[]={job->candidates.x,job->candidates.z};
+            sm::flankInput=&job->candidates;
+            using Classify=void (__thiscall*)(U,U*,U*,U*,U*,U*,U*,const U*,U,U,U);
+            for(U i:{0u,1u}) {
+                U* o=outputs[i];
+                reinterpret_cast<Classify>(i ? sm::classifier : g_clones.entries[KNTWR_CLONE_NEIGHBOR_554E40])(
+                    unit,o,o+1,o+2,o+3,o+4,o+5,center,0,0,0);
+            }
+            sm::flankInput=nullptr;
+            Check(!memcmp(outputs[0],outputs[1],sizeof outputs[0]),"widened classifier returns identical six outputs");
+        }
+    }
+    const auto native=reinterpret_cast<decltype(&corridor::Intersects)>(NativeAddress(0x55A1B0));
+    U seed=54321;
+    auto random=[&]() { seed=1664525*seed+1013904223; return float(int(seed>>16)-32768)/512; };
+    Box query={0,0,0,4,70,1,0,0,1};
+    for(U i=0;i<16384;++i) {
+        const float angle=random(), c=std::cos(angle), s=std::sin(angle);
+        Box box={random(),random(),0,abs(random()),abs(random()),c,s,-s,c};
+        if(i<4) box={float(i+1),0,0,2,0,1,0,0,1}; // touches at x=3
+        if(i%8==4) { box.ux=box.vz=1; box.uz=box.vx=0; }
+        if(i%8==5) { box.ux=box.vz=1; box.uz=.000001f; box.vx=-box.uz; }
+        Check(native(&box,0,&query,0)==corridor::Intersects(&box,0,&query,0),"native oriented-box overlap");
+    }
+    using Query=U (__fastcall*)(U,U,U*,U,const Box*);
+    const U sideAddr=Addr(side), n=capacity;
+    auto* box=reinterpret_cast<Box*>(sm::D(members[0]+0xADC)+0x644);
+    *box={100,100,0,10,10,1,0,0,1};
+    for(U variant=0;variant<2;++variant) {
+        auto* out=variant ? actual : expected;
+        memset(out,0xAB,sizeof actual);
+        const auto call=reinterpret_cast<Query>((variant ? wide : g_clones).entries[KNTWR_CLONE_NEIGHBOR_701140]);
+        const auto start=phases::Clock();
+        for(U k=0;k<16;++k) call(0,0,out,sideAddr,&query);
+        std::printf("corridor workers=%u rows=%u private=%u us=%u\n",workers,n*16,variant,
+            U(sm::Micros(phases::Clock()-start)));
+        Check(!out[n],"separated corridor excludes all");
+        box->x=box->z=0;
+        call(0,0,out,sideAddr,&query);
+        Check(out[n]==n,"widened corridor fills exactly 2048 entries");
+        box->x=box->z=100;
+    }
+    Check(!memcmp(actual,expected,sizeof actual) && !g_queryDepth,"corridor order and invocation depth");
+    side[0x44/4]=4; side[0x48/4]=Addr(members);
+    phases::nativeLists=nullptr;
+    sm::resultCapacity=100;
+    sm::classifier=original;
+    VirtualFree(wide.allocation,0,MEM_RELEASE);
+}
+void Candidates(ntw_pool& pool,U workers) {
     Fixture f;
     f.Init(200,false);
     auto& m=f.m;
@@ -231,6 +317,7 @@ void Candidates(ntw_pool& pool) {
     memset(m.unit+0xD5C,0xFF,sizeof expected);
     sm::PublishFlanks(unit);
     Check(sm::tail[sm::Flanks]==1 && !memcmp(expected,m.unit+0xD5C,sizeof expected),"worker produces native flank classes");
+    WideQueries(pool,unit,side,army,members,workers);
     side[0x44/4]=4; side[0x48/4]=Addr(members);
     sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
     sm::stageRows=false;
@@ -987,7 +1074,7 @@ void Stage(U workers, bool timed) {
     if (!timed) {
         Check(sm::nearest && sm::filter && sm::counts[sm::Nearest]==2 && sm::counts[sm::NearestFallback]==1 &&
               sm::counts[sm::Cursor],"private navigation and cursor reads used");
-        Candidates(pool);
+        Candidates(pool,workers);
         Bids(workers);
         for (U n : {200u,790u}) Regions(pool,n);
         for (U n : {200u,790u,801u}) {

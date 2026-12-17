@@ -107,6 +107,7 @@ def main():
         assert not any(probe['soldier_commit'][key] for key in ('approach', 'reuse', 'leaves'))
         assert not probe['soldier_batch']['enabled']
         assert not probe['soldier_compact']['enabled']
+        assert not probe['soldier_melee']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -173,6 +174,11 @@ def main():
             assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
             avoidance = receipt['avoidance']
             assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
+            reasons = ('image manager_table manager_slots group_slots pending active_no_workers active_small '
+                       'active_limit active_group active_member active_identity').split()
+            assert avoidance['refusals'] == {reason: (1 << 32)+j for j, reason in enumerate(reasons)}
+            assert avoidance['fallback_sum_us'] == 11000000 and avoidance['fallback_max_us'] == 3000000
+            assert receipt['last_status']['avoidance_refusal_words'][:-4:2] == list(range(len(reasons)))
             for j, part in enumerate(('pair_sort pair_match pair_publish secondary_queue active_plan '
                                       'active_check active_move active_commit active_serial').split()):
                 assert avoidance[part] == dict(calls=5+j, sum_us=(7+j)*1000000, max_us=(1+j)*1000000,
@@ -202,6 +208,14 @@ def main():
             assert loco['owned']['ordinal_map'] == dict(
                 enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327, identity=328)
             assert loco['owned']['batch_heads'] == dict(enabled=not flags, uses=333, fallbacks=334, changed=335)
+            assert loco['owned']['batch_tiles'] == dict(enabled=not flags, uses=411, fallbacks=412, crossings=413)
+            stalls = loco['owned']['stalls']
+            assert stalls['samples'] == 414 and stalls['slow_overlapping_stages'] == 419
+            peak = stalls['worst']
+            assert (peak['stage'], peak['owner_cpu_us'], peak['chunk_thread'], peak['chunks']) == (420, 425, 430, 432)
+            assert (peak['grown_lanes'], peak['process_faults'], peak['owner_after_last_worker_us']) == (436, 437, 443)
+            assert stalls['worst_grid_capture'] == dict(stage=444, capture_us=445, full_builds=446,
+                                                       stage_process_faults=447, faults_valid=448, stage_tick_cpu_us=449)
             tail = loco['owned']['tail']
             phases = ('stage capture kernel pool barrier join fold owner owner_idle stores replay walk relinks '
                       'worker_relinks owner_relinks closed opaque mixed grid registry grid_capture plan build verify other').split()
@@ -255,6 +269,8 @@ def main():
                 assert batch['light']['a_cpu_us'] == 5432 and batch['heavy']['prioritized'] == 654
                 compact = receipt['soldier_compact']
                 assert compact['enabled'] and compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
+                melee = receipt['soldier_melee']
+                assert melee['uses'] == 3 << 32 and melee['unchanged'] == 207
                 commit = receipt['soldier_commit']
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
@@ -306,6 +322,7 @@ def main():
                 assert summaries['r2_distance_misses'] == dict(no_vector=55, order=56, environment=57)
                 assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
                 assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
+                assert summaries['planner_corridor'] == dict(enabled=receipt['large_battle_requested'], uses=155, fallbacks=4)
                 base = 65 + 2 * 16 * 7
                 assert summaries['under_1ms_us']['other'] == (base + 17) + ((base + 18) << 32)
                 assert summaries['reissue'] == dict(calls=base+19,men=base+20,sum_us=base+21+((base+22)<<32),requests=base+23)

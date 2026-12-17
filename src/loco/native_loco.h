@@ -276,6 +276,17 @@ enum TailWord : uint32_t {
     TailHeadUses, TailHeadFallbacks, TailHeadChanges,
     TailPhaseBase, TailWordCount = TailPhaseBase + 3 * TailPhases
 };
+// Keep the peak's correlated values together; independent phase maxima can be on different ticks.
+enum StallWord : uint32_t {
+    TileHeadUses, TileHeadFallbacks, TileHeadCrossings,
+    StallSamples, StallUnavailable, StallSlowCpuUs, StallSlowFaults, StallSlowGrowth, StallSlowOverlap,
+    StallStage, StallWallUs, StallTickCpuUs, StallPoolUs, StallOwnerUs, StallOwnerCpuUs,
+    StallOwnerThread, StallOwnerChunks, StallOwnerMaxUs, StallChunkUs, StallChunkThread, StallChunkIndex,
+    StallChunks, StallParticipants, StallParticipantCpuUs, StallOverlap, StallGrowth, StallFaults, StallFaultsValid,
+    StallGridCaptureUs, StallSticky, StallUnwinds, StallUnwindMaxUs, StallLastWorkerUs,
+    StallGridStage, StallGridMaxUs, StallGridFull, StallGridFaults, StallGridFaultsValid, StallGridCpuUs,
+    StallWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -388,6 +399,8 @@ struct Binding {
     bool use_grid_fusion;
     bool no_ordinal_map;
     bool no_batch_heads;
+    bool no_batch_tiles;
+    bool no_stall_sampling;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -420,6 +433,7 @@ void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[Store
                       uint32_t gridMap[GridMapWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 void SampleTail(uint32_t words[TailWordCount]);
+void SampleStalls(uint32_t words[StallWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

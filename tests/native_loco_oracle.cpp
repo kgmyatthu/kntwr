@@ -4617,7 +4617,7 @@ static void WorldMixBench() {
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {45u, 13u, 13u, 45u, 45u, 13u, 13u, 45u, 45u, 13u, 13u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {77u, 13u, 13u, 77u, 77u, 13u, 13u, 77u, 77u, 13u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4630,6 +4630,7 @@ static void WorldMixBench() {
         binding.no_narrow_stores = !(mode & 1); binding.use_grid_fusion = (mode & 2) != 0;
         binding.use_repeat = !(mode & 4);
         binding.no_batch_heads = (mode & 32) != 0;
+        binding.no_batch_tiles = (mode & 64) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4638,6 +4639,8 @@ static void WorldMixBench() {
         U phase[loco::OwnedPhaseWordCount]{}, repeat[2][loco::RepeatWordCount]{}, reason[2][loco::GridReasonWordCount]{};
         U tick[2][loco::TickPassWordCount]{};
         for (U i = 0; i < 4; ++i) StepWorldMix(world, i);
+        U prior[loco::TailWordCount]{};
+        loco::SampleTail(prior);
         loco::SampleOwnedPhase(phase, nullptr, tick[0], nullptr, repeat[0], reason[0]);
         const auto start = bulk::BuildWords();
         for (U i = 0; i < stages; ++i) StepWorldMix(world, i);
@@ -4651,6 +4654,13 @@ static void WorldMixBench() {
         Require(grid[loco::GridCaptures] == stages + 4, "every measured stage publishes");
         U tail[loco::TailWordCount]{};
         loco::SampleTail(tail);
+        const auto heads = [&](U index) { return (tail[index] - prior[index]) / stages; };
+        std::printf("Heads used %u fallback %u same-count changes %u; ", heads(loco::TailHeadUses),
+            heads(loco::TailHeadFallbacks), heads(loco::TailHeadChanges));
+        if (mode == 77)
+            EqU("inline count changes reproduce twenty percent head fallbacks", heads(loco::TailHeadFallbacks), count * 3 / 16);
+        if (mode == 13)
+            Require(heads(loco::TailHeadFallbacks) < count / 16, "tile batch handles common count changes");
         if (mode == 13 || mode == 45)
             EqU("live identity ordinal map serves every stage", tail[loco::TailIdentity], stages + 4);
         const U changed = (end[loco::GridBuildChanged] - start[loco::GridBuildChanged]) / stages;
@@ -4778,11 +4788,15 @@ static void WorkerStoreCases() {
             binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
             binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
             binding.no_batch_heads = disabled;
+            binding.no_stall_sampling = disabled;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "aligned grid starts");
             for (U stage = 0; stage < 3; ++stage) {
                 // A pose correction can leave the old node count intact while changing every cell.
                 if (stage == 1) Put(world.agents[16]->b.p(), 0x48, 4.25f);
+                // A count change with an old node in another 8x8 tile must
+                // fall back to the owner even if the new footprint fits.
+                if (stage == 1) Put(world.agents[17]->b.p(), 0x48, 4.f);
                 StepWorldMix(world, stage);
                 CheckGrid(registry);
                 auto bytes = Canon(world);
@@ -4799,6 +4813,19 @@ static void WorkerStoreCases() {
             EqU("identity never rebuilds a reverse map", map[loco::GridMapFallbacks], 0);
             Require(disabled ? !tail[loco::TailHeadUses] : tail[loco::TailHeadUses] && tail[loco::TailHeadChanges],
                     "batch finds a changed head despite an equal node count");
+            U stalls[loco::StallWordCount]{};
+            loco::SampleStalls(stalls);
+            if (disabled) {
+                EqU("stall sampling can be disabled", stalls[loco::StallSamples], 0);
+            } else {
+                Require(stalls[loco::TileHeadUses] && stalls[loco::TileHeadCrossings],
+                        "a batched changed count crossing tiles is replayed on the owner");
+                EqU("three measured stages", stalls[loco::StallSamples], 3);
+                EqU("peak matches whole stage maximum", stalls[loco::StallWallUs], tail[loco::TailPhaseBase]);
+                Require(stalls[loco::StallChunkThread] && stalls[loco::StallChunkIndex] < stalls[loco::StallChunks] &&
+                        stalls[loco::StallOwnerThread] == GetCurrentThreadId() && stalls[loco::StallFaultsValid],
+                        "peak contains the actual thread and chunk and sampled page faults");
+            }
             CallStop(); ++cases;
         }
     }

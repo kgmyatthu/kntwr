@@ -15,9 +15,9 @@ alignas(64) ntw_pool pool{};
 struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U heavy[KNTWR_SOLDIER_HEAVY_WORDS];
     U watcher[KNTWR_SOLDIER_WATCHER_WORDS];
-    U batch[KNTWR_SOLDIER_BATCH_WORDS], compact[KNTWR_SOLDIER_COMPACT_WORDS];
+    U batch[KNTWR_SOLDIER_BATCH_WORDS], compact[KNTWR_SOLDIER_COMPACT_WORDS], melee[KNTWR_SOLDIER_MELEE_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -91,6 +91,12 @@ void Run(U count) {
         Put(a, 0x19c, 24u);
         Put(a, 0x1d8, i % 6); Put(a, 0x260, i % 6); Put(a, 0x220, i & 1);
         Put(a, 0x514, A(fatigue.data()));
+        if (i % 11 == 2) {
+            Put(a, 0x43c, 6.f);
+            Put(a, 0x438, 0x10u);
+            Put(actors[i].timer, 8, 0.f); Put(actors[i].timer, 12, 0.f);
+            Put(actors[i].timer, 0x10, .0625f); Put(actors[i].timer, 0x18, .03125f);
+        }
         Put(a, 0x370, i % 65); Put(a, 0x374, i % 6);
         if (i % 3) {
             a[0x35b] = a[0x35c] = 1;
@@ -1355,6 +1361,106 @@ void Combat() {
         assert(targets[3].a[0x5ec] && !targets[4].a[0x5ec] &&
                !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
     }
+    phase = "grouped melee and retained lanes";
+    for (U workers : {1u, 3u}) for (U flags : {KNTWR_NO_SOLDIER_COMPACT, 0u}) {
+        reset(); StartPool(workers);
+        Put(At(0x14525c4), 0, 0u);
+        Put(combatManager, 0x1f0, 120000u);
+        links[1][1] = 0x10001u;
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, flags, A(At(0x553420)), nullptr, &depth, false);
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        Stats stats{}; stats.Read();
+        assert(stats.compact[2*KNTWR_COMPACT_melee_publish] == (flags ? n : 0));
+        assert(stats.melee[2*KNTWR_MELEE_uses] == (flags ? 0 : n));
+        assert(stats.melee[2*KNTWR_MELEE_fallbacks] == (flags ? n : 0));
+        assert(stats.melee[2*KNTWR_MELEE_references] == (flags ? 0 : n));
+        assert(stats.melee[2*KNTWR_MELEE_contacts] == (flags ? 0 : n+2));
+        for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+        assert(Get<U>(targets[1].a, 0x474) == n && !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        stats.Read();
+        assert(stats.melee[2*KNTWR_MELEE_unchanged] == (flags ? 0 : n));
+        assert(Get<U>(targets[1].a, 0x474) == n && !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+    links[1][1] = 2;
+    Put(combatManager, 0x1f0, 10u);
+    // The common in-motion 1348EEC watcher sees its own live descriptor.
+    // Put two friendlies inside the remembered lane. Vary their distance
+    // to exercise a turn, a backstep and the held, already-routed arm.
+    phase = "moving melee watcher";
+    U lookup[2]{}, terrain[16]{}, polygons[24]{}, hit{}, cell=A(path), routes[]{A(world->root.data())};
+    assert(VirtualProtect(At(0x14d0a70), 16, PAGE_READWRITE, &old));
+    Put(At(0x14d0a70), 0, 1u); Put(At(0x14d0a78), 0, A(&hit)); Put(At(0x14d0a7c), 0, 0x80000000u);
+    Put(terrain, 0, A(lookup)); Put(terrain, 12, 1u);
+    Put(terrain, 0x38, A(world->root.data())); Put(terrain, 0x3c, A(polygons));
+    Put(polygons, 0x4c, 1u); Put(polygons, 0x50, A(&cell));
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->model.data(), 0xb4, A(routes)); Put(world->model.data(), 0xb8, A(terrain));
+    Put(world->model.data(), 0x7c, 64.f); Put(world->model.data(), 0x80, 64.f);
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    const auto priorTargets = std::array{targets[0],targets[2]};
+    U subject[0xa0/4]{}, subjectType[5]{}, subjectRefs{};
+    subject[0x98/4] = A(&subjectRefs);
+    for (U arm : {KNTWR_MELEE_held, KNTWR_MELEE_turns, KNTWR_MELEE_backs, KNTWR_MELEE_sides}) {
+        const auto moving = [&] {
+            reset();
+            Put(At(0x14525c4), 0, 0u);
+            Put(targets[2].a, 0x474, n);
+            subjectRefs = subject[0x9c/4] = n;
+            if (arm == KNTWR_MELEE_sides) {
+                Put(targets[1].a, 0x388, A(trackers[1].owner));
+                Put(trackers[0].owner, 0x6dc, 15.f); Put(trackers[1].owner, 0x6dc, 18.f);
+                assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+                Put(world->group.data(), 0x2f0, 1.f); Put(world->group.data(), 0x2f4, 1.f);
+                assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+            }
+            for (U j : {0u,2u}) {
+                auto* c = targets[j].a;
+                Put(c, 0x44, 0u); Put(c, 0x58, .3f); Put(c, 0x1f0, A(world->group.data()));
+                Put(c, 0x48, arm == KNTWR_MELEE_turns || arm == KNTWR_MELEE_sides ? 12.4f : 11.f);
+                Put(c, 0x50, j ? 12.65f : 12.85f);
+            }
+            for (auto& actor : actors) {
+                auto* a = actor.a;
+                a[0xb4] = a[0x29c] = 0;
+                a[0x35b] = a[0x35c] = a[0x619] = a[0x294] = 1;
+                Put(a, 0x2cc, A(a)); Put(a, 0x2d0, A(a + 0x228)); Put(a, 0x2d4, A(At(0x1348eec)));
+                Put(a, 0x2dc, A(a+0x2cc)); Put(a, 0x2e0, A(a+0x228));
+                Put(a, 0x178, 0u); Put(a, 0x58, .25f); Put(a, 0x3d0, 0u);
+                Put(a, 0x398, A(subjectType)); Put(a, 0x3ac, A(subject));
+                Put(a, 0x284, A(targets[2].a)); Put(a, 0x298, A(targets[1].a));
+                Put(a, 0x28c, 14.5f); Put(a, 0x290, 12.75f);
+                Put(a, 0x254, arm == KNTWR_MELEE_held ? 1u : 0u);
+                Put(a, 0x390, arm == KNTWR_MELEE_held ? 4u : 0u);
+                Put(a, 0x424, 14.5f); Put(a, 0x42c, 12.75f);
+                a[0x117] = a[0x458] = 1;
+            }
+        };
+        Put(At(0x1333e44), 0, A(At(0x66d750)));
+        moving();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(combatManager);
+        auto mobile = actors;
+        // 61E9C4/677B2B write a 16-bit heading; 817C4A/80B742
+        // also copy the uninitialized padding above it. Require zero.
+        if (arm != KNTWR_MELEE_held) for (auto& actor : mobile) Put<W16>(actor.a, 0x16e, 0);
+        const auto mobileTrackers = std::array{trackers[0], trackers[1]};
+        Put(At(0x1333e44), 0, reinterpret_cast<U>(&kntwr_soldier_tail::CombatStep));
+        for (U workers : {1u, 3u}) {
+            moving(); StartPool(workers);
+            kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, 0, A(At(0x553420)), nullptr, &depth, false);
+            kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+            Stats stats{}; stats.Read();
+            assert(stats.melee[2*arm] == n && stats.melee[2*KNTWR_MELEE_references] == 2*n);
+            assert(subjectRefs == (arm == KNTWR_MELEE_held ? n : 0) && subjectRefs == subject[0x9c/4]);
+            assert(Get<U>(targets[1].a, 0x474) == n && !Get<U>(targets[2].a, 0x474));
+            assert(!std::memcmp(trackers,mobileTrackers.data(),sizeof(trackers)));
+            for (U i = 0; i < n; ++i) CompareBytes(&mobile[i], &actors[i], sizeof(Actor), phase);
+            assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        }
+    }
+    targets[0] = priorTargets[0]; targets[2] = priorTargets[1];
+    Put(targets[1].a, 0x388, 0u);
     // A plain combat watcher installs a fresh node, begins its order and
     // searches for a target in this very step, not on the following tick.
     phase = "watcher installs melee and searches";

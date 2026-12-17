@@ -181,7 +181,7 @@ struct Candidates {
     U side, formation, radius, x, z;
     U original[maxJobs];
     U header[0x44/4], count, data, nearby[maxJobs];
-    U enemies[100], allies[100], enemyCount, allyCount, allyRoster[maxJobs], allySize;
+    U enemies[maxJobs], allies[maxJobs], enemyCount, allyCount, allyRoster[maxJobs], allySize;
     float enemyD2[maxJobs], enemyRadius[maxJobs], allyD2[maxJobs], allyRadius[maxJobs];
     U order, prior, chosen, box[9];
     Projection reason;
@@ -215,7 +215,7 @@ struct Storage { Unit units[maxJobs]; Formation formations[maxJobs]; };
 inline Storage* storage;
 inline Method geometry, nearest;
 inline bool filter;
-inline U classifier;
+inline U classifier, resultCapacity=100;
 inline U delta, pending, unitCount, formCount, unitKeys[maxJobs], formKeys[maxJobs], mxcsr;
 inline uint16_t control;
 inline bool Start(U imageDelta, bool enabled) {
@@ -321,10 +321,7 @@ inline void Filter(Candidates& c, U unit) {
         if (!projected) continue;
         c.enemyD2[i]=d;
         c.enemyRadius[i]=F(other+0x670);
-        if (d<10000.f) {
-            if (c.enemyCount<100) c.enemies[c.enemyCount]=c.original[i];
-            ++c.enemyCount;
-        }
+        if (d<10000.f) c.enemies[c.enemyCount++]=c.original[i];
         // 5819D0 uses 701310's circle test before its exact box distance.
         if (c.order && best>0) {
             const float reach=F(f+0x670)+(c.prior ? 35.f : 25.f)+c.enemyRadius[i];
@@ -352,10 +349,10 @@ inline void SampleFlanks(Unit& j,U unit) {
     const U side=c.side;
     c.reason=FlankSide;
     if (projected && classifier && side) {
-        // The 100-entry limit applies to nearby results, not source rows.
+        // The native/widened limit applies to nearby results, not source rows.
         // Only sample geometry here. Leave both virtual ID reads on owner.
         c.reason=FlankCapacity;
-        if (c.enemyCount>100) return;
+        if (c.enemyCount>resultCapacity) return;
         for (U i=0;i<D(side+0x20);++i) {
             const U ally=D(D(side+0x24)+4*i);
             const U n=D(ally+0xF0);
@@ -372,7 +369,7 @@ inline void SampleFlanks(Unit& j,U unit) {
                 c.allyD2[index]=d;
                 c.allyRadius[index]=F(f+0x670);
                 if (d<10000.f) {
-                    if (c.allyCount==100) return;
+                    if (c.allyCount==resultCapacity) return;
                     c.allies[c.allyCount++]=other;
                 }
             }
@@ -382,7 +379,7 @@ inline void SampleFlanks(Unit& j,U unit) {
     }
     c.reason=side ? FlankLegacy : FlankSide;
     // 6C9D50 and 701260 each use a 100-entry stack vector.
-    if (!side || c.header[0]>100 || !D(unit+0x14) || !D(D(unit+0x14)+8)) return;
+    if (resultCapacity!=100 || !side || c.header[0]>100 || !D(unit+0x14) || !D(D(unit+0x14)+8)) return;
     U total=0;
     for (U i=0;i<D(side+0x20);++i) {
         const U ally=D(D(side+0x24)+4*i);
@@ -574,8 +571,9 @@ inline bool CurrentAllies(const Candidates& c) {
 inline const Candidates* flankInput;
 template<bool Allies> U __fastcall FlankList(U,U,U* out,U,U,U) {
     const auto& c=*flankInput;
-    out[100]=Allies ? c.allyCount : c.enemyCount;
-    memcpy(out,Allies ? c.allies : c.enemies,4*out[100]);
+    const U count=Allies ? c.allyCount : c.enemyCount;
+    out[resultCapacity]=count;
+    memcpy(out,Allies ? c.allies : c.enemies,4*count);
     return reinterpret_cast<U>(out);
 }
 inline void __fastcall PublishFlanks(U unit) {
