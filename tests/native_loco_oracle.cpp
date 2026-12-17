@@ -526,7 +526,7 @@ static void InstallHostSlots() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Canonical state: every word of every agent / node / cell / owner object with pointers replaced by (object, offset) tokens.
 // ---------------------------------------------------------------------------------------------------------------------
-static std::vector<U> Canon(const World& w, bool chainOrder = true) {
+static std::vector<U> Canon(const World& w, bool chainOrder = true, bool includeReceivers = true) {
     std::vector<U> out;
     // A scalar can numerically fall inside any registered allocation (notably A+A0 == 0x01000100).
     // Normalize only ABI pointer slots; never infer a word's type from its value.
@@ -540,7 +540,7 @@ static std::vector<U> Canon(const World& w, bool chainOrder = true) {
         for (U i = 0; i + 4 <= n; i += 4) out.push_back(w.Token(Get<U>(p, i)));
     };
     for (const auto& a : w.agents) {
-        words(a->b.p(), a->b.size(), {0, 4, 8, 0x10, 0x18, 0x28, 0x44, 0x98, 0xa8, 0x170, 0x1ec, 0x1f0, 0x2d4, 0x444, 0x670, 0x6a0, 0x6b0,
+        if (includeReceivers) words(a->b.p(), a->b.size(), {0, 4, 8, 0x10, 0x18, 0x28, 0x44, 0x98, 0xa8, 0x170, 0x1ec, 0x1f0, 0x2d4, 0x444, 0x670, 0x6a0, 0x6b0,
                                       0x6b4, 0x6b8, 0x6bc, 0x6c0, 0x6c4, 0x6c8, 0x6cc, 0x6d0});
         for (U i = 0; i < 256; ++i) {
             const B* node = a->nodes.p() + i * 0x1c;
@@ -1803,6 +1803,7 @@ static void GridNumericCases() {
 // A deterministic host dispatcher changes chunk execution order, never mover semantics. Each body must operate only on
 // private per-occurrence prefixes; native graphs, service scratch and selector/staging effects stay on the owner.
 static bool reverseChunks, concurrentChunks;
+static bool ownedFaultOn;
 static bool relinkRun; // the relink apply mutates native chains inside its dispatches: skip the "dispatch body mutates nothing" audit
 struct DispatchGroup {
     HANDLE start, ready; volatile LONG waiting, next;
@@ -1863,7 +1864,8 @@ static void __stdcall OracleDispatch(U pool, U body, U chunks, void* context) {
     Require(body != 0 && context != nullptr && chunks != 0 && dispatchLanes != 0, "dispatcher receives chunks and participant capacity");
     ++dispatchCalls; dispatchedChunks += chunks; dispatchMaxChunks = std::max(dispatchMaxChunks, chunks);
     dispatchSizes.push_back(chunks);
-    const auto graph = Canon(*cur), scratch = ScratchSnapshot(), log = CanonLog(*cur);
+    // Fault runs compare every receiver against native after the join has undone the speculative writes.
+    const auto graph = Canon(*cur, true, !ownedFaultOn), scratch = ScratchSnapshot(), log = CanonLog(*cur);
     const auto services = Services();
     auto registries = [&]() {
         std::vector<U> values;
@@ -1882,7 +1884,7 @@ static void __stdcall OracleDispatch(U pool, U body, U chunks, void* context) {
     const auto diagnostics = globals();
     auto unchanged = [&]() {
         Require(globals() == diagnostics, "worker body cannot mutate global census, gate or grid diagnostics");
-        Require(Canon(*cur) == graph, "worker body cannot mutate live native prefix, nodes, cells or registries");
+        Require(Canon(*cur, true, !ownedFaultOn) == graph, "worker body cannot mutate shared nodes, cells or registries");
         Require(registries() == registry, "worker body cannot mutate primary or secondary native registry entries");
         Require(ScratchSnapshot() == scratch, "worker body cannot touch shared native or owner-clone scratch");
         Require(CanonLog(*cur) == log, "worker body cannot invoke owner virtuals or selector staging");
@@ -2383,7 +2385,6 @@ static constexpr U kOwnedSlots = kFixtureSlots, kOwnedRecs = 16, kOwnedFaultCode
 struct OwnedLog { OwnedRec rec[kOwnedSlots][kOwnedRecs]; U count[kOwnedSlots]; std::vector<U> order; };
 static OwnedLog ownedLogs[3]; // 0 serial RecordService, 1 worker port entry, 2 owner replay
 static volatile LONG ownedBad, ownedInjected;
-static bool ownedFaultOn;
 static U ownedFaultSerial, ownedFaultService;
 static std::array<U, loco::OwnedWordCount> OwnedStatus() {
     std::array<U, loco::OwnedWordCount> words{}; loco::SampleOwned(words.data()); return words;
@@ -3040,6 +3041,10 @@ static void OwnedFaultOnce(U lanes, bool reversed, bool concurrent, bool wrapper
         EqU("fault reports the original identity", ps[loco::ParallelLastEntity], A(owned.agents[kFaultIndex]->b.p()));
         EqU("fault reports the original serial", ps[loco::ParallelLastSerial], ownedFaultSerial);
         EqU("faulted wave commits no computed prefix", ps[loco::ParallelCommitted], 0);
+        U phase[loco::OwnedPhaseWordCount]{}, fusion[loco::FusionWordCount]{};
+        loco::SampleOwnedPhase(phase, nullptr, nullptr, fusion);
+        EqU("every pre-fault store was rolled back", fusion[loco::FusionRestored], kFaultIndex);
+        EqU("discarded stores never count as published", fusion[loco::FusionStored], 0);
         EqU("discarded private computations are not published workers", ps[loco::ParallelWorkerEntities], 0);
         EqU("no occurrence of the discarded wave replays services", U(ownedLogs[2].order.size()), 0);
         for (U s = 0; s < kOwnedSlots; ++s) EqU("owner replay log stays empty", ownedLogs[2].count[s], 0);
@@ -4578,15 +4583,17 @@ static void WorkerStoreCases() {
     sc.agents[0].disp[2] = sc.agents[1].disp[0] = 0.0f;
     sc.agents[4].disp[0] = 4.0f; // same tile, different cell
     sc.agents[3].vt = VtClass; sc.agents[3].kids = {95};
+    sc.agents[90].vt = VtClass; sc.agents[90].kids = {5}; // already stepped before the parent
     sc.agents[92].b628 = sc.agents[93].b628 = sc.agents[94].b628 = 1;
     sc.agents[92].b62c = 3; sc.agents[93].ec = 1; sc.agents[93].b62c = sc.agents[94].b62c = 4;
     sc.list.push_back(2);
-    std::vector<U> baseline, ordered[4];
+    std::vector<U> baseline, ordered[5];
     for (U workers : {1u, 3u}) {
         Pool pool(false, workers);
         U controlCalls = 0;
-        for (U mode = 0; mode < 4; ++mode) for (bool quiet : {true, false}) {
-            const bool enabled = mode != 0, tiles = mode >= 2, parked = mode == 1 || mode == 2;
+        for (U mode = 0; mode < 5; ++mode) for (bool quiet : {true, false}) {
+            const bool enabled = mode != 0, tiles = mode >= 2, parked = mode != 0 && mode != 3;
+            const bool fused = enabled && mode != 4;
             World world(sc);
             GridRegistry registry(world); Register(registry, world);
             const auto head = [&](U i) { return Get<U>(world.agents[i]->nodes.p(), 0x18); };
@@ -4597,6 +4604,7 @@ static void WorkerStoreCases() {
             binding.use_grid = binding.verify_grid = true;
             binding.use_quiet = quiet; binding.use_spatial_census = !quiet;
             binding.no_worker_stores = !enabled;
+            binding.no_fused_stores = !fused;
             binding.no_tile_relinks = !tiles;
             binding.no_parked_workers = !parked;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
@@ -4606,14 +4614,28 @@ static void WorkerStoreCases() {
             PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
             CallStageModule(world.mgr.p()); FpOk();
             if (!enabled) controlCalls = pool.value.st_calls - calls;
-            else EqU("one store dispatch and one optional tile dispatch", pool.value.st_calls - calls, controlCalls + 1 + tiles);
+            else EqU("fusion removes only the store dispatch", pool.value.st_calls - calls, controlCalls + !fused + tiles);
             CheckGridMode(registry, true);
             for (U i : {0u, 1u}) EqU("both entrants reach the same cell", head(i), A(world.softCells.p() + 4 * (24 * 32 + 24)));
             U phase[loco::OwnedPhaseWordCount]{}, stores[loco::StoreWordCount]{}, tick[loco::TickPassWordCount]{};
-            loco::SampleOwnedPhase(phase, stores, tick);
+            U fusion[loco::FusionWordCount]{};
+            loco::SampleOwnedPhase(phase, stores, tick, fusion);
             const U closed = parked ? 94 : 92;
-            EqU("only disjoint closed receivers can be stored", stores[loco::StoreWorkerRecords], enabled ? closed - 2 : 0);
-            EqU("duplicate and relocating wrapper remain on owner", stores[loco::StoreTickCommits], enabled ? 2 : closed);
+            const U onOwner = !enabled ? closed : fused ? 1 : 4;
+            EqU("only disjoint closed receivers can be stored", stores[loco::StoreWorkerRecords], closed - onOwner);
+            EqU("fusion moves parents and the early child off the owner", stores[loco::StoreTickCommits], onOwner);
+            EqU("fused movement records", fusion[loco::FusionStored], fused ? closed - 1 : 0);
+            EqU("both parent fields stored before ordered relocation", fusion[loco::FusionParents], fused ? 2 : 0);
+            EqU("early child commits on workers", fusion[loco::FusionEarlyChildren], fused);
+            EqU("later child's speculative store is restored", fusion[loco::FusionRestored], fused);
+            EqU("committed fallback records", fusion[loco::FusionFallbacks], fused);
+            EqU("owner reasons partition all tick commits", fusion[loco::OwnerGuarded] + fusion[loco::OwnerDuplicate] +
+                fusion[loco::OwnerRelocating] + fusion[loco::OwnerChild] + fusion[loco::OwnerOther], onOwner);
+            if (enabled) {
+                EqU("only first duplicate commits", fusion[loco::OwnerDuplicate], 1);
+                EqU("parents on separate dispatch", fusion[loco::OwnerRelocating], fused ? 0 : 2);
+                EqU("child on separate dispatch", fusion[loco::OwnerChild], fused ? 0 : 1);
+            }
             EqU("stale duplicate and relocated child refuse", phase[loco::OwnedPhaseValidationRefusals], 2);
             EqU("opaque, duplicate and child each run once", OwnedDetails()[loco::OwnedDetailFinalPassRecords], 97 - closed);
             EqU("every active commit accounts for its grid pair",

@@ -62,6 +62,7 @@ struct Env {                   // every address already relocated
     void (__cdecl* release)(void* p);                        // 0xFF7EF0
     const int32_t* listGuard;  // &[0x14A40B0]  thread-safe-static guard of the list (native init path when > epoch)
     const uint32_t* tlsIndex;  // &[0x1841BB8]  the image's _tls_index slot (epoch = [[fs:2C] + index*4] + 8)
+    void (*observeSwap)(uint32_t worstSlot, uint32_t otherSlot) = nullptr; // oracle: compare ordered swaps
 };
 
 struct Counters {              // all per call; evals = native-equivalent 0x5281D0 calls
@@ -159,7 +160,18 @@ Outcome SolveGatheredOwned(Workspace&, const Snapshot&, uint32_t manCount, uint3
 // Oracle/benchmark hook: force the loop policy.  kDirect = scalar loop (any limit), kSimd = packed loop for limit == 0 (limit != 0 and
 // census mode still run the scalar loop) with the best ISA of this CPU (AVX2 when Avx2Supported(), else SSE); kSimdSse / kSimdAvx2 force
 // the packed loop's ISA (kSimdAvx2 on a CPU without AVX2 runs SSE).  Results are bit-identical by construction; only speed differs.
-enum Policy : int { kDirect = 0, kSimd = 1, kSimdSse = 2, kSimdAvx2 = 3 };
+enum Policy : int { kDirect = 0, kSimd = 1, kSimdSse = 2, kSimdAvx2 = 3, kPruned = 4 };
+
+// One R2 best-improvement iteration, posed non-null rows only. The caller
+// validates the original man order and poses again before publishing the swap.
+struct StepRow {
+    uint32_t man;
+    float x, z;
+    uint32_t angle;
+    float cost;
+};
+struct StepResult { uint32_t a, b; }; // a == b: no swap
+StepResult LimitedStep(StepRow* rows, const float* xz, uint32_t n, const float* angles, float threshold);
 // True when this CPU and OS support the AVX2 packed scan: CPUID.1:ECX OSXSAVE + AVX, XGETBV XCR0 XMM+YMM state, CPUID.7:EBX AVX2.
 // The 4-lane SSE scan is the fallback.  Pure query (a few CPUID instructions); Workspace creation caches the answer.
 bool Avx2Supported();

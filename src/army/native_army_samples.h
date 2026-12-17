@@ -17,7 +17,11 @@ using Method = void (__thiscall*)(void*, void*);
 enum Word : U { Bounds, BoundsFallback, Fatigue, FatigueFallback, Aggregate, AggregateFallback,
     Distance, DistanceFallback, Assignment, AssignmentFallback, OtherTable, OtherMen, OtherSlot,
     FsmTable, FsmMen, RelayoutTable, RelayoutMen, OtherSolveUs, OtherIterations,
-    FsmSolveUs, FsmIterations, RelayoutSolveUs, RelayoutIterations, Words };
+    FsmSolveUs, FsmIterations, RelayoutSolveUs, RelayoutIterations,
+    OtherTick, OtherType, OtherUs, OtherOutside, FsmTick, FsmType, FsmUs, FsmOutside,
+    RelayoutTick, RelayoutType, RelayoutUs, RelayoutOutside, Histogram,
+    Search = Histogram + 15, SearchFallback, Limited, LimitedFallback,
+    DistanceNoVector, DistanceOrder, DistanceEnvironment, Words };
 static_assert(Words == KNTWR_ARMY_SAMPLE_WORDS);
 inline std::atomic<U> counts[Words];
 inline void Add(Word w) {
@@ -26,6 +30,24 @@ inline void Add(Word w) {
 }
 inline void Snapshot(volatile U* out) {
     for (U i = 0; i < Words; ++i) out[i] = counts[i].load(std::memory_order_relaxed);
+}
+inline U tick;
+inline uint64_t frequency, duration[5];
+inline U calls[5];
+inline uint64_t Micros(uint64_t q) { return q / frequency * 1000000 + q % frequency * 1000000 / frequency; }
+inline void UnitDuration(uint64_t q) {
+    const auto scaled = q * 10000;
+    const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
+    ++calls[i];
+    duration[i] += q;
+}
+inline void PublishDurations() {
+    for (U i = 0; i < 5; ++i) {
+        const uint64_t us = Micros(duration[i]);
+        counts[Histogram+3*i].store(calls[i], std::memory_order_relaxed);
+        counts[Histogram+3*i+1].store(static_cast<U>(us), std::memory_order_relaxed);
+        counts[Histogram+3*i+2].store(static_cast<U>(us >> 32), std::memory_order_relaxed);
+    }
 }
 inline U D(U p) { return *reinterpret_cast<const U*>(p); }
 inline float F(U p) { return *reinterpret_cast<const float*>(p); }
@@ -69,6 +91,12 @@ inline uint16_t control;
 inline bool Start(U imageDelta, bool enabled) {
     for (auto& c : counts) c.store(0, std::memory_order_relaxed);
     delta = imageDelta;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    frequency = hz.QuadPart;
+    memset(calls, 0, sizeof calls);
+    memset(duration, 0, sizeof duration);
+    tick = 0;
     if (enabled) storage = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     return !enabled || storage;
 }

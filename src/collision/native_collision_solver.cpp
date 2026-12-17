@@ -164,7 +164,7 @@ struct Job {
     // quanta) and per-chunk Predict calls (oracle seam ContactPlans).
     U acceptedTotal,planChunks,chunkPlanned[kChunks],chunkDeferred[kChunks];
     ULONGLONG chunkBusy[kChunks],chunkPlanEnd[kChunks];
-    bool chunkWorker[kChunks+1],overlap,dense,validate;
+    bool chunkWorker[kChunks+1],overlap,dense,validate,effects,fusedGather;
     unsigned short cw, headingBias;
     bool rebuild,owned,fullIdentity,forceNative;
     B* manager;
@@ -188,13 +188,15 @@ struct TrackerBatch {
     struct Host { kntwr_contact::Tracker tracker; U count,first; };
     struct Op { U host,key,row; };
     struct Remainder { const kntwr_contact::Plan* plan; B *r,*s; U row; };
-    struct Pending { const kntwr_contact::Plan* plan; B *r,*s; };
-    Pending pending[kBatchRows];
+    kntwr_contact::EffectRow pending[kBatchRows];
     U pendingCount;
+    kntwr_contact::EffectLog logs[kChunks];
     bool valid[kChunks];
     Host hosts[kHosts];
     U slots[kHosts*2];
-    Op ops[2*kBatchRows],sorted[2*kBatchRows];
+    Op ops[2*kBatchRows];
+    // Log validation and the opt-out bucket scatter never overlap.
+    union { Op sorted[2*kBatchRows]; kntwr_contact::EffectRun runs[kBatchRows]; };
     Remainder remainder[kBatchRows];
     volatile LONG failed[kBatchRows],faults;
     U rows,hostCount,opCount,remainderCount,chunks,appends[kChunks];
@@ -218,6 +220,7 @@ void TrackChunk(U chunk) {
 U words[WordCount];
 U sourceWords[SourceWordCount];
 U phaseWords[PhaseWordCount];
+U effectWords[EffectWordCount];
 volatile LONG diagnosticClaim;
 // Most recent stage's plan rows and Predict calls (ContactPlans); reset at every stage entry.
 U planRows,planPredicted;
@@ -623,6 +626,8 @@ void PlanRange(Job& j,U chunk) {
                 auto& plan=a.plans[n];
                 U other=a.packets[a.outgoing[n]].other;
                 kntwr_contact::Predict(*j.contact,plan,r,a.rec[other],j.overlap);
+                if (j.effects && plan.kind==kntwr_contact::KindDiffTeam)
+                    kntwr_contact::PredictEnemyArm(*j.contact,plan,r,a.rec[other]);
                 if (plan.kind==kntwr_contact::KindDeferred) {
                     // The unfinished row holds registry slots until Predict replaces it.
                     plan.keyR=i; plan.keyS=other;
@@ -657,6 +662,11 @@ void Body(Job& j,U chunk) {
     if (j.phase==TrackerPhase) { TrackChunk(chunk); return; }
     if (j.phase==ValidationPhase) {
         const U first=chunk*batch.pendingCount/batch.chunks,last=(chunk+1)*batch.pendingCount/batch.chunks;
+        if (j.effects) {
+            batch.logs[chunk]=kntwr_contact::LogEffects(*j.contact,batch.pending+first,last-first,batch.runs+first);
+            batch.valid[chunk]=batch.logs[chunk].runs!=0;
+            return;
+        }
         U n=first;
         for (;n<last;++n) {
             const auto& item=batch.pending[n];
@@ -665,7 +675,9 @@ void Body(Job& j,U chunk) {
         batch.valid[chunk]=n==last;
         return;
     }
-    if (j.phase==CachePhase) {
+    // The borrowed CSR and its geometry are immutable before Gather. Cache writes
+    // only this chunk's membership slots, never any gathered record column.
+    if (j.phase==CachePhase || (j.phase==GatherPhase && j.fusedGather)) {
         U size=(j.view->memberships+j.chunks-1)/j.chunks;
         U first=chunk*size,last=(std::min)(first+size,j.view->memberships);
         for (U n=first;n<last;++n) {
@@ -673,7 +685,7 @@ void Body(Job& j,U chunk) {
             if (s>=j.count) { Fail(j,LayoutFallbacks); return; }
             a.cellX[n]=a.x[s]; a.cellZ[n]=a.z[s]; a.cellRadius[n]=a.radius[s];
         }
-        return;
+        if (j.phase==CachePhase) return;
     }
     if (j.phase==AuditPhase) {
         U size=(j.auditCount+j.chunks-1)/j.chunks,start=chunk*size,end=(std::min)(start+size,j.auditCount);
@@ -980,26 +992,33 @@ bool Prepare(Job& j,void* manager) {
         for (U n=0;n<static_cast<U>(arena->badCount);++n) arena->badCell[arena->badList[n]]=0;
         arena->occupiedCount=0; arena->badCount=0;
     }
+    // Validate the borrowed extent before any chunk follows its occupant array.
+    U members=0;
+    if (j.owned) {
+        for (U i=0;i<j.count;++i) {
+            const U count=arena->rec[i]?j.view->inserted[i]:0;
+            if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
+            members+=count;
+        }
+        if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
+    }
     phaseWords[RegistryUs]+=Micros(registryStart);
+    j.fusedGather=j.owned && !binding.no_fused_gather;
     Timing start=Begin(j); Dispatch(j,GatherPhase); End(j,start,GatherUs,GatherThreadUs);
     if (j.failure) return false;
     start=Begin(j);
-    U members=0;
-    for (U i=0;i<j.count;++i) {
-        U count=j.owned?(arena->rec[i]?j.view->inserted[i]:0):
-            (arena->right[i]-arena->left[i]+1)*(arena->bottom[i]-arena->top[i]+1);
-        if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
-        members+=count;
-    }
     if (j.owned) {
-        // Borrowed CSR: no binning or chain audit. Every live membership must be published.
-        if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
-        Dispatch(j,CachePhase); if (j.failure) return false;
-        phaseWords[OwnedCacheUs]+=Micros(start.wall);
+        if (!j.fusedGather) {
+            Dispatch(j,CachePhase); if (j.failure) return false;
+            phaseWords[OwnedCacheUs]+=Micros(start.wall);
+        }
     } else {
         // First encounter fixes diagnostic order; AuditCell fills each range in native chain order.
         Arena& a=*arena;
         for (U i=0;i<j.count;++i) {
+            const U count=(a.right[i]-a.left[i]+1)*(a.bottom[i]-a.top[i]+1);
+            if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
+            members+=count;
             for (U y=a.top[i];y<=a.bottom[i];++y) for (U x=a.left[i];x<=a.right[i];++x) {
                 U cell=(y<<j.shift)+x,dense=a.cellDense[cell];
                 if (!dense) {
@@ -1246,11 +1265,27 @@ void DrainPending(Job& j,bool& continued) {
         for (U n=0;n<batch.chunks;++n) validated &= batch.valid[n];
         if (!validated) ++phaseWords[ValidationRefusals];
     }
+    if (validated && j.effects) {
+        const bool full=kntwr_query_identity::FullSerials();
+        for (U n=0;n<batch.chunks;++n) {
+            const U first=n*batch.pendingCount/batch.chunks;
+            effectWords[LogRuns]+=batch.logs[n].runs;
+            if (!kntwr_contact::ApplyEffects(*j.contact,batch.pending+first,batch.runs+first,
+                    batch.logs[n],full,phaseWords[TrackerOps],phaseWords[Remainders])) CallbackFailed(continued);
+        }
+        effectWords[LogUses]+=batch.pendingCount;
+        batch.pendingCount=0;
+        return;
+    }
+    // A rejected window has published nothing. Keep native growth and any opaque
+    // stale-plan callback on the owner; only the opt-out uses tracker buckets.
     for (U n=0;n<batch.pendingCount;++n) {
         const auto& item=batch.pending[n];
-        if (QueueTrackers(j,*item.plan,item.r,item.s,continued,validated)) continue;
+        if (j.effects) kntwr_contact::CountPlan(*item.plan);
+        if (!j.effects && QueueTrackers(j,*item.plan,static_cast<B*>(item.r),static_cast<B*>(item.s),continued,validated)) continue;
         if (batch.rows || batch.hostCount) DrainTrackers(j,continued);
         U calls=0;
+        ++effectWords[SerialContacts];
         if (!kntwr_contact::Replay(*j.contact,*item.plan,item.r,item.s,&ContactOriginal,&j,calls)) CallbackFailed(continued);
         validated=false;
     }
@@ -1281,14 +1316,20 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
         ++words[Contacts]; ++words[Callbacks];
         bool completed;
         if (j.contact) {
-            // Planned contact: shadow runs the original and compares; workers mode replays the
-            // same-team effects (or runs the original for every other plan kind).
+            // Opaque callbacks see every preceding effect and fence the next validation window.
             const kntwr_contact::Plan& plan=a.plans[a.acceptedFirst[i]+n];
-            kntwr_contact::CountPlan(plan);
+            using namespace kntwr_contact;
+            const bool pending=j.validate && (plan.kind==KindPort || (plan.flags&FlagEnemyArm));
+            if (!j.effects || !pending) CountPlan(plan);
+            if (plan.kind==KindPort)
+                ++effectWords[(plan.flags&FlagAvoid)?AvoidContacts:
+                    (plan.flags&(FlagWriteR|FlagWriteS))?WriteContacts:TrackerOnly];
+            else ++effectWords[plan.kind==KindDiffTeam?EnemyContacts:plan.kind==KindForeign?OpaqueContacts:UnsupportedContacts];
             std::uint32_t native_callbacks=0;
-            if (binding.contact_mode==kntwr_contact::ModeShadow)
+            if (binding.contact_mode==kntwr_contact::ModeShadow) {
+                ++effectWords[SerialContacts];
                 completed=kntwr_contact::Shadow(*j.contact,plan,contactIndex,r,s,&ContactOriginal,&j);
-            else if (j.validate && plan.kind==kntwr_contact::KindPort) {
+            } else if (pending) {
                 batch.pending[batch.pendingCount++]={&plan,r,s};
                 if (batch.pendingCount==kBatchRows) DrainPending(j,continuedAfterFault);
                 completed=true;
@@ -1297,9 +1338,13 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
                 // Original callbacks can inspect, append or clear the very same tracker.
                 if (batch.pendingCount) DrainPending(j,continuedAfterFault);
                 if (batch.rows || batch.hostCount) DrainTrackers(j,continuedAfterFault);
+                ++effectWords[SerialContacts];
                 completed=kntwr_contact::Replay(*j.contact,plan,r,s,&ContactOriginal,&j,native_callbacks);
             }
-        } else completed=CallbackGuard(j,s,r);
+        } else {
+            ++effectWords[UnplannedContacts]; ++effectWords[SerialContacts];
+            completed=CallbackGuard(j,s,r);
+        }
         ++contactIndex;
         if (!completed) CallbackFailed(continuedAfterFault);
         if (j.nativeQueries) End(j,callback,CallbackUs,CallbackThreadUs);
@@ -1326,6 +1371,9 @@ void Apply(Job& j) {
     // Below one grain keep the no-wake serial path. Mixed native queries still redistribute
     // at callback positions; without a pool the serial order is also the reference order.
     j.overlap=contactStageOpen && !j.nativeQueries && binding.workers && j.acceptedTotal>=kPlanGrain;
+    j.validate=j.overlap && binding.contact_mode==kntwr_contact::ModeWorkers &&
+        !binding.no_contact_validation_workers && kntwr_contact::CanValidateOnWorkers(*j.contact);
+    j.effects=j.validate && !binding.no_effect_log;
     if (!j.nativeQueries && !j.overlap) {
         RedistributeAll(j);
         CommitLabels(j);
@@ -1353,7 +1401,10 @@ void Apply(Job& j) {
                 const U* rows=a.incoming+PlanStart(j,n);
                 for (U i=0;i<j.chunkDeferred[n];++i) {
                     auto& plan=a.plans[rows[i]];
-                    kntwr_contact::Predict(*j.contact,plan,a.rec[plan.keyR],a.rec[plan.keyS]);
+                    B *r=a.rec[plan.keyR],*s=a.rec[plan.keyS];
+                    kntwr_contact::Predict(*j.contact,plan,r,s);
+                    if (j.effects && plan.kind==kntwr_contact::KindDiffTeam)
+                        kntwr_contact::PredictEnemyArm(*j.contact,plan,r,s);
                 }
                 planPredicted+=j.chunkDeferred[n];
                 phaseWords[DeferredRows]+=j.chunkDeferred[n];
@@ -1370,12 +1421,13 @@ void Apply(Job& j) {
     }
     // Approved split-pass visibility: supported callbacks see final sums, velocities,
     // conditional labels and processed bytes. Callback order itself is unchanged.
-    j.validate=j.overlap && j.contact && binding.contact_mode==kntwr_contact::ModeWorkers &&
-        !binding.no_contact_validation_workers && kntwr_contact::CanValidateOnWorkers(*j.contact);
+    ++effectWords[j.fusedGather?FusedGathers:UnfusedGathers];
+    const U beforeLogs=effectWords[LogUses];
     bool continuedAfterFault=false; U contactIndex=0; Timing callbacks=Begin(j);
     for (U n=0;n<j.workCount;++n) ApplyRecord(j,a.order[n],continuedAfterFault,contactIndex);
     if (batch.pendingCount) DrainPending(j,continuedAfterFault);
     if (batch.rows) DrainTrackers(j,continuedAfterFault);
+    effectWords[LogFallbacks]+=contactIndex-(effectWords[LogUses]-beforeLogs);
     if (contactStageOpen) kntwr_contact::EndStage(contactStage,contactIndex);
     if (!j.nativeQueries) End(j,callbacks,CallbackUs,CallbackThreadUs);
     // After numeric commit, native-query fallback for a solver suffix would apply impulses twice.
@@ -1482,6 +1534,7 @@ U RebuildGuards() { return static_cast<U>(rebuildGuards); }
 bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
     memset(phaseWords,0,sizeof(phaseWords));
+    memset(effectWords,0,sizeof(effectWords));
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
@@ -1565,6 +1618,7 @@ void RetireToOwnerAudit() {
 void Sample(U out[WordCount]) { memcpy(out,words,sizeof(words)); }
 void SampleSource(U out[SourceWordCount]) { memcpy(out,sourceWords,sizeof(sourceWords)); }
 void SamplePhases(U out[PhaseWordCount]) { memcpy(out,phaseWords,sizeof(phaseWords)); }
+void SampleEffects(U out[EffectWordCount]) { memcpy(out,effectWords,sizeof(effectWords)); }
 void RegistryMapOperations(U& builds,U& hits) { builds=registryMapBuilds; hits=registryMapHits; }
 const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;

@@ -2,6 +2,7 @@
 // allocator state the kernel replicates (ntw_solver).
 #include "native_army_solver.h"
 #include "native_army_solver_workers.h"
+#include "native_army_queue_slots.h"
 #include "native_unit_update_phases.h"
 #include "formation/native_formation_solver.h"
 #include "formation/experimental_formation_rank.h"
@@ -24,7 +25,7 @@ using NativeCacheAssign = U (__fastcall*)(void* cache, void* edx, U slots, U fla
 using NativeFormation = void* (__fastcall*)(void* cache, void* edx);
 
 bool g_started;
-bool g_queuePack;
+bool g_queuePack, g_pruneSearch;
 std::atomic<U> g_packCounts[KNTWR_QUEUE_PACK_WORDS];
 Mode g_mode;
 U g_delta, g_nativeSolve, g_nativeAssign, g_cloneAssign, g_cacheCloneAssign;
@@ -203,10 +204,10 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
         if (flags & 2u) ++g_total.cmdSolvedKernel;
     }
     g_total.nativeQ += nativeQ; g_total.kernelQ += kernelQ;
-    if (kntwr_unit_phases::timingEnabled) {
-        kntwr_unit_phases::solves.us += Us(nativeQ + kernelQ);
-        kntwr_unit_phases::solves.iterations += c.iterations;
-    }
+    kntwr_unit_phases::solves.q += nativeQ + kernelQ;
+    kntwr_unit_phases::solves.iterations += c.iterations;
+    if (g_pruneSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
+        kntwr_army_samples::Search : kntwr_army_samples::SearchFallback);
     g_total.evals += c.evals; g_total.distinct += c.distinct; g_total.iterations += c.iterations;
     g_total.swaps += c.swaps; g_total.removals += c.removals;
     if (m) ++g_total.hist[Bucket(m)];
@@ -234,17 +235,20 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
 void CountFallback(U reason) {
     if (reason >= 1 && reason <= 7) ++g_total.fallback[reason];
 }
-// The single exact native call of an eligible limited (limit != 0) solve. With a sink bound (storm census wired) it is timed with
-// two local QPC reads and the elapsed QPC ticks are handed to the sink; without one it is the plain forward. Same arguments, same
-// EAX; the time never enters Record / nativeQ / kernelQ or any other solver table.
+// Time the native limited solve for callback peaks or the storm sink, not the unlimited solver tables.
 U NativeLimited(NativeSolve native, const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
     const LimitedSink sink = g_limitedSink;
-    if (!sink) return native(ctx, edx, begin, end, limit, thr);
+    if (!sink && !kntwr_army_samples::storage && !kntwr_unit_phases::timingEnabled)
+        return native(ctx, edx, begin, end, limit, thr);
     const LONGLONG t0 = Now();
     const U eax = native(ctx, edx, begin, end, limit, thr);
     const LONGLONG t1 = Now();
-    g_total.limitedQ += static_cast<u64>(t1 - t0); // census-only: reached only with a bound sink
-    sink(static_cast<u64>(t1 - t0));
+    kntwr_unit_phases::solves.q += t1 - t0;
+    if (limit == 1) ++kntwr_unit_phases::solves.iterations;
+    if (sink) {
+        g_total.limitedQ += static_cast<u64>(t1 - t0);
+        sink(static_cast<u64>(t1 - t0));
+    }
     return eax;
 }
 bool RankEpoch() {
@@ -376,7 +380,8 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     // memo: the kernel replaces the native solver; kFallback wrote nothing, so the native solver runs on pristine state
     U eax = 0;
     const LONGLONG t0 = Now();
-    const ntw_solver::Outcome out = ntw_solver::Solve(*g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
+    const ntw_solver::Outcome out = ntw_solver::SolveWith(g_pruneSearch ? ntw_solver::kPruned : ntw_solver::kSimd,
+        true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
     if (out == ntw_solver::kSolved) {
         ++g_total.kernel;
@@ -442,9 +447,25 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     size = count;
     if (prefix == n) return true; // 537613: no trampoline, no tail
     const float ctx[] = {0.0f, FLT_MAX};
-    ++g_shimForwarded;
-    g_viaShim = 1;
-    SolveGate(ctx, nullptr, rows + prefix, rows + count, 1, *reinterpret_cast<const float*>(V(0x1325D48)));
+    namespace qs = kntwr_army_queue_slots;
+    bool predicted = false;
+    if (qs::limited && qs::command) {
+        // Growth and static initialization are observable. Only replace the
+        // solve when the native list already has enough space and is idle.
+        const auto begin = Now();
+        predicted = !g_env.listGlobal[1] && g_env.listGlobal[0] >= count-prefix &&
+            ntw_solver::ListInitialized(g_env) && qs::CommitLimited(f, slots, rows, prefix, count);
+        kntwr_army_samples::Add(predicted ? kntwr_army_samples::Limited : kntwr_army_samples::LimitedFallback);
+        if (predicted) {
+            kntwr_unit_phases::solves.q += Now() - begin;
+            ++kntwr_unit_phases::solves.iterations;
+        }
+    }
+    if (!predicted) {
+        ++g_shimForwarded;
+        g_viaShim = 1;
+        SolveGate(ctx, nullptr, rows + prefix, rows + count, 1, *reinterpret_cast<const float*>(V(0x1325D48)));
+    }
     if (tail) {
         // 537687 excludes a selected anchored man by index, not identity.
         for (U i = n; i > anchored; ) if (--i != selectedAnchor) append(packed[i]);
@@ -739,6 +760,7 @@ bool Start(const Binding& binding) {
     if (binding.admissionCensus && binding.mode != ModeRank && binding.mode != ModeRankLimited) return false;
     g_delta = binding.delta;
     g_mode = binding.mode;
+    g_pruneSearch = binding.mode == ModeMemo && binding.pruneSearch && !binding.limitedSink;
     // The native solver the gates replace/shadow is the original 0x502770 (prologue `mov eax, fs:[2C]`); refuse any other bytes there.
     static const uint8_t prologue[] = { 0x64, 0xA1, 0x2C, 0x00, 0x00, 0x00 };
     if (memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(0x502770))), prologue, sizeof(prologue)) != 0) return false;

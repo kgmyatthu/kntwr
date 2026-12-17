@@ -77,6 +77,8 @@ struct Binding {
     void* (*allocate_contacts)(uint32_t bytes);
     bool no_dense_redistribution;
     bool no_contact_validation_workers;
+    bool no_effect_log;
+    bool no_fused_gather;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -92,6 +94,11 @@ enum PhaseWord : uint32_t {
     RegistryUs, OwnedCacheUs, RankUs, PlanDispatchUs, OverlapRedistributeUs, DeferredUs,
     DenseStages, DenseContacts, ValidationBatches, ValidationRows, ValidationRefusals,
     TrackerBatches, TrackerOps, Remainders, DeferredRows, PhaseWordCount
+};
+enum EffectWord : uint32_t {
+    LogUses, LogFallbacks, SerialContacts, TrackerOnly, WriteContacts, AvoidContacts,
+    EnemyContacts, OpaqueContacts, UnsupportedContacts, UnplannedContacts,
+    LogRuns, FusedGathers, UnfusedGathers, EffectWordCount
 };
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
@@ -133,6 +140,7 @@ uint32_t RebuildGuards();
 void Sample(uint32_t words[WordCount]);
 void SampleSource(uint32_t words[SourceWordCount]);
 void SamplePhases(uint32_t words[PhaseWordCount]);
+void SampleEffects(uint32_t words[EffectWordCount]);
 // Internal oracle seam, owner-only between stages; not part of the runtime status ABI.
 // Counts registry-map build attempts and exact-registry reuse hits since Start.
 void RegistryMapOperations(uint32_t& builds, uint32_t& hits);

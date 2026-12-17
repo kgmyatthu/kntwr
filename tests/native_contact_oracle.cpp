@@ -645,6 +645,40 @@ static void SplitEffects(World& w) {
     C::EndStage(st,static_cast<U>(plans.size()));
     Require(appended==serial.words[C::TrackerReplays] && State(w)==serial.state,
         "separated tracker writes preserve all ordered avoidance records and agent bytes");
+    // Split the contact stream, not the soldiers. All chunks borrow the same
+    // stage and shared trackers; no tracker or queue is writable before join.
+    std::vector<C::EffectRow> rows(plans.size());
+    std::vector<C::EffectRun> runs(plans.size());
+    for (U i=0;i<plans.size();++i) rows[i]={&plans[i],w.contacts[i][0],w.contacts[i][1]};
+    for (U workers:{1u,3u}) {
+        Reset(w); InstallFp(); C::Start(delta,C::ModeWorkers);
+        Require(C::BeginStage(st,w.model),"effect stage admits");
+        const auto before=State(w);
+        std::array<C::EffectLog,3> logs{};
+        std::vector<std::thread> threads;
+        const U count=static_cast<U>(rows.size());
+        for (U k=0;k<workers;++k) threads.emplace_back([&,k] {
+            InstallFp();
+            const U first=k*count/workers,end=(k+1)*count/workers;
+            logs[k]=C::LogEffects(st,rows.data()+first,end-first,runs.data()+first);
+        });
+        for (auto& t:threads) t.join();
+        Require(State(w)==before,"workers leave every shared effect untouched until the barrier");
+        U ops=0,tails=0;
+        for (U k=0;k<workers;++k) {
+            const U first=k*count/workers;
+            Require(logs[k].runs && C::ApplyEffects(st,rows.data()+first,runs.data()+first,logs[k],false,ops,tails),
+                "owner drains worker log without a replay fault");
+        }
+        C::EndStage(st,count);
+        U counters[C::WordCount]; C::Sample(counters);
+        Require(ops==2*count && tails && counters[C::TrackerReplays]==appended &&
+            counters[C::Replays]==count && counters[C::Contacts]==count &&
+            counters[C::PredictedWriteR]==serial.words[C::PredictedWriteR] &&
+            counters[C::PredictedWriteS]==serial.words[C::PredictedWriteS] &&
+            counters[C::PredictedAvoid]==serial.words[C::PredictedAvoid] && State(w)==serial.state,
+            "ordered logs preserve all soldier bytes, touched vectors and every queue entry");
+    }
 }
 static void ReplayBenchmark(World& w) {
     currentCase = "batched same-team plan and owner replay";
@@ -1184,6 +1218,20 @@ static void HighTrackerIdentity(World& w) {
         Get<U>(tracker, 0x202c) == 2 && g_replayNativeCallbacks==1,
         "serial replay appends only the remaining alias after a worker visit");
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
+    // Fault after setting the visited bit, once on each side. The third row
+    // sees both visits and must finish without retrying either partial append.
+    C::EffectRow rows[3];
+    for (auto& row:rows) row={&plan,agents[0],agents[1]};
+    C::EffectRun runs[3];
+    const auto log=C::LogEffects(st,rows,3,runs);
+    U ops=0,tails=0,before[C::WordCount],after[C::WordCount];
+    C::Sample(before); Put<U>(tracker,0x2030,0);
+    Require(log.runs==1 && !C::ApplyEffects(st,rows,runs,log,true,ops,tails),"ordered log reports append faults");
+    C::Sample(after);
+    Require(after[C::ReplayFaults]==before[C::ReplayFaults]+2 && after[C::Replays]==before[C::Replays]+1 &&
+        !Get<U>(tracker,0x202c) && Get<U>(tracker,0x20)==2 && tails==1,
+        "partial tracker visits are neither lost nor repeated; the remaining row publishes its flags");
+    Put<U>(tracker,0x2030,A(dirty)); Put<U>(tracker,0x20,0);
     manager[0x1f0 / 4] = 65536;
     Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
         Get<U>(tracker, 0x202c) == 1, "legacy mode still aliases low-u16 serials exactly");

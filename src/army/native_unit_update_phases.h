@@ -51,14 +51,28 @@ inline void Record(kntwr_unit_phase phase, uint64_t elapsed) {
 using Native = U (__fastcall*)(void*);
 inline U imageDelta;
 inline bool inQueue;
-// Deltas (mod 2^32) identify the unlimited assignment work inside the
-// particular peak callback, not the largest independent solve of the run.
-struct SolveCost { U us, iterations; };
+// Snapshot cumulative solver ticks before dispatch: nested calls belong to
+// this callback, not to the independently slowest solve in the receipt.
+struct SolveCost { uint64_t q; U iterations; };
 inline SolveCost solves, queueStart;
-inline U queueFormation, queueMen;
-inline void PeakCost(samples::Word index, SolveCost before) {
-    samples::counts[index] = solves.us - before.us;
-    samples::counts[index+1] = solves.iterations - before.iterations;
+inline U queueFormation, queueMen, queueType;
+inline uint64_t peaks[3];
+inline void Peak(U kind, U table, U type, U men, U slot, uint64_t elapsed, SolveCost before) {
+    if (elapsed <= peaks[kind]) return;
+    peaks[kind] = elapsed;
+    const U index = kind == 0 ? samples::OtherTable : kind == 1 ? samples::FsmTable : samples::RelayoutTable;
+    const U cost = samples::OtherSolveUs + 2*kind, detail = samples::OtherTick + 4*kind;
+    const U total = static_cast<U>(samples::Micros(elapsed));
+    const U nested = static_cast<U>(samples::Micros(solves.q - before.q));
+    samples::counts[index] = table;
+    samples::counts[index+1] = men;
+    if (!kind) samples::counts[samples::OtherSlot] = slot;
+    samples::counts[cost] = nested;
+    samples::counts[cost+1] = solves.iterations - before.iterations;
+    samples::counts[detail] = samples::tick;
+    samples::counts[detail+1] = type;
+    samples::counts[detail+2] = total;
+    samples::counts[detail+3] = total >= nested ? total - nested : 0;
 }
 inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
     const U vt = table - imageDelta;
@@ -67,25 +81,20 @@ inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
            vt == 0x1325428 ? KNTWR_FORM_PHASE_queue_command_fsm :
            vt == 0x13239F0 ? KNTWR_FORM_PHASE_queue_relayout :
            vt == 0x1324B54 ? KNTWR_FORM_PHASE_queue_order : KNTWR_FORM_PHASE_queue_other;
-    if (elapsed > totals[phase].peak && (phase == KNTWR_FORM_PHASE_queue_other || phase == KNTWR_FORM_PHASE_queue_relayout)) {
-        const U index = phase == KNTWR_FORM_PHASE_queue_other ? samples::OtherTable : samples::RelayoutTable;
-        samples::counts[index] = vt;
-        samples::counts[index+1] = queueMen;
-        if (index == samples::OtherTable) samples::counts[samples::OtherSlot] = slot;
-        PeakCost(index == samples::OtherTable ? samples::OtherSolveUs : samples::RelayoutSolveUs, queueStart);
-    }
-    Record(phase, elapsed);
+    if (phase == KNTWR_FORM_PHASE_queue_relayout) Peak(2, vt, 0x581200, queueMen, slot, elapsed, queueStart);
+    else Peak(0, vt, phase == KNTWR_FORM_PHASE_queue_r2 ? 0x581AE0 : queueType, queueMen, slot, elapsed, queueStart);
+    if (timingEnabled) Record(phase, elapsed);
 }
 inline U TimedEntry(U callback);
 inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, kntwr_formation_queue::Probe probe) {
     const bool saved = inQueue;
-    const U prior = queueMen, parent = queueFormation;
+    const U prior = queueMen, parent = queueFormation, type = queueType;
     const SolveCost before = queueStart;
     queueFormation = reinterpret_cast<U>(queue) - 0x20;
     probe.timedEntry = &TimedEntry;
-    inQueue = true;
+    inQueue = timingEnabled;
     __try { kntwr_formation_queue::Run(queue, erase, &probe); }
-    __finally { inQueue = saved; queueMen = prior; queueFormation = parent; queueStart = before; }
+    __finally { inQueue = saved; queueMen = prior; queueFormation = parent; queueStart = before; queueType = type; }
 }
 inline U __fastcall Queue(void* queue, void*) {
     const kntwr_formation_queue::Probe probe{0, 0, nullptr, &QueueEnd};
@@ -138,13 +147,19 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
     using TargetFn = U (__fastcall*)(void*, void*, Args...);
     static inline TargetFn target;
     static U __fastcall Gate(void* self, void* edx, Args... args) {
-        U table = 0, men = 0;
+        U table = 0, men = 0, type = 0;
         SolveCost before{};
         if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
             before = solves;
             const U state = reinterpret_cast<U>(self);
-            table = samples::D(state + 8) - imageDelta;
-            men = samples::D(state - 0x480 + 0x18);
+            // 580990: inactive storage has no live vtable. Never read it
+            // after dispatch; the native state may delete itself.
+            if (*reinterpret_cast<const uint8_t*>(state + 0x88) == 1) {
+                const U vt = samples::D(state + 8);
+                table = vt - imageDelta;
+                type = samples::D(vt + (*reinterpret_cast<const uint8_t*>(state + 0x89) ? 8 : 4)) - imageDelta;
+                men = samples::D(state - 0x480 + 0x18);
+            }
         }
         LARGE_INTEGER begin, end;
         QueryPerformanceCounter(&begin);
@@ -152,11 +167,8 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
         QueryPerformanceCounter(&end);
         const uint64_t elapsed = end.QuadPart - begin.QuadPart;
         if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
-            if (elapsed > totals[Phase].peak) {
-                samples::counts[samples::FsmTable] = table;
-                samples::counts[samples::FsmMen] = men;
-                PeakCost(samples::FsmSolveUs, before);
-            }
+            if (table) Peak(1, table, type, men, 0, elapsed, before);
+            if (!timingEnabled) return result;
         }
         Record(Phase, elapsed);
         return result;
@@ -219,6 +231,8 @@ inline U __fastcall R2(void* command) {
 inline U TimedEntry(U callback) {
     queueStart = solves;
     queueMen = samples::D(queueFormation + 0x18);
+    queueType = callback - imageDelta;
+    if (!timingEnabled) return callback;
     if (callback == imageDelta + 0x581AE0) return reinterpret_cast<U>(&R2);
     if (callback == imageDelta + 0x581200) return reinterpret_cast<U>(code + relayoutOffset);
     return callback; // In particular, keep the solver/census owner gate.
@@ -371,6 +385,11 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!code) return 0;
     imageDelta = delta;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    samples::frequency = hz.QuadPart;
+    memset(peaks, 0, sizeof peaks);
+    solves = {};
     consume = slots;
     if ((timed || slots) && !BindQueue(solver, timed, forced, distance)) { Stop(); return 0; }
     DWORD old;
@@ -409,8 +428,10 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
         for (U site : {0x57F08Eu,0x57F099u,0x57F0A4u,0x57F0C0u,0x57F138u,0x57F232u,0x57F286u,0x57F28Eu,
                        0x57F2B3u,0x57F2E4u,0x57F2F5u}) prep.Redirect(site, prep.Target(site));
         prep.Redirect(0x57F07A, reinterpret_cast<U>(&UntimedRegroup));
-        for (U site : {0x580A3Fu,0x580A56u,0x580AB5u,0x580AFAu,0x580B34u,0x580B7Au,0x580B85u,0x580C00u})
+        for (U site : {0x580A3Fu,0x580A56u,0x580AFAu,0x580B34u,0x580B85u,0x580C00u})
             form.Redirect(site, form.Target(site));
+        if (!Call<0x580AB5, KNTWR_FORM_PHASE_fsm>::Bind(form)) { Stop(); return 0; }
+        form.Redirect(0x580B7A, reinterpret_cast<U>(&Queue));
         form.Redirect(0x580A7C, Aggregate());
         agg.Redirect(0x53C371, agg.Target(0x53C371));
     } else {

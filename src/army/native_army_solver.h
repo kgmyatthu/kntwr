@@ -92,7 +92,7 @@ struct Binding {
     Mode mode;
     U cloneAssign;         // CLONE_SOLVER_18F0A00 entry: AssignGate's forward target and the SolveShim return-address base
     U cloneStockAssign;    // CLONE_SOLVER_5373F0 entry for the exact stock 539C90 wrapper (run 15 omitted)
-    LimitedSink limitedSink; // nullable: bound only with --army-storm-census wired; null = no QPC reads on the limited path
+    LimitedSink limitedSink; // nullable: bound only with --army-storm-census wired
     // Command route (all zero = not installed): CLONE_SOLVER_555CA0 entry and the runtime's tick-owner / epoch gate (same test as SolverEpoch()).
     U cloneCommandAssign;
     const volatile long* tickOwner;   // the runtime's `volatile LONG tickOwner` (LONG = long)
@@ -101,6 +101,7 @@ struct Binding {
     U admissionCensus = 0; // Diagnostic only; valid with either rank policy.
     bool queuePack = false;
     bool pathAssignments = false;
+    bool pruneSearch = true;
 };
 // Fills KNTWR_BIND_SOLVER_ASSIGN / _SOLVE / _SHIM / _CACHE_ASSIGN with host gate addresses and records the native targets; the
 // gates run the native originals until Start. Called before kntwr_build_clones.

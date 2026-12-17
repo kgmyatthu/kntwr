@@ -85,8 +85,16 @@ struct Fixture {
         Put<U>(m.cmdObj, 0x24, Addr(m.unit));
         Put<uint8_t>(m.formation, 0x278C, 1);
     }
-    void Run(U entry, DumpResult& result) {
+    void Run(U entry, DumpResult& result, bool warm = false) {
         ResetList();
+        std::vector<U> list;
+        if (warm) {
+            list.resize(m.n);
+            auto* p = reinterpret_cast<U*>(NativeAddress(0x14A40A4));
+            p[0] = m.n; p[2] = Addr(list.data());
+            Put<U>(m.formation, 0x51C, m.n);
+            Put<U>(m.formation, 0x524, Addr(std::calloc(m.n, 12)));
+        }
         g_genM = m.n;
         g_genBlock = nullptr;
         generated.clear();
@@ -229,6 +237,145 @@ void Summaries(ntw_pool& pool, U n, bool changed) {
               "every precompute hits only the unchanged ordered roster");
     qs::End(); sm::End();
 }
+std::vector<U> swaps;
+void Observe(U worst, U other) { swaps.push_back((worst << 16) | other); }
+void Search(U workers, U n) {
+    namespace ns = ntw_solver;
+    using Entry = ns::Entry12;
+    const auto native = reinterpret_cast<U (__fastcall*)(const float*, void*, Entry*, Entry*, U, float)>(NativeAddress(0x502770));
+    auto c = HandCase("turn", std::vector<uint8_t>(n, kNormal), 0, 1, -1, 1);
+    for (U i = 0; i < n; ++i) {
+        c.x[i] = static_cast<float>(i%40);
+        c.z[i] = static_cast<float>(i/40);
+        c.sx[i] = static_cast<float>((n-i-1)%40);
+        c.sz[i] = static_cast<float>((n-i-1)/40);
+    }
+    Mock m;
+    Build(c, m);
+    auto* workspace = ns::CreateWorkspace();
+    Check(workspace != nullptr, "solver workspace");
+    std::vector<Entry> rows(n);
+    std::vector<U> list(n);
+    for (U i = 0; i < n; ++i) rows[i] = {Addr(m.men[i]),Addr(m.slotRecs+36*i),0};
+    ResetList();
+    auto* p = reinterpret_cast<U*>(NativeAddress(0x14A40A4));
+    p[0] = n; p[2] = Addr(list.data());
+    ns::Env env{};
+    env.angleTable = reinterpret_cast<float*>(NativeAddress(0x176CFF8));
+    env.pose = reinterpret_cast<decltype(env.pose)>(NativeAddress(0x80E9D0));
+    env.one = 1; env.pairWeight = 0.5f;
+    const float ctx[] = {0, FLT_MAX};
+    for (U limit : {0u, 1u}) {
+        const float threshold = limit ? 16.0f : FLT_MAX;
+        auto reference = rows;
+        const auto begin = phases::Clock();
+        const U expected = native(ctx, nullptr, reference.data(), reference.data()+n, limit, threshold);
+        const auto stockUs = sm::Micros(phases::Clock()-begin);
+        std::vector<U> sequence;
+        U iterations = 0;
+        for (auto policy : {ns::kSimd,ns::kPruned}) {
+            auto actual = rows;
+            ns::Counters cost{};
+            U eax = 0;
+            swaps.clear();
+            env.observeSwap = &Observe;
+            const auto outcome = ns::SolveWith(policy, false, *workspace, env, ctx, actual.data(), actual.data()+n,
+                                               limit, threshold, &eax, &cost);
+            if (n > ns::kMaxM) {
+                Check(outcome == ns::kFallback && cost.fallback == ns::kReasonTooLarge &&
+                      !memcmp(rows.data(), actual.data(), n*sizeof(Entry)), "over-cap refuses without mutation");
+                eax = native(ctx, nullptr, actual.data(), actual.data()+n, limit, threshold);
+            } else Check(outcome == ns::kSolved, "accepted solve");
+            Check(expected == eax && !memcmp(reference.data(), actual.data(), n*sizeof(Entry)), "stock entries and EAX");
+            Check(swaps.size() == cost.swaps, "observed every swap");
+            if (policy == ns::kSimd) { iterations = cost.iterations; sequence = swaps; }
+            else Check(sequence == swaps && iterations == cost.iterations, "same ordered swaps and iteration count");
+            uint64_t best = UINT64_MAX;
+            env.observeSwap = nullptr;
+            if (n <= ns::kMaxM) for (U rep = 0; rep < 3; ++rep) {
+                actual = rows;
+                const auto start = phases::Clock();
+                ns::SolveWith(policy, false, *workspace, env, ctx, actual.data(), actual.data()+n, limit, threshold, &eax, &cost);
+                best = (std::min)(best, phases::Clock()-start);
+            }
+            printf("workers=%u n=%u limit=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
+                workers,n,limit,static_cast<U>(policy),stockUs,n>ns::kMaxM ? stockUs : sm::Micros(best),iterations,cost.swaps);
+        }
+        if (limit && n <= ns::kMaxM) {
+            std::vector<ns::StepRow> step(n);
+            std::vector<float> xz(2*n);
+            for (U i=0; i<n; ++i) {
+                step[i] = {rows[i].man,c.x[i],c.z[i],c.ang[i],0};
+                xz[2*i] = c.sx[i];
+                xz[2*i+1] = c.sz[i];
+            }
+            const auto swap = ns::LimitedStep(step.data(),xz.data(),n,env.angleTable,threshold);
+            Check(iterations==1 && sequence.size()==1 && sequence.front()==((swap.a<<16)|swap.b),
+                  "projected single step chooses the same pair on tied rows");
+            std::swap(step[swap.a].man,step[swap.b].man);
+            for (U i=0; i<n; ++i)
+                Check(reference[i].man==step[i].man && !memcmp(&reference[i].cost,&step[i].cost,4),
+                      "projected man and cost equal stock");
+        }
+    }
+    ns::DestroyWorkspace(workspace);
+    ResetList();
+}
+void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
+    Fixture stock, live;
+    stock.Init(n, false); live.Init(n, false);
+    if (repeat) for (auto* f : {&stock, &live}) {
+        Put<uint8_t>(f->m.cmdObj, 0x7C, 1);
+        Put<U>(f->m.men[3], 0, NativeAddress(0x13477F8));
+        Put<U>(f->m.men[n-7], 0, NativeAddress(0x13477F8));
+    }
+    U army[0x1B0/4]{}, unit = Addr(live.m.unit);
+    army[0xF0/4] = 1; army[0xF4/4] = Addr(&unit);
+    qs::limited = true;
+    qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    if (n <= ntw_solver::kMaxM) {
+        Check(qs::count == 1, "R2 projection");
+        const auto& job = qs::jobs[0];
+        // Leave the projection man untouched and force an improving swap
+        // between two close, eligible rows instead of an all-far no-op.
+        U pair = 0;
+        for (U i=8; i+1<n-10; ++i) {
+            const auto& a = job.slots[i];
+            const auto& b = job.slots[i+1];
+            const float dx = a.x-b.x, dz = a.z-b.z, d = dx*dx+dz*dz;
+            if (d > 0 && d < 14) { pair=i; break; }
+        }
+        Check(pair != 0, "two close positions on the generated path");
+        for (auto* f : {&stock, &live}) {
+            for (U k = 0; k < n; ++k) if (k != job.selected) Put<float>(f->m.men[k], 0x48, 4000.0f);
+            for (U k : {pair, pair+1}) {
+                const auto& s = job.slots[k == pair ? pair+1 : pair];
+                const U index = repeat ? k-1 : k; // only the second anchor originally follows the test pair
+                Put<float>(f->m.men[index], 0x48, s.x);
+                Put<float>(f->m.men[index], 0x50, s.z);
+            }
+        }
+        qs::End();
+        qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+        Check(job.active && job.swap.a != job.swap.b, "predicted a real best-improvement swap");
+        if (repeat) Check(job.prefix == 3, "anchored rows followed by the selected man");
+        if (changed) for (auto* f : {&stock, &live}) Put<float>(f->m.men[n-3], 0x48, -1000);
+    } else Check(!qs::count, "over-cap stays native");
+    DumpResult a, b;
+    stock.Run(NativeAddress(0x581AE0), a, true);
+    const U used = sm::counts[sm::Limited], missed = sm::counts[sm::LimitedFallback], distance = sm::counts[sm::Distance];
+    qs::command = Addr(live.m.cmdObj);
+    live.Run(Addr(phases::code + phases::r2Offset), b, true);
+    const auto diff = Diff(a,b);
+    Check(diff.empty(), diff.c_str());
+    if (n <= ntw_solver::kMaxM) {
+        Check(sm::counts[sm::Limited] == used + !changed && sm::counts[sm::LimitedFallback] == missed + changed,
+              "worker solve validates every man, not just projection");
+        Check(sm::counts[sm::Distance] == distance+!changed, "post-swap distance requires current poses");
+    }
+    qs::End();
+    qs::limited = false;
+}
 void Stage(U workers, bool timed) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
@@ -287,6 +434,14 @@ void Stage(U workers, bool timed) {
     Summaries(pool, 96, false);
     Summaries(pool, 760, false);
     Summaries(pool, 96, true);
+    if (!timed) {
+        for (U n : {200u,790u,801u}) {
+            Search(workers,n);
+            Limited(pool,n,false);
+        }
+        Limited(pool,200,true);
+        Limited(pool,790,false,true);
+    }
     phases::Stop(); qs::Stop(); sm::Stop();
     Check(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "pool stop");
 }
@@ -303,6 +458,7 @@ int main(int argc, char** argv) {
     PatchJump(0x53C3D0, reinterpret_cast<const void*>(&Navigation));
     auto binding = CommandBinding(as::ModeMemo, true);
     binding.pathAssignments = true;
+    binding.queuePack = true;
     Check(as::Start(binding), "solver start");
     for (U workers : {1u, 3u}) for (bool timed : {false, true}) Stage(workers, timed);
     Fixture stock, routed;

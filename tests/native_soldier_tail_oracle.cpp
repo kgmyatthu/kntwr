@@ -145,11 +145,12 @@ void Run(U count) {
     assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
 }
 
+// Keep the timer outside even the longest group object (69D0C0).
+struct LargeActor { Actor base; B extra[0x94]; B timer[0x40]; };
+
 // Step each occurrence alone at its original address, then restore the whole
 // roster. World and image remain read-only, including the model RNG word.
 void ClosedArms() {
-    // Keep the timer outside even the longest group object (69D0C0).
-    struct LargeActor { Actor base; B extra[0x94]; B timer[0x40]; };
     DWORD old;
     assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
     Put(world->manager.data(), 0x14, 2u);
@@ -168,7 +169,9 @@ void ClosedArms() {
         0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
         0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
         0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4};
-    constexpr U arms = 95 + std::size(nodes), count = 13 * arms;
+    constexpr U arms = 99 + std::size(nodes), count = 13 * arms;
+    U emptyAttachmentSlots[8]{}, attachment = A(emptyAttachmentSlots);
+    emptyAttachmentSlots[5] = emptyAttachmentSlots[7] = A(At(0x461180));
     std::vector<LargeActor> actors(count);
     U entries[count];
     B manager[0x268]{};
@@ -304,8 +307,12 @@ void ClosedArms() {
         case 92: a[0xb4] = a[0x4b4] = 1; break;
         case 93: a[0xa1] = 1; a[0xf0] = 0xdd; Put(a, 0x628, A(&nullOwner)); Put(a, 0x62c, 1u); break;
         case 94: a[0xb5] = a[0xa1] = 1; a[0xf0] = 0xdd; break;
+        case 95: a[0xb4] = a[0x4b4] = 1; Put(a, 0x1d8, 5u); Put(a, 0x260, 5u); break;
+        case 96: a[0x23c] = 0; Put(a, 0x22c, A(At(0x13336b0))); break;
+        case 97: a[0xb5] = 1; Put(a, 0x10, A(&attachment)); break;
+        case 98: a[0x23c] = 0; Put(a, 0x22c, A(At(0x1348c28))); Put(a, 0x1d8, 0x18u); break;
         default: {
-            const U node = nodes[arm - 95];
+            const U node = nodes[arm - 99];
             Put(a, 0x22c, A(At(node)));
             if (node == 0x1333e3c) a[0x29d] = 1;
             if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
@@ -369,6 +376,7 @@ void ClosedArms() {
             std::abort();
         }
         CheckRejections(words, 0);
+        assert(words.watcher[KNTWR_SOLDIER_COMMIT_BASE + 2*KNTWR_COMMIT_leaf_uses] >= 4*13);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         for (U i = 0; i < count; ++i)
             CompareBytes(&expected[i], &actors[i], sizeof(LargeActor), phase);
@@ -516,7 +524,7 @@ void LinkedBegins() {
     for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_NO_SOLDIER_LINKED_PREFIX}) {
         StartPool(workers);
         volatile LONG depth = 0;
-        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, 0, A(At(0x553420)), nullptr, &depth);
         for (U stage = 0; stage < 3; ++stage) {
             reset();
             if (stage == 1) {
@@ -549,7 +557,7 @@ void LinkedBegins() {
         reset();
         Put(actors[0].a, 0, A(table)); Put(actors[0].a, 4, entries[1]);
         StartPool(workers);
-        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, nullptr);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, 0, A(At(0x553420)), nullptr, nullptr);
         kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
         Stats words{};
         words.Read();
@@ -599,10 +607,11 @@ void LinkedBegins() {
         const auto requests = fresh;
         assert(Get<U>(paths, 0x708) == n && Get<U>(paths, reuse ? 0x6f8 : 0x6e8) == n);
         assert(Get<float>(actors[0].a, 0x3f4) != 12.25f && Get<U>(actors[0].a, 0x390) != 7);
-        for (U workers : {1u, 3u}) {
+        for (U workers : {1u, 3u}) for (U flags : {KNTWR_NO_SOLDIER_REUSE, 0u}) {
+            if (!reuse && flags) continue;
             StartPool(workers);
             prepare();
-            kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, nullptr);
+            kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, flags, A(At(0x553420)), nullptr, nullptr);
             kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
             Stats words{};
             words.Read();
@@ -610,6 +619,19 @@ void LinkedBegins() {
             assert(w[2*KNTWR_LINKED_adjusted] == n && w[2*KNTWR_LINKED_uses] == n);
             assert(w[2*KNTWR_LINKED_succeeded] == n && w[2*KNTWR_LINKED_released] == n);
             assert(w[2*KNTWR_LINKED_allocated] == (reuse ? 0 : n) && w[2*KNTWR_LINKED_reused] == (reuse ? n : 0));
+            const auto* commit = words.watcher + KNTWR_SOLDIER_COMMIT_BASE;
+            assert(commit[2*KNTWR_COMMIT_reuse_uses] == (reuse && !flags ? n : 0));
+            assert(commit[2*KNTWR_COMMIT_reuse_fallbacks] == (reuse && !flags ? 0 : n));
+            assert(commit[2*KNTWR_COMMIT_linked_samples] == (n+15)/16);
+            if (reuse) {
+                LARGE_INTEGER hz;
+                QueryPerformanceFrequency(&hz);
+                const double scale = 1e6 / hz.QuadPart / commit[2*KNTWR_COMMIT_linked_samples];
+                std::printf("linked workers=%u reuse=%s samples=%u validation=%.3f transaction=%.3f us\n",
+                    workers, flags ? "native" : "prepared", commit[2*KNTWR_COMMIT_linked_samples],
+                    scale * commit[2*KNTWR_COMMIT_linked_validate_us],
+                    scale * commit[2*KNTWR_COMMIT_linked_transaction_us]);
+            }
             assert(Get<U>(paths, 0x15c) == A(&fresh.front()) && Get<U>(paths, 0x160) == A(&fresh.back()));
             assert(Get<U>(paths, 0x708) == n && request[2] == (reuse ? n+1 : 1));
             assert(fresh == requests);
@@ -814,7 +836,7 @@ void SpanChanges() {
     std::vector<Actor> expected;
     for (U workers : {1u, 3u}) for (U flags : {KNTWR_NO_SOLDIER_SPAN_CACHE, 0u}) {
         StartPool(workers);
-        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, 0, A(At(0x553420)), nullptr, &depth);
         for (U stage = 0; stage < 6; ++stage) {
             for (U i = 0; i < n; ++i) {
                 Init(actors[i], i);
@@ -980,6 +1002,7 @@ void Combat() {
     TrackerImage trackers[2]{};
     Put(targets[0].a, 0x1f0, A(world->group.data()));
     Put(targets[1].a, 0x1f0, A(world->group.data()));
+    Put(targets[3].a, 0x388, A(trackers[1].owner));
     Put(targets[4].a, 0x388, A(trackers[1].owner));
     std::vector<Actor> actors(n);
     U entries[n]{};
@@ -991,6 +1014,11 @@ void Combat() {
         Put(a, 0x22c, A(At(0x1333e3c))); Put(a, 0x230, A(a)); Put(a, 0x240, A(world->root.data()));
         Put(a, 0x248, 1u); Put(a, 0x178, 1u); Put(a, 0x390, 0u);
         Put(a, 0x388, A(trackers[0].owner));
+        if (i & 1) {
+            // Returning to a known target exercises the friendly-lane loop.
+            Put(a, 0x298, A(targets[1].a)); a[0x294] = 1;
+            Put(a, 0x28c, 11.f); Put(a, 0x290, Get<float>(a, 0x50));
+        }
         entries[i] = A(a);
     }
     B combatManager[0x268]{};
@@ -1027,7 +1055,7 @@ void Combat() {
         Put(combatManager, 0x1f0, high ? 120000u : 10u);
         links[1][1] = high ? 0x10001u : 2u;
         if (high) Put(At(0x14525c4), 0, 0u);
-        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), flags, 0, A(At(0x553420)), nullptr, &depth);
         kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
         U words[KNTWR_SOLDIER_NODE_WORDS]{};
         kntwr_soldier_tail::NodeSnapshot(words);
@@ -1040,6 +1068,18 @@ void Combat() {
         const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
         assert(worker[0] == (off || flags == KNTWR_NO_SOLDIER_SEARCH_WORKERS ? 0 : high ? n : n-1));
         assert(worker[0] + worker[2] == n);
+        const auto* commit = stats.watcher + KNTWR_SOLDIER_COMMIT_BASE;
+        assert(commit[2*KNTWR_COMMIT_approach_uses] == worker[0]);
+        assert(commit[2*KNTWR_COMMIT_contact_calls] + commit[2*KNTWR_COMMIT_contact_skips] == worker[0] * 10);
+        if (!flags) {
+            LARGE_INTEGER hz;
+            QueryPerformanceFrequency(&hz);
+            const double scale = 1e6 / hz.QuadPart / commit[2*KNTWR_COMMIT_step_samples];
+            std::printf("melee workers=%u samples=%u before=%.3f after=%.3f us contacts=%u skipped=%u\n",
+                workers, commit[2*KNTWR_COMMIT_step_samples], scale * commit[2*KNTWR_COMMIT_before_node_us],
+                scale * commit[2*KNTWR_COMMIT_after_node_us], commit[2*KNTWR_COMMIT_contact_calls],
+                commit[2*KNTWR_COMMIT_contact_skips]);
+        }
         const U* after = stats.watcher + KNTWR_SOLDIER_AFTER_SEARCH_BASE;
         assert(after[0] == worker[0] && !after[2]);
         for (U j = 0; j < KNTWR_AFTER_COUNT; ++j) assert(after[4 + 6*j] == (worker[0] + 15)/16);
@@ -1053,8 +1093,33 @@ void Combat() {
         assert(!Get<U>(At(0x14525b0), 0) && !Get<U>(At(0x14525c4), 0) && expanded[0] == A(targets[4].a));
         for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
         for (U i = 0; i < 5; ++i) assert(Get<U>(targets[i].a, 0x474) == (i == 1 ? n : 0));
-        assert(targets[4].a[0x5ec] && !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
+        assert(targets[3].a[0x5ec] && !targets[4].a[0x5ec] &&
+               !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
     }
+    // 5B8EF0 expands a mounted neighbor into its members. Keep the grid
+    // result, but replay this provider in order rather than dropping the search.
+    LargeActor mounted{};
+    Init(mounted.base, 0x200);
+    B* mount = mounted.base.a;
+    const U member = A(targets[0].a);
+    Put(mount, 0, A(At(0x132c0c8))); Put(mount, 0x66c, 1u); Put(mount, 0x670, A(&member));
+    Put(mount, 0x34, 3u); Put(mount, 0x44, 0u); Put(mount, 0x48, 12.f); Put(mount, 0x54, 3.f);
+    links[0][3] = A(mount);
+    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_NO_SOLDIER_APPROACH}) {
+        reset(); StartPool(workers);
+        Put(At(0x14525c4), 0, 0u);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, flags, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        Stats stats{};
+        stats.Read();
+        const auto* commit = stats.watcher + KNTWR_SOLDIER_COMMIT_BASE;
+        assert(commit[2*KNTWR_COMMIT_expanded] == (flags ? 0 : n));
+        assert(commit[2*KNTWR_COMMIT_provider] == (flags ? n : 0));
+        for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+        assert(Get<U>(targets[1].a, 0x474) == n && !std::memcmp(trackers, expectedTrackers.data(), sizeof(trackers)));
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+    links[0][3] = member;
     U kill[]{0,0,0,reinterpret_cast<U>(&KillTarget)};
     Actor mutator{};
     Put(mutator.a, 0, A(kill)); mutator.a[0x30] = 1;
@@ -1064,12 +1129,13 @@ void Combat() {
         reset(); StartPool(workers);
         victim[0xec] = 1;
         Put(At(0x14525c4), 0, 0u);
-        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, A(At(0x553420)), nullptr, &depth);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, 0, A(At(0x553420)), nullptr, &depth);
         kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
         Stats stats{};
         stats.Read();
         const U* worker = stats.watcher + KNTWR_SOLDIER_WORKER_BASE;
         assert(!worker[0] && worker[2] == n-1 && !Get<U>(victim, 0x474));
+        assert(stats.watcher[KNTWR_SOLDIER_COMMIT_BASE + 2*KNTWR_COMMIT_dead] == n-1);
         assert(Get<U>(targets[2].a, 0x474) == n-1);
         for (U i = 1; i < n; ++i) assert(Get<U>(actors[i].a, 0x284) == A(targets[2].a));
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);

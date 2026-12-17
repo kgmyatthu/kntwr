@@ -8,9 +8,11 @@
 // tracker inputs of 0x52EDB0 (twice), 0x667260 -> 0x817160 (twice), the +0x13C gates and the
 // avoidance predicate 0x664010 (0x6795D0, 0x62F1A0 -> 0x7E4BB0/0x80B5B0/0x81BD10/0x7FA690,
 // 0x7FA590 -> original leaf 0x81A670). It reads only stage-entry state and writes the Plan.
-// Every other contact (different teams, non-LAND tables, unknown virtual stubs, faults) is
-// planned as an owner-original occurrence. Shared effects are never executed by Predict:
+// PredictEnemyArm also admits the opposing LAND arm with a proven true R+EC stub.
+// All other enemy, foreign, unsupported or faulted contacts stay owner-original.
+// Shared effects are never executed by Predict:
 //   * tracker bitset/u16 append on R+0x388+0x74C and S+0x388+0x74C (one writer per tracker),
+//   * conditional opposing-unit vector updates and +0x5EC at the first tracker visit,
 //   * byte writes R+0x13C / S+0x13C,
 //   * avoidance manager (model+0xCC, vtable 0x1334234) virtual +0x14 = 0x629140 -> 0x629240 (R, S):
 //     appends one pool-allocated {R, S, d2} record to the manager queue (+0x10 cap/+0x14 count/+0x18 data).
@@ -62,7 +64,8 @@ enum Flag : uint16_t {
     FlagDistS = 0x40,     // 0x52EDB0(S side) distance gate
     FlagUsedAvail = 0x80, // 0x664010 evaluated: its manager bitset reads are revalidated at replay
     FlagBitR = 0x100,     // stage-entry manager+0x90 bit of R+0x2C
-    FlagBitS = 0x200      // stage-entry manager+0x90 bit of S+0x2C
+    FlagBitS = 0x200,     // stage-entry manager+0x90 bit of S+0x2C
+    FlagEnemyArm = 0x400  // R's proven true +EC rejects combat and selects the LAND arm
 };
 // trackerX = X+0x388 ? X+0x388+0x74C : 0; keys retain the complete X+0x2C serial.
 struct Plan { U trackerR, trackerS, keyR, keyS; uint16_t flags, kind; };
@@ -121,6 +124,14 @@ bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original ori
 // False when checking a high serial could enter the native heap resolver.
 bool CanValidateOnWorkers(const Stage&);
 bool CanBatch(const Stage&, const Plan&, void* r, void* s);
+// The plan is the per-contact payload. Workers compress consecutive tracker destinations
+// into runs; the owner walks rows within runs, never grouping a soldier across a fence.
+struct EffectRow { const Plan* plan; void *r,*s; };
+struct EffectRun { U trackerR,trackerS,end; };
+struct EffectLog { U runs,writeR,writeS,avoid; };
+void PredictEnemyArm(const Stage&, Plan&, void* r, void* s);
+EffectLog LogEffects(const Stage&, const EffectRow*, U count, EffectRun*);
+bool ApplyEffects(const Stage&, const EffectRow*, const EffectRun*, const EffectLog&, bool full, U& ops, U& tails);
 struct Tracker {
     U address;
     kntwr_query_identity::Bank* bank;

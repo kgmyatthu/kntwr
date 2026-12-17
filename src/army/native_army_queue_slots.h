@@ -9,8 +9,8 @@
 #include <initializer_list>
 #include <xmmintrin.h>
 
-// 580390 predicts only geometry. The real command, path allocation, assignment,
-// member order, distance scan and destructors still run once on the tick owner.
+// Predict slot geometry and the single limited swap. Native allocation,
+// command effects, member publication and destructors remain on the owner.
 namespace kntwr_army_queue_slots {
 using U = uint32_t;
 namespace nf = ntw_formation_layout;
@@ -26,12 +26,15 @@ struct Job {
     nf::Result result;
     nf::Slot slots[ntw_solver::kMaxM];
     kntwr_army_samples::Roster roster;
-    U included, vector;
+    ntw_solver::StepRow rows[ntw_solver::kMaxM];
+    ntw_solver::StepResult swap;
+    U included, vector, prefix, active;
     float distance;
     bool ready;
 };
 constexpr U bytes = sizeof(Job) * maxJobs;
 inline Job* jobs;
+inline bool limited;
 inline U count, command, delta, forcedHelper;
 enum Word : U { Precomputed, Consumed, Mismatched, Unused, Fallbacks, ForcedUses, ForcedFallbacks, Words };
 static_assert(Words == KNTWR_ARMY_QUEUE_WORDS);
@@ -157,13 +160,71 @@ inline void Gather(U f) {
     for (U i = 0; i < count; ++i) if (jobs[i].command == cmd) return;
     if (Project(jobs[count], f, cmd)) ++count;
 }
+// Predict the common 5373F0 anchored prefix followed by the selected man.
+// An unusual role, a different prefix (including tail anchoring), or a
+// changed pose is a miss, never permission to publish the wrong rows.
+inline void Predict(Job& j) {
+    const U n = j.roster.n;
+    const U selected = *reinterpret_cast<const uint8_t*>(j.command + 0x7C) ? j.selected : UINT32_MAX;
+    U anchors[ntw_solver::kMaxM], fixed = 0, free = 0, chosen = 0;
+    for (U i = 0; i < n; ++i) {
+        const U m = j.roster.men[i], vt = D(m);
+        if (vt == delta + 0x1333714) {
+            if (i == selected) chosen = m;
+            else j.rows[free++] = {m, kntwr_army_samples::F(m+0x48), kntwr_army_samples::F(m+0x50),
+                *reinterpret_cast<const uint16_t*>(m+0x64), 0};
+        } else if (D(vt+0xF4) == delta + 0x64FA80 && D(vt+0xA8) == delta + 0x4470B0) anchors[fixed++] = m;
+        else return;
+    }
+    if (!free) return;
+    if (chosen) anchors[fixed++] = chosen;
+    float xz[2*ntw_solver::kMaxM];
+    for (U i = 0; i < free; ++i) {
+        const auto& s = j.slots[fixed+i];
+        xz[2*i] = s.x;
+        xz[2*i+1] = s.z;
+    }
+    j.swap = ntw_solver::LimitedStep(j.rows, xz, free, reinterpret_cast<float*>(delta + 0x176CFF8),
+                                      kntwr_army_samples::F(delta + 0x1325D48));
+    j.prefix = fixed;
+    j.active = free;
+    for (U i = 0; i < fixed; ++i) j.roster.men[i] = anchors[i];
+    auto* out = j.roster.men + fixed;
+    for (U i = 0; i < free; ++i) out[i] = j.rows[i].man;
+    out[j.swap.a] = j.rows[j.swap.b].man;
+    out[j.swap.b] = j.rows[j.swap.a].man;
+}
+inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U end) {
+    for (U i = 0; i < count; ++i) {
+        auto& j = jobs[i];
+        if (j.command != command || j.formation != f || j.vector != vector) continue;
+        if (!j.active || j.prefix != prefix || j.active != end-prefix || (_mm_getcsr() & ~63u) != j.mxcsr) return false;
+        rows += prefix;
+        for (U k = 0; k < j.active; ++k) {
+            const auto& r = j.rows[k];
+            if (r.man != rows[k].man || memcmp(&r.x, reinterpret_cast<void*>(r.man+0x48), 4) ||
+                memcmp(&r.z, reinterpret_cast<void*>(r.man+0x50), 4) ||
+                r.angle != *reinterpret_cast<const uint16_t*>(r.man+0x64)) {
+                j.vector = 0; // The native retry can finish in the predicted order even with stale positions.
+                return false;
+            }
+        }
+        for (U k = 0; k < j.active; ++k) rows[k].cost = j.rows[k].cost;
+        rows[j.swap.a].man = j.rows[j.swap.b].man;
+        rows[j.swap.b].man = j.rows[j.swap.a].man;
+        j.active = 0;
+        return true;
+    }
+    return false;
+}
 inline void __fastcall Compute(void* context, U index) {
     auto& j = static_cast<Job*>(context)[index];
     const U saved = _mm_getcsr();
     _mm_setcsr(j.mxcsr);
     j.ready = nf::Generate(j.input, j.slots, j.input.men, &j.result) == nf::kOk;
-    j.vector = 0;
+    j.vector = j.active = 0;
     if (j.ready && kntwr_army_samples::storage && j.result.count == j.input.men && j.roster.Read(j.formation + 0x18)) {
+        if (limited) Predict(j);
         __m128 total = _mm_setzero_ps();
         j.included = 0;
         for (U k = 0; k < j.roster.n; ++k) {
@@ -258,11 +319,18 @@ inline U __fastcall Generate(void* layout, void* edx, U out, U container, U widt
 inline U __fastcall Distance(void* formation, void* edx, U vector, U threshold) {
     namespace sample = kntwr_army_samples;
     const U f = reinterpret_cast<U>(formation);
+    auto reason = sample::DistanceNoVector;
     for (U i = 0; i < count; ++i) {
         auto& j = jobs[i];
         if (j.command != command || j.formation != f || j.vector != vector) continue;
         j.vector = 0;
-        if (!j.roster.Matches(f + 0x18) || (_mm_getcsr() & ~63u) != j.mxcsr) break;
+        if ((_mm_getcsr() & ~63u) != j.mxcsr) { reason = sample::DistanceEnvironment; break; }
+        // 555D38/56 may grow the backing array. Distance depends on its
+        // ordered contents only, not the address that held them at Gather.
+        if (D(f+0x18) != j.roster.n || memcmp(j.roster.men, reinterpret_cast<void*>(D(f+0x1C)), j.roster.n*4)) {
+            reason = sample::DistanceOrder;
+            break;
+        }
         float limit;
         memcpy(&limit, &threshold, 4);
         const bool close = !j.included || limit > j.distance / static_cast<float>(j.included);
@@ -271,6 +339,7 @@ inline U __fastcall Distance(void* formation, void* edx, U vector, U threshold) 
         sample::Add(sample::Distance);
         return result;
     }
+    sample::Add(reason);
     sample::Add(sample::DistanceFallback);
     return reinterpret_cast<decltype(&Distance)>(delta + 0x557C80)(formation, edx, vector, threshold);
 }

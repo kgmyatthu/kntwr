@@ -256,6 +256,10 @@ enum TickPassWord : uint32_t {
     TickStage, TickStageUs, TickOther, TickOtherUs, TickWorkerRelinks, TickWorkerRelinksUs,
     TickOwnerRelinks, TickOwnerRelinksUs, TickMixed, TickMixedUs, TickParkedDirect, TickParkedWrap, TickPassWordCount
 };
+enum FusionWord : uint32_t {
+    FusionStored, FusionFallbacks, FusionRestored, FusionParents, FusionEarlyChildren,
+    OwnerGuarded, OwnerDuplicate, OwnerRelocating, OwnerChild, OwnerOther, FusionWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -362,6 +366,7 @@ struct Binding {
     bool no_worker_stores; // Keep the split order, but commit all fields and grid pairs on the owner.
     bool no_tile_relinks;
     bool no_parked_workers;
+    bool no_fused_stores;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -389,7 +394,7 @@ void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
 void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr,
-                      uint32_t tick[TickPassWordCount] = nullptr);
+                      uint32_t tick[TickPassWordCount] = nullptr, uint32_t fusion[FusionWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);

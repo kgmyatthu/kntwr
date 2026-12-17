@@ -316,6 +316,21 @@ bool Controlled(U a, U delta) noexcept {
            (vt == 0x1334218 || d(0x220) || (d(0x1e8) && Load<U>(d(0x1e8), 0x18) != 1));
 }
 
+// Live only: 53EF0B returns true without consulting the unit's state.
+bool TrueCommand(U unit, U count, U delta) noexcept {
+    if (count > 10) return false;
+    const U head = Load<U>(unit, 0x934);
+    if (head >= 10) return false;
+    const U vt = Load<U>(unit, 0x398 + head*0x90), va = vt - delta;
+    return !(va & 3) && va >= 0x1307000 && va <= 0x144d400 - 0x38 && Load<U>(vt, 0x34) == delta + 0x447880;
+}
+
+bool LocalBegin(U node, U order) noexcept {
+    // 815FC0/D0/E0 -> 662E70: unchanged orders return at 66342E.
+    return node == 0x13336b0 || (node == 0x1348c28 && order == 0x18) ||
+           (node == 0x1348c5c && order == 0x19) || (node == 0x1348c90 && order == 0x17);
+}
+
 // 66CEA8 and 66D1D5 bypass the sequencer and motion. E5F760 selects a
 // read-only clip by variant; never follow a completed displacement into 7FD070.
 Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, Stage& stage) noexcept {
@@ -364,18 +379,37 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             if (d(0x224) == 0x12 || b(0x4b4)) {
                 // 66C160 skips absent/completed nodes. Otherwise use a pure +08.
                 if (b(0x2c4) == 1 && !b(0x234)) {
-                    if (!b(0x23c) || d(0x230) != a) return Reason::Inactive;
+                    if (d(0x230) != a) return Reason::Inactive;
                     const U node = d(0x22c) - delta;
+                    if (!b(0x23c)) {
+                        if (stage.noLeaves || !LocalBegin(node, d(0x1d8))) return Reason::Inactive;
+                        stage.leaf = true;
+                    }
                     if (node == 0x1333e3c && !b(0x29d)) return Reason::WrongNode; // 66D2CE -> 66C160 -> 66D750
                     if (node == 0x1348b44) {
                         // 55B0AA and 81933D bypass both order submissions.
-                        if (d(0x1d8) == 5 || (d(0x1f0) && Load<B>(d(0x1f0), 0xda4) != 1)) return Reason::Inactive;
+                        if (d(0x1d8) == 5 || (d(0x1f0) && Load<B>(d(0x1f0), 0xda4) != 1)) {
+                            if (stage.noLeaves) return Reason::Inactive;
+                            // If First is false, 819346 resubmits only order five,
+                            // and only when node+45 does not request a remap.
+                            const bool first = reinterpret_cast<B(__thiscall*)(U)>(delta + 0x64f8f0)(a) &&
+                                               reinterpret_cast<B(__thiscall*)(U)>(delta + 0x63b3e0)(a);
+                            if (first ? d(0x1d8) != 5 : d(0x1d8) == 5 && (d(0x260) != 5 || b(0x271)))
+                                return Reason::Inactive;
+                            stage.leaf = true;
+                        }
                     } else if (node == 0x1347270 || node == 0x1348704 || !LocalNode(a, node, delta)) return Reason::Inactive;
                 }
                 if (d(0x224) == 0x12 ? d(0x1d8) > 0x48 : d(0x1b8) == 0xd) return Reason::Inactive;
             } else if (!specialTable && d(0x50c) == 0xd) return Reason::Inactive;
         }
-        if (d(0x10)) return Reason::ForeignAttachment;
+        if (d(0x10)) {
+            // With no motion, only 639200's material getters can observe the attachment.
+            const U vt = Load<U>(d(0x10));
+            if (stage.noLeaves || !vt || Load<U>(vt, 0x14) != delta + 0x461180 ||
+                Load<U>(vt, 0x1c) != delta + 0x461180) return Reason::ForeignAttachment;
+            stage.leaf = true;
+        }
     }
     if (d(0x5b8)) return Reason::ForeignAttachment;
     if (!LocalTailSlot(d(0x22c), delta)) return Reason::WrongNode;
@@ -388,8 +422,16 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             if (slot != 0x462cb0 || (b(0x35b) == 1 && !b(0x2e4) &&
                 (!d(0x2d4) || Load<U>(d(0x2d4), 0x14) != delta + 0x462cb0))) return Reason::Inactive;
             const U count = Load<U>(unit, 0x930), state = Load<U>(unit, 0xaa0);
-            if ((count && !kntwr_command::ActiveReturnsFalse(unit, count, delta, resident)) ||
-                (state && state != 2)) return Reason::UnresolvedCommand;
+            if (count && !kntwr_command::ActiveReturnsFalse(unit, count, delta, resident)) {
+                if (stage.noLeaves || !TrueCommand(unit, count, delta)) return Reason::UnresolvedCommand;
+                stage.leaf = true;
+            } else if (state && state != 2) {
+                // 55C780/55AB80 read manager mode and unit count only.
+                const U context = Load<U>(unit, 0xc00);
+                if (stage.noLeaves || !context || !Load<U>(context, 8) || !Load<U>(Load<U>(context, 8), 0xb0))
+                    return Reason::UnresolvedCommand;
+                stage.leaf = true;
+            }
         }
     }
     if (!root || !Load<U>(root, 8)) return Reason::Unreadable;
@@ -492,7 +534,11 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             (b(0xec) == 1 && ((!b(0xb4) && !d(0x628) && !d(0x224) && (d(0x6a0) || b(0x6a6) == 1)) ||
                                (b(0x69d) == 1 && d(0x6a8)))))) return Reason::ForeignEntry;
         if (!stationary) {
-            if (running && (d(0x230) != a || (!b(0x23c) && !beginIdle))) return Reason::WrongNode;
+            if (running && d(0x230) != a) return Reason::WrongNode;
+            if (running && !b(0x23c) && !beginIdle) {
+                if (stage->noLeaves || !LocalBegin(node, d(0x1d8))) return Reason::WrongNode;
+                stage->leaf = true;
+            }
             if (node != 0x1348b44 && node != 0x133405c &&
                 (running ? !LocalNode(a, node, delta) : !LocalTailSlot(d(0x22c), delta))) return Reason::WrongNode;
             if (b(0xa1) == 1 && Load<U>(d(0x22c), 0x18) != delta + 0x462cb0 &&
@@ -773,15 +819,18 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         if (reason != Reason::LocalQuiet) return reason;
     }
     const bool command = unit && b(0xa1) == 1 && !d(0x1ec);
+    bool commandLeaf = same && stage->commandLeaf;
     if (command && (!same || !stage->commandChecked)) {
         if constexpr (!live) out.flags |= CommandReached;
         if (!can(unit, 0x930, 4)) return Reason::Unreadable;
         const U count = Load<U>(unit, 0x930);
-        if (count && !kntwr_command::ActiveReturnsFalse(unit, count, delta, can)) return Reason::UnresolvedCommand;
-        // Empty and false both reach 55C480 -> 55C440. Neither branch
-        // dispatches again; 66D555 consumes AL and writes only actor+F0.
-        if (!can(unit, 0xaa0, 4)) return Reason::Unreadable;
-        const U state = Load<U>(unit, 0xaa0);
+        commandLeaf = count && !kntwr_command::ActiveReturnsFalse(unit, count, delta, can);
+        if (commandLeaf && (!live || stage->noLeaves || !TrueCommand(unit, count, delta)))
+            return Reason::UnresolvedCommand;
+        // Empty and false both reach 55C480 -> 55C440. A true leaf
+        // returns directly, without requiring a populated mode context.
+        if (!commandLeaf && !can(unit, 0xaa0, 4)) return Reason::Unreadable;
+        const U state = commandLeaf ? 0 : Load<U>(unit, 0xaa0);
         if (state && state != 2) {
             if (!can(unit, 0xc00, 4)) return Reason::Unreadable;
             const U context = Load<U>(unit, 0xc00);
@@ -837,6 +886,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             if (reason != Reason::LocalQuiet) return reason;
         }
         out.flags |= deferred;
+        stage->commandLeaf = commandLeaf;
+        stage->leaf |= command && commandLeaf;
         if (!same) {
             stage->unit = unit;
             stage->root = root;
@@ -879,6 +930,7 @@ Result Classify(U actor, U imageDelta) noexcept {
 }
 Result SplitCandidate(U actor, U imageDelta, Stage& stage) noexcept {
     Result result{};
+    stage.leaf = false;
     result.reason = Observe<true>(actor, imageDelta, result, &stage, resident);
     return result;
 }

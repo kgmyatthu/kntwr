@@ -492,6 +492,7 @@ void PredictBody(const Stage& st, Plan& p, U r, U s, bool deferFrames) {
 }
 // Native storage remains a low-u16 clear list, not a result/identity vector.
 // The same sidecar used by the original-entry clone makes the visited decision.
+template<bool Logged = false>
 bool TrackBound(U tracker, U serial, kntwr_query_identity::Bank* bank, U& native_callbacks) {
     const U key = static_cast<uint16_t>(serial);
     volatile U* word = reinterpret_cast<volatile U*>(tracker + 0x20 + (key >> 5) * 4);
@@ -500,6 +501,16 @@ bool TrackBound(U tracker, U serial, kntwr_query_identity::Bank* bank, U& native
         if (kntwr_query_identity::Seen(*bank, serial, true)) return false;
     } else if (*word & bit) return false;
     *word = *word | bit;
+    if constexpr (Logged) {
+        // 56EE84..56EE9F. Only growth enters the native allocator; the owner has
+        // the sole write lease and the vector count is live, not predicted.
+        const U count=L<U>(tracker,0x202c);
+        if (count<L<U>(tracker,0x2028)) {
+            reinterpret_cast<volatile uint16_t*>(L<U>(tracker,0x2030))[count]=static_cast<uint16_t>(key);
+            *reinterpret_cast<volatile U*>(tracker+0x202c)=count+1;
+            return true;
+        }
+    }
     using Append = void (__thiscall*)(void*, const void*);
     ++native_callbacks;
     reinterpret_cast<Append>(Va(0x56ee80))(reinterpret_cast<void*>(tracker + 0x2024), &key);
@@ -905,8 +916,17 @@ bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Origina
     return true;
 }
 namespace {
+void PublishTail(const Stage& st, const Plan& p, void* rp, void* sp,U& native_callbacks) {
+    if (p.flags & FlagWriteR) static_cast<volatile B*>(rp)[0x13c] = 1;
+    if (p.flags & FlagWriteS) static_cast<volatile B*>(sp)[0x13c] = 1;
+    if (p.flags & FlagAvoid) {
+        using Slot = U (__thiscall*)(void*, void*, void*);
+        ++native_callbacks;
+        reinterpret_cast<Slot>(L<U>(L<U>(st.avoid, 0), 0x14))(reinterpret_cast<void*>(st.avoid), rp, sp);
+        if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
+    }
+}
 bool PublishPlan(const Stage& st, const Plan& p, void* rp, void* sp, bool trackers,U& native_callbacks) {
-    const U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
     __try {
         if (trackers && p.trackerR && (p.flags & FlagSUnit)) {
             if (Track(p.trackerR, p.keyS,native_callbacks)) Bump(TrackerReplays);
@@ -916,14 +936,7 @@ bool PublishPlan(const Stage& st, const Plan& p, void* rp, void* sp, bool tracke
             if (Track(p.trackerS, p.keyR,native_callbacks)) Bump(TrackerReplays);
             if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
         }
-        if (p.flags & FlagWriteR) *reinterpret_cast<volatile B*>(r + 0x13c) = 1;
-        if (p.flags & FlagWriteS) *reinterpret_cast<volatile B*>(s + 0x13c) = 1;
-        if (p.flags & FlagAvoid) {
-            using Slot = U (__thiscall*)(void*, void*, void*);
-            ++native_callbacks;
-            reinterpret_cast<Slot>(L<U>(L<U>(st.avoid, 0), 0x14))(reinterpret_cast<void*>(st.avoid), rp, sp);
-            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
-        }
+        PublishTail(st,p,rp,sp,native_callbacks);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
         Bump(ReplayFaults); return false;
@@ -1140,6 +1153,107 @@ bool CanBatch(const Stage& st, const Plan& p, void* rp, void* sp) {
         return !(p.flags & FlagUsedAvail) ||
             AvailabilityMatches(st, p, L<U>(r, 0x2c), L<U>(s, 0x2c), st.avoidSerialCap);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// 6641C1 -> 67976A returns false before the owner walk when R+EC is the true
+// stub. The very next test at 64CB4B picks the ordinary LAND decision arm.
+void PredictEnemyArm(const Stage& st, Plan& p, void* rp, void* sp) {
+    __try {
+        const U r=reinterpret_cast<U>(rp),s=reinterpret_cast<U>(sp);
+        if (st.ownedArithmetic || !st.combat || L<U>(L<U>(r,0),0xec)!=st.stubTrue ||
+            L<U>(st.model,0xc8)!=st.combat || L<U>(st.model,0xcc)!=st.avoid ||
+            L<U>(Va(0x664100),0)!=0x8b575653 || L<U>(st.combat,0x90)!=st.avoidBits ||
+            !L<U>(st.combat,4) || L<U>(L<U>(st.combat,4),8)!=st.model) return;
+        Plan arm=p;
+        PredictDecisions(st,arm,r,s,p.flags);
+        if (arm.kind==KindPort) p.flags=arm.flags|FlagEnemyArm;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {} // No effects; retain the original owner callback.
+}
+EffectLog LogEffects(const Stage& st,const EffectRow* rows,U count,EffectRun* runs) {
+    if (!CanValidateOnWorkers(st)) return {};
+    EffectLog log{};
+    for (U n=0;n<count;++n) {
+        const auto& row=rows[n];
+        const Plan& p=*row.plan;
+        if (p.kind==KindDiffTeam && (p.flags&FlagEnemyArm)) {
+            // An opaque prefix may have changed either soldier since the initial prediction.
+            Plan live;
+            Predict(st,live,row.r,row.s);
+            if (live.kind!=KindDiffTeam) return {};
+            PredictEnemyArm(st,live,row.r,row.s);
+            if (memcmp(&live,&p,sizeof(p))) return {};
+            live.kind=KindPort;
+            if (!CanBatch(st,live,row.r,row.s)) return {};
+        } else if (!CanBatch(st,p,row.r,row.s)) return {};
+        log.writeR+=(p.flags&FlagWriteR)!=0;
+        log.writeS+=(p.flags&FlagWriteS)!=0;
+        log.avoid+=(p.flags&FlagAvoid)!=0;
+        const U r=(p.flags&FlagSUnit)?p.trackerR:0,s=(p.flags&FlagRUnit)?p.trackerS:0;
+        if (!log.runs || runs[log.runs-1].trackerR!=r || runs[log.runs-1].trackerS!=s)
+            runs[log.runs++]={r,s,n+1};
+        else runs[log.runs-1].end=n+1;
+    }
+    return log;
+}
+// 52EE68..52EF65. Only a first tracker visit passing the worker distance gate
+// reaches the flag and pair vector. Both the slot search and growth need the live prefix.
+static void PublishUnitPair(U tracker,void* a,void* b) {
+    struct Pair { U unit,count,aux; };
+    const U unit=L<U>(reinterpret_cast<U>(b),0x1f0);
+    static_cast<volatile B*>(a)[0x5ec]=1;
+    auto& count=*reinterpret_cast<U*>(tracker+8);
+    auto& data=*reinterpret_cast<Pair**>(tracker+12);
+    for (U i=0;i<count;++i) if (data[i].unit==unit) { ++data[i].count; return; }
+    auto& capacity=*reinterpret_cast<U*>(tracker+4);
+    if (count==capacity) {
+        using Allocate=Pair* (__cdecl*)(U,U);
+        using Release=void (__cdecl*)(Pair*);
+        Pair* previous=capacity?data:nullptr;
+        capacity=capacity?2*capacity:1;
+        data=reinterpret_cast<Allocate>(Va(0x445a50))(capacity,0);
+        if (count) memcpy(data,previous,count*sizeof(Pair));
+        if (previous) reinterpret_cast<Release>(Va(0xff7ef0))(previous);
+    }
+    data[count]={unit,1,0};
+    ++count;
+}
+bool ApplyEffects(const Stage& st,const EffectRow* rows,const EffectRun* runs,const EffectLog& log,bool full,U& ops,U& tails) {
+    U next=0,appends=0,faults=0,calls=0;
+    for (U k=0;k<log.runs;++k) {
+        const EffectRun& run=runs[k];
+        const U a=run.trackerR,b=run.trackerS;
+        ops+=(run.end-next)*(U(a!=0)+U(b!=0));
+        // Resolve TLS banks on the owner only. The bitmap, its touched list and any
+        // allocation are consumed R then S, including when both sides share a host.
+        while (next<run.end) {
+            __try {
+                auto* left=full && a ? &kntwr_query_identity::OwnerBank(reinterpret_cast<const U*>(a+0x20)) : nullptr;
+                auto* right=b==a ? left : full && b ? &kntwr_query_identity::OwnerBank(reinterpret_cast<const U*>(b+0x20)) : nullptr;
+                for (;next<run.end;++next) {
+                    const auto& row=rows[next];
+                    const Plan& p=*row.plan;
+                    if (a && TrackBound<true>(a,p.keyS,left,calls)) {
+                        ++appends;
+                        if (p.flags&FlagDistR) PublishUnitPair(a,row.r,row.s);
+                    }
+                    if (b && TrackBound<true>(b,p.keyR,right,calls)) {
+                        ++appends;
+                        if (p.flags&FlagDistS) PublishUnitPair(b,row.s,row.r);
+                    }
+                    if (p.flags&(FlagWriteR|FlagWriteS|FlagAvoid)) {
+                        ++tails;
+                        PublishTail(st,p,row.r,row.s,calls);
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ++next; ++faults; // A side may have been published. Never replay this row.
+            }
+        }
+    }
+    // Count only admitted log chunks; refused windows take the ordinary row census.
+    Bump(Contacts,next); Bump(PortContacts,next);
+    Bump(PredictedWriteR,log.writeR); Bump(PredictedWriteS,log.writeS); Bump(PredictedAvoid,log.avoid);
+    CountBatch(next-faults,appends,faults);
+    return !faults;
 }
 bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context,U& native_callbacks) {
     native_callbacks = 0;

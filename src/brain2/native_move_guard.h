@@ -39,6 +39,7 @@ struct Stage {
     uint32_t table, unit, root, model, mode;
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
+    bool noLeaves, leaf, commandLeaf;
 };
 // Live 585D10 occurrence only, before any mutation. NativeStep selects the
 // original entry for closed arms outside the translated quiet move.

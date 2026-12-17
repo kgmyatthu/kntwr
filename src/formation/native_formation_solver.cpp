@@ -85,10 +85,38 @@ __forceinline __m128 PairCostPs(__m128 sx, __m128 sz, __m128 mx, __m128 mz, __m1
     return Select(pos, r, d2);
 }
 
+// 502A43, specialized for limit=1 with def=0. Strict comparisons select
+// the same first worst row and first most-negative delta, including ties.
+__forceinline ManRec StepMan(const StepRow& r, const float* angles) {
+    return {r.x, r.z, angles[2*r.angle], angles[2*r.angle+1]};
+}
 constexpr uint8_t kPop4[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
 inline uint32_t Pop8(uint32_t b) { return kPop4[b & 15u] + kPop4[(b >> 4) & 15u]; }
 
 }  // namespace
+
+StepResult LimitedStep(StepRow* rows, const float* xz, uint32_t n, const float* angles, float threshold) {
+    const auto zero = _mm_setzero_ps(), one = _mm_set_ss(1), weight = _mm_set_ss(0.5f);
+    uint32_t worst = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        rows[i].cost = PairCost(StepMan(rows[i], angles), {xz[2*i], xz[2*i+1]}, zero, one, weight);
+        if (threshold > rows[i].cost && (worst == n || rows[i].cost > rows[worst].cost)) worst = i;
+    }
+    if (worst == n) return {};
+    const auto man = StepMan(rows[worst], angles);
+    const SlotRec slot{xz[2*worst], xz[2*worst+1]};
+    uint32_t best = worst;
+    float delta = 0, a = 0, b = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == worst || !(threshold > rows[i].cost)) continue;
+        const float t1 = PairCost(StepMan(rows[i], angles), slot, zero, one, weight);
+        const float t2 = PairCost(man, {xz[2*i], xz[2*i+1]}, zero, one, weight);
+        const float d = (t2 + t1) - (rows[i].cost + rows[worst].cost);
+        if (delta > d) { best = i; delta = d; a = t1; b = t2; }
+    }
+    if (best != worst) { rows[worst].cost = a; rows[best].cost = b; }
+    return {worst, best};
+}
 
 constexpr uint32_t kPad = kMaxM + 8;            // list-order arrays: whole 8-lane blocks readable past the live length
 constexpr uint32_t kS = (kMaxM + 1u + 3u) & ~3u;   // stride == rows of the kSimd tables (>= kMaxM + 1, multiple of 4)
@@ -397,6 +425,7 @@ void RunScalar(Workspace& w, const Env& env, const float def, const float nos, c
             }
             if (best >= 0) {                                  // 0x502B33
                 const uint32_t o = static_cast<uint32_t>(best);
+                if (env.observeSwap) env.observeSwap(W, o);
                 const bool oSlot = hasSlot[o] != 0;
                 const int32_t om = curMan[o];
                 curMan[W] = om;
@@ -437,9 +466,9 @@ constexpr uint32_t kNoAccept = 0xFFFFFFFFu;
 // reassociation: the decision is bit-for-bit the scalar `orig > nB + nA`.
 template <bool Tel>
 __forceinline uint32_t ScanSse(const Workspace& w, const float* rowT, const float* rowTT, uint32_t ln, float thr, float cA, bool wSlot,
-                               bool wmNon, uint32_t& evals) {
+                               bool wmNon, uint32_t& evals, uint32_t first) {
     const __m128 vthr = _mm_set1_ps(thr), vcA = _mm_set1_ps(cA);
-    for (uint32_t u0 = 0; u0 < ln; u0 += 4) {
+    for (uint32_t u0 = first; u0 < ln; u0 += 4) {
         const __m128 cB = _mm_load_ps(w.leff + u0);
         const __m128 act = _mm_cmpgt_ps(vthr, cB);
         const int actBits = _mm_movemask_ps(act);
@@ -469,10 +498,10 @@ __forceinline uint32_t ScanSse(const Workspace& w, const float* rowT, const floa
 // past ln (kPad; RunSimd pads to a multiple of eight).
 template <bool Tel>
 __declspec(noinline) uint32_t ScanAvx2(const Workspace& w, const float* rowT, const float* rowTT, uint32_t ln, float thr, float cA,
-                                       bool wSlot, bool wmNon, uint32_t& evals) {
+                                       bool wSlot, bool wmNon, uint32_t& evals, uint32_t first) {
     const __m256 vthr = _mm256_set1_ps(thr), vcA = _mm256_set1_ps(cA), vzero = _mm256_setzero_ps();
     uint32_t found = kNoAccept, ev = 0;
-    for (uint32_t u0 = 0; u0 < ln; u0 += 8) {
+    for (uint32_t u0 = first; u0 < ln; u0 += 8) {
         const __m256 cB = _mm256_load_ps(w.leff + u0);
         const __m256 act = _mm256_cmp_ps(vthr, cB, _CMP_GT_OS);
         const int actBits = _mm256_movemask_ps(act);
@@ -533,7 +562,7 @@ void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool o
 // Tel = count Totals::evals / scans (hoisted out of the loop at compile time: two instantiations, no per-iteration branch).
 // Preconditions (checked by the caller): limit == 0, all MXCSR exception masks set, def/nos >= -FLT_MAX (so -inf is a safe
 // "not eligible" key), pairWeight >= 0 (so every PairCost >= 0 or NaN).  Writes w.curMan / w.cost (entry indexed) and Totals.
-template <bool Avx2, bool Tel>
+template <bool Avx2, bool Tel, bool Prune = false>
 void RunSimd(Workspace& w, const Env& env, const float def, const float nos, const uint32_t m, const float thr, Totals& tot) {
     const float kNegInf = -std::numeric_limits<float>::infinity();
     const float kPosInf = std::numeric_limits<float>::infinity();
@@ -602,6 +631,10 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         }
     };
 
+    // Slot ids stay in their original order until swap-removal. For this
+    // prefix T is contiguous, and nA >= 0, so reject whole blocks without
+    // gathering either permutation. Retain exact list order thereafter.
+    uint32_t ordered = m & ~7u;
     uint32_t ln = m, iter = 0, done = 0, swaps = 0, removals = 0, scans = 0;
     for (;;) {                                               // 0x502887 with limit == 0
         if (ln == 0) { done = 1; ++iter; break; }            // 0x502BC2
@@ -619,14 +652,25 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
             const float* const rowT = T + static_cast<size_t>(wm) * S;     // man wm at slot s (row of def when wm is the null id)
             const float* const rowTT = TT + static_cast<size_t>(W) * S;    // man a at slot W (row of def when W has no slot)
             uint32_t oPos;
-            if constexpr (Avx2) oPos = ScanAvx2<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals);
-            else oPos = ScanSse<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals);
+            uint32_t first = 0;
+            if constexpr (Prune) {
+                const auto base = _mm_set1_ps(cA), limit = _mm_set1_ps(thr);
+                for (; first < ordered; first += 8) {
+                    const auto lo = _mm_load_ps(leff + first), hi = _mm_load_ps(leff + first + 4);
+                    const auto p = _mm_and_ps(_mm_cmpgt_ps(limit, lo), _mm_cmpgt_ps(_mm_add_ps(lo, base), _mm_load_ps(rowT + first)));
+                    const auto q = _mm_and_ps(_mm_cmpgt_ps(limit, hi), _mm_cmpgt_ps(_mm_add_ps(hi, base), _mm_load_ps(rowT + first + 4)));
+                    if (_mm_movemask_ps(_mm_or_ps(p, q))) break;
+                }
+            }
+            if constexpr (Avx2) oPos = ScanAvx2<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
+            else oPos = ScanSse<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
             if (oPos != kNoAccept) {
                 // 0x5029DF accept: exchange the men and recost both entries.  The recost values ARE the table entries the scan just compared
                 // (T[wm][O] = rowT[O], T[om][W] = rowTT[om]; the packed fill executes the scalar PairCost's IEEE operations per lane), so
                 // non-NaN values are read back instead of re-running the sqrt/div chain; a NaN entry is recomputed with the scalar cost so
                 // its payload bits match the native x87 round trip.
                 const uint32_t O = lslot[oPos];
+                if (env.observeSwap) env.observeSwap(W, O);
                 const uint32_t om = lman[oPos];
                 const bool omNon = lhasMan[oPos] != 0, oSlot = lhasSlot[oPos] != 0;
                 float t1 = def;
@@ -654,6 +698,10 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
             w.curMan[W] = wmNon ? static_cast<int32_t>(wm) : -1;
             w.cost[W] = lcost[widx];
             const uint32_t last = ln - 1;
+            if constexpr (Prune) {
+                if (widx < ordered) ordered = widx & ~7u;
+                if (last < ordered) ordered = last & ~7u;
+            }
             if (widx != last) {
                 lslot[widx] = lslot[last]; lcost[widx] = lcost[last]; leff[widx] = leff[last]; lkey[widx] = lkey[last];
                 lman[widx] = lman[last]; lhasMan[widx] = lhasMan[last]; lhasSlot[widx] = lhasSlot[last];
@@ -737,7 +785,7 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (!ListInitialized(env)) return Fail(counters, kReasonGuard);
     }
     const float def = ctx[0], nos = ctx[1];
-    const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2) && limit == 0 && !census;
+    const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2 || policy == kPruned) && limit == 0 && !census;
     const bool useAvx2 = policy != kSimdSse && w.avx2 != 0;
     if (simd) {                                              // packed path preconditions: nothing written yet on failure
         if ((_mm_getcsr() & 0x1F80u) != 0x1F80u) return Fail(counters, kReasonFpEnv);   // an unmasked exception could trap in garbage lanes
@@ -762,7 +810,11 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         tot.fillTicks = __rdtsc() - f0;
     }
     if (simd) {
-        if (useAvx2) { if (tel) RunSimd<true, true>(w, env, def, nos, m, thr, tot); else RunSimd<true, false>(w, env, def, nos, m, thr, tot); }
+        if (policy == kPruned && !tel && def >= 0 && env.one == 1.0f) {
+            if (useAvx2) RunSimd<true, false, true>(w, env, def, nos, m, thr, tot);
+            else RunSimd<false, false, true>(w, env, def, nos, m, thr, tot);
+        }
+        else if (useAvx2) { if (tel) RunSimd<true, true>(w, env, def, nos, m, thr, tot); else RunSimd<true, false>(w, env, def, nos, m, thr, tot); }
         else { if (tel) RunSimd<false, true>(w, env, def, nos, m, thr, tot); else RunSimd<false, false>(w, env, def, nos, m, thr, tot); }
     }
     else if (census) RunScalar<true>(w, env, def, nos, m, limit, thr, tot);

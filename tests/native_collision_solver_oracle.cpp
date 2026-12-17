@@ -1022,13 +1022,14 @@ static void TrackerCases() {
     const auto records=f.records;
     const auto initialHosts=hosts;
     std::vector<B> reference;
-    struct Run { U workers; bool noDense=false,noValidation=false; };
-    for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true}}) {
+    struct Run { U workers; bool noDense=false,noValidation=false,noLog=false; };
+    for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true},Run{3,false,false,true}}) {
         const U workers=run.workers;
         if (workers) StartPool(workers);
         auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers;
         bind.no_dense_redistribution=run.noDense;
         bind.no_contact_validation_workers=run.noValidation;
+        bind.no_effect_log=run.noLog;
         Require(S::Start(bind),"tracker stage starts");
         std::copy(records.begin(),records.end(),f.records.begin());
         std::copy(initialHosts.begin(),initialHosts.end(),hosts.begin());
@@ -1048,6 +1049,14 @@ static void TrackerCases() {
         Require(metrics[S::Redistributions]>128 && phases[S::DenseStages]==U(workers && !run.noDense) &&
             (workers && !run.noValidation ? phases[S::ValidationRows]==1276 && phases[S::ValidationRefusals]>0 :
              !phases[S::ValidationRows]),"dense velocity chains and post-fence rejection exercised on selected lanes");
+        U effects[S::EffectWordCount]; S::SampleEffects(effects);
+        const bool logged=workers && !run.noValidation && !run.noLog;
+        Require(effects[S::LogUses]==(logged?640u:0u) && effects[S::LogFallbacks]==1280-effects[S::LogUses] &&
+            effects[S::SerialContacts]==(logged?640u:workers?4+stale:1280u) && effects[S::OpaqueContacts]==4 &&
+            effects[S::TrackerOnly]+effects[S::WriteContacts]+effects[S::AvoidContacts]==1276 &&
+            effects[S::AvoidContacts]==counters[C::PredictedAvoid] && effects[S::WriteContacts] &&
+            (!logged || (effects[S::LogRuns]>=5 && effects[S::LogRuns]<640)),
+            "worker logs stop at the opaque fence; rejected suffix revalidates in contact order");
         Require(fenceCounts.size()==4 && fenceCounts.front()==40,
             "owner sees all eight preceding clusters, including distinct serials 1 and 65537");
         std::vector<B> snapshot;
@@ -1068,6 +1077,73 @@ static void TrackerCases() {
     }
     C::FreeBitset(fenceBits,C::kStockAvoidBitsetBytes);
     Put(At(0x150fbc4),0,bias);
+}
+static void EnemyTrackerCases() {
+    namespace C=kntwr_contact;
+    namespace S=kntwr_collide;
+    currentCase="ordered enemy tracker intents with allocating first visits and shared counters";
+    auto spec=ClusterWorld();
+    for (U i=0;i<spec.input.size();++i) {
+        spec.input[i].flags=3;
+        spec.input[i].team=i%5==4?2:1;
+    }
+    Fixture f(spec);
+    MakeLand(f);
+    U table[61]{};
+    table[16]=A(At(0x64cad0)); table[17]=A(At(0x64cc70)); table[0xec/4]=A(At(0x447880));
+    B combat[0x100]{};
+    Put(combat,4,A(f.root.data())); Put(combat,0x90,A(f.avoidBits.data()));
+    Put(f.model.data(),0xc8,A(combat)); Put(f.manager.data(),0x1f0,U(65538));
+    B hosts[2][0x74c+0x2034]{};
+    U units[2][2]{};
+    for (U i=0;i<f.records.size();++i) {
+        B* r=f.records[i].bytes;
+        Put(r,0,A(table)); Put(r,0x1f0,A(&units[i%5==4][i/5%2])); Put(r,0x388,A(hosts[i%5==4]));
+    }
+    const auto records=f.records;
+    std::vector<B> reference;
+    for (U mode:{0u,1u,3u,4u}) {
+        const U workers=mode==4?3:mode;
+        if (workers) StartPool(workers);
+        auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers; bind.no_effect_log=mode==4;
+        Require(S::Start(bind),"enemy tracker stage starts");
+        std::copy(records.begin(),records.end(),f.records.begin());
+        std::memset(hosts,0,sizeof hosts);
+        ActivateFixture(f); Execute(f,false);
+        U effects[S::EffectWordCount]; S::SampleEffects(effects);
+        const bool logged=workers && !bind.no_effect_log;
+        U counters[C::WordCount]; C::Sample(counters);
+        Require(counters[C::OwnerDiffTeam]==(logged?0u:512u) && counters[C::PortContacts]==counters[C::Replays] &&
+            counters[C::Contacts]==1280 && counters[C::Replays]+counters[C::OwnerCallbacks]==1280,
+            "admitted enemy logs count as port replays, not owner-original calls");
+        Require(effects[S::EnemyContacts]==512 && effects[S::LogUses]==(logged?1280u:0u) &&
+            effects[S::SerialContacts]==(logged?0u:workers?512u:1280u),"enemy LAND arm logs only with validation");
+        Require(Get<B>(f.records[0].bytes,0x5ec)==1 && !Get<B>(f.records[1].bytes,0x5ec) &&
+            Get<B>(f.records[4].bytes,0x5ec)==1,"only the first opposing-key visit sets the flag");
+        std::vector<B> snapshot;
+        auto append=[&](const void* p,U bytes) {
+            const B* from=static_cast<const B*>(p);
+            snapshot.insert(snapshot.end(),from,from+bytes);
+        };
+        append(f.records.data(),U(f.records.size()*sizeof(Record)));
+        for (U i=0;i<2;++i) {
+            B* t=hosts[i]+0x74c;
+            auto* pairs=Get<B*>(t,0xc); auto* list=Get<B*>(t,0x2030);
+            Require(Get<U>(t,8)==2 && Get<U>(t,4)==2 && pairs && list,"first and doubling allocations occurred");
+            for (U k=0;k<2;++k)
+                Require(Get<U>(pairs,12*k)==A(&units[1-i][k]) && Get<U>(pairs,12*k+4)==(i?256u:64u) &&
+                    Get<U>(pairs,12*k+8)==0,"unit order and counters honor the tracker first-visit gate");
+            append(pairs,24); append(list,Get<U>(t,0x202c)*2);
+            std::free(pairs); std::free(list);
+            Put(t,0xc,U(0)); Put(t,0x2030,U(0));
+        }
+        append(hosts,sizeof hosts);
+        if (!workers) reference=std::move(snapshot);
+        else Require(snapshot==reference,"all soldiers, tracker order, grown unit vectors and counters equal serial");
+        S::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"enemy tracker pool drains");
+        ++cases;
+    }
 }
 // Real image-backed geometry and actual large registries/worklists, not a forged count
 // over a tiny vector. High-serial collision arithmetic uses the full-identity audit path.
@@ -2088,6 +2164,7 @@ static void OwnedCases(U workers) {
     // Phase 2: owned-view solver on the identical worlds, with the original image as the oracle.
     kntwr_collide::Stop();
     kntwr_collide::Binding owned = Binding(workers); owned.read_grid = &ReadView;
+    owned.no_fused_gather=workers==4;
     Require(kntwr_collide::Start(owned), "owned-view solver starts");
     kntwr_collide::SampleSource(sourceWords);
     for (U word : sourceWords) Require(word == 0, "restart resets source telemetry");
@@ -2195,6 +2272,10 @@ static void OwnedCases(U workers) {
     Require(sourceWords[kntwr_collide::OwnedStages] == expectedOwned && sourceWords[kntwr_collide::OwnedRefusals] == expectedRefusals &&
         sourceWords[kntwr_collide::NativeStages] == 0, "cumulative source telemetry");
     Require(2 * accepted == expectedOwned && refused == expectedRefusals, "every accepted case ran in baseline, chain-order and dense-order configurations");
+    U effects[kntwr_collide::EffectWordCount]; kntwr_collide::SampleEffects(effects);
+    Require(effects[kntwr_collide::FusedGathers]==(owned.no_fused_gather?0u:expectedOwned) &&
+        effects[kntwr_collide::UnfusedGathers]==(owned.no_fused_gather?expectedOwned:0u),
+        "only successfully consumed borrowed grids count as fused gathers, including opt-out");
     // Workers must be idle across a Stop/Start cycle with no view published yet: untouched fallback.
     currentCase = "owned first stage before any publication";
     kntwr_collide::Stop(); Require(kntwr_collide::Start(owned), "owned solver restarts without a publication");
@@ -2872,6 +2953,7 @@ int main(int argc, char** argv) {
     LandPlanCases(false);
     LandPlanCases(true);
     TrackerCases();
+    EnemyTrackerCases();
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);
         OwnedCases(workers);
