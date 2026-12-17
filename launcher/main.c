@@ -313,6 +313,7 @@ typedef struct Options {
     BOOL no_collide_effect_log;
     BOOL no_collide_fused_gather;
     BOOL no_collide_pipeline;
+    BOOL no_collide_stream;
     BOOL va_watch;           /* --va-watch: opt-in 1 Hz process-VA sampler on the monitor thread (kntwr_config::va_watch_flags); load-crash forensics only. */
     BOOL army_storm_census;  /* --army-storm-census: opt-in site-18 storm census (kntwr_config::va_watch_flags KNTWR_ARMY_STORM_CENSUS) */
     BOOL unit_update_phases;
@@ -340,6 +341,7 @@ typedef struct Options {
     BOOL army_queue_slots, no_army_queue_slots;
     BOOL army_samples, no_army_samples;
     BOOL no_army_search, no_army_limited, no_army_targets, no_army_index;
+    BOOL no_army_batch, no_army_rows;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -399,6 +401,7 @@ typedef struct Options {
     BOOL no_loco_tile_relinks;
     BOOL no_loco_parked_workers;
     BOOL no_loco_fused_stores;
+    BOOL no_loco_repeat;
     BOOL no_loco_cw_workers; /* Explicit opt-out of live class-wrapper workers. */
     BOOL ai_deferred;        /* --ai-deferred: ai_async2 deferred sliced thinks (kntwr_config::ai_deferred) */
     uint32_t ai_deferred_k;  /* --ai-deferred-k K, 1..KNTWR_AI_DEFERRED_MAX_K (default KNTWR_AI_DEFERRED_DEFAULT_K) */
@@ -437,7 +440,8 @@ static uint32_t loco_flags_from(const Options *o)
            (o->no_loco_worker_stores ? KNTWR_LOCO_NO_WORKER_STORES : 0u) |
            (o->no_loco_tile_relinks ? KNTWR_LOCO_NO_TILE_RELINKS : 0u) |
            (o->no_loco_parked_workers ? KNTWR_LOCO_NO_PARKED_WORKERS : 0u) |
-           (o->no_loco_fused_stores ? KNTWR_LOCO_NO_FUSED_STORES : 0u);
+           (o->no_loco_fused_stores ? KNTWR_LOCO_NO_FUSED_STORES : 0u) |
+           (o->no_loco_repeat ? KNTWR_LOCO_NO_REPEAT : 0u);
 }
 
 /* Quiet overrides owner shadow comparisons even when --loco-shadow is also supplied. */
@@ -3956,7 +3960,7 @@ static void print_loco(const Run *r)
     say(L"loco.owned.phase: stage/dispatch/chunk timings; outside quiet mode replay commit/fallback us estimate every 16th occurrence x16\n");
     for (i = 0; i < KNTWR_LOCO_OWNED_PHASE_WORDS; ++i)
         say(L"  %hs=%lu%ls", k_loco_owned_phase_metrics[i], (unsigned long)r->last.loco_owned_phase_words[i], (i+1)%4 ? L" " : L"\n");
-    say(L"loco.owned.load: activation-only scene/catalog/participants/prefaulted arena; Stage never prepares or grows storage; chunk CPU and worst-chunk wall/CPU remain under quiet\n");
+    say(L"loco.owned.load: activation-only scene/catalog/participants/prefaulted arena; Stage never prepares or grows storage; fused participant CPU remains under quiet\n");
     for (i = 0; i < KNTWR_LOCO_OWNED_LOAD_WORDS; ++i)
         say(L"  %hs=%lu%ls", k_loco_owned_load_metrics[i], (unsigned long)r->last.loco_owned_load_words[i], (i+1)%4 ? L" " : L"\n");
     say(L"loco.shadow: owner-thread diagnostic only; faults invalidate equivalence; histogram targets use preferred-image VAs (host callbacks retain host addresses); sweep four kinds top2\nsweep:\n");
@@ -5837,13 +5841,18 @@ static void sb_loco(Sb *b, const Run *r)
     }
     {
         const uint32_t *f = r->last.loco_fusion_words;
+        const uint32_t *q = r->last.loco_repeat_words;
+        BOOL fused = r->opt.loco_owned && !r->opt.battle_dod && !r->opt.no_loco_split_replay && !r->opt.no_loco_worker_stores &&
+               !r->opt.no_loco_fused_stores && !r->opt.loco_cw_shadow && !r->opt.loco_relink_shadow &&
+               !r->opt.loco_relink_workers && !r->opt.grid_probation;
         sb_fmt(b, "}, \"fusion\": {\"enabled\": %s, \"stored\": %u, \"fallbacks\": %u, \"restored\": %u, "
                   "\"relocating_parents\": %u, \"early_children\": %u, \"tick_commits\": {"
                   "\"guarded\": %u, \"duplicate\": %u, \"relocating\": %u, \"child\": %u, \"other\": %u}",
-               r->opt.loco_owned && !r->opt.battle_dod && !r->opt.no_loco_split_replay && !r->opt.no_loco_worker_stores &&
-               !r->opt.no_loco_fused_stores && !r->opt.loco_cw_shadow && !r->opt.loco_relink_shadow &&
-               !r->opt.loco_relink_workers && !r->opt.grid_probation ? "true" : "false",
-               f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+               fused ? "true" : "false", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+        sb_fmt(b, "}, \"repeat\": {\"enabled\": %s, \"hits\": %u, \"misses\": %u, \"grid_reused\": %u, "
+                  "\"pool_us\": %u, \"barrier_us\": %u, \"join_us\": %u, \"fold_us\": %u, \"participant_cpu_us\": %u",
+               fused && !r->opt.no_loco_repeat && !r->opt.loco_spatial_census ? "true" : "false",
+               q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
     }
     {
         static const char *parts[] = {"walk", "relinks", "closed", "opaque", "stage", "other", "worker_relinks", "owner_relinks", "mixed"};
@@ -5875,7 +5884,7 @@ static void sb_loco(Sb *b, const Run *r)
     sb_ratio(b, r->last.loco_owned_phase_words[20], r->opt.loco_quiet ? 0 : r->last.loco_owned_words[30]);
     sb_fmt(b, ", \"list_entities_per_stage\": ");
     sb_ratio(b, r->last.loco_owned_phase_words[3], r->last.loco_words[1]);
-    sb_fmt(b, "}}, \"load\": {\"semantics\": \"activation-only scene/catalog/participants/prefaulted arena; no tick-time preparation or growth; chunk CPU and worst-chunk wall/CPU remain under quiet\", \"metrics\": {");
+    sb_fmt(b, "}}, \"load\": {\"semantics\": \"activation-only scene/catalog/participants/prefaulted arena; no tick-time preparation or growth; repeat.pool_us through last pump + barrier_us + join_us = fused dispatch; fold_us in tick_pass.other; participant_cpu_us includes owner\", \"metrics\": {");
     for (i = 0; i < KNTWR_LOCO_OWNED_LOAD_WORDS; ++i)
         sb_fmt(b, "%s\"%s\": %lu", i ? ", " : "", k_loco_owned_load_metrics[i], (unsigned long)r->last.loco_owned_load_words[i]);
     sb_fmt(b, "}}, \"active_worker_fraction\": ");
@@ -6029,10 +6038,20 @@ static void sb_collide(Sb *b, const Run *r)
         static const char *const pipeline[KNTWR_COLLIDE_PIPELINE_WORDS] = {
             "uses", "fallbacks", "order_hits", "order_lookups", "packet_reservations", "rank_rejects",
             "dispatches", "dispatch_us", "barrier_us", "between_us", "validation_us", "drain_us",
-            "tracker_dispatch_us", "worker_tracker_rows", "owner_tracker_rows", "extra_chunks"
+            "tracker_dispatch_us", "worker_tracker_rows", "owner_tracker_rows", "extra_chunks",
+            "stream_uses", "stream_fallbacks", "fused_validations", "cross_host_rows", "growth_stops", "enemy_fence_rows",
+            "owner_registry_us", "owner_bin_us", "owner_rank_us", "owner_order_us", "owner_fold_us", "owner_scatter_us",
+            "owner_stores_us", "owner_walk_us", "owner_drain_us", "owner_other_us",
+#define COLLIDE_DISPATCH(name) #name "_dispatches", #name "_dispatch_us", #name "_chunks"
+            COLLIDE_DISPATCH(gather), COLLIDE_DISPATCH(audit), COLLIDE_DISPATCH(cache), COLLIDE_DISPATCH(classify),
+            COLLIDE_DISPATCH(packet), COLLIDE_DISPATCH(incoming), COLLIDE_DISPATCH(reduce), COLLIDE_DISPATCH(commit),
+            COLLIDE_DISPATCH(labels), COLLIDE_DISPATCH(plan), COLLIDE_DISPATCH(bucket), COLLIDE_DISPATCH(validation),
+            COLLIDE_DISPATCH(run)
+#undef COLLIDE_DISPATCH
         };
-        sb_fmt(b, "}, \"pipeline\": {\"enabled\": %s",
-               (r->opt.mask & KNTWR_COLLIDE) && !r->opt.no_collide_pipeline ? "true" : "false");
+        sb_fmt(b, "}, \"pipeline\": {\"enabled\": %s, \"stream_enabled\": %s",
+               (r->opt.mask & KNTWR_COLLIDE) && !r->opt.no_collide_pipeline ? "true" : "false",
+               (r->opt.mask & KNTWR_COLLIDE) && !r->opt.no_collide_stream ? "true" : "false");
         for (i = 0; i < KNTWR_COLLIDE_PIPELINE_WORDS; ++i)
             sb_fmt(b, ", \"%s\": %lu", pipeline[i], (unsigned long)r->last.collide_pipeline_words[i]);
         sb_fmt(b, ", \"per_solver_tick\": {");
@@ -6523,6 +6542,26 @@ static BOOL write_receipt(Run *r, int exit_code)
                r->opt.army_solver_memo && !r->opt.no_army_search && !r->opt.army_storm_census ? "true" : "false", q[50], q[51],
                r->opt.army_samples && r->opt.army_queue_slots && r->opt.army_queue_pack && !r->opt.no_army_limited ? "true" : "false",
                q[52], q[53], q[54], q[55], q[56]);
+        const uint32_t *p = q+KNTWR_ARMY_ORDINARY_BASE;
+        const char *categories[] = {"bounds","fatigue","aggregate","queue_slots","r2","fsm","commands","reissue","other"};
+        sb_fmt(&b, "\"under_1ms_us\": {");
+        for (unsigned i=0; i<_countof(categories); ++i)
+            sb_fmt(&b,"%s\"%s\": %llu",i ? ", " : "",categories[i],((unsigned long long)p[2*i+1]<<32)|p[2*i]);
+        sb_fmt(&b,"}, \"reissue\": {\"calls\": %u, \"men\": %u, \"sum_us\": %llu, \"requests\": %u}, ",
+               p[18],p[19],((unsigned long long)p[21]<<32)|p[20],p[22]);
+        const BOOL batch = r->opt.army_samples && r->opt.army_queue_slots && !r->opt.no_army_batch;
+        const BOOL rows = r->opt.army_samples && !r->opt.no_army_rows;
+        const char *work[] = {"batch","worker_pack","solver_rows","wide_targets"};
+        const BOOL enabled[] = {batch,batch && r->opt.army_queue_pack && !r->opt.no_army_limited,
+                                rows,rows && !r->opt.no_army_targets};
+        for (unsigned i=0; i<_countof(work); ++i)
+            sb_fmt(&b,"\"%s\": {\"enabled\": %s, \"uses\": %u, \"fallbacks\": %u}, ",
+                   work[i],enabled[i] ? "true" : "false",p[23+2*i],p[24+2*i]);
+        sb_fmt(&b,"\"target_max_rows\": %u, \"target_misses\": {",p[41]);
+        const char *reasons[] = {"arguments","too_large","range","busy","cold","input","fp","context","dispatch"};
+        for (unsigned i=0; i<_countof(reasons); ++i)
+            sb_fmt(&b,"%s\"%s\": %u",i ? ", " : "",reasons[i],p[31+i]);
+        sb_fmt(&b,"}, ");
         sb_fmt(&b, "\"targets\": {\"enabled\": %s, \"uses\": %u, \"fallbacks\": %u}, "
                    "\"indexed_search\": {\"enabled\": %s, \"uses\": %u, \"fallbacks\": %u}, \"dominant\": {",
                r->opt.army_samples && !r->opt.no_army_targets ? "true" : "false", q[57], q[58],
@@ -6647,7 +6686,8 @@ static BOOL write_receipt(Run *r, int exit_code)
         for (unsigned i = 0; i < _countof(commit_names); ++i, commit += 2) {
             const BOOL timed = i == KNTWR_COMMIT_linked_validate_us || i == KNTWR_COMMIT_linked_transaction_us ||
                                i == KNTWR_COMMIT_before_node_us || i == KNTWR_COMMIT_after_node_us ||
-                               (i >= KNTWR_COMMIT_tracker_us && i <= KNTWR_COMMIT_roster_us);
+                               (i >= KNTWR_COMMIT_tracker_us && i <= KNTWR_COMMIT_roster_us) ||
+                               (i >= KNTWR_COMMIT_class_us && i <= KNTWR_COMMIT_class_other_us);
             sb_fmt(&b, ",\"%s\":%I64u", commit_names[i], timed ? tail_us(commit, after_hz.QuadPart) : s0_u64(commit));
         }
         sb_fmt(&b, "},\n");
@@ -7867,7 +7907,8 @@ static int install_runtime(Run *r)
                            (r->opt.no_collide_validation_workers ? KNTWR_COLLIDE_NO_VALIDATION_WORKERS : 0u) |
                            (r->opt.no_collide_effect_log ? KNTWR_COLLIDE_NO_EFFECT_LOG : 0u) |
                            (r->opt.no_collide_fused_gather ? KNTWR_COLLIDE_NO_FUSED_GATHER : 0u) |
-                           (r->opt.no_collide_pipeline ? KNTWR_COLLIDE_NO_PIPELINE : 0u);
+                           (r->opt.no_collide_pipeline ? KNTWR_COLLIDE_NO_PIPELINE : 0u) |
+                           (r->opt.no_collide_stream ? KNTWR_COLLIDE_NO_STREAM : 0u);
     r->cfg.va_watch_flags = (r->opt.va_watch ? KNTWR_VA_WATCH : 0u) | (r->opt.army_storm_census ? KNTWR_ARMY_STORM_CENSUS : 0u) |
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
@@ -7878,6 +7919,8 @@ static int install_runtime(Run *r)
                                (r->opt.no_army_limited ? KNTWR_NO_ARMY_LIMITED : 0u) |
                                (r->opt.no_army_targets ? KNTWR_NO_ARMY_TARGETS : 0u) |
                                (r->opt.no_army_index ? KNTWR_NO_ARMY_INDEX : 0u) |
+                               (r->opt.no_army_batch ? KNTWR_NO_ARMY_BATCH : 0u) |
+                               (r->opt.no_army_rows ? KNTWR_NO_ARMY_ROWS : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -8706,6 +8749,7 @@ static void usage(void)
         L"  --no-collide-effect-log            use tracker buckets instead of ordered worker logs (requires contact workers)\n"
         L"  --no-collide-fused-gather          fill the borrowed grid cache in a separate dispatch\n"
         L"  --no-collide-pipeline              disable worklist reuse, packet tiles, extra chunks and tracker run jobs\n"
+        L"  --no-collide-stream                disable pooled worklist ranks, callback streams and cross-host chains\n"
         L"  --va-watch            diagnostic: sample process VA (avail, largest free region, VirtualQuery walk) once a second in every\n"
         L"                        phase incl. battle loading; printed every 10 s and as a ring after a crash (va_watch_words). Default off.\n"
         L"  --va-floor-mib N      total free VA floor in MiB (64..512 in 32 MiB steps, or 1024; default 256). Latches LOCO/COLLIDE fallback.\n"
@@ -8804,6 +8848,7 @@ static void usage(void)
         L"  --no-loco-tile-relinks  Relink stored movers on the tick thread instead of by disjoint cell tile.\n"
         L"  --no-loco-parked-workers  Keep all +628 selectors on the stock path, including ordinary move and battle wrapper.\n"
         L"  --no-loco-fused-stores   Store disjoint movers in a second dispatch after the kernel join.\n"
+        L"  --no-loco-repeat         Always run stationary movers and refresh their grid records.\n"
         L"  --loco-replay-phases  Time 1 in 64 owned replay records on alternate stages. Requires loco + --loco-owned-services; excludes --battle-dod.\n"
         L"                        Receipt: raw sample totals; clock = empty interval; control/profiled = whole replay loops.\n"
         L"  --loco-spatial-census requires loco + --loco-owned-services: read-only spatial-maintenance counts; explicit opt-in, never implied\n"
@@ -8885,6 +8930,8 @@ static void usage(void)
         L"  --no-army-limited     keep the single-swap R2 solver on the tick owner.\n"
         L"  --no-army-targets     keep native ranged target assignment.\n"
         L"  --no-army-index       use the prior prefix search instead of indexing cost rows.\n"
+        L"  --no-army-batch       prepare queue slots separately and pack and rebuild on the owner.\n"
+        L"  --no-army-rows        use original 800-row owner-only solver tables.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -9198,6 +9245,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-collide-effect-log")) o->no_collide_effect_log = TRUE;
         else if (!wcscmp(name, L"--no-collide-fused-gather")) o->no_collide_fused_gather = TRUE;
         else if (!wcscmp(name, L"--no-collide-pipeline")) o->no_collide_pipeline = TRUE;
+        else if (!wcscmp(name, L"--no-collide-stream")) o->no_collide_stream = TRUE;
         else if (!wcscmp(name, L"--va-watch")) o->va_watch = TRUE;
         else if (!wcscmp(name, L"--army-storm-census")) o->army_storm_census = TRUE;
         else if (!wcscmp(name, L"--unit-update-phases")) o->unit_update_phases = TRUE;
@@ -9218,6 +9266,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-army-limited")) o->no_army_limited = TRUE;
         else if (!wcscmp(name, L"--no-army-targets")) o->no_army_targets = TRUE;
         else if (!wcscmp(name, L"--no-army-index")) o->no_army_index = TRUE;
+        else if (!wcscmp(name, L"--no-army-batch")) o->no_army_batch = TRUE;
+        else if (!wcscmp(name, L"--no-army-rows")) o->no_army_rows = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -9317,6 +9367,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-loco-tile-relinks")) o->no_loco_tile_relinks = TRUE;
         else if (!wcscmp(name, L"--no-loco-parked-workers")) o->no_loco_parked_workers = TRUE;
         else if (!wcscmp(name, L"--no-loco-fused-stores")) o->no_loco_fused_stores = TRUE;
+        else if (!wcscmp(name, L"--no-loco-repeat")) o->no_loco_repeat = TRUE;
         else if (!wcscmp(name, L"--loco-shadow")) o->loco_shadow = TRUE;
         else if (!wcscmp(name, L"--ai-ctrl")) feature_options |= KNTWR_AI_CTRL;
         else if (!wcscmp(name, L"--check") || !wcscmp(name, L"--validate-only")) o->validate_only = TRUE;
@@ -9763,7 +9814,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if ((o->collide_contact_shadow || o->collide_contact_workers || o->no_collide_dense_redistribution ||
-         o->no_collide_fused_gather || o->no_collide_pipeline) && !(o->mask & KNTWR_COLLIDE)) {
+         o->no_collide_fused_gather || o->no_collide_pipeline || o->no_collide_stream) && !(o->mask & KNTWR_COLLIDE)) {
         errsay(L"Collision contact and redistribution options require --features collide.\n");
         return -1;
     }
@@ -9880,9 +9931,9 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--loco-cw-shadow and --loco-cw-workers require --features loco and --loco-owned-services.\n");
         return -1;
     }
-    if ((o->no_loco_worker_stores || o->no_loco_tile_relinks || o->no_loco_parked_workers || o->no_loco_fused_stores) &&
+    if ((o->no_loco_worker_stores || o->no_loco_tile_relinks || o->no_loco_parked_workers || o->no_loco_fused_stores || o->no_loco_repeat) &&
         (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
-        errsay(L"--no-loco-worker-stores, --no-loco-tile-relinks, --no-loco-parked-workers and --no-loco-fused-stores require --features loco and --loco-owned-services, and exclude --battle-dod.\n");
+        errsay(L"--no-loco-worker-stores, --no-loco-tile-relinks, --no-loco-parked-workers, --no-loco-fused-stores and --no-loco-repeat require --features loco and --loco-owned-services, and exclude --battle-dod.\n");
         return -1;
     }
     if (o->no_loco_split_replay && (!(o->mask & KNTWR_LOCO) || !o->loco_owned || o->battle_dod)) {
@@ -10013,7 +10064,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                            (r->opt.no_collide_validation_workers ? KNTWR_COLLIDE_NO_VALIDATION_WORKERS : 0u) |
                            (r->opt.no_collide_effect_log ? KNTWR_COLLIDE_NO_EFFECT_LOG : 0u) |
                            (r->opt.no_collide_fused_gather ? KNTWR_COLLIDE_NO_FUSED_GATHER : 0u) |
-                           (r->opt.no_collide_pipeline ? KNTWR_COLLIDE_NO_PIPELINE : 0u);
+                           (r->opt.no_collide_pipeline ? KNTWR_COLLIDE_NO_PIPELINE : 0u) |
+                           (r->opt.no_collide_stream ? KNTWR_COLLIDE_NO_STREAM : 0u);
     r->cfg.va_watch_flags = (r->opt.va_watch ? KNTWR_VA_WATCH : 0u) | (r->opt.army_storm_census ? KNTWR_ARMY_STORM_CENSUS : 0u) |
                             (r->opt.army_storm_sample_ms << KNTWR_ARMY_STORM_SAMPLE_SHIFT) |
                             (r->opt.tick_pcore ? KNTWR_TICK_PCORE : 0u) | (r->opt.tick_core_ab ? KNTWR_TICK_CORE_AB : 0u);
@@ -10024,6 +10076,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                                (r->opt.no_army_limited ? KNTWR_NO_ARMY_LIMITED : 0u) |
                                (r->opt.no_army_targets ? KNTWR_NO_ARMY_TARGETS : 0u) |
                                (r->opt.no_army_index ? KNTWR_NO_ARMY_INDEX : 0u) |
+                               (r->opt.no_army_batch ? KNTWR_NO_ARMY_BATCH : 0u) |
+                               (r->opt.no_army_rows ? KNTWR_NO_ARMY_ROWS : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -10117,6 +10171,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         if (r->opt.no_loco_tile_relinks) say(L"  loco tile relinks: OFF\n");
         if (r->opt.no_loco_parked_workers) say(L"  loco parked workers: OFF\n");
         if (r->opt.no_loco_fused_stores) say(L"  loco fused stores: OFF\n");
+        if (r->opt.no_loco_repeat) say(L"  loco repeat: OFF\n");
         if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
         if (r->opt.brain_stage_census) say(L"  brain stage census: ON (sample serial callbacks every 64 calls; diagnostic timings)\n");
         if (r->opt.unit_update_phases) say(L"  unit update phases: ON (owner-thread direct call timings)\n");

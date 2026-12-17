@@ -181,7 +181,7 @@ void ClosedArms() {
         0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
         0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
         0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4, 0x1333ea4};
-    constexpr U arms = 101 + std::size(nodes), count = 13 * arms;
+    constexpr U arms = 106 + std::size(nodes), count = 13 * arms;
     struct { U clip; float weight; } draw{2, 1.f};
     Actor followed{};
     Init(followed, 0x3141);
@@ -337,8 +337,14 @@ void ClosedArms() {
             a[0xec] = 0; Put(a, 0x1b8, 0x4bu); Put(a, 0x1d8, 0x3cu);
             Put(a, 0x45c, A(world->root.data())); Put(a, 0x468, 1u);
             Put(a, 0x46c, A(&draw)); Put(a, 0x470, 1.f); Put(a, 0x3bc, 0u); break;
+        case 101: Put(a, 0x1ec, A(actors[10].base.a)); break;
+        case 102: Put(a, 0x1ec, A(actors[10].base.a)); Put(a, 0x628, A(provider)); Put(a, 0x62c, 1u); break;
+        case 103: Put(a, 0x22c, A(At(0x1333f0c))); Put(a, 0x260, 10000.f); Put(a, 0x264, 3.f); break;
+        case 104: Put(a, 0x22c, A(At(0x1333ea4))); Put(a, 0x148, 1.f); Put(a, 0x14c, 1.f); break;
+        case 105: Put(a, 0x628, A(&nullOwner)); Put(a, 0x62c, 2u); Put(a, 0x390, 0u);
+            Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) - 4096)); break;
         default: {
-            const U node = nodes[arm - 101];
+            const U node = nodes[arm - 106];
             Put(a, 0x22c, A(At(node)));
             if (node == 0x1333e3c) a[0x29d] = 1;
             if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
@@ -718,6 +724,39 @@ void LinkedBegins() {
                 assert(Get<U>(actors[i].a, 0x39c) == (i ? A(&children[i-1]) : A(&fresh[0])));
             assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         }
+        phase = "exclusive child reissue without relinking";
+        for (U workers : {1u, 3u}) {
+            resetChildren();
+            Put(paths, 0x164, 0u); Put(paths, 0x168, 0u); Put(paths, 0x16c, 0u);
+            for (auto& wrapper : children) {
+                wrapper[6] = wrapper[7] = 0;
+                Put(&wrapper, 0x3c, 12.f); // distinct previous endpoint in the same cell
+            }
+            const auto before = std::to_array(paths);
+            const auto freeBefore = fresh, rootsBefore = prior;
+            StartPool(workers);
+            kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, 0, A(At(0x553420)), nullptr, nullptr, false);
+            kntwr_soldier_tail::Run(A(list), delta, A(&pool), false);
+            Stats words{};
+            words.Read();
+            const auto* counters = words.watcher + KNTWR_SOLDIER_COMMIT_BASE;
+            assert(counters[2*KNTWR_COMMIT_inplace_uses] == n && counters[2*KNTWR_COMMIT_reissue_workers] == n);
+            assert(Get<U>(paths, 0x6f8) == n);
+            Put(paths, 0x6f8, 0u);
+            assert(std::to_array(paths) == before && fresh == freeBefore && prior == rootsBefore);
+            for (U i = 0; i < n; ++i) {
+                auto* a = actors[i].a;
+                assert(Get<U>(a, 0x39c) == A(&children[i]));
+                assert(children[i][4] == (i ? A(&children[i-1]) : A(&prior.back())));
+                assert(children[i][5] == (i+1 < n ? A(&children[i+1]) : 0));
+                CompareBytes(children[i].data()+8, requests[i].data()+8, 0x50, phase);
+                Put(a, 0x39c, A(&fresh[i]));
+                for (U pad : {0x16eu, 0x432u, 0x421u})
+                    std::memcpy(a + pad, submitted[i].a + pad, pad == 0x421 ? 3 : 2);
+                CompareBytes(&submitted[i], &actors[i], sizeof(Actor), phase);
+            }
+            assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        }
     }
     assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
     Put(world->model.data(), 0xb4, 0u); Put(world->model.data(), 0xb8, 0u);
@@ -1071,6 +1110,7 @@ void Combat() {
     struct TrackerImage { B owner[0x2800]; W16 dirty[n+1]; U pairs[3]; };
     TrackerImage trackers[2]{};
     Put(targets[0].a, 0x1f0, A(world->group.data()));
+    Put(targets[0].a, 0x48, 10.5f); Put(targets[0].a, 0x58, .3f);
     Put(targets[1].a, 0x1f0, A(world->group.data()));
     Put(targets[3].a, 0x388, A(trackers[1].owner));
     Put(targets[4].a, 0x388, A(trackers[1].owner));
@@ -1140,6 +1180,12 @@ void Combat() {
         assert(worker[0] + worker[2] == n);
         const auto* commit = stats.watcher + KNTWR_SOLDIER_COMMIT_BASE;
         assert(commit[2*KNTWR_COMMIT_approach_uses] == worker[0]);
+        assert(commit[2*KNTWR_COMMIT_lane_uses] == (worker[0] ? n/2 : 0));
+        assert(commit[2*KNTWR_COMMIT_class_samples] == (n+15)/16);
+        uint64_t parts = 0;
+        for (U part = KNTWR_COMMIT_class_validate_us; part <= KNTWR_COMMIT_class_other_us; ++part)
+            parts += commit[2*part] + (uint64_t(commit[2*part+1]) << 32);
+        assert(parts == commit[2*KNTWR_COMMIT_class_us] + (uint64_t(commit[2*KNTWR_COMMIT_class_us+1]) << 32));
         assert(commit[2*KNTWR_COMMIT_contact_calls] + commit[2*KNTWR_COMMIT_contact_skips] == worker[0] * 10);
         if (!flags) {
             LARGE_INTEGER hz;

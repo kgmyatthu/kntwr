@@ -998,7 +998,11 @@ static void TrackerCases() {
     Put(At(0x150fbc4),0,uint16_t(0x8000));
     for (U i=0;i<f.records.size();++i) {
         B* r=f.records[i].bytes;
-        Put(r,0x388,A(hosts[(i/5)%hosts.size()].object));
+        // Repeated A-B, B-C, C-A pairs in different validation chunks.
+        // Host zero is independent and still observed by the opaque fence.
+        const U group=(i/5)%hosts.size();
+        const U host=group>=1 && group<=3 ? 1+(group+i%5)%3 : group;
+        Put(r,0x388,A(hosts[host].object));
         Put(r,0x1f0,A(r));
         if (i%5>=3) {
             // Two available agents facing one another emit a real 629240 pair.
@@ -1022,9 +1026,9 @@ static void TrackerCases() {
     const auto records=f.records;
     const auto initialHosts=hosts;
     std::vector<B> reference;
-    struct Run { U workers; bool noDense=false,noValidation=false,noLog=false,noPipeline=false; };
+    struct Run { U workers; bool noDense=false,noValidation=false,noLog=false,noPipeline=false,noStream=false; };
     for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true},Run{3,false,false,true},
-                    Run{3,false,false,false,true}}) {
+                    Run{3,false,false,false,true},Run{3,false,false,false,false,true}}) {
         const U workers=run.workers;
         if (workers) StartPool(workers);
         auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers;
@@ -1032,6 +1036,7 @@ static void TrackerCases() {
         bind.no_contact_validation_workers=run.noValidation;
         bind.no_effect_log=run.noLog;
         bind.no_pipeline=run.noPipeline;
+        bind.no_stream=run.noStream;
         Require(S::Start(bind),"tracker stage starts");
         std::copy(records.begin(),records.end(),f.records.begin());
         std::copy(initialHosts.begin(),initialHosts.end(),hosts.begin());
@@ -1056,10 +1061,11 @@ static void TrackerCases() {
         U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
         Require(pipeline[S::DispatchUs]+pipeline[S::BetweenUs]==metrics[S::StageUs] &&
             pipeline[S::BarrierUs]<=pipeline[S::DispatchUs] &&
-            pipeline[S::WorkerTrackerRows]==(logged && !run.noPipeline?640u:0u) &&
-            pipeline[S::OwnerTrackerRows]==(logged && run.noPipeline?640u:0u) &&
+            pipeline[S::WorkerTrackerRows]==(logged && !run.noPipeline?(run.noStream?400u:640u):0u) &&
+            pipeline[S::OwnerTrackerRows]==(logged?(run.noPipeline?640u:run.noStream?240u:0u):0u) &&
+            pipeline[S::CrossHostRows]==(logged && !run.noPipeline && !run.noStream?192u:0u) &&
             (run.noPipeline ? pipeline[S::PacketReservations]==1280 : pipeline[S::PacketReservations]<1280),
-            "pipeline groups same-host rows across log chunks and preserves exact demand");
+            "exclusive components publish cross-host runs across log chunks and preserve exact demand");
         Require(effects[S::LogUses]==(logged?640u:0u) && effects[S::LogFallbacks]==1280-effects[S::LogUses] &&
             effects[S::SerialContacts]==(logged?640u:workers?4+stale:1280u) && effects[S::OpaqueContacts]==4 &&
             effects[S::TrackerOnly]+effects[S::WriteContacts]+effects[S::AvoidContacts]==1276 &&
@@ -1087,6 +1093,54 @@ static void TrackerCases() {
     C::FreeBitset(fenceBits,C::kStockAvoidBitsetBytes);
     Put(At(0x150fbc4),0,bias);
 }
+// The last 256 rows are a second dispatchable window in the bounded path.
+static void MultiWindowCases() {
+    namespace S=kntwr_collide;
+    currentCase="tracker stream spanning the legacy 8192-row boundary";
+    Fixture f(ClusterWorld(12));
+    MakeLand(f);
+    struct Host { B object[0x74c+0x2034]; uint16_t keys[512]; };
+    std::vector<Host> hosts(4);
+    for (auto& host:hosts) {
+        Put(host.object,0x74c+0x2028,U(512));
+        Put(host.object,0x74c+0x2030,A(host.keys));
+    }
+    for (U i=0;i<f.records.size();++i) {
+        B* r=f.records[i].bytes;
+        Put(r,0x388,A(hosts[(i/12)%hosts.size()].object));
+        Put(r,0x1f0,A(r));
+    }
+    Put(f.manager.data(),0x1f0,U(65538));
+    const auto records=f.records;
+    const auto initial=hosts;
+    std::vector<Host> expected;
+    std::vector<Record> soldiers;
+    U bounded=0;
+    for (U mode:{0u,4u,1u,3u}) {
+        const U workers=mode==4?3:mode;
+        if (workers) StartPool(workers);
+        auto bind=Binding(workers); bind.contact_mode=kntwr_contact::ModeWorkers; bind.no_stream=mode==4;
+        Require(S::Start(bind),"multi-window tracker stage starts");
+        std::copy(records.begin(),records.end(),f.records.begin());
+        std::copy(initial.begin(),initial.end(),hosts.begin());
+        ActivateFixture(f);
+        Require(S::GrowContactStorage(f.manager.data(),8448),"grow past the initial 8192 packets");
+        Execute(f,false);
+        U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
+        if (!workers) { expected=hosts; soldiers=f.records; }
+        else {
+            Require(!memcmp(hosts.data(),expected.data(),hosts.size()*sizeof(Host)) &&
+                !memcmp(soldiers.data(),f.records.data(),soldiers.size()*sizeof(Record)) &&
+                pipeline[S::WorkerTrackerRows]==8448,"both windows preserve serial tracker order and soldier bytes");
+            if (bind.no_stream) bounded=pipeline[S::Dispatches];
+            else Require(bounded==11 && pipeline[S::Dispatches]==8 && pipeline[S::FusedValidations]==1,
+                "two validation and two tracker dispatches reduce to one tracker dispatch");
+        }
+        S::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"multi-window tracker pool drains");
+        ++cases;
+    }
+}
 static void EnemyTrackerCases() {
     namespace C=kntwr_contact;
     namespace S=kntwr_collide;
@@ -1111,10 +1165,11 @@ static void EnemyTrackerCases() {
     }
     const auto records=f.records;
     std::vector<B> reference;
-    for (U mode:{0u,1u,3u,4u}) {
-        const U workers=mode==4?3:mode;
+    for (U mode:{0u,1u,3u,4u,5u}) {
+        const U workers=mode>=4?3:mode;
         if (workers) StartPool(workers);
         auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers; bind.no_effect_log=mode==4;
+        bind.no_stream=mode==5;
         Require(S::Start(bind),"enemy tracker stage starts");
         std::copy(records.begin(),records.end(),f.records.begin());
         std::memset(hosts,0,sizeof hosts);
@@ -2962,6 +3017,7 @@ int main(int argc, char** argv) {
     LandPlanCases(false);
     LandPlanCases(true);
     TrackerCases();
+    MultiWindowCases();
     EnemyTrackerCases();
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);

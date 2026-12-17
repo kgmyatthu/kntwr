@@ -1231,7 +1231,7 @@ static void HighTrackerIdentity(World& w) {
     U fastAppends=0;
     const U capacity=Get<U>(tracker,0x2028);
     Put<U>(tracker,0x2028,2);
-    std::thread([&] { C::TrackRun(bound,rows,3,prefix,fastAppends); }).join();
+    std::thread([&] { C::TrackRun(bound,bound,rows,3,prefix,fastAppends); }).join();
     Require(prefix.completed==1 && fastAppends==2 && !prefix.fault &&
         Get<U>(tracker,0x202c)==2,"in-capacity prefix stops before touching the next row");
     Put<U>(tracker,0x2028,capacity);
@@ -1239,6 +1239,23 @@ static void HighTrackerIdentity(World& w) {
         "owner finishes the untouched suffix and publishes every tail exactly once");
     reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
     ops=tails=0;
+    alignas(4) B second[0x2034]{};
+    uint16_t secondKeys[2]{};
+    Put<U>(second,0x2030,A(secondKeys));
+    C::Tracker other{};
+    Require(C::BindTracker(other,A(second),true),"bind independent second tracker");
+    C::EffectRun cross=runs[0];
+    fastAppends=0;
+    std::thread([&] { C::TrackRun(bound,other,rows,3,cross,fastAppends); }).join();
+    Require(!cross.completed && !fastAppends && !Get<U>(tracker,0x202c) && !Get<U>(tracker,0x20),
+        "growth on the second host leaves the first bitmap and list untouched");
+    Put<U>(second,0x2028,2);
+    std::thread([&] { C::TrackRun(bound,other,rows,3,cross,fastAppends); }).join();
+    Require(cross.completed==3 && fastAppends==2 && Get<U>(tracker,0x202c)==1 && Get<U>(second,0x202c)==1 &&
+        kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),65537,0) &&
+        kntwr_query_seen(reinterpret_cast<U*>(second+0x20),1,0),"exclusive cross-host chain preserves opposite full keys");
+    reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
+    reinterpret_cast<Clear>(Va(0x542aa0))(second + 0x20);
     C::Sample(before); Put<U>(tracker,0x2030,0);
     Require(log.runs==1 && !C::ApplyEffects(st,rows,runs,log,true,ops,tails),"ordered log reports append faults");
     C::Sample(after);

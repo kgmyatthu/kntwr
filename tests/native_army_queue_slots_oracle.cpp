@@ -279,6 +279,8 @@ void Search(U workers, U n, U width=40) {
             U eax = 0;
             swaps.clear();
             env.observeSwap = &Observe;
+            env.rows = policy==ns::kIndexed ? &qs::RowDispatch::Run : nullptr;
+            env.rowContext = &qs::solverRows;
             const auto outcome = ns::SolveWith(policy, false, *workspace, env, ctx, actual.data(), actual.data()+n,
                                                limit, threshold, &eax, &cost);
             if (n > ns::kMaxM) {
@@ -330,7 +332,7 @@ void Targets(U workers, U n) {
     const auto native = reinterpret_cast<Solve>(NativeAddress(0x502C50));
     Mock m;
     Build(HandCase("targets",std::vector<uint8_t>(n,kNormal),0,1,-1,1),m);
-    auto* w = ns::CreateWorkspace();
+    auto* w = ns::CreateTargetWorkspace();
     Check(w != nullptr,"target workspace");
     ns::Env env{};
     env.angleTable = reinterpret_cast<float*>(NativeAddress(0x176CFF8));
@@ -346,6 +348,10 @@ void Targets(U workers, U n) {
     *const_cast<int32_t*>(env.listGuard)=INT_MIN;
     const float ctx[]={0,FLT_MAX};
     std::vector<Entry> rows(n);
+    U empty=0;
+    const U expectedEmpty=native(ctx,nullptr,nullptr,nullptr,0,FLT_MAX);
+    Check(ns::SolveTargets(ns::kIndexed,*w,env,ctx,nullptr,nullptr,&empty,nullptr)==ns::kSolved &&
+          empty==expectedEmpty && !env.listGlobal[1],"empty target list preserves completion and list state");
     uint8_t weapon[0x68]{};
     Put<U>(m.unit,0xE30,Addr(weapon));
     Put<float>(weapon,0x64,0.4f);
@@ -362,6 +368,7 @@ void Targets(U workers, U n) {
         Put<U>(m.unit,0xDC0,variant ? 14u : 0u);
         for (U i=0; i<n; ++i)
             rows[i]={variant && i>=n-11 ? 0 : Addr(m.men[i]),Addr(m.men[(n-1-i)%(variant ? n : n-5)]),-1};
+        if (variant) rows[3].slot=0;
         auto reference=rows;
         const auto t=phases::Clock();
         const U expected=native(ctx,nullptr,reference.data(),reference.data()+n,0,FLT_MAX);
@@ -374,8 +381,10 @@ void Targets(U workers, U n) {
             ns::Counters cost{};
             swaps.clear();
             env.observeSwap=&Observe;
+            env.rows = policy==ns::kIndexed ? &qs::RowDispatch::Run : nullptr;
+            env.rowContext = &qs::solverRows;
             const auto out=ns::SolveTargets(policy,*w,env,ctx,actual.data(),actual.data()+n,&eax,&cost);
-            if (n>ns::kMaxM) {
+            if (n>ns::kMaxTargets) {
                 Check(out==ns::kFallback && cost.fallback==ns::kReasonTooLarge &&
                       !memcmp(actual.data(),rows.data(),n*sizeof(Entry)),"oversized targets refuse cleanly");
                 eax=native(ctx,nullptr,actual.data(),actual.data()+n,0,FLT_MAX);
@@ -386,18 +395,84 @@ void Targets(U workers, U n) {
             else Check(sequence==swaps && iterations==cost.iterations && cost.swaps==swaps.size(),"target ordered swaps");
             env.observeSwap=nullptr;
             uint64_t best=UINT64_MAX;
-            if (n<=ns::kMaxM) for (U rep=0; rep<3; ++rep) {
+            if (n<=ns::kMaxTargets) for (U rep=0; rep<3; ++rep) {
                 actual=rows;
                 const auto start=phases::Clock();
                 ns::SolveTargets(policy,*w,env,ctx,actual.data(),actual.data()+n,&eax,&cost);
                 best=(std::min)(best, phases::Clock()-start);
             }
             printf("targets workers=%u n=%u variant=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
-                   workers,n,variant,U(policy),stock,n>ns::kMaxM ? stock : sm::Micros(best),iterations,cost.swaps);
+                   workers,n,variant,U(policy),stock,n>ns::kMaxTargets ? stock : sm::Micros(best),iterations,cost.swaps);
         }
     }
     env.listGlobal[0]=env.listGlobal[2]=0;
     ns::DestroyWorkspace(w);
+}
+// Enter the mapped and relocated order loops after slot generation. Mirror the
+// 584E10 frame, including its saved registers, slot vector and current cursor.
+__declspec(naked) void __fastcall Issue(U loop, U command, U force) {
+    __asm {
+        sub esp,0xec
+        push esi
+        push edi
+        mov edi,edx
+        mov eax,[edi+4]
+        mov eax,[eax+0x18]
+        mov [esp+0x8c],eax
+        mov eax,[edi+0x34]
+        mov [esp+0xd0],eax
+        mov eax,[edi+0x38]
+        mov [esp+0xd4],eax
+        mov eax,[edi+0x80]
+        mov [esp+0x48],eax
+        mov dword ptr [esp+0xe0],0x3f800000
+        mov dword ptr [esp+0x60],0x40000000
+        mov dword ptr [esp+0x70],42
+        jmp ecx
+    }
+}
+void Reissue(U workers,U n) {
+    Fixture f;
+    f.Init(n,true);
+    auto& m=f.m;
+    U display[0x23a4/4]{}, model[0xb8/4]{};
+    model[0xb0/4]=Addr(display);
+    Put<U>(m.tickObj,8,Addr(model));
+    Put<uint8_t>(m.cmdObj,0x3c,1);
+    for(auto* p:m.men) {
+        Put<U>(p,0x2cc,Addr(p));
+        Put<U>(p,0x28,Addr(m.tickObj));
+        Put<U>(p,0x2d4,NativeAddress(0x13493b8));
+        Put<uint8_t>(p,0x35b,1);
+    }
+    std::vector<uint8_t> expected(n*0x90);
+    const U before=sm::counts[sm::Requests];
+    for(U loop : {NativeAddress(0x5850cd),Addr(phases::code+phases::ordersOffset+(0x5850cd-0x584e10))}) {
+        uint64_t best=UINT64_MAX;
+        for(U rep=0;rep<8;++rep) {
+            auto* slots=static_cast<uint8_t*>(HostAlloc(36*n,nullptr));
+            memset(slots,0,36*n);
+            for(U i=0;i<n;++i) {
+                slots[36*i]=1;
+                Put<float>(slots,36*i+4,1.f*i);
+                Put<float>(slots,36*i+12,2.f*i);
+            }
+            Put<U>(m.cmdObj,0x80,Addr(slots));
+            model[0x5c/4]=31;
+            const auto start=phases::Clock();
+            Issue(loop,Addr(m.cmdObj),0);
+            best=(std::min)(best,phases::Clock()-start);
+            Check(model[0x5c/4]==31+n,"reissue global sequence advanced once per soldier");
+            for(U i=0;i<n;++i) {
+                const auto* p=m.men[i]+0x2cc;
+                Check(Get<U>(p,12)==31+i && Get<float>(p,0x28)==float(i) && p[0x8f]==1,"ordered request and latch");
+                if(loop==NativeAddress(0x5850cd)) memcpy(expected.data()+0x90*i,p,0x90);
+                else Check(!memcmp(expected.data()+0x90*i,p,0x90),"relocated and native soldier request bytes");
+            }
+        }
+        printf("reissue workers=%u men=%u stock=%u us=%llu\n",workers,n,U(loop==NativeAddress(0x5850cd)),sm::Micros(best));
+    }
+    Check(sm::counts[sm::Requests]==before+8*n,"per-loop request tally");
 }
 void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     Fixture stock, live;
@@ -410,7 +485,7 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     U army[0x1B0/4]{}, unit = Addr(live.m.unit);
     army[0xF0/4] = 1; army[0xF4/4] = Addr(&unit);
     qs::limited = true;
-    qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    qs::BeginBatch(Addr(army), &ntw_pool_dispatch, Addr(&pool));
     if (n <= ntw_solver::kMaxM) {
         Check(qs::count == 1, "R2 projection");
         const auto& job = qs::jobs[0];
@@ -434,14 +509,15 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
             }
         }
         qs::End();
-        qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+        qs::BeginBatch(Addr(army), &ntw_pool_dispatch, Addr(&pool));
         Check(job.active && job.swap.a != job.swap.b, "predicted a real best-improvement swap");
         if (repeat) Check(job.prefix == 3, "anchored rows followed by the selected man");
         if (changed) for (auto* f : {&stock, &live}) Put<float>(f->m.men[n-3], 0x48, -1000);
-    } else Check(!qs::count, "over-cap stays native");
+    } else Check(qs::count == 1 && !qs::jobs[0].ready, "over-cap projection refused by worker");
     DumpResult a, b;
     stock.Run(NativeAddress(0x581AE0), a, true);
     const U used = sm::counts[sm::Limited], missed = sm::counts[sm::LimitedFallback], distance = sm::counts[sm::Distance];
+    const U packed=sm::counts[sm::Packed];
     qs::command = Addr(live.m.cmdObj);
     live.Run(Addr(phases::code + phases::r2Offset), b, true);
     const auto diff = Diff(a,b);
@@ -450,9 +526,67 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
         Check(sm::counts[sm::Limited] == used + !changed && sm::counts[sm::LimitedFallback] == missed + changed,
               "worker solve validates every man, not just projection");
         Check(sm::counts[sm::Distance] == distance+!changed, "post-swap distance requires current poses");
+        Check(sm::counts[sm::Packed] == packed+!changed, "validated worker role partition publishes once");
     }
     qs::End();
     qs::limited = false;
+}
+// Compare the previous two work lists and the unit batch on the same mapped
+// 581AE0s. Include the worker barrier, exclude building fixtures and snapshots.
+void BatchCost(ntw_pool& pool, U workers, U n) {
+    constexpr U units=12;
+    Fixture live[units];
+    U army[0x1B0/4]{}, roster[units]{};
+    army[0xF0/4]=units;
+    army[0xF4/4]=Addr(roster);
+    std::vector<U> list(n);
+    ResetList();
+    auto* scratch=reinterpret_cast<U*>(NativeAddress(0x14A40A4));
+    scratch[0]=n; scratch[2]=Addr(list.data());
+    qs::limited=true;
+    for (U i=0;i<units;++i) {
+        auto& m=live[i].m;
+        live[i].Init(n,false);
+        roster[i]=Addr(m.unit);
+        Put<U>(m.formation,0x51C,n);
+        Put<U>(m.formation,0x524,Addr(std::calloc(n,12)));
+        Put<U>(m.unit,0x2cc,n);
+        Put<U>(m.unit,0x2d0,Addr(m.menArray));
+        Put<U>(m.unit,0x14,Addr(m.tickObj));
+    }
+    g_genM=n;
+    s_argCount=0;
+    s_fn=Addr(phases::code+phases::r2Offset);
+    uint64_t best=UINT64_MAX, owner=0;
+    for (U rep=0;rep<12;++rep) {
+        for (auto& f:live) {
+            auto& m=f.m;
+            Put<U>(m.cmdObj,0x30,0);
+            Put<U>(m.cmdObj,0x38,0);
+            Put<U>(m.cmdObj,0x7c,0);
+            memcpy(m.menArray,m.men.data(),n*4);
+        }
+        const U used=sm::counts[sm::Limited];
+        const auto begin=phases::Clock();
+        if(sm::batch) qs::BeginBatch(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+        else {
+            qs::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+            sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+        }
+        const auto barrier=phases::Clock();
+        for(auto& f:live) {
+            s_F=qs::command=Addr(f.m.cmdObj);
+            ChainStub();
+        }
+        const auto end=phases::Clock();
+        if(end-begin<best) { best=end-begin; owner=end-barrier; }
+        Check(sm::counts[sm::Limited]==used+units,"each warm unit consumes one worker result");
+        qs::End(); sm::End();
+    }
+    printf("batch workers=%u men=%u units=%u enabled=%u prepare_us=%llu owner_us=%llu total_us=%llu\n",
+           workers,n,units,U(sm::batch),sm::Micros(best-owner),sm::Micros(owner),sm::Micros(best));
+    ResetList();
+    qs::limited=false;
 }
 void Stage(U workers, bool timed) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
@@ -462,6 +596,8 @@ void Stage(U workers, bool timed) {
         reinterpret_cast<U>(&CreateThread), reinterpret_cast<U>(&ntw_pool_worker_start)}};
     Check(ntw_pool_init(&pool, &cfg) == NTW_POOL_OK, "pool start");
     Check(sm::Start(g_delta, true), "worker summaries");
+    sm::batch = !timed;
+    qs::solverRows={&ntw_pool_dispatch,Addr(&pool)};
     Check(qs::Start(g_delta, true, g_clones.entries[KNTWR_CLONE_SOLVER_57AFC0]), "queue workspace");
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
                         timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance)) != 0, "private routes");
@@ -475,7 +611,7 @@ void Stage(U workers, bool timed) {
     live[4].Forced();
     army[0xF0/4] = 3; army[0xF4/4] = Addr(units);
     army[0x1A4/4] = 3; army[0x1A8/4] = Addr(units+3);
-    qs::Begin(Addr(army), &ntw_pool_dispatch, Addr(&pool));
+    (sm::batch ? qs::BeginBatch : qs::Begin)(Addr(army), &ntw_pool_dispatch, Addr(&pool));
     Check(qs::count == 5, "five projections across both unit lists");
     for (U i = 0; i < 5; ++i) {
         Fixture stock;
@@ -519,10 +655,21 @@ void Stage(U workers, bool timed) {
             // stressing the same ~88k iterations as the peak formation solve.
             if (n==790) Search(workers,420,420);
             Targets(workers,n);
+            Reissue(workers,n);
             Limited(pool,n,false);
         }
         Limited(pool,200,true);
         Limited(pool,790,false,true);
+        for (bool batch : {true,false}) {
+            if (!batch) {
+                phases::Stop();
+                sm::batch=false;
+                Check(phases::Start(NativeAddress(0x581F30),g_delta,g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
+                    false,&qs::Generate,Addr(&qs::Forced),Addr(&qs::Distance))!=0,"clean opt-out paths");
+            }
+            BatchCost(pool,workers,200);
+            BatchCost(pool,workers,790);
+        }
     }
     phases::Stop(); qs::Stop(); sm::Stop();
     Check(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "pool stop");

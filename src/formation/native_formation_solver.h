@@ -44,6 +44,10 @@ namespace ntw_solver {
 // activation, never per solve) and is ~5.2 MiB (see WorkspaceBytes(); the two eager cost tables of (kMaxM+4) x (kMaxM+4)
 // floats dominate).
 constexpr uint32_t kMaxM = 800;
+// Ranged rows count the larger of two lists, not the firing formation.
+constexpr uint32_t kMaxTargets = 2*kMaxM;
+struct Workspace;
+using CostRowDispatcher = bool (*)(void* context, Workspace&, uint32_t fourRowBlocks);
 
 struct Entry12 {               // live 12-byte entry; 0 = null pointer
     uint32_t man;
@@ -63,6 +67,8 @@ struct Env {                   // every address already relocated
     const int32_t* listGuard;  // &[0x14A40B0]  thread-safe-static guard of the list (native init path when > epoch)
     const uint32_t* tlsIndex;  // &[0x1841BB8]  the image's _tls_index slot (epoch = [[fs:2C] + index*4] + 8)
     void (*observeSwap)(uint32_t worstSlot, uint32_t otherSlot) = nullptr; // oracle: compare ordered swaps
+    CostRowDispatcher rows = nullptr;
+    void* rowContext = nullptr;
 };
 
 struct Counters {              // all per call; evals = native-equivalent 0x5281D0 calls
@@ -99,7 +105,8 @@ enum FallbackReason : uint32_t {
     kReasonShape = 9,          // owned gathered ids exceed the declared snapshot bounds
 };
 
-struct Workspace;              // owner-private buffers (capacity kMaxM); one per solving thread
+Workspace* CreateTargetWorkspace(); // only the owner of 502C50 needs wider tables
+uint64_t TargetWorkspaceBytes();
 Workspace* CreateWorkspace();  // nullptr if the allocation fails
 void DestroyWorkspace(Workspace*);
 uint64_t WorkspaceBytes();     // sizeof(Workspace) (~11.4 MiB)
@@ -112,7 +119,6 @@ Workspace* BindWorkspace(void* memory, uint64_t bytes);
 // Synchronous coarse row-fill seam. Each block owns FOUR T rows and the corresponding FOUR TT columns. Dispatch must
 // finish every block exactly once before returning true; false fails the owned solve without replay or entry publication.
 // A null dispatcher executes the identical row computation serially. Fill is valid only during the dispatch callback.
-using CostRowDispatcher = bool (*)(void* context, Workspace&, uint32_t fourRowBlocks);
 bool FillCostRowBlocks(Workspace&, uint32_t beginBlock, uint32_t endBlock);
 
 enum Outcome : int { kSolved = 0, kFallback = 1 };   // kFallback: nothing written, caller runs native 0x502770

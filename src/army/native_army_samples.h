@@ -23,7 +23,10 @@ enum Word : U { Bounds, BoundsFallback, Fatigue, FatigueFallback, Aggregate, Agg
     Search = Histogram + 15, SearchFallback, Limited, LimitedFallback,
     DistanceNoVector, DistanceOrder, DistanceEnvironment, Target, TargetFallback, Index, IndexFallback,
     OtherChild, OtherChildUs, RelayoutChild, RelayoutChildUs, Dominant,
-    Words = Dominant + 2*KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE };
+    Ordinary = Dominant + 2*KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE,
+    Reissues = Ordinary + 18, ReissueMen, ReissueUs, ReissueUsHi, Requests,
+    Batch, BatchFallback, Packed, PackedFallback, ParallelRows, SerialRows, WideTargets, WideFallback,
+    TargetReason, LargestTarget = TargetReason + 10, Words };
 static_assert(Words == KNTWR_ARMY_SAMPLE_WORDS);
 inline std::atomic<U> counts[Words];
 inline void Add(Word w) {
@@ -39,12 +42,26 @@ inline U calls[5];
 inline uint64_t Micros(uint64_t q) { return q / frequency * 1000000 + q % frequency * 1000000 / frequency; }
 struct SlowRow { U va, n, men; uint64_t q, solver; };
 inline SlowRow slow[2][KNTWR_ARMY_DOMINANT_ROWS];
+enum Part : U { CheckBounds, CheckFatigue, Geometry, Slots, R2, Fsm, Command, Reissue, Other, Parts };
+inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
+inline bool batch;
+inline uint64_t Clock() { LARGE_INTEGER now; QueryPerformanceCounter(&now); return now.QuadPart; }
+inline void BeginUnit() { memset(current,0,sizeof current); }
 inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     const auto scaled = q * 10000;
     const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
     ++calls[i];
     duration[i] += q;
-    if (i < 2) return;
+    if (i < 2) {
+        uint64_t left = q;
+        for (U k=0; k<Other; ++k) {
+            const auto part = current[k] < left ? current[k] : left;
+            ordinary[k] += part;
+            left -= part;
+        }
+        ordinary[Other] += left;
+        return;
+    }
     auto& rows = slow[i >= 3];
     U k = 0;
     while (k < _countof(rows)-1 && rows[k].n && rows[k].va != va) ++k;
@@ -57,6 +74,13 @@ inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     row.men += men;
 }
 inline void PublishDurations() {
+    auto storeTime = [](U at, uint64_t q) {
+        const auto us = Micros(q);
+        counts[at].store(U(us),std::memory_order_relaxed);
+        counts[at+1].store(U(us>>32),std::memory_order_relaxed);
+    };
+    for (U k=0; k<Parts; ++k) storeTime(Ordinary+2*k,ordinary[k]);
+    storeTime(ReissueUs,reissueTicks);
     for (U i = 0; i < 5; ++i) {
         const uint64_t us = Micros(duration[i]);
         counts[Histogram+3*i].store(calls[i], std::memory_order_relaxed);
@@ -97,6 +121,7 @@ struct Roster {
 struct Unit {
     Roster roster;
     U model, limits[4], sumA, sumB;
+    U formEnd, slotEnd;
     bool inside, getters;
 };
 struct Record { U man, x, z, angle, radius, a, b; };
@@ -122,6 +147,9 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(calls, 0, sizeof calls);
     memset(duration, 0, sizeof duration);
     memset(slow, 0, sizeof slow);
+    memset(ordinary, 0, sizeof ordinary);
+    reissueTicks = 0;
+    batch = false;
     tick = 0;
     if (enabled) storage = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     return !enabled || storage;
@@ -209,7 +237,7 @@ inline void __fastcall Compute(void*, U i) {
     __asm fldcw cw
     _mm_setcsr(saved);
 }
-inline void Begin(U army, Dispatch dispatch, U pool) {
+inline void Prepare(U army) {
     End();
     mxcsr = _mm_getcsr() & ~63u; control = Control();
     if ((mxcsr & 0x1F80) != 0x1F80 || (control & 63) != 63) return;
@@ -225,8 +253,12 @@ inline void Begin(U army, Dispatch dispatch, U pool) {
                     if (f && D(f) == delta + 0x13211D8 && D(f + 0x18)) formKeys[formCount++] = f + 0x62C;
                 }
             }
+            storage->units[unitCount-1].formEnd = formCount;
         }
     }
+}
+inline void Begin(U army, Dispatch dispatch, U pool) {
+    Prepare(army);
     if (unitCount) dispatch(pool, reinterpret_cast<U>(&Compute), unitCount + formCount, storage);
 }
 inline Unit* FindUnit(U u) {
@@ -239,6 +271,22 @@ inline bool Inside(U u) {
         !memcmp(j->limits, reinterpret_cast<void*>(j->model + 0x84), sizeof j->limits) && Environment() && j->roster.Matches(u + 0x2CC);
     Add(hit ? Bounds : BoundsFallback);
     return hit;
+}
+// Cover the native reset branch and the full on-miss getter loop too.
+inline uint64_t fatigueBegin;
+inline void __fastcall BeginFatigue(U unit) {
+    fatigueBegin = Clock();
+    *reinterpret_cast<U*>(unit+0xC74)=0;
+}
+inline void EndFatigue() {
+    current[CheckFatigue] += Clock()-fatigueBegin;
+}
+inline __declspec(naked) void FatigueExit() {
+    __asm {
+        call EndFatigue
+        cmp dword ptr [ebx + 0x930], 0
+        ret
+    }
 }
 inline bool __fastcall Average(U u) {
     Unit* j = FindUnit(u);

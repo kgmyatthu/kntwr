@@ -260,6 +260,9 @@ enum FusionWord : uint32_t {
     FusionStored, FusionFallbacks, FusionRestored, FusionParents, FusionEarlyChildren,
     OwnerGuarded, OwnerDuplicate, OwnerRelocating, OwnerChild, OwnerOther, FusionWordCount
 };
+enum RepeatWord : uint32_t {
+    RepeatHits, RepeatMisses, RepeatGrid, RepeatPoolUs, RepeatBarrierUs, RepeatJoinUs, RepeatFoldUs, RepeatCpuUs, RepeatWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -367,6 +370,7 @@ struct Binding {
     bool no_tile_relinks;
     bool no_parked_workers;
     bool no_fused_stores;
+    bool no_repeat;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -394,7 +398,8 @@ void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
 void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr,
-                      uint32_t tick[TickPassWordCount] = nullptr, uint32_t fusion[FusionWordCount] = nullptr);
+                      uint32_t tick[TickPassWordCount] = nullptr, uint32_t fusion[FusionWordCount] = nullptr,
+                      uint32_t repeat[RepeatWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);

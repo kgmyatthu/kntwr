@@ -1197,19 +1197,22 @@ EffectLog LogEffects(const Stage& st,const EffectRow* rows,U count,EffectRun* ru
     }
     return log;
 }
-void TrackRun(const Tracker& tracker,const EffectRow* rows,U count,EffectRun& run,U& appends) {
-    const U address=tracker.address;
+void TrackRun(const Tracker& left,const Tracker& right,const EffectRow* rows,U count,EffectRun& run,U& appends) {
+    const U a=left.address,b=right.address;
     U calls=0;
     __try {
-        const U capacity=L<U>(address,0x2028);
+        const U capacityA=a?L<U>(a,0x2028):0,capacityB=b && b!=a?L<U>(b,0x2028):0;
         for (;run.completed<count;++run.completed) {
-            // At most two appends. Stop *before* setting a visited bit if either
-            // could grow: this row and all later runs for the host stay ordered.
-            const U used=L<U>(address,0x202c);
-            if (used>=capacity || capacity-used<2) break;
+            // Check both capacities before changing either bitmap. A shared destination
+            // needs two free slots. Growth and the dependent suffix stay on the owner.
+            if (a) {
+                const U used=L<U>(a,0x202c);
+                if (used>=capacityA || (a==b && capacityA-used<2)) break;
+            }
+            if (b && b!=a && L<U>(b,0x202c)>=capacityB) break;
             const Plan& p=*rows[run.completed].plan;
-            appends+=TrackBound<true>(address,p.keyS,tracker.bank,calls);
-            appends+=TrackBound<true>(address,p.keyR,tracker.bank,calls);
+            if (a) appends+=TrackBound<true>(a,p.keyS,left.bank,calls);
+            if (b) appends+=TrackBound<true>(b,p.keyR,right.bank,calls);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // A partial row cannot be retried, even if only the visited bit changed.

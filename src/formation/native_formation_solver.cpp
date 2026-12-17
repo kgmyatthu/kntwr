@@ -119,10 +119,10 @@ StepResult LimitedStep(StepRow* rows, const float* xz, uint32_t n, const float* 
     return {worst, best};
 }
 
-constexpr uint32_t kPad = kMaxM + 8;            // list-order arrays: whole 8-lane blocks readable past the live length
-constexpr uint32_t kS = (kMaxM + 1u + 3u) & ~3u;   // stride == rows of the kSimd tables (>= kMaxM + 1, multiple of 4)
+constexpr uint32_t kPad = kMaxTargets + 8;
+constexpr uint32_t kS = (kMaxTargets + 4u) & ~3u;
 constexpr uint32_t kP = 2048;                   // leaves of the worst-scan tournament tree (power of two >= kMaxM)
-static_assert(kP >= kMaxM && (kP & (kP - 1)) == 0, "tournament tree capacity");
+static_assert(kP >= kMaxTargets && (kP & (kP - 1)) == 0, "tournament tree capacity");
 static_assert(kMaxM < 65535u, "list positions / tournament-tree entries are uint16_t");
 
 struct Workspace {
@@ -141,26 +141,38 @@ struct Workspace {
     alignas(16) float gsx[kS], gsz[kS];
     alignas(16) uint32_t ghs[kS];
     // shared scalar / SIMD state
-    uint32_t manPtr[kMaxM];       // original man pointer of man index a (entry position at solve start)
-    ManRec man[kMaxM];
-    SlotRec slot[kMaxM];
-    int32_t curMan[kMaxM];        // entry position -> current man index, -1 = null man
-    float cost[kMaxM];            // native entry.cost
+    uint32_t manPtr[kMaxTargets];
+    ManRec man[kMaxTargets];
+    SlotRec slot[kMaxTargets];
+    int32_t curMan[kMaxTargets];
+    float cost[kMaxTargets];
     float eff[kMaxM];             // slot != null ? cost : def (the value both scalar solver passes read)
-    uint8_t hasSlot[kMaxM];
+    uint8_t hasSlot[kMaxTargets];
     uint16_t list[kMaxM];         // private copy of the 0x14A40AC list (entry positions), scalar loop
     uint32_t valid[(kMaxM * kMaxM + 31u) / 32u];   // census: distinct-pair bitset, key = a * m + s (scalar loop)
-    alignas(16) float table[kS * kS];   // kSimd T[man id][slot] (row stride S): cost, or def for a null man / null slot
-    alignas(16) float tableT[kS * kS];  // kSimd TT[slot][man id] = T transposed
+    // Keep the two dense tables immediately after this header. Ordinary
+    // worker workspaces retain the 800-row budget.
+    float *table, *tableT;
+    uint32_t capacity;
+    void BindTables(uint32_t maxRows) {
+        capacity = maxRows;
+        table = reinterpret_cast<float*>(this+1);
+        const uint32_t stride = (maxRows+4u) & ~3u;
+        tableT = table + stride*stride;
+    }
     // Immutable row-fill description while the synchronous dispatcher is running.
     uint32_t rowM, rowStride, rowBlocks;
     float rowZero, rowOne, rowWeight, rowDefault;
     bool rowOwned, targets;
-    float facing[kMaxM];
-    uint8_t moved[(kMaxM+7)/8]; // list blocks whose slot order changed on swap-removal
+    float facing[kMaxTargets];
+    uint8_t moved[(kMaxTargets+7)/8]; // list blocks whose slot order changed on swap-removal
     uint8_t rowDone[kS / 4];
 };
-static_assert(sizeof(Workspace) <= 12u * 1024u * 1024u, "workspace budget");
+constexpr size_t Bytes(uint32_t rows) {
+    const uint32_t stride = (rows+4u)&~3u;
+    return sizeof(Workspace) + 2*sizeof(float)*stride*stride;
+}
+static_assert(Bytes(kMaxM) <= 12u * 1024u * 1024u, "workspace budget");
 static_assert(alignof(Workspace) <= 64, "caller workspace alignment");
 
 bool Avx2Supported() {
@@ -174,24 +186,29 @@ bool Avx2Supported() {
     return (r[1] & (1 << 5)) != 0;                                           // AVX2
 }
 
-Workspace* CreateWorkspace() {
-    void* p = _aligned_malloc(sizeof(Workspace), 64);
+static Workspace* Create(uint32_t capacity) {
+    void* p = _aligned_malloc(Bytes(capacity), 64);
     if (!p) return nullptr;
     Workspace* w = new (p) Workspace;
     w->avx2 = Avx2Supported() ? 1u : 0u;
+    w->BindTables(capacity);
     w->rowBlocks = 0;
     return w;
 }
 void DestroyWorkspace(Workspace* w) { _aligned_free(w); }
-uint64_t WorkspaceBytes() { return sizeof(Workspace); }
+Workspace* CreateWorkspace() { return Create(kMaxM); }
+Workspace* CreateTargetWorkspace() { return Create(kMaxTargets); }
+uint64_t WorkspaceBytes() { return Bytes(kMaxM); }
+uint64_t TargetWorkspaceBytes() { return Bytes(kMaxTargets); }
 uint32_t WorkspaceAlignment() { return 64; }
 
 Workspace* BindWorkspace(void* memory, uint64_t bytes) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(memory);
-    if (!memory || bytes < sizeof(Workspace) || (address & (WorkspaceAlignment() - 1u)) != 0 ||
-        address > std::numeric_limits<uintptr_t>::max() - sizeof(Workspace)) return nullptr;
+    if (!memory || bytes < Bytes(kMaxM) || (address & (WorkspaceAlignment() - 1u)) != 0 ||
+        address > std::numeric_limits<uintptr_t>::max() - Bytes(kMaxM)) return nullptr;
     Workspace* w = new (memory) Workspace;
     w->avx2 = 0;  // Binding never queries hardware; the owned path is always SSE2.
+    w->BindTables(kMaxM);
     w->rowBlocks = 0;
     return w;
 }
@@ -223,7 +240,8 @@ bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
                         const auto dot = _mm_add_ps(_mm_mul_ps(b1,_mm_mul_ps(inv,dz)),_mm_mul_ps(b0,_mm_mul_ps(inv,dx)));
                         const auto penalty = _mm_and_ps(_mm_cmpgt_ps(d,vz),_mm_cmpgt_ps(facing,dot));
                         const auto distance = Select(penalty,_mm_add_ps(d,d),d);
-                        _mm_store_ps(row+s0,_mm_mul_ps(distance,distance));
+                        _mm_store_ps(row+s0, Select(_mm_castsi128_ps(_mm_load_si128(
+                            reinterpret_cast<const __m128i*>(w.ghs+s0))),_mm_mul_ps(distance,distance),vdef));
                     }
                 } else for (uint32_t s0 = 0; s0 < S; s0 += 4) {
                     const __m128 c = PairCostPs(_mm_load_ps(w.gsx + s0), _mm_load_ps(w.gsz + s0),
@@ -297,10 +315,11 @@ bool GatherTargets(Workspace& w, const Env& env, const Entry12* e, uint32_t m) {
     auto word = [](uint32_t address) { return *reinterpret_cast<const uint32_t*>(address); };
     for (uint32_t i = 0; i < m; ++i) {
         const uint32_t a = e[i].man, b = e[i].slot;
-        if (!b) return false;
-        w.hasSlot[i] = 1;
-        w.slot[i] = {real(b+0x48),real(b+0x50)};
-        if (!std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return false;
+        w.hasSlot[i] = b != 0;
+        if (b) {
+            w.slot[i] = {real(b+0x48),real(b+0x50)};
+            if (!std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return false;
+        }
         w.manPtr[i] = a;
         w.curMan[i] = a ? int32_t(i) : -1;
         if (!a) continue; // more targets than shooters
@@ -807,12 +826,12 @@ Outcome Fail(Counters* c, FallbackReason r) {
 
 // Argument validation; returns kReasonNone and m on success.
 FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, const Entry12* end, uint32_t* m,
-                     bool gathered = false) {
+                     bool gathered = false, uint32_t capacity = kMaxM) {
     if (!ctx || !begin || !end || !env.angleTable || (!env.pose && !gathered)) return kReasonEnv;
     const uintptr_t b = reinterpret_cast<uintptr_t>(begin), e = reinterpret_cast<uintptr_t>(end);
     if (e < b || (e - b) % sizeof(Entry12) != 0) return kReasonRange;
     const size_t n = (e - b) / sizeof(Entry12);
-    if (n > kMaxM) return kReasonTooLarge;
+    if (n > capacity) return kReasonTooLarge;
     *m = static_cast<uint32_t>(n);
     return kReasonNone;
 }
@@ -831,7 +850,13 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     }
     uint32_t m = 0;
     if (!eax) return Fail(counters, kReasonEnv);
-    if (const FallbackReason r = Check(env, ctx, begin, end, &m, snapshot != nullptr)) return Fail(counters, r);
+    // 50009D / 5003BD pass two null pointers for an empty list. The
+    // native loop still visits its static guard and reports completion.
+    const bool emptyTargets = targets && !begin && !end && ctx;
+    if (!emptyTargets) {
+        if (const FallbackReason r = Check(env, ctx, begin, end, &m, snapshot != nullptr, targets ? w.capacity : kMaxM))
+            return Fail(counters, r);
+    }
     if (replicate) {
         if (!env.listGlobal || !env.alloc || !env.release) return Fail(counters, kReasonEnv);
         if (!env.listGuard || !env.tlsIndex) return Fail(counters, kReasonEnv);
@@ -861,6 +886,10 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     if (simd) {
         const uint64_t f0 = __rdtsc();
         PrepareCostRows(w, env, def, m, owned);
+        if (env.rows && !owned && !snapshot && m >= 128) {
+            dispatch = env.rows;
+            dispatchContext = env.rowContext;
+        }
         bool filled = dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks);
         if (filled) {
             for (uint32_t block = 0; block < w.rowBlocks; ++block)

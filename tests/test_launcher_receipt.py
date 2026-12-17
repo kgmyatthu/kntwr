@@ -136,11 +136,15 @@ def main():
             assert [effects[name] for name in names] == receipt['last_status']['collide_effect_words'] == list(range(91, 104))
             assert effects['per_solver_tick'] == {name: None if flags else effects[name] / 4 for name in names}
             pipeline = receipt['collide']['pipeline']
-            assert pipeline['enabled'] is (not flags)
+            assert pipeline['enabled'] is (not flags) and pipeline['stream_enabled'] is (not flags)
             names = ('uses fallbacks order_hits order_lookups packet_reservations rank_rejects dispatches dispatch_us '
                      'barrier_us between_us validation_us drain_us tracker_dispatch_us worker_tracker_rows '
-                     'owner_tracker_rows extra_chunks').split()
-            assert [pipeline[name] for name in names] == receipt['last_status']['collide_pipeline_words'] == list(range(111, 127))
+                     'owner_tracker_rows extra_chunks stream_uses stream_fallbacks fused_validations cross_host_rows '
+                     'growth_stops enemy_fence_rows owner_registry_us owner_bin_us owner_rank_us owner_order_us '
+                     'owner_fold_us owner_scatter_us owner_stores_us owner_walk_us owner_drain_us owner_other_us').split()
+            for phase in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split():
+                names.extend(f'{phase}_{key}' for key in ('dispatches', 'dispatch_us', 'chunks'))
+            assert [pipeline[name] for name in names] == receipt['last_status']['collide_pipeline_words'] == list(range(111, 182))
             assert pipeline['per_solver_tick'] == {name: None if flags else pipeline[name] / 4 for name in names}
             loco = receipt['loco']
             phase = loco['owned']['phase']
@@ -157,6 +161,9 @@ def main():
             assert loco['owned']['fusion'] == dict(
                 enabled=not flags, stored=201, fallbacks=202, restored=203, relocating_parents=204, early_children=205,
                 tick_commits=dict(guarded=206, duplicate=207, relocating=208, child=209, other=210))
+            assert loco['owned']['repeat'] == dict(
+                enabled=not flags, hits=301, misses=302, grid_reused=303, pool_us=304,
+                barrier_us=305, join_us=306, fold_us=307, participant_cpu_us=308)
             for j, name in enumerate('walk relinks closed opaque stage other worker_relinks owner_relinks mixed'.split()):
                 assert tick[name] == dict(records=101 + 2*j, us=102 + 2*j)
             assert phase['metrics']['guarded_commits'] == 31
@@ -202,6 +209,8 @@ def main():
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
                 assert commit['linked_transaction_us'] == 3000000
                 assert commit['roster_us'] == 3000000 and commit['roster_members'] == 1 << 32
+                assert commit['reissue_workers'] == 2 << 32
+                assert commit['class_us'] == commit['class_other_us'] == 3000000
                 fields = ('steps repeated same_watcher reissued adjusted installed not_installed reused allocated '
                           'released succeeded pending failed no_submission uses fallbacks').split()
                 def linked(row):
@@ -244,6 +253,13 @@ def main():
                 assert summaries['r2_distance_misses'] == dict(no_vector=55, order=56, environment=57)
                 assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
                 assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
+                base = 65 + 2 * 16 * 7
+                assert summaries['under_1ms_us']['other'] == (base + 17) + ((base + 18) << 32)
+                assert summaries['reissue'] == dict(calls=base+19,men=base+20,sum_us=base+21+((base+22)<<32),requests=base+23)
+                assert summaries['batch'] == dict(enabled=True, uses=base+24, fallbacks=base+25)
+                assert summaries['solver_rows'] == dict(enabled=True, uses=base+28, fallbacks=base+29)
+                assert summaries['target_misses']['too_large'] == base+33
+                assert summaries['target_max_rows'] == base+42
                 for j, name in enumerate(('1_to_10ms', '10ms_plus')):
                     assert summaries['dominant'][name] == [
                         dict(command_type_va=k, calls=k+1, sum_us=((k+3)<<32)+(k+2), solve_us=((k+5)<<32)+(k+4), men=k+6)

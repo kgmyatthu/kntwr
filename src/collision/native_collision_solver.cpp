@@ -42,6 +42,7 @@ struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
 enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     NativeClassifyPhase, PacketPhase, IncomingFillPhase, ReducePhase,
     CommitPhase, LabelCommitPhase, ContactPlanPhase, TrackerPhase, ValidationPhase, RunPhase };
+static_assert(DispatchDetail+3*(RunPhase+1)==PipelineWordCount,"per-dispatch receipt");
 struct Arena {
     B** rec;
     // Raw registry order, including nulls and duplicates; not the merged destination list.
@@ -168,9 +169,14 @@ struct Job {
     ULONGLONG workerCpu,chunkCpu[kChunks+1];
     // PacketPhase candidate totals. Chunk n is the sole writer of chunkPairs[n] (one store at chunk end); the
     // owner folds them into totalPairs after the dispatch barrier.
-    U chunkPairs[kChunks],unused[kChunks],rankRejects[kChunks];
+    U chunkPairs[kChunks],unused[kChunks],rankRejects[kChunks],chunkContacts[kChunks],chunkShaped[kChunks];
     ULONGLONG chunkEnd[kChunks+1];
     U tile,packetSlots;
+    struct StreamChunk {
+        U first,eligible,pairs,fences,tracker,writes,avoid,enemy,opaque,unsupported;
+    } streamChunk[kChunks];
+    U orderMiss[kChunks],rankHits[kChunks];
+    bool stream,clean,prepareStream,nonPort[kChunks];
     // Contact-plan dispatch: accepted contacts of the stage (dense plan rows), contact-range
     // chunk count, per-chunk QPC occupancy ticks (plan_thread_us; GetThreadTimes is 15.6 ms
     // quanta) and per-chunk Predict calls (oracle seam ContactPlans).
@@ -195,21 +201,25 @@ struct Job {
 Arena* arena;
 // Bounded staging, not a workload limit: a full batch is joined before the next
 // contact. The stage owner is the only producer; no bank outlives this dispatch.
-constexpr U kBatchRows=8192, kHosts=1024;
+constexpr U kBatchRows=8192, kHosts=2048, kEnd=0xffffffffu;
 struct TrackerBatch {
-    struct Host { kntwr_contact::Tracker tracker; U count,first; };
+    struct Host { kntwr_contact::Tracker tracker; U count,first,parent; bool blocked; };
     struct Op { U host,key,row; };
     struct Remainder { const kntwr_contact::Plan* plan; B *r,*s; U row; };
-    kntwr_contact::EffectRow pending[kBatchRows];
-    U pendingCount;
+    kntwr_contact::EffectRow localRows[kBatchRows],*pending;
+    U pendingCount,offset[kChunks];
     kntwr_contact::EffectLog logs[kChunks];
     bool valid[kChunks];
     Host hosts[kHosts];
     U slots[kHosts*2];
-    struct RunLink { U first,count,next; };
-    union { Op ops[2*kBatchRows]; RunLink links[kBatchRows]; };
+    struct RunLink { U first,count,next,left,right; };
+    static_assert(sizeof(RunLink)<=sizeof(Packet),"ordered links reuse retired packets");
+    union { Op ops[2*kBatchRows]; RunLink localLinks[kBatchRows]; };
     // Log validation and the opt-out bucket scatter never overlap.
-    union { Op sorted[2*kBatchRows]; kntwr_contact::EffectRun runs[kBatchRows]; };
+    union { Op sorted[2*kBatchRows]; kntwr_contact::EffectRun localRuns[kBatchRows]; };
+    RunLink* links;
+    kntwr_contact::EffectRun* runs;
+    U cross[kChunks],growth[kChunks],enemy[kChunks];
     Remainder remainder[kBatchRows];
     volatile LONG failed[kBatchRows],faults;
     U rows,hostCount,opCount,remainderCount,chunks,appends[kChunks];
@@ -231,18 +241,31 @@ void TrackChunk(U chunk) {
     batch.appends[chunk]=appends;
 }
 void TrackRuns(U chunk) {
-    U appends=0,completed=0;
+    U appends=0,completed=0,cross=0,growth=0,enemy=0;
     for (U i=chunk;i<batch.hostCount;i+=batch.chunks) {
         const auto& host=batch.hosts[i];
         if (!host.count) continue;
-        for (U n=host.first;n!=kBatchRows;n=batch.links[n].next) {
+        for (U n=host.first;n!=kEnd;n=batch.links[n].next) {
             auto& run=batch.runs[n];
             const auto& link=batch.links[n];
-            kntwr_contact::TrackRun(host.tracker,batch.pending+link.first,link.count,run,appends);
-            completed+=run.completed;
-            if (run.completed<link.count) break;
+            auto& left=batch.hosts[link.left];
+            auto& right=batch.hosts[link.right];
+            // A stop propagates only when a subsequent row actually touches
+            // a blocked host. Unrelated branches of the component can continue.
+            if (run.flags&kntwr_contact::FlagEnemyArm) enemy+=link.count;
+            else if (!left.blocked && !right.blocked) {
+                const kntwr_contact::Tracker empty{};
+                kntwr_contact::TrackRun(run.trackerR?left.tracker:empty,run.trackerS?right.tracker:empty,
+                    batch.pending+link.first,link.count,run,appends);
+                completed+=run.completed;
+                if (link.left!=link.right) cross+=run.completed;
+                if (run.completed==link.count) continue;
+                if (!run.fault) ++growth;
+            }
+            left.blocked=right.blocked=true;
         }
     }
+    batch.cross[chunk]=cross; batch.growth[chunk]=growth; batch.enemy[chunk]=enemy;
     batch.appends[chunk]=appends;
     batch.processed[chunk]=completed;
 }
@@ -338,6 +361,19 @@ int Fault(Job& j,U code) {
 }
 ULONGLONG Clock() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
 U Micros(ULONGLONG start) { return static_cast<U>((Clock()-start)*1000000/frequency.QuadPart); }
+// Owner-only stage clock. Difference cumulative microseconds rather than
+// rounding each interval; nested dispatches are removed once, including joins.
+struct OwnerClock {
+    ULONGLONG start;
+    U dispatch,mark;
+    PipelineWord part;
+    void Finish(U elapsed) {
+        const U exclusive=elapsed-(pipelineWords[DispatchUs]-dispatch);
+        pipelineWords[part]+=exclusive-mark;
+        mark=exclusive;
+    }
+    void Next(PipelineWord next) { Finish(Micros(start)); part=next; }
+} ownerClock;
 ULONGLONG ThreadClock() {
     FILETIME created,exited,kernel,user;
     if (!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) {
@@ -655,6 +691,7 @@ void PlanRange(Job& j,U chunk) {
     // the owner never has to scan the unframed contacts again.
     U* rows=a.incoming+at;
     U planned=0,deferred=0;
+    bool nonPort=false;
     for (;at<end && !j.failure;++i) {
         U last=(std::min)(a.acceptedFirst[i]+a.accepted[i],end);
         if (at>=last) continue;
@@ -666,6 +703,7 @@ void PlanRange(Job& j,U chunk) {
                 kntwr_contact::Predict(*j.contact,plan,r,a.rec[other],j.overlap);
                 if (j.effects && plan.kind==kntwr_contact::KindDiffTeam)
                     kntwr_contact::PredictEnemyArm(*j.contact,plan,r,a.rec[other]);
+                nonPort|=plan.kind!=kntwr_contact::KindPort;
                 if (plan.kind==kntwr_contact::KindDeferred) {
                     // The unfinished row holds registry slots until Predict replaces it.
                     plan.keyR=i; plan.keyS=other;
@@ -676,6 +714,7 @@ void PlanRange(Job& j,U chunk) {
         }
         at=last;
     }
+    j.nonPort[chunk]=nonPort;
     j.chunkPlanned[chunk]=planned-deferred;
     j.chunkDeferred[chunk]=deferred;
 }
@@ -695,12 +734,60 @@ void Commit(Job& j,U i,bool labels) {
         At<float>(r,0x78)=a.sum78[i]; At<float>(r,0x7c)=a.sum7c[i];
     }
 }
+// Reduce sees final packet counts for every query. Count by worklist chunk,
+// not registry slot: the small chunk prefix then gives each commit job an
+// exclusive interval of the original callback order.
+void CountStream(Job& j,U chunk,U start,U end) {
+    Arena& a=*arena;
+    auto& out=j.streamChunk[chunk];
+    for (U n=start;n<end && n<j.workCount;++n) {
+        const U i=a.order[n];
+        if (a.rank[i]==kEnd) continue;
+        ++out.eligible;
+        out.pairs+=a.span[i];
+        out.first+=a.accepted[i];
+    }
+}
+void BuildStream(Job& j,U chunk,U start,U end) {
+    using namespace kntwr_contact;
+    Arena& a=*arena;
+    auto& out=j.streamChunk[chunk];
+    U at=out.first;
+    for (U n=start;n<end && n<j.workCount;++n) {
+        const U i=a.order[n],first=a.acceptedFirst[i];
+        for (U p=first;p<first+a.accepted[i];++p) {
+            const auto& plan=a.plans[p];
+            batch.pending[at]={&plan,a.rec[i],a.rec[a.packets[a.outgoing[p]].other]};
+            if (plan.kind==KindPort) {
+                if (plan.flags&FlagAvoid) ++out.avoid;
+                else if (plan.flags&(FlagWriteR|FlagWriteS)) ++out.writes;
+                else ++out.tracker;
+            } else {
+                if (plan.kind==KindDiffTeam) ++out.enemy;
+                else if (plan.kind==KindForeign) ++out.opaque;
+                else ++out.unsupported;
+                if (!(plan.flags&FlagEnemyArm)) a.incoming[out.first+out.fences++]=at;
+            }
+            ++at;
+        }
+    }
+    // Only pure LAND rows can be checked concurrently with commit: CanBatch
+    // reads identity and availability, never velocities, labels or processed bytes.
+    if (j.clean) {
+        const U first=out.first;
+        batch.offset[chunk]=first;
+        batch.logs[chunk]=LogEffects(*j.contact,batch.pending+first,at-first,batch.runs+first);
+        batch.valid[chunk]=at==first || batch.logs[chunk].runs!=0;
+    }
+}
 void Body(Job& j,U chunk) {
     Arena& a=*arena;
     if (j.phase==TrackerPhase) { TrackChunk(chunk); return; }
     if (j.phase==RunPhase) { TrackRuns(chunk); return; }
     if (j.phase==ValidationPhase) {
-        const U first=chunk*batch.pendingCount/batch.chunks,last=(chunk+1)*batch.pendingCount/batch.chunks;
+        const U first=static_cast<U>(ULONGLONG(chunk)*batch.pendingCount/batch.chunks);
+        const U last=static_cast<U>(ULONGLONG(chunk+1)*batch.pendingCount/batch.chunks);
+        batch.offset[chunk]=first;
         if (j.effects) {
             batch.logs[chunk]=kntwr_contact::LogEffects(*j.contact,batch.pending+first,last-first,batch.runs+first);
             batch.valid[chunk]=batch.logs[chunk].runs!=0;
@@ -733,7 +820,25 @@ void Body(Job& j,U chunk) {
     }
     if (j.phase==ContactPlanPhase) { PlanRange(j,chunk); return; }
     U start=chunk*j.chunkSize,end=(std::min)(start+j.chunkSize,j.count);
-    U pairs=0; // PacketPhase only: this chunk's candidate tally
+    if (j.phase==ReducePhase && j.prepareStream) CountStream(j,chunk,start,end);
+    if (j.phase==LabelCommitPhase && j.stream) BuildStream(j,chunk,start,end);
+    if (j.phase==GatherPhase && !binding.no_stream) {
+        U misses=0;
+        if (!j.rebuild) for (U n=start;n<end && n<j.workCount;++n) {
+            B* record=reinterpret_cast<B*>(j.work[n]);
+            U previous=a.order[n];
+            if (!binding.no_pipeline && previous<j.primaryCount && record && a.rec[previous]==record) continue;
+            ++misses;
+            const U slot=Slot(record);
+            if (slot>=j.primaryCount) { Fail(j,LayoutFallbacks); return; }
+            a.order[n]=slot;
+        }
+        j.orderMiss[chunk]=misses;
+    }
+    // Packet publishes per-chunk totals. Incoming expands the chunk prefix
+    // directly into the dense outgoing list, including zero-contact records.
+    U pairs=0,shaped=0,contacts=j.phase==IncomingFillPhase?j.chunkContacts[chunk]:0;
+    U hits=0;
     PacketCursor cursor{};
     for (U i=start;i<end && !j.failure;++i) {
         // Query metadata is primary-sized; secondary registry records are destinations only.
@@ -743,12 +848,31 @@ void Body(Job& j,U chunk) {
             _mm_prefetch(reinterpret_cast<const char*>(a.rec[i+8]+0x40),_MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(a.rec[i+8]+0x80),_MM_HINT_T0);
         }
-        if (j.phase==GatherPhase) Gather(j,i);
+        if (j.phase==GatherPhase) {
+            Gather(j,i);
+            // The previous scatter cursor is an inverse-rank hint only. Check
+            // against today's work pointer, not an order slot another lane writes.
+            if (!binding.no_stream && !j.rebuild && i<j.primaryCount && a.rec[i]) {
+                const U n=a.incomingCursor[i];
+                if (n<j.workCount && j.work[n]==Address(a.rec[i])) {
+                    ++hits;
+                    if (a.active[i] && (a.flags[i]&3)) a.rank[i]=n;
+                }
+            }
+        }
         else if (j.phase==PacketPhase) {
             if (a.nativeRecord[i]) continue;
             Enumerate<false>(j,chunk,i,pairs,&cursor);
+            if (!binding.no_stream) {
+                contacts+=a.accepted[i];
+                shaped+=a.shaped[i];
+            }
         }
         else if (j.phase==IncomingFillPhase) {
+            if (!binding.no_stream) {
+                a.acceptedFirst[i]=contacts;
+                contacts+=a.accepted[i];
+            }
             if (a.nativeRecord[i] || !a.accepted[i]) continue;
             U at=a.acceptedFirst[i],index=a.first[i];
             for (U n=0;n<a.accepted[i];++n) {
@@ -759,16 +883,25 @@ void Body(Job& j,U chunk) {
                 index=packet.flags>>2;
             }
             if (index!=kNoPacket) { Fail(j,LayoutFallbacks); return; }
-        } else if (j.phase==ReducePhase) Reduce(j,i);
-        else if (j.phase==CommitPhase || j.phase==LabelCommitPhase) Commit(j,i,j.phase==LabelCommitPhase);
+        } else if (j.phase==ReducePhase) {
+            Reduce(j,i);
+            if (!binding.no_stream && i<j.workCount) a.incomingCursor[a.order[i]]=i;
+        }
+        else if (j.phase==CommitPhase || j.phase==LabelCommitPhase) {
+            Commit(j,i,j.phase==LabelCommitPhase);
+            if (j.rebuild && !binding.no_stream && i<j.workCount) j.work[i]=Address(a.rec[a.order[i]]);
+        }
         else if (j.phase==NativeClassifyPhase) {
             for (U y=a.top[i];y<=a.bottom[i];++y) for (U x=a.left[i];x<=a.right[i];++x)
                 if (a.badCell[(y<<j.shift)+x]) a.nativeRecord[i]=1;
         }
     }
+    if (j.phase==GatherPhase) j.rankHits[chunk]=hits;
     // One store per chunk, read by the owner only after the dispatch barrier.
     if (j.phase==PacketPhase) {
         j.chunkPairs[chunk]=pairs;
+        j.chunkContacts[chunk]=contacts;
+        j.chunkShaped[chunk]=shaped;
         j.unused[chunk]=cursor.end-cursor.next;
         j.rankRejects[chunk]=cursor.rejected;
     }
@@ -821,6 +954,8 @@ void Dispatch(Job& j,U phase) {
     ++pipelineWords[Dispatches];
     const U elapsed=static_cast<U>((end-begin)*1000000/frequency.QuadPart);
     pipelineWords[DispatchUs]+=elapsed;
+    U* detail=pipelineWords+DispatchDetail+3*phase;
+    ++detail[0]; detail[1]+=elapsed; detail[2]+=chunks;
     // Owner tail includes the pool join/return. If no chunk ran inline the
     // entire dispatch was spent waiting/launching from the owner's viewpoint.
     pipelineWords[BarrierUs]+=static_cast<U>((end-lastOwner)*1000000/frequency.QuadPart);
@@ -993,6 +1128,7 @@ bool PrepareRegistryMap(Job& j,void* manager) {
     return true;
 }
 bool Prepare(Job& j,void* manager) {
+    ownerClock.Next(OwnerRegistry);
     const ULONGLONG registryStart=Clock();
     j.manager=static_cast<B*>(manager);
     // High-serial publication refusal can safely retry the preallocated native-chain audit.
@@ -1073,6 +1209,7 @@ bool Prepare(Job& j,void* manager) {
         if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
     }
     phaseWords[RegistryUs]+=Micros(registryStart);
+    ownerClock.Next(OwnerOther);
     j.fusedGather=j.owned && !binding.no_fused_gather;
     Timing start=Begin(j); Dispatch(j,GatherPhase); End(j,start,GatherUs,GatherThreadUs);
     if (j.failure) return false;
@@ -1083,6 +1220,7 @@ bool Prepare(Job& j,void* manager) {
             phaseWords[OwnedCacheUs]+=Micros(start.wall);
         }
     } else {
+        ownerClock.Next(OwnerBin);
         // First encounter fixes diagnostic order; AuditCell fills each range in native chain order.
         Arena& a=*arena;
         for (U i=0;i<j.count;++i) {
@@ -1113,10 +1251,11 @@ bool Prepare(Job& j,void* manager) {
         Timing audit=Begin(j); Dispatch(j,AuditPhase); End(j,audit,AuditUs,AuditThreadUs);
         End(j,start,BinUs,BinThreadUs); if (j.failure) return false;
     }
+    ownerClock.Next(OwnerRank);
     const ULONGLONG rankStart=Clock();
     const U beforeOrder=words[RebuildUs];
     if (!j.owned && arena->badCount) { Dispatch(j,NativeClassifyPhase); if (j.failure) return false; }
-    if (j.fullIdentity) {
+    if (j.fullIdentity && !j.owned) {
         // A record-local stock query still deduplicates truncated serials. Unsupported
         // topology must refuse before numeric commit, never leak into NativeQuery.
         for (U i=0;i<j.primaryCount;++i) if (arena->nativeRecord[i]) {
@@ -1124,26 +1263,41 @@ bool Prepare(Job& j,void* manager) {
         }
     }
     const U lookups=pipelineWords[OrderLookups];
-    start=Begin(j); bool valid=BuildOrder(j); End(j,start,RebuildUs,RebuildThreadUs);
-    if (!valid) { Fail(j,LayoutFallbacks); return false; }
+    ownerClock.Next(OwnerOrder);
+    U hits=0;
+    if (!binding.no_stream && !j.rebuild) {
+        for (U c=0;c<j.chunks;++c) {
+            pipelineWords[OrderLookups]+=j.orderMiss[c];
+            hits+=j.rankHits[c];
+        }
+    } else {
+        start=Begin(j); bool valid=BuildOrder(j); End(j,start,RebuildUs,RebuildThreadUs);
+        if (!valid) { Fail(j,LayoutFallbacks); return false; }
+    }
     if (!j.rebuild) pipelineWords[OrderHits]+=j.workCount-(pipelineWords[OrderLookups]-lookups);
-    memset(arena->seen,0,((kRecords+31)/32)*sizeof(U));
-    for (U n=0;n<j.workCount;++n) {
-        U slot=arena->order[n];
-        if (Seen(slot)) { Fail(j,LayoutFallbacks); return false; }
-        See(slot);
-        if (arena->active[slot] && (arena->flags[slot]&3)) {
-            arena->rank[slot]=n;
-            if (arena->nativeRecord[slot]) ++j.nativeQueries;
+    ownerClock.Next(OwnerRank);
+    // Unique registry addresses imply that two slots cannot verify the same
+    // work index. Full coverage therefore proves a permutation without a scan.
+    if (hits!=j.workCount || !j.owned) {
+        memset(arena->seen,0,((kRecords+31)/32)*sizeof(U));
+        for (U n=0;n<j.workCount;++n) {
+            U slot=arena->order[n];
+            if (Seen(slot)) { Fail(j,LayoutFallbacks); return false; }
+            See(slot);
+            if (arena->active[slot] && (arena->flags[slot]&3)) {
+                arena->rank[slot]=n;
+                if (arena->nativeRecord[slot]) ++j.nativeQueries;
+            }
         }
     }
     // Mixed native records have no streamed packets, but their rebuild candidate counts still
     // participate in the same fixed stage capacity. BFS already enumerated ranked queries.
-    for (U i=0;i<j.primaryCount;++i) if (arena->nativeRecord[i]) {
+    if (!j.owned) for (U i=0;i<j.primaryCount;++i) if (arena->nativeRecord[i]) {
         if (j.rebuild && arena->rank[i]==0xffffffffu && !NativeNeighbors(j,i,nullptr)) return false;
         if (!AccountCandidates(j,j.totalPairs,arena->span[i],CapacityNativePairFold,i,0xffffffffu)) return false;
     }
     phaseWords[RankUs]+=Micros(rankStart)-(words[RebuildUs]-beforeOrder);
+    ownerClock.Next(OwnerFold);
     start=Begin(j); Dispatch(j,PacketPhase); End(j,start,PairsUs,PairsThreadUs); if (j.failure) return false;
     // Fold the single-writer chunk totals before the dispatch-snapshot check and before any game write.
     U measuredContacts=static_cast<U>(j.contactCount.value);
@@ -1165,7 +1319,15 @@ bool Prepare(Job& j,void* manager) {
     if (*reinterpret_cast<volatile uint16_t*>(V(0x150fbc4))!=j.headingBias) { Fail(j,LayoutFallbacks); return false; }
     start=Begin(j);
     U contacts=0;
-    for (U i=0;i<j.primaryCount;++i) {
+    if (!binding.no_stream) {
+        // The exact measuredContacts bound above covers every linked packet.
+        for (U c=0;c<j.chunks;++c) {
+            const U count=j.chunkContacts[c];
+            j.chunkContacts[c]=contacts;
+            contacts+=count;
+            words[ShapedPairs]+=j.chunkShaped[c];
+        }
+    } else for (U i=0;i<j.primaryCount;++i) {
         arena->acceptedFirst[i]=contacts;
         words[ShapedPairs]+=arena->shaped[i];
         if (arena->accepted[i]>kContacts-contacts) {
@@ -1175,6 +1337,7 @@ bool Prepare(Job& j,void* manager) {
     }
     j.acceptedTotal=contacts;
     j.dense=!binding.no_dense_redistribution && !j.nativeQueries && binding.workers && contacts>=kPlanGrain;
+    ownerClock.Next(OwnerScatter);
     Dispatch(j,IncomingFillPhase); if (j.failure) return false;
     U incoming=0;
     for (U i=0;i<j.count;++i) {
@@ -1186,11 +1349,20 @@ bool Prepare(Job& j,void* manager) {
         U index=arena->outgoing[n],other=arena->packets[index].other;
         arena->incoming[arena->incomingCursor[other]++]=index;
     }
+    // Retire the three contiguous cell geometry columns and the three CSR
+    // columns only after all packet reads. Keep the bounded path for denser
+    // worlds rather than reserving another worst-case contact arena.
+    j.prepareStream=!binding.no_stream && !binding.no_pipeline && !j.nativeQueries &&
+        binding.contact_mode==kntwr_contact::ModeWorkers && !binding.no_effect_log &&
+        !binding.no_contact_validation_workers && binding.workers && contacts>=2*kPlanGrain &&
+        ULONGLONG(contacts)*sizeof(kntwr_contact::EffectRow)<=ULONGLONG(kMembers)*3*sizeof(float) &&
+        ULONGLONG(contacts)*sizeof(kntwr_contact::EffectRun)<=ULONGLONG(kMembers)*3*sizeof(U);
     Dispatch(j,ReducePhase);
     U previousWall=words[ReductionUs],previousCpu=words[ReductionThreadUs];
     End(j,start,ReductionUs,ReductionThreadUs);
     words[ApplyUs]+=words[ReductionUs]-previousWall;
     words[ApplyThreadUs]+=words[ReductionThreadUs]-previousCpu;
+    ownerClock.Next(OwnerOther);
     return !j.failure;
 }
 template<bool Dense> void Redistribute(Job& j,U i,const Packet& p) {
@@ -1244,7 +1416,9 @@ void RedistributeAll(Job& j) {
     End(j,redistribution,RedistributeUs,RedistributeThreadUs);
 }
 void CommitLabels(Job& j) {
+    ownerClock.Next(OwnerStores);
     Timing stores=Begin(j); Dispatch(j,LabelCommitPhase); End(j,stores,StoreUs,StoreThreadUs);
+    ownerClock.Next(OwnerOther);
 }
 using Callback=void (__thiscall*)(void*,void*);
 using Query=void (__thiscall*)(void*,void*);
@@ -1317,7 +1491,7 @@ U HostIndex(U address) {
     if (batch.hostCount==kHosts) return kHosts;
     auto& host=batch.hosts[batch.hostCount];
     if (!kntwr_contact::BindTracker(host.tracker,address,batch.full)) return kHosts;
-    host.count=0; host.first=kBatchRows;
+    host.count=0; host.first=kEnd; host.parent=batch.hostCount; host.blocked=false;
     batch.slots[slot]=batch.hostCount+1;
     return batch.hostCount++;
 }
@@ -1336,48 +1510,71 @@ bool QueueTrackers(Job& j,const kntwr_contact::Plan& p,B* r,B* s,bool& continued
     batch.failed[batch.rows++]=0;
     return true;
 }
-// Chain compressed runs, not individual contacts. Both sides must belong to
-// the same host. Any cross-host or enemy run fences *both* host histories for
-// the window, so R-before-S faults and first-visit unit effects remain ordered.
+U Root(U i) {
+    while (i!=batch.hosts[i].parent) {
+        auto& parent=batch.hosts[i].parent;
+        parent=batch.hosts[parent].parent;
+        i=parent;
+    }
+    return i;
+}
+// Join hosts touched by the same callback, then chain runs backwards into
+// each component. No worker ever observes another worker's host, even for
+// A-B, B-C, A-C sequences spanning three different validation chunks.
 U DispatchRuns(Job& j,bool full) {
     batch.full=full;
     const U chunks=batch.chunks;
     U processed=0,appends=0;
     bool admitted=true;
-    for (U c=chunks;c && admitted;--c) {
-        const U first=(c-1)*batch.pendingCount/chunks;
-        for (U k=batch.logs[c-1].runs;k;--k) {
-            const U index=first+k-1;
+    U previous=kEnd,ready=0;
+    for (U c=0;c<chunks && admitted;++c) {
+        const U first=batch.offset[c];
+        U offset=0;
+        for (U k=0;k<batch.logs[c].runs;++k) {
+            const U index=first+k;
             const auto& run=batch.runs[index];
-            const U a=run.trackerR,b=run.trackerS;
+            const U a=run.trackerR,b=run.trackerS,start=offset;
+            offset=run.end;
             if (!a && !b) continue;
-            const U left=a?HostIndex(a):kHosts;
-            const U right=a==b?left:b?HostIndex(b):kHosts;
-            if ((a && left==kHosts) || (b && right==kHosts)) { admitted=false; break; }
-            if (a!=b || (run.flags&kntwr_contact::FlagEnemyArm)) {
-                if (a) batch.hosts[left].count=0xffffffffu;
-                if (b) batch.hosts[right].count=0xffffffffu;
+            const U left=HostIndex(a?a:b);
+            const U right=!a || !b || a==b?left:HostIndex(b);
+            if (left==kHosts || right==kHosts) { admitted=false; break; }
+            if (!j.stream && (a!=b || (run.flags&kntwr_contact::FlagEnemyArm))) {
+                batch.hosts[left].blocked=batch.hosts[right].blocked=true;
                 continue;
             }
-            auto& host=batch.hosts[left];
-            if (host.count==0xffffffffu) continue;
-            const U offset=k>1?batch.runs[index-1].end:0;
-            batch.links[index]={first+offset,run.end-offset,host.first};
-            host.first=index;
-            host.count+=run.end-offset;
+            if (left!=right) {
+                U l=Root(left),r=Root(right);
+                if (l!=r) {
+                    if (batch.hosts[l].count<batch.hosts[r].count) std::swap(l,r);
+                    batch.hosts[r].parent=l;
+                    batch.hosts[l].count+=batch.hosts[r].count+1;
+                }
+            }
+            batch.links[index]={first+start,offset-start,previous,left,right};
+            previous=index;
         }
     }
-    U ready=0;
-    if (admitted) for (U i=0;i<batch.hostCount;++i) {
-        auto& host=batch.hosts[i];
-        if (host.count==0xffffffffu) host.count=0;
-        else ready+=host.count;
+    for (U i=0;i<batch.hostCount;++i) batch.hosts[i].count=0;
+    if (admitted) while (previous!=kEnd) {
+        const U index=previous;
+        auto& link=batch.links[index];
+        previous=link.next;
+        auto& host=batch.hosts[Root(link.left)];
+        if (host.blocked) continue;
+        link.next=host.first;
+        host.first=index;
+        host.count+=link.count;
+        ready+=link.count;
     }
-    if (ready>=2*kPlanGrain && batch.hostCount>1) {
+    if (ready>=2*kPlanGrain && (batch.hostCount>1 || j.stream)) {
         batch.chunks=(std::min)(kChunks,(std::min)(batch.hostCount,ready/kPlanGrain));
         Dispatch(j,RunPhase);
         for (U n=0;n<batch.chunks;++n) {
             appends+=batch.appends[n]; processed+=batch.processed[n];
+            pipelineWords[CrossHostRows]+=batch.cross[n];
+            pipelineWords[GrowthRows]+=batch.growth[n];
+            pipelineWords[EnemyRows]+=batch.enemy[n];
         }
         batch.chunks=chunks;
         kntwr_contact::CountBatch(0,appends,0);
@@ -1391,25 +1588,33 @@ U DispatchRuns(Job& j,bool full) {
 void DrainPending(Job& j,bool& continued) {
     bool validated=batch.pendingCount>=2*kPlanGrain;
     if (validated) {
-        batch.chunks=(std::min)(kChunks,batch.pendingCount/kPlanGrain);
-        Dispatch(j,ValidationPhase);
+        if (j.clean) {
+            batch.chunks=j.chunks;
+            ++pipelineWords[FusedValidations];
+        } else {
+            batch.chunks=(std::min)(kChunks,batch.pendingCount/kPlanGrain);
+            Dispatch(j,ValidationPhase);
+        }
         ++phaseWords[ValidationBatches]; phaseWords[ValidationRows]+=batch.pendingCount;
         for (U n=0;n<batch.chunks;++n) validated &= batch.valid[n];
         if (!validated) ++phaseWords[ValidationRefusals];
     }
     if (validated && j.effects) {
+        ownerClock.Next(OwnerDrain);
         const auto start=Clock();
         const bool full=kntwr_query_identity::FullSerials();
         const U processed=binding.no_pipeline?0:DispatchRuns(j,full);
         pipelineWords[WorkerTrackerRows]+=processed;
         pipelineWords[OwnerTrackerRows]+=batch.pendingCount-processed;
         for (U n=0;n<batch.chunks;++n) {
-            const U first=n*batch.pendingCount/batch.chunks;
+            const U first=batch.offset[n];
+            if (!batch.logs[n].runs) continue;
             effectWords[LogRuns]+=batch.logs[n].runs;
             if (!kntwr_contact::ApplyEffects(*j.contact,batch.pending+first,batch.runs+first,
                     batch.logs[n],full,phaseWords[TrackerOps],phaseWords[Remainders])) CallbackFailed(continued);
         }
         pipelineWords[DrainUs]+=Micros(start);
+        ownerClock.Next(OwnerWalk);
         effectWords[LogUses]+=batch.pendingCount;
         batch.pendingCount=0;
         return;
@@ -1488,8 +1693,70 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
     }
     if (j.nativeQueries) At<B>(r,0x40)=1;
 }
+void PrepareStream(Job& j) {
+    if (!j.prepareStream || !j.effects || !j.contact) return;
+    j.clean=true;
+    for (U c=0;c<j.planChunks;++c) {
+        if (j.chunkDeferred[c]) { j.clean=false; return; }
+        if (j.nonPort[c]) j.clean=false;
+    }
+    j.stream=true;
+    U first=0;
+    for (U c=0;c<j.chunks;++c) {
+        auto& out=j.streamChunk[c];
+        const U count=out.first;
+        out.first=first;
+        first+=count;
+    }
+    batch.pending=reinterpret_cast<kntwr_contact::EffectRow*>(arena->cellX);
+    batch.runs=reinterpret_cast<kntwr_contact::EffectRun*>(arena->csr);
+    // Packet data remains live through BuildStream. Links are written only
+    // after the store/stream join, when no plan or redistribution can read it.
+    batch.links=reinterpret_cast<TrackerBatch::RunLink*>(arena->packets);
+}
+void ApplyStream(Job& j,bool& continued) {
+    auto* rows=batch.pending;
+    U first=0;
+    words[Records]+=j.workCount;
+    words[Contacts]+=j.acceptedTotal;
+    words[Callbacks]+=j.acceptedTotal;
+    for (U c=0;c<j.chunks;++c) {
+        const auto& out=j.streamChunk[c];
+        words[EligibleQueries]+=out.eligible;
+        words[Pairs]+=out.pairs;
+        effectWords[TrackerOnly]+=out.tracker;
+        effectWords[WriteContacts]+=out.writes;
+        effectWords[AvoidContacts]+=out.avoid;
+        effectWords[EnemyContacts]+=out.enemy;
+        effectWords[OpaqueContacts]+=out.opaque;
+        effectWords[UnsupportedContacts]+=out.unsupported;
+        for (U n=0;n<out.fences;++n) {
+            const U fence=arena->incoming[out.first+n];
+            if (first<fence) {
+                batch.pending=rows+first;
+                batch.pendingCount=fence-first;
+                DrainPending(j,continued);
+            }
+            const auto& row=rows[fence];
+            kntwr_contact::CountPlan(*row.plan);
+            ++effectWords[SerialContacts];
+            U calls=0;
+            if (!kntwr_contact::Replay(*j.contact,*row.plan,row.r,row.s,&ContactOriginal,&j,calls))
+                CallbackFailed(continued);
+            first=fence+1;
+        }
+    }
+    if (first<j.acceptedTotal) {
+        batch.pending=rows+first;
+        batch.pendingCount=j.acceptedTotal-first;
+        DrainPending(j,continued);
+    }
+}
 void Apply(Job& j) {
     Arena& a=*arena;
+    batch.pending=batch.localRows;
+    batch.runs=batch.localRuns;
+    batch.links=batch.localLinks;
     // All speculative phases were read-only. Parallel stores begin only after admission.
     // Store faults are not caught as restartable preparation faults.
     if (j.nativeQueries) {
@@ -1497,9 +1764,9 @@ void Apply(Job& j) {
     }
     if (j.rebuild) {
         At<B>(j.manager,0x268)=0; ++words[Rebuilds];
-        // The original seed/queue algorithm already produced this permutation from snapshot
-        // first-seen IDs. Publishing it before callbacks keeps packet ranks and query order identical.
-        for (U n=0;n<j.workCount;++n) j.work[n]=Address(a.rec[a.order[n]]);
+        // The streaming path publishes the same BFS permutation at commit.
+        if (binding.no_stream)
+            for (U n=0;n<j.workCount;++n) j.work[n]=Address(a.rec[a.order[n]]);
     }
     kntwr_contact::Stage contactStage;
     bool contactStageOpen=binding.contact_mode && a.plans &&
@@ -1528,7 +1795,10 @@ void Apply(Job& j) {
             j.contact=nullptr;
             j.failure=0;
         }
-        if (j.overlap) CommitLabels(j);
+        if (j.overlap) {
+            PrepareStream(j);
+            CommitLabels(j);
+        }
         ULONGLONG end=wall,busy=0,deferred=0;
         for (U n=0;n<j.planChunks;++n) {
             end=(std::max)(end,j.chunkPlanEnd[n]);
@@ -1562,12 +1832,18 @@ void Apply(Job& j) {
     ++pipelineWords[binding.no_pipeline?PipelineFallbacks:PipelineUses];
     const U beforeLogs=effectWords[LogUses];
     bool continuedAfterFault=false; U contactIndex=0; Timing callbacks=Begin(j);
-    for (U n=0;n<j.workCount;++n) ApplyRecord(j,a.order[n],continuedAfterFault,contactIndex);
+    ownerClock.Next(OwnerWalk);
+    ++pipelineWords[j.stream?StreamUses:StreamFallbacks];
+    if (j.stream) {
+        ApplyStream(j,continuedAfterFault);
+        contactIndex=j.acceptedTotal;
+    } else for (U n=0;n<j.workCount;++n) ApplyRecord(j,a.order[n],continuedAfterFault,contactIndex);
     if (batch.pendingCount) DrainPending(j,continuedAfterFault);
     if (batch.rows) DrainTrackers(j,continuedAfterFault);
     effectWords[LogFallbacks]+=contactIndex-(effectWords[LogUses]-beforeLogs);
     if (contactStageOpen) kntwr_contact::EndStage(contactStage,contactIndex);
     if (!j.nativeQueries) End(j,callbacks,CallbackUs,CallbackThreadUs);
+    ownerClock.Next(OwnerOther);
     // After numeric commit, native-query fallback for a solver suffix would apply impulses twice.
     // Finish its precomputed owner work instead; sticky ORIGINAL-stage fallback begins next tick.
 }
@@ -1768,6 +2044,7 @@ namespace {
 U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
     const U dispatchBefore=pipelineWords[DispatchUs];
+    ownerClock={start,dispatchBefore,0,OwnerOther};
     planRows=planPredicted=0; ResetDiagnostic(); bool auditRetried=false;
     job.fullIdentity=At<U>(manager,0x1f0)>65536; job.forceNative=nativeOnly;
     if (At<U>(manager,0x1f0)>kntwr_contact::kAvoidSerialCap) {
@@ -1812,6 +2089,7 @@ U StageImpl(void* manager,bool nativeOnly) {
         words[MaxRecords]=(std::max)(words[MaxRecords],job.workCount);
     }
     U elapsed=Micros(start); words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
+    ownerClock.Finish(elapsed);
     pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
     return result;
 }

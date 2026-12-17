@@ -80,6 +80,7 @@ struct Binding {
     bool no_effect_log;
     bool no_fused_gather;
     bool no_pipeline;
+    bool no_stream;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -104,7 +105,12 @@ enum EffectWord : uint32_t {
 enum PipelineWord : uint32_t {
     PipelineUses, PipelineFallbacks, OrderHits, OrderLookups, PacketReservations, RankRejects,
     Dispatches, DispatchUs, BarrierUs, BetweenUs, ValidationUs, DrainUs, TrackerDispatchUs,
-    WorkerTrackerRows, OwnerTrackerRows, ExtraChunks, PipelineWordCount
+    WorkerTrackerRows, OwnerTrackerRows, ExtraChunks,
+    StreamUses, StreamFallbacks, FusedValidations, CrossHostRows, GrowthRows, EnemyRows,
+    OwnerRegistry, OwnerBin, OwnerRank, OwnerOrder, OwnerFold, OwnerScatter, OwnerStores,
+    OwnerWalk, OwnerDrain, OwnerOther,
+    // Three words (dispatch count, wall us, chunk count) per Phase in declaration order.
+    DispatchDetail, PipelineWordCount=DispatchDetail+13*3
 };
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);

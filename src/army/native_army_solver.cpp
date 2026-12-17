@@ -25,7 +25,7 @@ using NativeCacheAssign = U (__fastcall*)(void* cache, void* edx, U slots, U fla
 using NativeFormation = void* (__fastcall*)(void* cache, void* edx);
 
 bool g_started;
-bool g_queuePack, g_pruneSearch, g_indexSearch;
+bool g_queuePack, g_pruneSearch, g_indexSearch, g_wide;
 ntw_solver::Policy SearchPolicy() {
     return g_indexSearch ? ntw_solver::kIndexed : g_pruneSearch ? ntw_solver::kPruned : ntw_solver::kSimd;
 }
@@ -395,6 +395,8 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     const ntw_solver::Outcome out = ntw_solver::SolveWith(SearchPolicy(),
         true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
+    if (g_env.rows && m>=128) kntwr_army_samples::Add(out==ntw_solver::kSolved ?
+        kntwr_army_samples::ParallelRows : kntwr_army_samples::SerialRows);
     if (out == ntw_solver::kSolved) {
         ++g_total.kernel;
         Record(m, c, 0, static_cast<u64>(t1 - t0), 1u | 2u, eax);
@@ -431,6 +433,22 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     const U layout = selected == 0xFFFFFFFFu ? Bits(f + 0x628) : 0;
     const U side = layout && Bits(Bits(layout) + 0x24) == V(0x18ED200) ? Bits(unit + 0x2C) : 0;
     const bool overlay = side && Bits(side + 0x1C) == 2;
+    const bool tail = reinterpret_cast<U(__thiscall*)(void*)>(V(0x54C8B0))(reinterpret_cast<void*>(unit)) != 0;
+    namespace qs = kntwr_army_queue_slots;
+    namespace sm = kntwr_army_samples;
+    if (sm::batch && qs::limited && qs::command) {
+        const auto begin=Now();
+        if (!tail && !g_env.listGlobal[1] && g_env.listGlobal[0]>=n && ntw_solver::ListInitialized(g_env) &&
+            qs::CommitPacked(f,slots,rows,selected,n,overlay)) {
+            *reinterpret_cast<U*>(entries+8)=n;
+            sm::Add(sm::Packed);
+            sm::Add(sm::Limited);
+            kntwr_unit_phases::solves.q+=Now()-begin;
+            ++kntwr_unit_phases::solves.iterations;
+            return true;
+        }
+        sm::Add(sm::PackedFallback);
+    }
     U packed[ntw_solver::kMaxM], freeCount = 0, anchored = n, chosen = 0, selectedAnchor = n;
     for (U i = 0; i < n; ++i) {
         const U man = Bits(members + 4*i);
@@ -445,7 +463,6 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
             if (i == selected) selectedAnchor = anchored;
         }
     }
-    const bool tail = reinterpret_cast<U(__thiscall*)(void*)>(V(0x54C8B0))(reinterpret_cast<void*>(unit)) != 0;
     U count = 0;
     auto append = [&](U man) {
         rows[count] = {man, data + 36*count, 0.0f};
@@ -459,7 +476,6 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     size = count;
     if (prefix == n) return true; // 537613: no trampoline, no tail
     const float ctx[] = {0.0f, FLT_MAX};
-    namespace qs = kntwr_army_queue_slots;
     bool predicted = false;
     if (qs::limited && qs::command) {
         // Growth and static initialization are observable. Only replace the
@@ -600,7 +616,14 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
     U eax = 0;
     const bool solved = !limit && thr == FLT_MAX &&
         ntw_solver::SolveTargets(SearchPolicy(), *g_ws, env, ctx, begin, end, &eax, &c) == ntw_solver::kSolved;
-    if (!solved) eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
+    const U n=(reinterpret_cast<U>(end)-reinterpret_cast<U>(begin))/sizeof(*begin);
+    if (n>sm::counts[sm::LargestTarget]) sm::counts[sm::LargestTarget]=n;
+    if (n>ntw_solver::kMaxM) sm::Add(solved ? sm::WideTargets : sm::WideFallback);
+    if (!solved) {
+        sm::Add(static_cast<sm::Word>(sm::TargetReason+c.fallback));
+        eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
+    }
+    if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
     kntwr_unit_phases::solves.q += Now()-start;
     kntwr_unit_phases::solves.iterations += c.iterations;
     sm::Add(solved ? sm::Target : sm::TargetFallback);
@@ -875,7 +898,13 @@ bool Start(const Binding& binding) {
     g_env.release = reinterpret_cast<void (__cdecl*)(void*)>(static_cast<uintptr_t>(V(0xff7ef0)));
     g_env.listGuard = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(V(0x14a40b0)));
     g_env.tlsIndex = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(V(0x1841bb8)));
-    g_ws = RankMode() ? nullptr : ntw_solver::CreateWorkspace();
+    namespace qs = kntwr_army_queue_slots;
+    g_wide = binding.targets && binding.mode == ModeMemo && qs::solverRows.dispatch;
+    if (qs::solverRows.dispatch && binding.mode == ModeMemo) {
+        g_env.rows = &qs::RowDispatch::Run;
+        g_env.rowContext = &qs::solverRows;
+    }
+    g_ws = RankMode() ? nullptr : g_wide ? ntw_solver::CreateTargetWorkspace() : ntw_solver::CreateWorkspace();
     if (!RankMode() && !g_ws) return false;
     g_cloneAssign = binding.cloneAssign;
     g_limitedSink = binding.limitedSink;
@@ -953,7 +982,7 @@ void RankRoute2Enter() {
     }
 }
 void RankRoute2Leave() { if (t_rankDepth) --t_rankDepth; }
-unsigned long long StorageBytes() { return g_ws ? ntw_solver::WorkspaceBytes() : 0ull; }
+unsigned long long StorageBytes() { return !g_ws ? 0ull : g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes(); }
 void NoteRoute(Route route) {
     if (!g_started) return;
     if (route == RouteR1) ++g_total.r1; else if (route == RouteR1b) ++g_total.r1b; else ++g_total.r2;

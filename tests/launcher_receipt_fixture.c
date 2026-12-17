@@ -11,7 +11,7 @@ int wmain(int argc, wchar_t **argv)
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
                        L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases", L"--loco-replay-phases",
                        L"--no-collide-dense-redistribution", L"--no-collide-validation-workers", L"--no-loco-split-replay",
-                       L"--no-collide-effect-log", L"--no-collide-fused-gather", L"--no-collide-pipeline"};
+                       L"--no-collide-effect-log", L"--no-collide-fused-gather", L"--no-collide-pipeline", L"--no-collide-stream"};
     if (argc != 4 && argc != 6) return 1;
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
@@ -20,13 +20,15 @@ int wmain(int argc, wchar_t **argv)
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack", L"--no-army-queue-slots", L"--no-loco-worker-stores",
-                          L"--no-loco-tile-relinks", L"--no-loco-parked-workers", L"--no-loco-fused-stores", L"--no-army-samples",
-                          L"--no-army-search", L"--no-army-limited", L"--no-army-targets", L"--no-army-index"};
+                          L"--no-loco-tile-relinks", L"--no-loco-parked-workers", L"--no-loco-fused-stores", L"--no-loco-repeat", L"--no-army-samples",
+                          L"--no-army-search", L"--no-army-limited", L"--no-army-targets", L"--no-army-index",
+                          L"--no-army-batch", L"--no-army-rows"};
     if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
         g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || g_run.opt.army_samples || !g_run.opt.army_solver_memo ||
         !g_run.opt.no_army_search || !g_run.opt.no_army_limited || !g_run.opt.no_army_targets || !g_run.opt.no_army_index ||
+        !g_run.opt.no_army_batch || !g_run.opt.no_army_rows ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_TILE_RELINKS) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_PARKED_WORKERS) ||
-        !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_FUSED_STORES) ||
+        !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_FUSED_STORES) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_REPEAT) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
     wchar_t *diagnostics[] = {L"kntwr", L"--features", L"all", L"--no-ai-ctrl-memo", L"--ai-ctrl-phases"};
@@ -38,8 +40,8 @@ int wmain(int argc, wchar_t **argv)
     for (int i = 1; i <= 2; ++i) {
         ZeroMemory(&g_run.opt, sizeof(g_run.opt));
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
-            parse_args((int)_countof(args) - 11 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
-            !!g_run.opt.no_collide_pipeline != (i == 2) ||
+            parse_args((int)_countof(args) - 12 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
+            !!g_run.opt.no_collide_pipeline != (i == 2) || !!g_run.opt.no_collide_stream != (i == 2) ||
             !!g_run.opt.no_collide_effect_log != (i == 2) || !!g_run.opt.no_collide_fused_gather != (i == 2) ||
             !!(loco_flags_from(&g_run.opt) & KNTWR_LOCO_SINGLE_PASS) != (i == 2) ||
             (loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) ||
@@ -74,6 +76,9 @@ int wmain(int argc, wchar_t **argv)
             memcpy(commit + 2*KNTWR_COMMIT_linked_transaction_us, &transaction, sizeof(transaction));
             memcpy(commit + 2*KNTWR_COMMIT_roster_us, &transaction, sizeof(transaction));
             commit[2*KNTWR_COMMIT_roster_members+1] = 1;
+            commit[2*KNTWR_COMMIT_reissue_workers+1] = 2;
+            memcpy(commit + 2*KNTWR_COMMIT_class_us, &transaction, sizeof(transaction));
+            memcpy(commit + 2*KNTWR_COMMIT_class_other_us, &transaction, sizeof(transaction));
             const uint64_t phase[] = {2, 10*hz, 2049, hz, 2*hz, 3*hz, 4*hz};
             memcpy(two, phase, sizeof(phase));
             uint32_t *heavy = g_run.last.soldier_heavy_words;
@@ -152,6 +157,7 @@ int wmain(int argc, wchar_t **argv)
         memcpy(g_run.last.loco_store_words, stores, sizeof(stores));
         for (unsigned j = 0; j < KNTWR_LOCO_TICK_PASS_WORDS; ++j) g_run.last.loco_tick_pass_words[j] = 101 + j;
         for (unsigned j = 0; j < KNTWR_LOCO_FUSION_WORDS; ++j) g_run.last.loco_fusion_words[j] = 201 + j;
+        for (unsigned j = 0; j < KNTWR_LOCO_REPEAT_WORDS; ++j) g_run.last.loco_repeat_words[j] = 301 + j;
         g_run.last.loco_owned_phase_words[30] = 31;
         g_run.last.loco_owned_phase_words[31] = i == 1 ? 37 : 0;
         g_run.last.loco_owned_detail_words[14] = i == 1 ? 41 : 0;

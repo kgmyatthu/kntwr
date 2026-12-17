@@ -129,7 +129,7 @@ bool CanBatch(const Stage&, const Plan&, void* r, void* s);
 struct EffectRow { const Plan* plan; void *r,*s; };
 struct EffectRun {
     U trackerR,trackerS,end;
-    U completed; // In-capacity same-host prefix published by its exclusive writer.
+    U completed; // In-capacity prefix published by the exclusive host-component writer.
     uint16_t flags;
     bool fault;
 };
@@ -143,8 +143,8 @@ struct Tracker {
 };
 bool BindTracker(Tracker&, U address, bool full);
 bool TrackKey(const Tracker&, U serial, U& appends);
-// R and S both target this tracker. No native growth or shared tail on a worker.
-void TrackRun(const Tracker&, const EffectRow*, U count, EffectRun&, U& appends);
+// Both trackers belong to the same exclusive chain. No growth or shared tail on a worker.
+void TrackRun(const Tracker& left, const Tracker& right, const EffectRow*, U count, EffectRun&, U& appends);
 bool ReplayRemainder(const Stage&, const Plan&, void* r, void* s);
 void CountBatch(U completed, U appends, U trackerFaults);
 void Sample(U out[WordCount]);

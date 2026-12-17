@@ -446,6 +446,14 @@ void LiveGuard() {
     guard::Stage disabled{}; disabled.noLeaves = true;
     assert(guard::SplitCandidate(A(a), delta, disabled).reason == Reason::ForeignAttachment);
     Start("attached target"); Put(a, 0, A(At(0x132ba04))); Put(a, 0x1ec, A(a)); check(Reason::ForeignAttachment);
+    Start("attached parent transfer");
+    U parent[0x630/4]{A(At(0x132ba04))};
+    Put(a, 0x1ec, A(parent)); check(Reason::LocalQuiet);
+    a[0x5bc] = 1; check(Reason::ForeignAttachment);
+    a[0x5bc] = 0; Put(parent, 0x628, A(&action)); check(Reason::ForeignAttachment);
+    Start("action before event"); Put(a, 0x22c, A(At(0x1333f0c)));
+    Put(a, 0x260, 10000.f); Put(a, 0x264, 5.f); check(Reason::LocalQuiet);
+    Put(a, 0x260, 0.f); check(Reason::WrongNode);
     Start("wrapper members"); Put(a, 0, A(At(0x132b7d8))); Put(a, 0x66c, 1u); check(Reason::ForeignEntry);
     Start("wrapper effects"); Put(a, 0, A(At(0x132ba04))); Put(world->speed, 0x18, 1u);
     Put(a, 0x698, 1.0f); check(Reason::ForeignEntry);

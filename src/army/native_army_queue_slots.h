@@ -17,6 +17,28 @@ namespace nf = ntw_formation_layout;
 namespace va = ntw_formation_batch::va;
 using Dispatch = void (__stdcall*)(U, U, U, void*);
 constexpr U maxJobs = 256, maxPieces = 64;
+struct RowDispatch {
+    Dispatch dispatch;
+    U pool;
+    struct Fill {
+        ntw_solver::Workspace* workspace;
+        U blocks, csr;
+    };
+    static void __fastcall Rows(void* context, U i) {
+        const auto& job=*static_cast<Fill*>(context);
+        const U saved = _mm_getcsr();
+        _mm_setcsr(job.csr);
+        ntw_solver::FillCostRowBlocks(*job.workspace,4*i,4*i+4 < job.blocks ? 4*i+4 : job.blocks);
+        _mm_setcsr(saved);
+    }
+    static bool Run(void* context, ntw_solver::Workspace& workspace, U blocks) {
+        const auto& route = *static_cast<RowDispatch*>(context);
+        Fill job{&workspace,blocks,_mm_getcsr() & ~63u};
+        route.dispatch(route.pool,reinterpret_cast<U>(&Rows),(blocks+3)/4,&job);
+        return true; // SolveImpl checks all rowDone bits before publishing.
+    }
+};
+inline RowDispatch solverRows;
 struct Job {
     U command, formation, layout, generator, selected, man, x, z, cursor[2], mxcsr;
     U height, header[10];
@@ -28,7 +50,8 @@ struct Job {
     kntwr_army_samples::Roster roster;
     ntw_solver::StepRow rows[ntw_solver::kMaxM];
     ntw_solver::StepResult swap;
-    U included, vector, prefix, active;
+    U included, vector, prefix, active, requested;
+    U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
 };
@@ -158,7 +181,10 @@ inline void Gather(U f) {
     const U cmd = D(f + 0x420 + 8 * (n - 1));
     if (!cmd || D(cmd) != delta + 0x1325470) return;
     for (U i = 0; i < count; ++i) if (jobs[i].command == cmd) return;
-    if (Project(jobs[count], f, cmd)) ++count;
+    if (kntwr_army_samples::batch) {
+        auto& j = jobs[count++];
+        j.formation = f; j.command = cmd;
+    } else if (Project(jobs[count], f, cmd)) ++count;
 }
 // Predict the common 5373F0 anchored prefix followed by the selected man.
 // An unusual role, a different prefix (including tail anchoring), or a
@@ -167,8 +193,10 @@ inline void Predict(Job& j) {
     const U n = j.roster.n;
     const U selected = *reinterpret_cast<const uint8_t*>(j.command + 0x7C) ? j.selected : UINT32_MAX;
     U anchors[ntw_solver::kMaxM], fixed = 0, free = 0, chosen = 0;
+    j.requested = selected;
     for (U i = 0; i < n; ++i) {
         const U m = j.roster.men[i], vt = D(m);
+        if (kntwr_army_samples::batch) { j.original[i]=m; j.roles[i]=vt; }
         if (vt == delta + 0x1333714) {
             if (i == selected) chosen = m;
             else j.rows[free++] = {m, kntwr_army_samples::F(m+0x48), kntwr_army_samples::F(m+0x50),
@@ -193,6 +221,38 @@ inline void Predict(Job& j) {
     for (U i = 0; i < free; ++i) out[i] = j.rows[i].man;
     out[j.swap.a] = j.rows[j.swap.b].man;
     out[j.swap.b] = j.rows[j.swap.a].man;
+}
+// The same role partition and best exchange that produced the distance
+// prediction also supply the final rows. Validate against the original order,
+// never the predicted (post-exchange) member array.
+inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U n, bool overlay) {
+    for (U i=0; i<count; ++i) {
+        auto& j = jobs[i];
+        if (j.command!=command || j.formation!=f || j.vector!=vector) continue;
+        if (!j.active || j.requested!=selected || j.roster.n!=n || (_mm_getcsr()&~63u)!=j.mxcsr ||
+            memcmp(j.original,reinterpret_cast<void*>(D(f+0x1C)),4*n)) return false;
+        // Predict appended free rows in roster order. Validate each scattered
+        // soldier once, including role and pose, before publishing any row.
+        U free=0;
+        for (U k=0; k<n; ++k) {
+            const U m=j.original[k], vt=D(m);
+            if (j.roles[k]!=vt || (overlay && vt==delta+0x134841C && D(m+0x66C)-0x57460001u<2)) return false;
+            if (k==selected || vt!=delta+0x1333714) continue;
+            const auto& r=j.rows[free++];
+            if (memcmp(&r.x,reinterpret_cast<void*>(m+0x48),4) ||
+                memcmp(&r.z,reinterpret_cast<void*>(m+0x50),4) ||
+                r.angle!=*reinterpret_cast<const uint16_t*>(m+0x64)) {
+                j.vector=0;
+                return false;
+            }
+        }
+        const U data=D(vector+12);
+        for (U k=0; k<j.prefix; ++k) rows[k]={j.roster.men[k],data+36*k,0};
+        for (U k=j.prefix; k<n; ++k) rows[k]={j.roster.men[k],data+36*k,j.rows[k-j.prefix].cost};
+        j.active=0;
+        return true;
+    }
+    return false;
 }
 inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U end) {
     for (U i = 0; i < count; ++i) {
@@ -220,9 +280,13 @@ inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U 
 inline void __fastcall Compute(void* context, U index) {
     auto& j = static_cast<Job*>(context)[index];
     const U saved = _mm_getcsr();
+    j.vector = j.active = 0;
+    if (kntwr_army_samples::batch) {
+        j.ready = false;
+        if (!Project(j,j.formation,j.command)) return;
+    }
     _mm_setcsr(j.mxcsr);
     j.ready = nf::Generate(j.input, j.slots, j.input.men, &j.result) == nf::kOk;
-    j.vector = j.active = 0;
     if (j.ready && kntwr_army_samples::storage && j.result.count == j.input.men && j.roster.Read(j.formation + 0x18)) {
         if (limited) Predict(j);
         __m128 total = _mm_setzero_ps();
@@ -240,6 +304,42 @@ inline void __fastcall Compute(void* context, U index) {
         j.vector = UINT32_MAX;
     }
     _mm_setcsr(saved);
+}
+// One work list at the first 581F30, after 580390 has prepared the army.
+// Use the same FP environment for projection as on the owner.
+inline void __fastcall Combined(void*, U i) {
+    namespace sm=kntwr_army_samples;
+    const U saved=_mm_getcsr();
+    const uint16_t cw=Control(), desired=sm::control;
+    _mm_setcsr(sm::mxcsr);
+    __asm fldcw desired
+    // Keep all visits to a unit's soldiers on one worker. Prefix ranges
+    // describe the original order even for multiple or no formations.
+    auto& unit=sm::storage->units[i];
+    const auto* prior=i ? &sm::storage->units[i-1] : nullptr;
+    sm::SampleUnit(unit,sm::unitKeys[i]);
+    for (U k=prior ? prior->formEnd : 0; k<unit.formEnd; ++k)
+        sm::SampleFormation(sm::storage->formations[k],sm::formKeys[k]);
+    for (U k=prior ? prior->slotEnd : 0; k<unit.slotEnd; ++k) Compute(jobs,k);
+    __asm fldcw cw
+    _mm_setcsr(saved);
+}
+inline void BeginBatch(U army, Dispatch dispatch, U pool) {
+    namespace sm=kntwr_army_samples;
+    sm::Prepare(army);
+    count=0;
+    if (!sm::unitCount) { sm::Add(sm::BatchFallback); return; }
+    U first=0;
+    for (U i=0; i<sm::unitCount; ++i) {
+        auto& unit=sm::storage->units[i];
+        while (first<unit.formEnd) Gather(sm::formKeys[first++]-0x62C);
+        unit.slotEnd=count;
+    }
+    dispatch(pool,reinterpret_cast<U>(&Combined),sm::unitCount,jobs);
+    U ready=0;
+    for (U i=0; i<count; ++i) ready+=jobs[i].ready;
+    Add(Precomputed,ready);
+    sm::Add(sm::Batch);
 }
 inline void Begin(U army, Dispatch dispatch, U pool) {
     count = 0;

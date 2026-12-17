@@ -45,4 +45,6 @@ struct Stage {
 // Live 585D10 occurrence only, before any mutation. NativeStep selects the
 // original entry for closed arms outside the translated quiet move.
 Result SplitCandidate(uint32_t actor, uint32_t imageDelta, Stage& stage) noexcept;
+// After the caller has proved the embedded 13493B8 begin and direct route.
+Result ReissueTail(uint32_t actor, uint32_t imageDelta, Stage& stage) noexcept;
 } // namespace kntwr_move_guard

@@ -1206,8 +1206,9 @@ bool ArmyBoundsRoute() {
 bool ArmyBoundsEpoch() { return ArmyBoundsRoute() && SolverEpoch() && (epochMask&kSimulation); }
 U armyUnitEntry; // resident ARMY_UNIT or its private, timed copy; only reached inside an owner epoch
 void SampleArmy() {
-    if(kntwr_army_samples::pending && ArmyBoundsEpoch())
-        kntwr_army_samples::Begin(kntwr_army_samples::pending,&ntw_pool_dispatch,Address(&pool));
+    if(!kntwr_army_samples::pending || !ArmyBoundsEpoch()) return;
+    const auto prepare=kntwr_army_samples::batch ? &kntwr_army_queue_slots::BeginBatch : &kntwr_army_samples::Begin;
+    prepare(kntwr_army_samples::pending,&ntw_pool_dispatch,Address(&pool));
 }
 U __fastcall PhaseUnitGate(void* unit) {
     if (!(kntwr_unit_phases::timingEnabled ? Epoch(kManagerRouted) : ArmyBoundsEpoch()))
@@ -1216,6 +1217,7 @@ U __fastcall PhaseUnitGate(void* unit) {
     using namespace kntwr_unit_phases;
     const auto before=solves.q;
     dominant={};
+    kntwr_army_samples::BeginUnit();
     const auto begin=kntwr_unit_phases::Clock();
     const U result=reinterpret_cast<kntwr_army_unit::Native>(armyUnitEntry)(unit);
     kntwr_army_samples::UnitDuration(kntwr_unit_phases::Clock()-begin,dominant.va,dominant.men,solves.q-before);
@@ -1252,8 +1254,9 @@ U __fastcall ArmyStageGate(void* container) {
     // Existing pinned site-18 entry 0x580390: 83 EC 08 53 55 56 57 8B F9; native 0x5804C0 later calls 0x581F30.
     kntwr_army_solver_workers::PrefetchArmy(container);
     const bool slots=(config.army_solver_flags&KNTWR_ARMY_QUEUE_SLOTS) && SolverEpoch();
-    if(slots) kntwr_army_queue_slots::Begin(Address(container),&ntw_pool_dispatch,Address(&pool));
     const bool samples=kntwr_army_samples::storage && ArmyBoundsEpoch();
+    if(slots && !(samples && kntwr_army_samples::batch))
+        kntwr_army_queue_slots::Begin(Address(container),&ntw_pool_dispatch,Address(&pool));
     if(samples) kntwr_army_samples::pending=Address(container); // after 580390's preparation passes, at the first unit gate
     const auto native=reinterpret_cast<kntwr_army_unit::Native>(clones.entries[KNTWR_CLONE_ARMY_UPDATE]);
     const bool parallel=ArmyParallelEpoch();
@@ -5814,6 +5817,9 @@ bool StartModules() {
         !(config.army_solver_flags&KNTWR_NO_ARMY_LIMITED);
     if(samples && !VirtualBudget(sizeof(kntwr_army_samples::Storage))) return false;
     if(!kntwr_army_samples::Start(delta,samples)) { RecordError(StorageError,KNTWR_ARMY_SAMPLES); return false; }
+    kntwr_army_samples::batch=samples && slots && !(config.army_solver_flags&KNTWR_NO_ARMY_BATCH);
+    kntwr_army_queue_slots::solverRows={samples && !(config.army_solver_flags&KNTWR_NO_ARMY_ROWS) ?
+        &ntw_pool_dispatch : nullptr,Address(&pool)};
     if(timed || slots || samples) {
         const bool solver=!BattleDod() && ((config.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) ||
             (config.army_solver_flags&(KNTWR_ARMY_SOLVER_WORKERS|KNTWR_FORMATION_RANK_FLAGS)));
@@ -5887,7 +5893,8 @@ bool StartModules() {
         if (!kntwr_army_solver_workers::Start(binding)) { RecordError(ModuleError,KNTWR_ARMY_SOLVER_WORKERS); return false; }
     }
     if (!BattleDod() && (config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) { // legacy-only private workspace
-        if (!VirtualBudget(ntw_solver::WorkspaceBytes())) return false; // the additional owner workspace is allocated by Start below
+        const bool wide=kntwr_army_queue_slots::solverRows.dispatch && !(config.army_solver_flags&KNTWR_NO_ARMY_TARGETS);
+        if (!VirtualBudget(wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes())) return false;
     }
     if (!BattleDod() && ((config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) || solverWorkers || formationRank)) {
         const kntwr_army_solver::Mode mode=(config.army_solver_flags&KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED) ? kntwr_army_solver::ModeRankLimited :
@@ -5933,6 +5940,7 @@ bool StartModules() {
         binding.no_effect_log=(config.collide_flags&KNTWR_COLLIDE_NO_EFFECT_LOG)!=0;
         binding.no_fused_gather=(config.collide_flags&KNTWR_COLLIDE_NO_FUSED_GATHER)!=0;
         binding.no_pipeline=(config.collide_flags&KNTWR_COLLIDE_NO_PIPELINE)!=0;
+        binding.no_stream=(config.collide_flags&KNTWR_COLLIDE_NO_STREAM)!=0;
         if (!kntwr_collide::Start(binding)) { RecordError(ModuleError,KNTWR_COLLIDE); return false; }
         collideSampleReady=true;
         const U reservation=kntwr_collide::EstimateActivationBytes(activationCapacity);
@@ -5971,6 +5979,7 @@ bool StartModules() {
         binding.no_tile_relinks=(config.loco_flags&KNTWR_LOCO_NO_TILE_RELINKS)!=0;
         binding.no_parked_workers=(config.loco_flags&KNTWR_LOCO_NO_PARKED_WORKERS)!=0;
         binding.no_fused_stores=(config.loco_flags&KNTWR_LOCO_NO_FUSED_STORES)!=0;
+        binding.no_repeat=(config.loco_flags&KNTWR_LOCO_NO_REPEAT)!=0;
         binding.dispatch=&ntw_pool_dispatch;
         binding.pool=Address(&pool);
         binding.workers=config.workers;
@@ -6346,6 +6355,7 @@ void SampleCounters() {
         U locoStoreWords[KNTWR_LOCO_STORE_WORDS]={};
         U locoTickPassWords[KNTWR_LOCO_TICK_PASS_WORDS]={};
         U locoFusionWords[KNTWR_LOCO_FUSION_WORDS]={};
+        U locoRepeatWords[KNTWR_LOCO_REPEAT_WORDS]={};
         U locoOwnedLoadWords[KNTWR_LOCO_OWNED_LOAD_WORDS]={};
         U locoGridV2Words[KNTWR_LOCO_GRID_V2_WORDS]={};
         U locoRelinkWords[KNTWR_LOCO_RELINK_WORDS]={};
@@ -6371,6 +6381,7 @@ void SampleCounters() {
         static_assert(kntwr_loco::StoreWordCount==KNTWR_LOCO_STORE_WORDS, "loco store status word contract");
         static_assert(kntwr_loco::TickPassWordCount==KNTWR_LOCO_TICK_PASS_WORDS, "loco tick pass status word contract");
         static_assert(kntwr_loco::FusionWordCount==KNTWR_LOCO_FUSION_WORDS, "loco fusion status word contract");
+        static_assert(kntwr_loco::RepeatWordCount==KNTWR_LOCO_REPEAT_WORDS, "loco repeat status word contract");
         static_assert(kntwr_loco::OwnedLoadWordCount==KNTWR_LOCO_OWNED_LOAD_WORDS, "loco owned load status word contract");
         if ((config.enabled_mask&KNTWR_LOCO) && locoSampleReady) {
             kntwr_loco::Sample(locoWords);
@@ -6391,7 +6402,7 @@ void SampleCounters() {
             kntwr_resolve::SampleFrames(resolveFrameWords);
             kntwr_loco::SampleOwned(locoOwnedWords);
             kntwr_loco::SampleOwnedDetails(locoOwnedDetailWords);
-            kntwr_loco::SampleOwnedPhase(locoOwnedPhaseWords,locoStoreWords,locoTickPassWords,locoFusionWords);
+            kntwr_loco::SampleOwnedPhase(locoOwnedPhaseWords,locoStoreWords,locoTickPassWords,locoFusionWords,locoRepeatWords);
             kntwr_loco::SampleOwnedLoad(locoOwnedLoadWords);
         }
         for (U i=0;i<KNTWR_LOCO_WORDS;++i) kntwr_state.loco_words[i]=locoWords[i];
@@ -6410,6 +6421,7 @@ void SampleCounters() {
         for (U i=0;i<KNTWR_LOCO_STORE_WORDS;++i) kntwr_state.loco_store_words[i]=locoStoreWords[i];
         for (U i=0;i<KNTWR_LOCO_TICK_PASS_WORDS;++i) kntwr_state.loco_tick_pass_words[i]=locoTickPassWords[i];
         for (U i=0;i<KNTWR_LOCO_FUSION_WORDS;++i) kntwr_state.loco_fusion_words[i]=locoFusionWords[i];
+        for (U i=0;i<KNTWR_LOCO_REPEAT_WORDS;++i) kntwr_state.loco_repeat_words[i]=locoRepeatWords[i];
         // TEMP: the selected admission failure was published at the protected
         // capture. Do not replace that tail with this inactive sampler's zeros.
         if(!(BattleDod() &&
@@ -6963,7 +6975,8 @@ bool Activate(const World& candidate) {
         kntwr_loco::SampleOwnedPhase(const_cast<U*>(kntwr_state.loco_owned_phase_words),
                                     const_cast<U*>(kntwr_state.loco_store_words),
                                     const_cast<U*>(kntwr_state.loco_tick_pass_words),
-                                    const_cast<U*>(kntwr_state.loco_fusion_words));
+                                    const_cast<U*>(kntwr_state.loco_fusion_words),
+                                    const_cast<U*>(kntwr_state.loco_repeat_words));
         kntwr_loco::SampleOwnedLoad(const_cast<U*>(kntwr_state.loco_owned_load_words));
     } else {
         for (U i=0;i<KNTWR_LOCO_WORDS;++i) kntwr_state.loco_words[i]=0;
@@ -6981,6 +6994,7 @@ bool Activate(const World& candidate) {
         for (U i=0;i<KNTWR_LOCO_OWNED_PHASE_WORDS;++i) kntwr_state.loco_owned_phase_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_TICK_PASS_WORDS;++i) kntwr_state.loco_tick_pass_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_FUSION_WORDS;++i) kntwr_state.loco_fusion_words[i]=0;
+        for (U i=0;i<KNTWR_LOCO_REPEAT_WORDS;++i) kntwr_state.loco_repeat_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_STORE_WORDS;++i) kntwr_state.loco_store_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) kntwr_state.loco_owned_load_words[i]=0;
         for (U i=0;i<KNTWR_LOCO_GRID_V2_WORDS;++i) kntwr_state.loco_grid_v2_words[i]=0;
@@ -7641,7 +7655,7 @@ static U StartImpl(void* raw) {
         ((next.loco_flags&KNTWR_LOCO_CW_SHADOW) && (next.loco_flags&KNTWR_LOCO_CW_WORKERS)) ||
         ((next.loco_flags&(KNTWR_LOCO_CW_SHADOW|KNTWR_LOCO_CW_WORKERS)) && !(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES)) ||
         ((next.loco_flags&(KNTWR_LOCO_SPATIAL_CENSUS|KNTWR_LOCO_REPLAY_PHASES|KNTWR_LOCO_SINGLE_PASS|KNTWR_LOCO_NO_WORKER_STORES|
-                           KNTWR_LOCO_NO_TILE_RELINKS|KNTWR_LOCO_NO_PARKED_WORKERS|KNTWR_LOCO_NO_FUSED_STORES)) &&
+                           KNTWR_LOCO_NO_TILE_RELINKS|KNTWR_LOCO_NO_PARKED_WORKERS|KNTWR_LOCO_NO_FUSED_STORES|KNTWR_LOCO_NO_REPEAT)) &&
          (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || (next.scheduling_flags&KNTWR_BATTLE_DOD))) ||
         ((next.loco_flags&(KNTWR_LOCO_RELINK_SHADOW|KNTWR_LOCO_RELINK_WORKERS)) &&
          (!(next.loco_flags&KNTWR_LOCO_OWNED_SERVICES) || !(next.loco_flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)))) ||
@@ -7973,6 +7987,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) kntwr_state.loco_owned_load_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_TICK_PASS_WORDS;++i) kntwr_state.loco_tick_pass_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_FUSION_WORDS;++i) kntwr_state.loco_fusion_words[i]=0;
+    for (U i=0;i<KNTWR_LOCO_REPEAT_WORDS;++i) kntwr_state.loco_repeat_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_STORE_WORDS;++i) kntwr_state.loco_store_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_GRID_V2_WORDS;++i) kntwr_state.loco_grid_v2_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_RELINK_WORDS;++i) kntwr_state.loco_relink_words[i]=0;

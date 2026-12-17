@@ -4573,6 +4573,63 @@ static void Register(GridRegistry& registry, const World& world) {
 }
 static void WorkerStoreCases() {
     StageGatherPatch gather;
+    currentCase = "stationary MOVE and WRAP preserve every byte and ordered grid across repeat hits and misses";
+    {
+        Scenario stationary = OwnedScenario(128, true);
+        for (U i = 0; i < stationary.agents.size(); ++i) {
+            auto& s = stationary.agents[i];
+            s.ec = B(i & 1); s.b628 = B((i >> 1) & 1); s.b62c = 3;
+            s.pos[0] = 8.f + 4.f * (i % 8); s.pos[2] = 6.f + 4.f * ((i >> 3) % 8);
+            s.disp[0] = s.disp[2] = s.v80 = s.v84 = s.v8c = s.v90 = s.v94 = 0.f;
+            for (float& push : s.push) push = 0.f;
+        }
+        std::vector<U> reference[8];
+        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+            Pool pool(false, workers);
+            World world(stationary);
+            GridRegistry registry(world); Register(registry, world);
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_quiet = true;
+            binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
+            binding.no_repeat = disabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding), "stationary oracle starts");
+            Require(loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "stationary arena activates");
+            U phase[loco::OwnedPhaseWordCount]{}, repeat[loco::RepeatWordCount]{};
+            for (U stage = 0; stage < 8; ++stage) {
+                if (stage == 4) {
+                    Put(world.agents[0]->b.p(), 0xd4, 4.f); // must now sweep
+                    Put(world.agents[1]->b.p(), 0x160, -9.f);
+                    Put(world.agents[2]->b.p(), 0x5ec, B(1));
+                    Put(world.agents[3]->b.p(), 0xf0, B(1));
+                    Put(world.agents[5]->b.p(), 0x14c, 123.f); // WRAP transient: rewrite on hit
+                    Put(world.agents[6]->b.p(), 0x54, -10.f);
+                    Put(world.agents[7]->b.p(), 0x110, U(2));
+                }
+                if (stage == 6) for (U i = 0; i < 1100; ++i) Put(world.terrTable.p(), 8 * i, 4.f);
+                PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
+                CallStageModule(world.mgr.p()); FpOk();
+                CheckGrid(registry);
+                EqU("stationary grid publishes on every stage", GridStatus()[loco::GridCaptures], stage + 1);
+                auto bytes = Canon(world);
+                auto ordered = GridCanonical(world, *loco::ReadGrid(), false);
+                bytes.insert(bytes.end(), ordered.begin(), ordered.end());
+                if (reference[stage].empty()) reference[stage] = bytes;
+                else Require(bytes == reference[stage], "stationary receiver bytes, grid membership and chain order equal opt-out");
+                const U previous = repeat[loco::RepeatHits];
+                loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, repeat);
+                if (disabled || !stage || stage == 6)
+                    EqU("opt-out, cold stage or changed terrain forbids reuse", repeat[loco::RepeatHits], previous);
+                else if (stage == 3) {
+                    EqU("both parked and unparked MOVE and WRAP were skipped", repeat[loco::RepeatHits] - previous, 128);
+                    Require(repeat[loco::RepeatGrid] != 0, "stationary publication kept exact prior rows");
+                }
+            }
+            EqU("dispatch is pool through last worker plus barrier and commit join", phase[loco::OwnedPhaseDispatchWallUs],
+                repeat[loco::RepeatPoolUs] + repeat[loco::RepeatBarrierUs] + repeat[loco::RepeatJoinUs]);
+            CallStop(); ++cases;
+        }
+    }
     currentCase = "split worker stores preserve every receiver and cell; only in-cell links can change";
     Scenario sc = OwnedScenario(96, false);
     sc.agents[0] = sc.agents[1] = sc.agents[4] = spatialcase::One().agents[0];
