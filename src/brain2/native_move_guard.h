@@ -17,7 +17,8 @@ enum Flag : uint32_t {
     Commit = 1u << 7, HasTimer = 1u << 8, CommandReached = 1u << 9,
     QueueReached = 1u << 10, CommitFrame = 1u << 11, FinalizerFrame = 1u << 12,
     NativeStep = 1u << 13, IdleDraw = 1u << 14,
-    DriverOwner = 1u << 15, DriverFrame = 1u << 16, DriverSecondary = 1u << 17
+    DriverOwner = 1u << 15, DriverFrame = 1u << 16, DriverSecondary = 1u << 17,
+    DeferSubjects = 1u << 18
 };
 struct Result { Reason reason; uint32_t flags, timer; };
 // Same SplitMix64 finalizer as brain workers, keyed by identity, not position.

@@ -9,7 +9,10 @@ extern "C" ntw_u32 __stdcall ntw_pool_worker_start(void*);
 
 namespace {
 alignas(64) ntw_pool pool{};
-using Stats = std::array<U, KNTWR_SOLDIER_TAIL_WORDS>;
+struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
+    U heavy[KNTWR_SOLDIER_HEAVY_WORDS];
+    void Read() { kntwr_soldier_tail::Snapshot(data(), heavy); }
+};
 constexpr U Two = KNTWR_SOLDIER_TAIL_MODE_WORDS;
 DWORD owner;
 U seedWrites;
@@ -37,7 +40,8 @@ LONG WINAPI SeedWrite(EXCEPTION_POINTERS* ep) {
 }
 
 void CheckRejections(const Stats& words, U order, U entry = 0) {
-    for (U i = 0; i < KNTWR_TAIL_REASON_COUNT; ++i) {
+    assert(!words.heavy[KNTWR_SOLDIER_EXTRA_REJECT_BASE]);
+    for (U i = 0; i < KNTWR_SOLDIER_TAIL_BASE_REASONS; ++i) {
         const U index = KNTWR_SOLDIER_TAIL_REJECT_BASE + i*2;
         assert(words[index] == (i == KNTWR_TAIL_order ? order : i == KNTWR_TAIL_foreign_entry ? entry : 0));
         assert(!words[index + 1]);
@@ -99,8 +103,11 @@ void Run(U count) {
         StartPool(workers);
         kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
         Stats words{};
-        kntwr_soldier_tail::Snapshot(words.data());
-        assert(!words[0] && words[Two] == 1 && words[Two+4] == quiet && !words[Two+2]);
+        words.Read();
+        assert(!words[0] && words[Two] == 1 && words[Two+4] == quiet && words[Two+2]);
+        assert(words[Two+2] == words[Two+6] + words[Two+8] + words[Two+10] + words[Two+12]);
+        assert(words.heavy[KNTWR_SOLDIER_LIGHT_SERIAL_BASE + 4*KNTWR_TAIL_order] +
+               words.heavy[KNTWR_SOLDIER_HEAVY_SERIAL_BASE + 4*KNTWR_TAIL_order] == originals / 64);
         CheckRejections(words, originals);
         assert(count <= 256 || pool.st_team == 2);
         assert(!pool.st_wake_fail && !pool.st_inline);
@@ -123,7 +130,7 @@ void Run(U count) {
         assert(!std::memcmp(original.data(), actors.data(), count * sizeof(Actor)));
         if (count > 256) assert(pool.st_team - teams == (stage & 1 ? 2u : 0u));
         Stats words{};
-        kntwr_soldier_tail::Snapshot(words.data());
+        words.Read();
         assert(words[0] == stage / 2 + 1 && !words[4] && words[2]);
         const U* m = words.data() + Two;
         assert(m[0] == (stage + 1) / 2 && m[4] == m[0] * quiet);
@@ -157,7 +164,7 @@ void ClosedArms() {
         0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
         0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
         0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4};
-    constexpr U arms = 90 + std::size(nodes), count = 13 * arms;
+    constexpr U arms = 95 + std::size(nodes), count = 13 * arms;
     std::vector<LargeActor> actors(count);
     U entries[count];
     B manager[0x268]{};
@@ -287,8 +294,14 @@ void ClosedArms() {
             if (arm == 88) { a[0x35d] = 1; Put(a, 0x2d0, A(a + 0x228)); }
             break;
         case 89: a[0xec] = 0; Put(a, 0x218, A(emptySet)); break;
+        case 90: Put(a, 0x628, A(&nullOwner)); Put(a, 0x62c, 2u); Put(a, 0x630, 7u);
+            Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) - 910)); break;
+        case 91: a[0xec] = 0; a[0x37a] = a[0x18c] = 1; Put(a, 0x628, A(&nullOwner)); Put(a, 0x62c, 4u); break;
+        case 92: a[0xb4] = a[0x4b4] = 1; break;
+        case 93: a[0xa1] = 1; a[0xf0] = 0xdd; Put(a, 0x628, A(&nullOwner)); Put(a, 0x62c, 1u); break;
+        case 94: a[0xb5] = a[0xa1] = 1; a[0xf0] = 0xdd; break;
         default: {
-            const U node = nodes[arm - 90];
+            const U node = nodes[arm - 95];
             Put(a, 0x22c, A(At(node)));
             if (node == 0x1333e3c) a[0x29d] = 1;
             if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
@@ -335,6 +348,8 @@ void ClosedArms() {
         assert(!Get<U>(expected[i].base.a, 0x390) && Get<U>(expected[i].base.a, 0x108) == 2);
     }
     assert(expected[89].base.a[0x5ee]);
+    assert(Get<U>(expected[90].base.a, 0x1b8) == 7 && Get<U>(expected[91].base.a, 0x154) == 1);
+    assert(Get<U>(expected[92].base.a, 0x238) == 1 && !expected[93].base.a[0xf0] && !expected[94].base.a[0xf0]);
     std::vector<LargeActor> one;
     for (U workers : {1u, 3u}) {
         phase = "closed worker arms";
@@ -342,9 +357,9 @@ void ClosedArms() {
         StartPool(workers);
         kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
         Stats words{};
-        kntwr_soldier_tail::Snapshot(words.data());
+        words.Read();
         if (words[Two+4] != count) {
-            for (U j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j)
+            for (U j = 0; j < KNTWR_SOLDIER_TAIL_BASE_REASONS; ++j)
                 if (const U n = words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*j])
                     std::fprintf(stderr, "rejected bucket %u: %u\n", j, n);
             std::abort();
@@ -356,6 +371,101 @@ void ClosedArms() {
         if (workers == 1) one = actors;
         else assert(!std::memcmp(one.data(), actors.data(), sizeof(LargeActor)*count));
     }
+}
+void WatcherReleases() {
+    constexpr U count = 515;
+    std::vector<Actor> actors(count);
+    U entries[count+1], subject[0xa0/4]{}, refs[3]{}, holders[2][5]{};
+    B manager[0x268]{};
+    Put(manager, 0x264, A(entries));
+    Put(subject, 0x98, A(refs));
+    holders[0][4] = 1; holders[1][4] = 2;
+    for (U i = 0; i < count; ++i) {
+        Init(actors[i], i);
+        auto* a = actors[i].a;
+        entries[i] = A(a);
+        a[0x30] = a[0x35b] = 1; a[0x35d] = (i >> 2) & 1;
+        Put(a, 0x2d0, A(a + 0x228)); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(a + 0x228));
+        Put(a, 0x2d4, A(At(0x1349054)));
+        Put(a, 0x398, A(holders[i & 1]));
+        Put(a, 0x3bc, i % 4 + 1); Put(a, 0x3e0, i % 4 + 1);
+        for (U j = 0; j <= i % 4; ++j) Put(a, 0x3ac + 4*j, A(subject));
+    }
+    entries[count] = entries[1];
+    const auto initial = actors;
+    phase = "shared watcher releases";
+    const auto reset = [&] { refs[1] = refs[2] = 2000; Put(subject, 0x9c, 4000u); };
+    reset();
+    Put(manager, 0x260, count);
+    ResetFp();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(manager);
+    const auto expected = actors;
+    const U first = refs[1], second = refs[2];
+    assert(first < 2000 && second < 2000 && Get<U>(subject, 0x9c) == first + second);
+    assert(Get<U>(actors[1].a, 0x22c) == A(At(0x1334028)) && !Get<U>(actors[1].a, 0x3bc));
+    for (U workers : {1u, 3u}) for (U duplicate : {0u, 1u}) {
+        std::memcpy(actors.data(), initial.data(), count * sizeof(Actor));
+        reset();
+        Put(manager, 0x260, count + duplicate);
+        StartPool(workers);
+        kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+        Stats words{};
+        words.Read();
+        assert(words[Two+4] == count - duplicate);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        assert(first == refs[1] && second == refs[2] && Get<U>(subject, 0x9c) == first + second);
+        for (U i = 0; i < count; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+    }
+}
+
+void __fastcall SlowStock(B* a, void*) {
+    assert(GetCurrentThreadId() == owner);
+    Sleep(75);
+    Put(a, 0, A(At(0x1333714)));
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x66ce00))(a);
+}
+
+void HeavySamples() {
+    phase = "phase C serial sample attribution";
+    constexpr U count = 130;
+    std::vector<Actor> actors(count);
+    U entries[count], slow[]{0, 0, 0, reinterpret_cast<U>(&SlowStock)};
+    const U action[]{2, A(world->clip.data()), 0};
+    const U slots[]{0, 0, A(action)}, animations[]{A(world->db), 0, 0, 0, A(slots)};
+    B manager[0x268]{};
+    Put(manager, 0x260, count); Put(manager, 0x264, A(entries));
+    for (U i = 0; i < count; ++i) {
+        Init(actors[i], i);
+        auto* a = actors[i].a;
+        entries[i] = A(a); a[0x30] = 1;
+        if (i == 1) a[0x30] = 0;
+        else if (i == 65) Put(a, 0, A(slow));
+        else if (i == 129) {
+            a[0x35b] = 1;
+            Put(a, 0x2d4, A(At(0x1348ea4))); Put(a, 0x2dc, A(a + 0x228)); Put(a, 0x2e0, A(a + 0x228));
+            Put(a, 0x1d8, 0u); Put(a, 0x2f4, 2u); Put(a, 0x218, A(animations));
+            Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u);
+        } else if (i) Put(a, 0x220, 2u);
+    }
+    StartPool(3);
+    kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+    Stats words{};
+    words.Read();
+    const U* h = words.heavy;
+    const U* serial = h + KNTWR_SOLDIER_HEAVY_SERIAL_BASE;
+    assert(h[0] == 1 && h[2] == 1 && h[4] == words[Two+12]);
+    assert(h[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_order] == 126);
+    assert(h[KNTWR_SOLDIER_EXTRA_REJECT_BASE] == 1 && h[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_watcher_begin_1348ea4] == 1);
+    assert(serial[4*KNTWR_TAIL_foreign_entry] == 1 && serial[4*KNTWR_TAIL_watcher_begin_1348ea4] == 1);
+    assert(Get<U>(actors[129].a, 0x444) == A(action));
+    LARGE_INTEGER hz;
+    assert(QueryPerformanceFrequency(&hz) && serial[4*KNTWR_TAIL_foreign_entry+2] > hz.QuadPart/25);
+    for (U i = KNTWR_SOLDIER_LIGHT_SERIAL_BASE; i < KNTWR_SOLDIER_HEAVY_WORDS; ++i) assert(!h[i]);
+    for (U i = 0; i < count; ++i) assert(Get<U>(actors[i].a, 0x238) == (i != 1));
+    kntwr_soldier_tail::Reset();
+    words.Read();
+    for (U word : words.heavy) assert(!word);
+    assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
 }
 // A disallowed owner, a foreign node receiver and a nonlocal frame are all
 // valid stock inputs. Cross chunk boundaries to exercise the receipt reduction.
@@ -380,7 +490,7 @@ void SplitRejections() {
     StartPool(3);
     kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
     Stats words{};
-    kntwr_soldier_tail::Snapshot(words.data());
+    words.Read();
     assert(!words[Two+4]);
     const U* r = words.data() + KNTWR_SOLDIER_TAIL_REJECT_BASE;
     assert(r[2*KNTWR_TAIL_driver_owner] == 129 && r[2*KNTWR_TAIL_node_move] == 129);
@@ -457,7 +567,7 @@ void LiveChanges() {
         StartPool(workers);
         kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
         Stats words{};
-        kntwr_soldier_tail::Snapshot(words.data());
+        words.Read();
         assert(words[Two+4] == N-9 && calls[0] == 1 && calls[N] == 1);
         CheckRejections(words, 0, 1); // Phase A only: spans and appends are not guard refusals.
         for (U i = 1; i <= 8; ++i) assert(calls[i] == 1);
@@ -556,7 +666,7 @@ void Draws() {
         kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
         assert(seedWrites == 1 && Get<U>(world->model.data(), 0x50) == 0xe23473c0);
         Stats words{};
-        kntwr_soldier_tail::Snapshot(words.data());
+        words.Read();
         assert(words[Two+4] == (appendDraws ? 1u : DrawCount-2));
         assert(words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng] == (appendDraws ? 0u : 2u));
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
@@ -573,7 +683,7 @@ int main(int argc, char** argv) {
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); SplitRejections(); Draws();
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

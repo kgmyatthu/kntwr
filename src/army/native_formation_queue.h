@@ -57,6 +57,7 @@ struct Probe {
     U routePrivate;   // private copy of routeNative with the same ABI; 0 disables routing (begin is then never called)
     bool (*begin)(U vtable, U slot, U frame);
     void (*end)(U vtable, U slot, unsigned long long qpcTicks, bool routed, U frame);
+    U (*timedEntry)(U callback) = nullptr; // Optional private timing copy, independent of the census route.
 };
 
 // Runs 0x581E80 on Q (= F+0x20). `erase` (non-null) is the relocated 0x56D990; `probe` may be null (no observation, no route).

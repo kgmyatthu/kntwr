@@ -150,6 +150,7 @@ static void CommonCases() {
 }
 static Binding CensusBinding() {
     auto binding = MakeBinding(); binding.use_parallel = binding.use_owned_services = binding.use_spatial_census = true;
+    binding.no_worker_stores = true; // Synthetic observations use the one-wave immutable OracleDispatch.
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = 0;
     dispatchLanes = 1; reverseChunks = concurrentChunks = false;
     return binding;

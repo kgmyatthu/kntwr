@@ -12,6 +12,8 @@ using U = uint32_t;
 struct Row { uint64_t calls, total, peak; };
 inline Row totals[KNTWR_UNIT_PHASE_COUNT];
 inline uint8_t* code;
+// Queue-only mode allocates code but never emits the unit, prep, formation or aggregate copies.
+inline bool timingEnabled;
 
 // Only the tick owner enters the private copy. Publish once per tick, never
 // rounding individual calls to microseconds or exposing torn pairs to the monitor.
@@ -56,8 +58,10 @@ inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
            vt == 0x13239F0 ? KNTWR_FORM_PHASE_queue_relayout :
            vt == 0x1324B54 ? KNTWR_FORM_PHASE_queue_order : KNTWR_FORM_PHASE_queue_other, elapsed);
 }
-inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, const kntwr_formation_queue::Probe& probe) {
+inline U TimedEntry(U callback);
+inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, kntwr_formation_queue::Probe probe) {
     const bool saved = inQueue;
+    probe.timedEntry = &TimedEntry;
     inQueue = true;
     __try { kntwr_formation_queue::Run(queue, erase, &probe); }
     __finally { inQueue = saved; }
@@ -128,6 +132,124 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
     }
 };
 
+inline uint64_t Clock() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+inline uint64_t gatherStart, rebuildStart;
+inline void BeginGather() { gatherStart = Clock(); }
+// At 53C1D4 all volatile registers are dead. Replay the two displaced loads.
+inline __declspec(naked) void GatherEntry() {
+    __asm {
+        call BeginGather
+        mov eax, [edi+4]
+        mov esi, [eax+0x10]
+        ret
+    }
+}
+inline U __fastcall EndGather(void* self, void* edx, U records) {
+    Record(KNTWR_FORM_PHASE_aggregate_gather, Clock() - gatherStart);
+    return reinterpret_cast<U (__fastcall*)(void*,void*,U)>(0x53A390 + imageDelta)(self, edx, records);
+}
+
+constexpr U r2Offset = aggregateOffset + 0x250, pathOffset = r2Offset + 0xD0;
+constexpr U helperOffset = pathOffset + 0x70, applyOffset = helperOffset + 0x40, relayoutOffset = applyOffset + 0x150;
+inline uint64_t R2Children() {
+    uint64_t sum = 0;
+    for (U i = KNTWR_FORM_PHASE_r2_path; i < KNTWR_FORM_PHASE_r2_other; ++i) sum += totals[i].total;
+    return sum;
+}
+inline U __fastcall R2(void* command) {
+    const uint64_t before = R2Children(), begin = Clock();
+    const U result = reinterpret_cast<Native>(code + r2Offset)(command);
+    const uint64_t elapsed = Clock() - begin, children = R2Children() - before;
+    Record(KNTWR_FORM_PHASE_r2_other, elapsed >= children ? elapsed - children : 0);
+    return result;
+}
+inline U TimedEntry(U callback) {
+    if (callback == imageDelta + 0x581AE0) return reinterpret_cast<U>(&R2);
+    if (callback == imageDelta + 0x581200) return reinterpret_cast<U>(code + relayoutOffset);
+    return callback; // In particular, keep the solver/census owner gate.
+}
+using Generator = U (__fastcall*)(void*,void*,U,U,U,U);
+inline Generator consume;
+inline U __fastcall Generate(void* layout, void* edx, U out, U container, U width, U men) {
+    const auto generator = consume ? consume : (*reinterpret_cast<Generator**>(layout))[9];
+    const uint64_t begin = Clock();
+    const U result = generator(layout, edx, out, container, width, men);
+    Record(KNTWR_FORM_PHASE_r2_generate, Clock() - begin);
+    return result;
+}
+using Assignment = Call<0x555CEB, KNTWR_FORM_PHASE_r2_assign, U,U,U,U>;
+inline U __fastcall Assign(void* formation, void* edx, U slots, U flag, U entries, U selected) {
+    const U result = Assignment::Gate(formation, edx, slots, flag, entries, selected);
+    rebuildStart = Clock();
+    return result;
+}
+using Distance = Call<0x555DCC, KNTWR_FORM_PHASE_r2_distance, U,U>;
+inline U __fastcall Scan(void* formation, void* edx, U slots, U threshold) {
+    Record(KNTWR_FORM_PHASE_r2_rebuild, Clock() - rebuildStart);
+    return Distance::Gate(formation, edx, slots, threshold);
+}
+inline U __cdecl FreeSlots(U data) {
+    const uint64_t begin = Clock();
+    const U result = reinterpret_cast<U (__cdecl*)(U)>(0xFF7EF0 + imageDelta)(data);
+    Record(KNTWR_FORM_PHASE_r2_free, Clock() - begin);
+    return result;
+}
+inline bool BindQueue(U solver, bool timed, U forced) {
+    // Follow the authenticated solver chain when present: retain its 584E10
+    // cache route and 555CEB assignment gate, including any worker/rank scope.
+    const Body r2{0x581AE0, solver ? solver : 0x581AE0 + imageDelta, code + r2Offset};
+    const Body path{0x576B30, r2.Target(0x581B38), code + pathOffset};
+    const Body helper{0x57AFC0, path.Target(0x576B7D), code + helperOffset};
+    const Body apply{0x555CA0, helper.Target(0x57AFF3), code + applyOffset};
+    const Body relayout{0x581200, 0x581200 + imageDelta, code + relayoutOffset};
+    constexpr uint16_t r2Rel[] = {0x76,0x87,0x8F};
+    constexpr uint16_t relayoutRel[] = {0x56,0x62,0xB8,0xD0,0xDE,0x1C1,0x20C,0x2C5};
+    if (!relayout.Pin(0x371, 0x8203BF6F0BC63264ull, relayoutRel, _countof(relayoutRel))) return false;
+    if (solver) {
+        memcpy(r2.copy, reinterpret_cast<void*>(r2.source), 0xC8);
+        memcpy(path.copy, reinterpret_cast<void*>(path.source), 0x6D);
+        memcpy(helper.copy, reinterpret_cast<void*>(helper.source), 0x3D);
+        memcpy(apply.copy, reinterpret_cast<void*>(apply.source), 0x14B);
+    } else if (!r2.Pin(0xC8, 0x2E012FB63A74C2BDull, r2Rel, _countof(r2Rel)) ||
+               !path.Pin(0x6D, 0xCD3E809253DC3D05ull) || !helper.Pin(0x3D, 0x423CEE938E286A5Dull) ||
+               (!apply.Pin(0x14B, 0x5667EBBFA2AFD54Eull) && !apply.Pin(0x14B, 0xB9CDCB77D83F228Bull))) return false;
+    for (U site : {0x581AE4u,0x581AEBu,0x581AF8u,0x581B11u,0x581B88u,0x581B96u}) r2.Redirect(site, r2.Target(site));
+    for (U site : {0x576B5Cu,0x576B88u,0x576B90u}) path.Redirect(site, path.Target(site));
+    for (U site : {0x57AFC4u,0x57AFCDu}) helper.Redirect(site, helper.Target(site));
+    for (U site : {0x555D38u,0x555D56u,0x555D84u}) apply.Redirect(site, apply.Target(site));
+    for (U site : {0x581208u,0x58127Au,0x581281u,0x581288u,0x581295u,0x581311u,0x58133Fu,0x581381u,
+                   0x5813A9u,0x5813B4u,0x581410u,0x581417u,0x5814D0u,0x581529u,0x581544u})
+        relayout.Redirect(site, relayout.Target(site));
+    r2.Redirect(0x581B38, reinterpret_cast<U>(path.copy));
+    path.Redirect(0x576B7D, reinterpret_cast<U>(helper.copy));
+    helper.Redirect(0x57AFF3, reinterpret_cast<U>(apply.copy));
+    // 555CD2: mov eax,[ecx]; push edx; call [eax+24] -> push edx; call Generate.
+    apply.copy[0x32] = 0x52;
+    apply.copy[0x33] = 0xE8;
+    apply.Redirect(0x555CD3, timed ? reinterpret_cast<U>(&Generate) : reinterpret_cast<U>(consume));
+    if (!timed) {
+        for (U site : {0x581B81u,0x581B9Du}) r2.Redirect(site, r2.Target(site));
+        path.Redirect(0x576B3D, path.Target(0x576B3D));
+        for (U site : {0x555CEBu,0x555DCCu,0x555DDDu}) apply.Redirect(site, apply.Target(site));
+        relayout.Redirect(0x581235, forced);
+        return true;
+    }
+    if (!Call<0x581B81, KNTWR_FORM_PHASE_r2_periodic, U>::Bind(r2) ||
+        !Call<0x581B9D, KNTWR_FORM_PHASE_r2_finished>::Bind(r2) ||
+        !Call<0x576B3D, KNTWR_FORM_PHASE_r2_path, U,U>::Bind(path) ||
+        !Call<0x581235, KNTWR_FORM_PHASE_queue_relayout_forced, U,U,U,U>::Bind(relayout, forced) ||
+        !Assignment::Bind(apply) || !Distance::Bind(apply)) return false;
+    apply.Redirect(0x555CEB, reinterpret_cast<U>(&Assign));
+    apply.Redirect(0x555DCC, reinterpret_cast<U>(&Scan));
+    apply.Redirect(0x555DDD, reinterpret_cast<U>(&FreeSlots));
+    return true;
+}
+
 inline U __cdecl Recorder(U a, U b, U c, U d, U e) {
     LARGE_INTEGER begin, end;
     QueryPerformanceCounter(&begin);
@@ -180,14 +302,25 @@ inline Native Preparation(U prefix) {
     return reinterpret_cast<Native>(code + prepOffset);
 }
 inline void Stop() {
+    timingEnabled = false;
     if (code) VirtualFree(code, 0, MEM_RELEASE);
     code = nullptr;
 }
-inline U Start(U resident, U delta) {
-    constexpr U size = aggregateOffset + 0x24A;
+inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0) {
+    constexpr U size = relayoutOffset + 0x371;
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!code) return 0;
     imageDelta = delta;
+    consume = slots;
+    if (!BindQueue(solver, timed, forced)) { Stop(); return 0; }
+    DWORD old;
+    if (!timed) {
+        if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), code, size)) {
+            Stop();
+            return 0;
+        }
+        return resident;
+    }
     const Body unit{0x581F30, resident, code};
     const Body prep{0x57F070, 0x57F070 + delta, code + prepOffset};
     const Body form{0x580A30, 0x580A30 + delta, code + formOffset};
@@ -254,16 +387,20 @@ inline U Start(U resident, U delta) {
     form.Redirect(0x580C00, reinterpret_cast<U>(&Recorder));
     for (U site : {0x580B05u,0x580B1Fu,0x580BADu,0x580BB4u}) form.Redirect(site, form.Target(site));
 
-    for (U site : {0x53C19Du,0x53C1F6u,0x53C24Fu,0x53C2A0u,0x53C327u,0x53C359u,
+    agg.copy[0x54] = 0xE8;
+    agg.copy[0x59] = 0x90;
+    agg.Redirect(0x53C1D4, reinterpret_cast<U>(&GatherEntry));
+    agg.Redirect(0x53C359, reinterpret_cast<U>(&EndGather));
+    for (U site : {0x53C19Du,0x53C1F6u,0x53C24Fu,0x53C2A0u,0x53C327u,
                    0x53C365u,0x53C37Du,0x53C399u,0x53C3B3u,0x53C3BDu}) agg.Redirect(site, agg.Target(site));
 
-    DWORD old;
     if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), code, size)) {
         Stop();
         return 0;
     }
     memset(totals, 0, sizeof totals);
     Publish();
+    timingEnabled = true;
     return reinterpret_cast<U>(code);
 }
 } // namespace kntwr_unit_phases

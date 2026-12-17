@@ -45,6 +45,7 @@
 extern "C" ntw_u32 __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 extern "C" ntw_u32 __stdcall ntw_pool_shutdown(ntw_pool*);
 extern "C" ntw_u32 __stdcall ntw_pool_worker_start(void*);
+extern "C" void __stdcall ntw_pool_dispatch(ntw_u32, ntw_u32, ntw_u32, void*);
 #pragma fenv_access(on)
 using U = uint32_t;
 using B = unsigned char;
@@ -525,7 +526,7 @@ static void InstallHostSlots() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Canonical state: every word of every agent / node / cell / owner object with pointers replaced by (object, offset) tokens.
 // ---------------------------------------------------------------------------------------------------------------------
-static std::vector<U> Canon(const World& w) {
+static std::vector<U> Canon(const World& w, bool chainOrder = true) {
     std::vector<U> out;
     // A scalar can numerically fall inside any registered allocation (notably A+A0 == 0x01000100).
     // Normalize only ABI pointer slots; never infer a word's type from its value.
@@ -541,9 +542,17 @@ static std::vector<U> Canon(const World& w) {
     for (const auto& a : w.agents) {
         words(a->b.p(), a->b.size(), {0, 4, 8, 0x10, 0x18, 0x28, 0x44, 0x98, 0xa8, 0x170, 0x1ec, 0x1f0, 0x2d4, 0x444, 0x670, 0x6a0, 0x6b0,
                                       0x6b4, 0x6b8, 0x6bc, 0x6c0, 0x6c4, 0x6c8, 0x6cc, 0x6d0});
-        for (U i = 0; i < 256; ++i) words(a->nodes.p() + i * 0x1c, 0x1c, {8, 0xc, 0x10, 0x14, 0x18});
+        for (U i = 0; i < 256; ++i) {
+            const B* node = a->nodes.p() + i * 0x1c;
+            if (chainOrder) words(node, 0x1c, {8, 0xc, 0x10, 0x14, 0x18});
+            else {
+                words(node, 0x10, {8, 0xc});
+                out.push_back(w.Token(Get<U>(node, 0x18))); // cell head address; omit only prev/next
+            }
+        }
     }
-    pointerWords(w.softCells.p(), w.softCells.size()); pointerWords(w.obsCells.p(), w.obsCells.size());
+    if (chainOrder) pointerWords(w.softCells.p(), w.softCells.size());
+    pointerWords(w.obsCells.p(), w.obsCells.size());
     words(w.pend.p(), w.pend.size(), {0, 0xc, 0x18, 0x1c, 0x24});
     words(w.mgr.p(), w.mgr.size(), {0, 0x250, 0x264, 0x27c});
     words(w.plane.p(), w.plane.size(), {0, 8, 0x1c, 0x28});
@@ -2750,6 +2759,7 @@ static std::vector<U> OwnedStageOnce(const Scenario& sc, const OwnedPlan& plan, 
 
     // C: owned services.
     auto binding = MakeBinding(); binding.use_parallel = true; binding.use_owned_services = true;
+    binding.no_worker_stores = true; // This matrix checks the original per-service observer stream and chain order.
     binding.use_grid = binding.verify_grid = plan.grid;
     binding.use_quiet = plan.quiet; binding.use_shadow = plan.quiet; // quiet must override even an explicit shadow request
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = plan.lanes - 1;
@@ -3262,6 +3272,7 @@ static void SplitReplayCases() {
             binding.use_parallel = binding.use_owned_services = binding.use_cw_workers = true;
             binding.use_grid = binding.verify_grid = binding.use_replay_phases = true;
             binding.single_pass = single; binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu;
+            binding.no_worker_stores = true; // Compare against native list order, not just membership.
             binding.workers = workers; dispatchLanes = workers + 1; concurrentChunks = true; reverseChunks = workers == 3;
             dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
             Require(loco::Start(binding), "split replay oracle starts");
@@ -3627,6 +3638,7 @@ static void OwnedNoTickPreparationOnce(U lanes, bool wrapper) {
     binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = lanes - 1;
     reverseChunks = false; dispatchLanes = lanes; concurrentChunks = lanes > 1; dispatchCalls = dispatchedChunks = dispatchMaxChunks = 0;
     binding.use_replay_phases = true;
+    binding.no_worker_stores = true; // Exact native chain order and per-guard sampling over three stages.
     Require(loco::Start(binding), "no-tick-preparation oracle starts");
     Require(loco::ActivateOwned(owned.model.p(), FixtureCapacity(owned, n)), "no-tick-preparation arena activates");
     const auto activated = OwnedLoad();
@@ -3704,6 +3716,7 @@ static void OwnedCombinedRestartCase() {
         binding.use_parallel = binding.use_owned_services = binding.use_quiet = true;
         binding.use_grid = binding.verify_grid = true;
         binding.dispatch = &OracleDispatch; binding.pool = 0xc0111deu; binding.workers = 3;
+        binding.no_worker_stores = true; // OracleDispatch checks live immutability at the kernel barrier.
         binding.capture_at_tick = &CaptureFixtureAtBoundary;
         ActivationBoundaryFixture boundary{world, Get<U>(world->model.p(), 0xA8),
             Get<U>(world->model.p(), 0xC0), GetCurrentThreadId()};
@@ -4534,9 +4547,9 @@ struct Arena {
 };
 struct Pool {
     __declspec(align(64)) ntw_pool value{};
-    explicit Pool(bool census = false) {
+    explicit Pool(bool census = false, U workers = 3) {
         ntw_pool_config config{};
-        config.abi = NTW_POOL_ABI; config.workers = 3; config.census_enabled = census ? 1u : 0u;
+        config.abi = NTW_POOL_ABI; config.workers = workers; config.census_enabled = census ? 1u : 0u;
         config.api = {Fn(&CreateEventW), Fn(&CloseHandle), Fn(&SetEvent), Fn(&WaitForSingleObject),
                       Fn(&CreateThread), Fn(&ntw_pool_worker_start)};
         Require(ntw_pool_init(&value, &config) == NTW_POOL_OK, "DOD oracle starts real numerical workers");
@@ -4547,6 +4560,60 @@ static void Register(GridRegistry& registry, const World& world) {
     std::vector<U> ids;
     for (U i = 0; i < world.agents.size(); ++i) ids.push_back(i);
     registry.Set(ids, {});
+}
+static void WorkerStoreCases() {
+    StageGatherPatch gather;
+    currentCase = "split worker stores preserve every receiver and cell; only in-cell links can change";
+    Scenario sc = OwnedScenario(96, false);
+    sc.agents[0] = sc.agents[1] = spatialcase::One().agents[0];
+    sc.agents[0].disp[0] = 4.0f;
+    sc.agents[3].vt = VtClass; sc.agents[3].kids = {95};
+    sc.agents[94].b628 = 1; sc.agents[94].b62c = 3;
+    sc.list.push_back(2);
+    std::vector<U> baseline, ordered;
+    for (U workers : {1u, 3u}) {
+        Pool pool(false, workers);
+        U controlCalls = 0;
+        for (bool enabled : {false, true}) for (bool quiet : {true, false}) {
+            World world(sc);
+            GridRegistry registry(world); Register(registry, world);
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_cw_workers = true;
+            binding.use_grid = binding.verify_grid = true;
+            binding.use_quiet = quiet; binding.use_spatial_census = !quiet;
+            binding.no_worker_stores = !enabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding), "worker store oracle starts");
+            Require(loco::ActivateOwned(world.model.p(), FixtureCapacity(world, U(sc.list.size()))), "worker store arena activates");
+            const U calls = pool.value.st_calls;
+            PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
+            CallStageModule(world.mgr.p()); FpOk();
+            if (!enabled) controlCalls = pool.value.st_calls - calls;
+            else EqU("one additional dispatch for the whole stage", pool.value.st_calls - calls, controlCalls + 1);
+            CheckGridMode(registry, true);
+            U phase[loco::OwnedPhaseWordCount]{}, stores[loco::StoreWordCount]{};
+            loco::SampleOwnedPhase(phase, stores);
+            EqU("only disjoint closed receivers can be stored", stores[loco::StoreWorkerRecords], enabled ? 92 : 0);
+            EqU("duplicate and relocating wrapper remain on owner", stores[loco::StoreTickCommits], enabled ? 2 : 94);
+            EqU("stale duplicate and relocated child refuse", phase[loco::OwnedPhaseValidationRefusals], 2);
+            EqU("opaque, duplicate and child each run once", OwnedDetails()[loco::OwnedDetailFinalPassRecords], 3);
+            EqU("every active commit accounts for its grid pair",
+                stores[loco::StoreGridRelinks] + stores[loco::StoreGridSkipped], 94);
+            if (enabled) {
+                Require(stores[loco::StoreGridSkipped] && stores[loco::StoreGridRelinks] > 2,
+                    "worker cells include both unchanged and crossing soldiers");
+                auto exact = Canon(world);
+                if (ordered.empty()) ordered = exact;
+                else Require(exact == ordered, "worker count and diagnostics preserve even in-cell order");
+            } else EqU("opt-out retains every native insertion", stores[loco::StoreGridSkipped], 0);
+            auto result = Canon(world, false);
+            const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+            result.insert(result.end(), grid.begin(), grid.end());
+            if (baseline.empty()) baseline = result;
+            else Require(result == baseline, "all receiver bytes, node membership and per-cell CSR equal opt-out");
+            CallStop(); ++cases;
+        }
+    }
 }
 static U selectorCalls;
 struct MovementPoolCall {
@@ -5523,6 +5590,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && !std::strcmp(argv[2], "--owned-service-cases")) {
         OwnedServiceCases(); OwnedValidationCases(); OwnedActivationCases(); OwnedFaultCases();
+        battlecap::WorkerStoreCases();
         std::printf("PASS owned service cases=%u checks=%u\n", cases, checks);
         return 0;
     }
@@ -5605,6 +5673,7 @@ int main(int argc, char** argv) {
     ServiceAbiCases();
     GridLifecycleCases(); GridNumericCases(); GridV2Cases(); GridSpreadCases(); GridCapacityCases(); ParallelStageCases(); ParallelFaultCases();
     OwnedServiceCases(); OwnedAdmissionCases(); OwnedValidationCases(); OwnedParticipantOverflowCases(); OwnedFaultCases(); OwnedActivationCases();
+    battlecap::WorkerStoreCases();
     OwnedCapacityStorageCases(); OwnedFootprintLayoutCases(); OwnedFootprintMutationCases();
     GeometryAdmissionCase();
     RotatedGeometryAdmissionCase();

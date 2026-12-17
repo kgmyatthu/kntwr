@@ -84,7 +84,7 @@ def main():
                         driver_owner=17, driver_frame=18, driver_phase=19, path_reset=20,
                         path_gather=(4 << 32) + 21, driver_secondary=22, path_unlink=23, node_move=24,
                         node_idle=25, node_1347270=(3 << 32) + 26, node_1333e3c=27, path_release=28,
-                        watcher_begin=29, tail_controller=30, foreign_mounted=31, foreign_group=32)
+                        watcher_begin=29, tail_controller=30, foreign_mounted=31, foreign_group=32, watcher_begin_1348ea4=33)
         assert probe['soldier_tail']['rejected'] == rejected
         assert probe['soldier_tail']['idle_abandoned'] == rejected['idle_rng']
         modes = probe['soldier_tail']['modes']
@@ -93,6 +93,7 @@ def main():
             'two_phase': dict(stages=2, stage_us=5001000000, admitted=(1 << 32) + 1,
                               phase_a_us=1000000, duplicate_check_us=2000000, phase_b_us=3000000, phase_c_us=4000000)
         }, modes
+        assert probe['soldier_tail']['phase'] == modes['two_phase']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -115,6 +116,11 @@ def main():
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
             assert phase['split_replay'] is (not flags)
+            assert loco['owned']['worker_stores'] == dict(
+                enabled=not flags, worker_stored_records=0 if flags else 37, tick_thread_commits=31,
+                grid_relinks_performed=17, grid_relinks_skipped=0 if flags else 19,
+                dispatch_us=0 if flags else 50, tick_pass_us=81,
+                dispatch_us_per_stage=0 if flags else 12.5, tick_pass_us_per_stage=20.25)
             assert phase['metrics']['guarded_commits'] == 31
             assert phase['metrics']['unguarded_commits'] == (0 if flags else 37)
             assert detail['final_pass_records'] == (0 if flags else 41)
@@ -135,7 +141,9 @@ def main():
                         'order command attachment other').split()
                 forms = ('list_ab4 list_ad0 infantry dirty_a dirty_b aggregate fsm command_predicate '
                          'command_constructor queue tail recorder geometry queue_r2 queue_command_fsm queue_order '
-                         'queue_other queue_assign queue_limited queue_unlimited queue_relayout').split()
+                         'queue_other queue_assign queue_limited queue_unlimited queue_relayout aggregate_gather '
+                         'queue_relayout_forced r2_path r2_generate r2_assign r2_rebuild r2_distance r2_free '
+                         'r2_periodic r2_finished r2_other').split()
                 def rows(labels, start):
                     return {name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
                             for i, name in enumerate(labels, start)}
@@ -148,9 +156,17 @@ def main():
             if flags:
                 assert 'soldier_tail' not in receipt
             else:
-                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049, idle_abandoned=rejected['idle_rng'],
-                                                       rejected=rejected)
+                samples = {k: dict(samples=0, us=0) for k in rejected}
+                heavy = dict(stages=1, admitted=777, phase_c_us=4000000,
+                             rejected=dict(dict.fromkeys(rejected, 0), inactive=3),
+                             serial=dict(samples, inactive=dict(samples=2, us=3000000)))
+                light = dict(serial=dict(samples, watcher_begin=dict(samples=1, us=1000000)))
+                assert receipt['soldier_tail'] == dict(stages=2, admitted=2049, idle_abandoned=rejected['idle_rng'],
+                    rejected=rejected, heavy=heavy, light=light,
+                    phase=dict(modes['two_phase'], admitted=2049, stage_us=10000000))
             assert receipt['army_queue_pack'] == dict(enabled=True, uses=147 * flags, fallbacks=23 * flags)
+            assert receipt['army_queue_slots'] == dict(enabled=True, precomputed=141 * flags, consumed=128 * flags,
+                mismatched=3 * flags, unused=10 * flags, fallbacks=6 * flags, forced_uses=7 * flags, forced_fallbacks=2 * flags)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup

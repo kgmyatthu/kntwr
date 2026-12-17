@@ -402,13 +402,16 @@ kntwr_harness(native_formation_solver_oracle STD 20 FP strict
     "${KNTWR_SRC}/battle/native_battle_schedule.cpp"
   OBJECTS kntwr_worker_dispatch
   INCLUDES "${KNTWR_SRC}/formation" "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
-kntwr_harness(native_army_solver_chain_oracle STD 20 FP strict
-  SOURCES native_army_solver_chain_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
-          "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
-          "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
-          "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
-  OBJECTS kntwr_formation_layout
-  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+foreach(_chain native_army_solver_chain_oracle native_army_queue_slots_oracle)
+  kntwr_harness(${_chain} STD 20 FP strict
+    SOURCES ${_chain}.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
+            "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
+            "${KNTWR_SRC}/formation/native_formation_slot.cpp" "${KNTWR_SRC}/worker/native_worker_dispatch.c"
+            "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
+    OBJECTS kntwr_formation_layout
+    INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+endforeach()
+target_sources(native_army_queue_slots_oracle PRIVATE "${KNTWR_SRC}/army/native_formation_queue.cpp")
 kntwr_harness(native_formation_predicate_oracle STD 20 FP strict
   SOURCES native_formation_predicate_oracle.cpp "${KNTWR_SRC}/clones/kntwr_clones.cpp" "${KNTWR_SRC}/army/native_army_solver.cpp"
           "${KNTWR_SRC}/army/native_army_solver_workers.cpp" "${KNTWR_SRC}/formation/native_formation_batch.cpp"
@@ -416,7 +419,7 @@ kntwr_harness(native_formation_predicate_oracle STD 20 FP strict
           "${KNTWR_SRC}/formation/native_formation_solver.cpp" "${KNTWR_GAMEPLAY_PATCH_SOURCE}"
   OBJECTS kntwr_formation_layout
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
-foreach(_rank_consumer native_army_solver_chain_oracle native_formation_predicate_oracle native_formation_lifetime_test persistent_formation_native_test)
+foreach(_rank_consumer native_army_solver_chain_oracle native_army_queue_slots_oracle native_formation_predicate_oracle native_formation_lifetime_test persistent_formation_native_test)
   target_sources(${_rank_consumer} PRIVATE "${KNTWR_SRC}/formation/experimental_formation_rank.cpp")
 endforeach()
 target_compile_options(native_formation_predicate_oracle PRIVATE /Zi)
@@ -916,10 +919,15 @@ kntwr_harness(native_gameplay_patch_oracle STD 20 FP strict
 kntwr_asset(_solver_table native-formation-angle-table-28252.bin)
 if(NOT _solver_table)
   kntwr_note_skipped(kntwr_army_solver_chain "missing native-formation-angle-table-28252.bin")
+  kntwr_note_skipped(kntwr_army_queue_slots "missing native-formation-angle-table-28252.bin")
   kntwr_note_skipped(kntwr_army_solver_chain_stock_cache "missing native-formation-angle-table-28252.bin")
   kntwr_note_skipped(kntwr_brain_hot_finalizer_oracle "missing native-formation-angle-table-28252.bin")
 elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
   file(TO_NATIVE_PATH "${KNTWR_STOCK_IMAGE}" _solver_stock_arg)
+  add_test(NAME kntwr_army_queue_slots
+    COMMAND native_army_queue_slots_oracle "${_solver_stock_arg}" "${_solver_table}")
+  set_tests_properties(kntwr_army_queue_slots PROPERTIES LABELS "image;assets" TIMEOUT 30)
+  kntwr_note_registered(kntwr_army_queue_slots)
   add_test(NAME kntwr_army_solver_chain
     COMMAND native_army_solver_chain_oracle --image "${_solver_stock_arg}" --table "${_solver_table}" --cases 300 --seed 20261018)
   add_test(NAME kntwr_army_solver_chain_stock_cache
@@ -962,6 +970,7 @@ elseif(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
   kntwr_note_registered(kntwr_brain_hot_finalizer_oracle)
 else()
   kntwr_note_skipped(kntwr_army_solver_chain "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
+  kntwr_note_skipped(kntwr_army_queue_slots "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
   kntwr_note_skipped(kntwr_army_solver_chain_stock_cache "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
   kntwr_note_skipped(kntwr_brain_hot_finalizer_oracle "KNTWR_STOCK_IMAGE not set to the stock Napoleon.exe")
 endif()

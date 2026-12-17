@@ -189,7 +189,7 @@ U __fastcall GateDirtyB(void* ecx) {
 // 53C180: ECX = F+62C, one stack argument (byte F+514), callee pops 4 (ret 4).
 U __fastcall GateAgg(void* ecx, void*, U arg) {
     const auto native = reinterpret_cast<U(__fastcall*)(void*, void*, U)>(
-        kntwr_unit_phases::code ? kntwr_unit_phases::Aggregate() : V(0x53C180));
+        kntwr_unit_phases::timingEnabled ? kntwr_unit_phases::Aggregate() : V(0x53C180));
     if (!g_inForm) { ++g_outside; return native(ecx, nullptr, arg); }
     const LONGLONG a = Now();
     const U r = native(ecx, nullptr, arg);
@@ -246,7 +246,7 @@ U __fastcall GateQueue(void* ecx) {
     u64 r2q0 = 0;
     kntwr_army_storm::OccurrenceRouteQ(nullptr, nullptr, &r2q0);
     const LONGLONG a = Now();
-    if (kntwr_unit_phases::code) kntwr_unit_phases::RunQueue(ecx, erase, probe);
+    if (kntwr_unit_phases::timingEnabled) kntwr_unit_phases::RunQueue(ecx, erase, probe);
     else kntwr_formation_queue::Run(ecx, erase, &probe);
     const LONGLONG b = Now();
     if (scopeThread) PopStale(gqFrame);
@@ -374,7 +374,7 @@ U RunClone(void* f) {
     u64 gateSum = 0;
     for (U i = 0; i < kGates; ++i) { t.gateQ[i] += g_form.gates[i]; t.gateCalls[i] += g_form.gateCalls[i]; gateSum += g_form.gates[i]; }
     // Each of the nine direct sites occurs at most once per 580A30 invocation.
-    if (kntwr_unit_phases::code) {
+    if (kntwr_unit_phases::timingEnabled) {
         constexpr kntwr_unit_phase phases[kGates] = {
             KNTWR_FORM_PHASE_dirty_a, KNTWR_FORM_PHASE_dirty_b, KNTWR_FORM_PHASE_aggregate, KNTWR_FORM_PHASE_fsm,
             KNTWR_FORM_PHASE_command_predicate, KNTWR_FORM_PHASE_command_constructor, KNTWR_FORM_PHASE_queue,
@@ -399,7 +399,7 @@ void RunMember(U callee, void* obj, U loopIx) {
     const u64 q = static_cast<u64>(b - a);
     ++g_t.memberCalls;
     CalleeRecord(callee - g_delta, loopIx, q);
-    if (kntwr_unit_phases::code) kntwr_unit_phases::Member(callee, loopIx, q);
+    if (kntwr_unit_phases::timingEnabled) kntwr_unit_phases::Member(callee, loopIx, q);
 }
 
 void Loop(U u, U loopIx) {
@@ -569,7 +569,7 @@ void QueueObserved(U vtable, U slot, u64 q, bool routed, U frame) {
     PublishLedgerLive(); // pending (open-invocation) calls are visible live through queue_calls - folded - aborted - outside
 }
 void QueueEnd(U vtable, U slot, unsigned long long qpcTicks, bool routed, U frame) {
-    if (kntwr_unit_phases::code) kntwr_unit_phases::QueueEnd(vtable, slot, qpcTicks, routed, frame);
+    if (kntwr_unit_phases::timingEnabled) kntwr_unit_phases::QueueEnd(vtable, slot, qpcTicks, routed, frame);
     QueueObserved(vtable, slot, qpcTicks, routed, frame);
 }
 } // namespace

@@ -1,0 +1,243 @@
+#pragma once
+#include "formation/native_formation_batch.h"
+#include "formation/native_formation_solver.h"
+#include "native_army_solver.h"
+#include "kntwr_runtime.h"
+#include <windows.h>
+#include <atomic>
+#include <initializer_list>
+#include <xmmintrin.h>
+
+// 580390 predicts only geometry. The real command, path allocation, assignment,
+// member order, distance scan and destructors still run once on the tick owner.
+namespace kntwr_army_queue_slots {
+using U = uint32_t;
+namespace nf = ntw_formation_layout;
+namespace va = ntw_formation_batch::va;
+using Dispatch = void (__stdcall*)(U, U, U, void*);
+constexpr U maxJobs = 256, maxPieces = 64;
+struct Job {
+    U command, formation, layout, generator, selected, man, x, z, cursor[2], mxcsr;
+    U height, header[10];
+    nf::HeightField terrain;
+    nf::Input input;
+    nf::Piece pieces[maxPieces];
+    nf::Result result;
+    nf::Slot slots[ntw_solver::kMaxM];
+    bool ready;
+};
+constexpr U bytes = sizeof(Job) * maxJobs;
+inline Job* jobs;
+inline U count, command, delta, forcedHelper;
+enum Word : U { Precomputed, Consumed, Mismatched, Unused, Fallbacks, ForcedUses, ForcedFallbacks, Words };
+static_assert(Words == KNTWR_ARMY_QUEUE_WORDS);
+inline std::atomic<U> counts[Words];
+inline void Add(Word w, U n = 1) {
+    const U value = counts[w].load(std::memory_order_relaxed);
+    counts[w].store(n > UINT32_MAX - value ? UINT32_MAX : value + n, std::memory_order_relaxed);
+}
+inline void Snapshot(volatile U* out) {
+    for (U i = 0; i < Words; ++i) out[i] = counts[i].load(std::memory_order_relaxed);
+}
+inline bool Start(U imageDelta, bool slots, U helper) {
+    for (auto& c : counts) c.store(0, std::memory_order_relaxed);
+    delta = imageDelta;
+    forcedHelper = helper;
+    if (slots) jobs = static_cast<Job*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    return !slots || jobs;
+}
+inline void Stop() {
+    if (jobs) VirtualFree(jobs, 0, MEM_RELEASE);
+    jobs = nullptr;
+    count = command = forcedHelper = 0;
+}
+inline U D(U p) { return *reinterpret_cast<const U*>(p); }
+inline uint16_t Control() {
+    uint16_t cw;
+    __asm fnstcw cw
+    return cw;
+}
+inline U Height(U piece) {
+    return D(D(D(D(D(piece + 0x1C) + 0xB4)) + 8) + 0x9C);
+}
+inline bool ReadPiece(U child, nf::Piece& p) {
+    const U vt = D(child) - delta;
+    if ((vt != va::kChildClassA && vt != va::kChildClassB) || D(child + 0x48) || D(child + 0x54)) return false;
+    memset(&p, 0, sizeof p);
+    p.isArc = vt == va::kChildClassB;
+    p.mode = D(child + 4);
+    p.angle = *reinterpret_cast<const uint16_t*>(child + 8);
+    memcpy(p.p0, reinterpret_cast<void*>(child + 0x0C), sizeof p.p0);
+    memcpy(p.p1, reinterpret_cast<void*>(child + 0x14), sizeof p.p1);
+    memcpy(p.step, reinterpret_cast<void*>(child + 0x60), sizeof p.step);
+    memcpy(&p.width, reinterpret_cast<void*>(child + 0x70), sizeof p.width);
+    memcpy(p.dir, reinterpret_cast<void*>(child + 0x8C), sizeof p.dir);
+    if (p.isArc) {
+        memcpy(p.arcStart, reinterpret_cast<void*>(child + 0x7C), sizeof p.arcStart);
+        memcpy(p.center, reinterpret_cast<void*>(child + 0x98), sizeof p.center);
+        memcpy(&p.arcWidth, reinterpret_cast<void*>(child + 0xA0), sizeof p.arcWidth);
+    }
+    return true;
+}
+inline bool Project(Job& j, U f, U cmd) {
+    const U n = D(f + 0x18), layout = D(f + 0x628), path = D(cmd + 0x18);
+    if (!n || n > ntw_solver::kMaxM || !layout || !path || D(cmd + 4) != f || !D(cmd + 0x34)) return false;
+    const U gen = D(D(layout) + 0x24);
+    if (gen != delta + va::kGeneratorStock && gen != delta + va::kGeneratorMod) return false;
+    j.command = cmd;
+    j.formation = f;
+    j.layout = layout;
+    j.generator = gen;
+    j.mxcsr = _mm_getcsr() & ~0x3Fu;
+    auto& in = j.input;
+    in = {};
+    in.men = n;
+    in.fpuControlWord = Control();
+    if ((in.fpuControlWord & 63) != 63 || (j.mxcsr & 0x1F80) != 0x1F80) return false;
+    in.modActive = gen == delta + va::kGeneratorMod;
+    memcpy(&in.f, reinterpret_cast<void*>(path + 0x54), 4);
+    memcpy(&in.layout8, reinterpret_cast<void*>(layout + 8), 16);
+
+    // 572B00 clamps +30; 531A70 projects the chosen soldier onto the path at
+    // +34/+38. Their only writes are to this private command prefix.
+    U copy[0x3C / 4];
+    memcpy(copy, reinterpret_cast<void*>(cmd), sizeof copy);
+    using Projector = void (__thiscall*)(void*);
+    reinterpret_cast<Projector>(delta + 0x572B00)(copy);
+    reinterpret_cast<Projector>(delta + 0x531A70)(copy);
+    j.selected = copy[0x30 / 4];
+    j.man = D(D(f + 0x1C) + 4 * j.selected);
+    j.x = D(j.man + 0x48);
+    j.z = D(j.man + 0x50);
+    memcpy(j.cursor, copy + 0x34 / 4, sizeof j.cursor);
+    if (!j.cursor[0]) return false;
+
+    // 576B3D passes zero: 7F2DA0 walks node+4 predecessors, constructing
+    // 63EC00's child from node+C. Empty rings make 624030 allocation-free.
+    in.pieces = j.pieces;
+    for (U node = j.cursor[0]; node; node = D(node + 4)) {
+        if (in.pieceCount == maxPieces || D(node + 0x50) || D(node + 0x5C)) return false;
+        U child[0xA4 / 4];
+        const U ctor = D(node + 0xC) ? 0x61DEC0 : 0x61DEA0;
+        reinterpret_cast<void (__thiscall*)(void*, U)>(delta + ctor)(child, node + 0xC);
+        if (!ReadPiece(reinterpret_cast<U>(child), j.pieces[in.pieceCount])) return false;
+        const U h = Height(reinterpret_cast<U>(child));
+        if (!in.pieceCount) j.height = h;
+        else if (j.height != h) return false;
+        ++in.pieceCount;
+    }
+    U origin[5];
+    reinterpret_cast<void (__thiscall*)(void*, U*)>(delta + 0x80AEA0)(j.cursor, origin);
+    if (origin[4]) return false;
+    memcpy(&in.origin.x, origin, 12);
+    in.origin.frame = -1;
+    memcpy(j.header, reinterpret_cast<void*>(j.height), sizeof j.header);
+    auto& h = j.terrain;
+    h.samples = reinterpret_cast<const float*>(j.header[0]);
+    h.sampleCount = j.header[1];
+    h.shift = j.header[2];
+    h.base = j.header[4];
+    h.limit = j.header[5];
+    memcpy(&h.half, j.header + 7, 12);
+    if (!h.samples || h.shift >= 31 || h.limit < 0 || static_cast<U>(h.limit) >= j.header[3] ||
+        (static_cast<uint64_t>(h.limit) << h.shift) + h.limit >= h.sampleCount) return false;
+    in.terrain = &h;
+    return true;
+}
+inline void Gather(U f) {
+    if (!f || D(f) != delta + va::kFormationVtable || count == maxJobs) return;
+    const U n = D(f + 0x460);
+    if (!n || n > 8) return; // 8-byte active rows between F+420 and F+460
+    const U cmd = D(f + 0x420 + 8 * (n - 1));
+    if (!cmd || D(cmd) != delta + 0x1325470) return;
+    for (U i = 0; i < count; ++i) if (jobs[i].command == cmd) return;
+    if (Project(jobs[count], f, cmd)) ++count;
+}
+inline void __fastcall Compute(void* context, U index) {
+    auto& j = static_cast<Job*>(context)[index];
+    const U saved = _mm_getcsr();
+    _mm_setcsr(j.mxcsr);
+    j.ready = nf::Generate(j.input, j.slots, j.input.men, &j.result) == nf::kOk;
+    _mm_setcsr(saved);
+}
+inline void Begin(U army, Dispatch dispatch, U pool) {
+    count = 0;
+    for (U list : {0xF0u, 0x1A4u}) {
+        const U n = D(army + list), units = D(army + list + 4);
+        for (U i = 0; i < n && count < maxJobs; ++i) {
+            const U unit = D(units + 4 * i);
+            for (U off : {0xAB0u, 0xACCu}) {
+                const U size = D(unit + off), data = D(unit + off + 4);
+                for (U k = 0; k < size; ++k) Gather(D(data + 4 * k));
+            }
+        }
+    }
+    if (!count) return;
+    dispatch(pool, reinterpret_cast<U>(&Compute), count, jobs);
+    U ready = 0;
+    for (U i = 0; i < count; ++i) ready += jobs[i].ready;
+    Add(Precomputed, ready);
+}
+inline void End() {
+    U unused = 0;
+    for (U i = 0; i < count; ++i) unused += jobs[i].ready;
+    Add(Unused, unused);
+    count = 0;
+}
+inline bool Matches(const Job& j, U layout, U container, U width, U men) {
+    const auto& in = j.input;
+    const U f = D(j.command + 4);
+    if (f != j.formation || D(j.command + 0x30) != j.selected || men != in.men ||
+        D(D(f + 0x1C) + 4 * j.selected) != j.man || D(j.man + 0x48) != j.x || D(j.man + 0x50) != j.z ||
+        memcmp(j.cursor, reinterpret_cast<void*>(j.command + 0x34), sizeof j.cursor) ||
+        layout != j.layout || D(D(layout) + 0x24) != j.generator || memcmp(&width, &in.f, 4) ||
+        memcmp(&in.layout8, reinterpret_cast<void*>(layout + 8), 16) || Control() != in.fpuControlWord ||
+        (_mm_getcsr() & ~0x3Fu) != j.mxcsr || D(container + 0x10) != in.pieceCount || D(container + 0x28) ||
+        memcmp(&in.origin.x, reinterpret_cast<void*>(container + 0x18), 12)) return false;
+    const U pieces = D(container + 0x14);
+    for (U i = 0; i < in.pieceCount; ++i) {
+        nf::Piece current;
+        const U child = D(pieces + 4 * i);
+        if (!ReadPiece(child, current) || memcmp(&current, &j.pieces[i], sizeof current) || Height(child) != j.height) return false;
+    }
+    // Samples come from the fixed stage boundary; an in-place height edit later
+    // in this stage is visible next step. Never reuse a replaced/resized field.
+    return !memcmp(j.header, reinterpret_cast<void*>(j.height), sizeof j.header);
+}
+inline U __fastcall Generate(void* layout, void* edx, U out, U container, U width, U men) {
+    const U l = reinterpret_cast<U>(layout);
+    for (U i = 0; i < count; ++i) {
+        auto& j = jobs[i];
+        if (!j.ready || j.command != command) continue;
+        j.ready = false;
+        if (!Matches(j, l, container, width, men)) { Add(Mismatched); break; }
+        // Allocate at the original point (621090); preserve 65D150's padding,
+        // data pointer identity and the caller's original FF7EF0 release.
+        reinterpret_cast<void (__thiscall*)(U, U)>(delta + 0x621090)(out, men);
+        auto* vector = reinterpret_cast<U*>(out);
+        auto* p = reinterpret_cast<uint8_t*>(vector[3]);
+        for (U k = 0; k < j.result.count; ++k, p += 36) {
+            const auto& s = j.slots[k];
+            *p = s.flag;
+            memcpy(p + 4, &s.x, 12);
+            memset(p + 16, 0, 8);
+            memcpy(p + 24, &s.angle, 2);
+            memset(p + 28, 0, 8);
+        }
+        vector[2] = j.result.count;
+        vector[4] = j.result.mark;
+        Add(Consumed);
+        return out;
+    }
+    Add(Fallbacks);
+    return reinterpret_cast<decltype(&Generate)>(D(D(l) + 0x24))(layout, edx, out, container, width, men);
+}
+inline U __fastcall Forced(void* self, void* edx, U container, U width, U flag, U selected) {
+    kntwr_army_solver::CensusSnapshot before, after;
+    kntwr_army_solver::ReadCensus(&before);
+    const U result = reinterpret_cast<decltype(&Forced)>(forcedHelper)(self, edx, container, width, flag, selected);
+    kntwr_army_solver::ReadCensus(&after);
+    Add(after.solvedKernel != before.solvedKernel ? ForcedUses : ForcedFallbacks);
+    return result;
+}
+} // namespace kntwr_army_queue_slots

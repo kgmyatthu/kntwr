@@ -248,6 +248,9 @@ enum OwnedPhaseWord : uint32_t {
     OwnedPhaseComputed, OwnedPhaseWorkerRefused, OwnedPhaseParticipantsUsed, OwnedPhaseChunkSizeLast,
     OwnedPhaseParticipantOverflow, OwnedPhaseGuardedCommits, OwnedPhaseUnguardedCommits, OwnedPhaseWordCount
 };
+enum StoreWord : uint32_t {
+    StoreWorkerRecords, StoreTickCommits, StoreGridRelinks, StoreGridSkipped, StoreDispatchUs, StoreTickUs, StoreWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -351,10 +354,11 @@ struct Binding {
     bool use_spatial_census;
     bool use_replay_phases;
     bool single_pass; // Original order with a full receiver guard at every computed ordinal.
+    bool no_worker_stores; // Keep the split order, but commit all fields and grid pairs on the owner.
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
-// Workers receive private ABI-shaped state; native publication remains owner-only.
+// Worker kernels use private receivers; grid and owner-list publication stays ordered.
 bool Start(const Binding& binding);
 void Stop();
 uint32_t __fastcall Stage(void* manager);
@@ -377,7 +381,7 @@ bool SampleSpatial(uint32_t words[SpatialWordCount], uint32_t replay[ReplayPhase
 void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
-void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount]);
+void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);

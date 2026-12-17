@@ -25,10 +25,23 @@ static_assert(sizeof(ModeTotals) == KNTWR_SOLDIER_TAIL_MODE_WORDS * sizeof(U));
 SRWLOCK lock = SRWLOCK_INIT;
 ModeTotals modes[2];
 namespace guard = kntwr_move_guard;
-static_assert(KNTWR_TAIL_REASON_COUNT <= 32);
-struct alignas(64) Rejections { U counts[KNTWR_TAIL_REASON_COUNT]; };
-std::vector<Rejections> byChunk;
+static_assert(KNTWR_TAIL_watcher_begin_1348ea4 == KNTWR_SOLDIER_TAIL_BASE_REASONS);
+struct alignas(64) ChunkResult {
+    U counts[KNTWR_TAIL_REASON_COUNT];
+    U releaseCount;
+    struct Release { B slot, subjects; } releases[Chunk];
+};
+static_assert(Chunk <= 256);
+std::vector<ChunkResult> byChunk;
 uint64_t rejected[KNTWR_TAIL_REASON_COUNT];
+struct Sample { uint64_t count, ticks; };
+using Samples = Sample[KNTWR_TAIL_REASON_COUNT];
+struct {
+    uint64_t stages, admitted, phaseC, rejected[KNTWR_TAIL_REASON_COUNT];
+    Samples serial, lightSerial;
+} heavy;
+static_assert(sizeof(heavy) + sizeof(rejected) == (KNTWR_SOLDIER_HEAVY_WORDS + 2*KNTWR_SOLDIER_TAIL_BASE_REASONS) * sizeof(U));
+uint64_t heavyThreshold;
 
 U Group(const guard::Result& result, U a, U delta) {
     using R = guard::Reason;
@@ -59,8 +72,8 @@ U Group(const guard::Result& result, U a, U delta) {
         if (result.flags & guard::DriverSecondary) return KNTWR_TAIL_driver_secondary;
         return KNTWR_TAIL_driver_setup;
     case R::Watcher:
-        return !g::Load<U>(a, 0x224) && !g::Load<B>(a, 0x35c) && !g::Load<B>(a, 0x2e4)
-            ? KNTWR_TAIL_watcher_begin : KNTWR_TAIL_watcher;
+        if (g::Load<U>(a, 0x224) || g::Load<B>(a, 0x35c) || g::Load<B>(a, 0x2e4)) return KNTWR_TAIL_watcher;
+        return g::Load<U>(a, 0x2d4) == delta + 0x1348ea4 ? KNTWR_TAIL_watcher_begin_1348ea4 : KNTWR_TAIL_watcher_begin;
     case R::Order: case R::ChangedOrder: return KNTWR_TAIL_order;
     case R::TimerDue: return KNTWR_TAIL_timer_due;
     case R::AgentActive: case R::EffectsActive: return KNTWR_TAIL_activity;
@@ -170,7 +183,8 @@ uint16_t ActorBytes(U table) {
     }
 }
 struct Item {
-    U serial, timer;
+    U serial;
+    union { U timer, rejection; };
     uint16_t actorBytes, timerBytes;
 };
 struct Streams { U model, seed, tick; };
@@ -182,7 +196,7 @@ struct Job {
     unsigned short cw;
     Streams streams;
 };
-enum : B { Refused, Conflict, Quiet, Native, Idle };
+enum : B { Refused, Conflict, Quiet, Native, Idle, StopWithSubjects };
 
 bool SoldierEntry(U entry) {
     return entry == 0x66ce00 || entry == 0x6f50f0 || entry == 0x602eb0 || entry == 0x5fceb0;
@@ -247,27 +261,39 @@ void __fastcall Compute(void* context, U chunk) {
     _mm_setcsr(job.csr);
     guard::Stage cache{};
     IdleDispatch dispatch{};
-    if constexpr (classify) byChunk[chunk] = {};
+    auto& output = byChunk[chunk];
+    if constexpr (classify) {
+        std::memset(output.counts, 0, sizeof(output.counts));
+        output.releaseCount = 0;
+    }
     for (U i = first; i < end; ++i) {
         const U a = job.roster[i];
         auto& item = job.items[i];
         if constexpr (classify) {
             job.admitted[i] = Refused;
-            if (Byte(a + 0x30) != 1) continue;
-            const auto result = guard::SplitCandidate(a, job.delta, cache);
-            if ((result.flags & guard::IdleDraw) && D(D(a + 0x28) + 8) != job.streams.model) {
-                ++byChunk[chunk].counts[KNTWR_TAIL_node_idle];
-                continue;
-            }
-            if (result.reason != guard::Reason::LocalQuiet) {
-                ++byChunk[chunk].counts[Group(result, a, job.delta)];
+            if (Byte(a + 0x30) != 1) {
+                item.rejection = KNTWR_TAIL_REASON_COUNT;
                 continue;
             }
             item.serial = D(a + 0x2c);
+            const auto result = guard::SplitCandidate(a, job.delta, cache);
+            const bool otherModel = (result.flags & guard::IdleDraw) && D(D(a + 0x28) + 8) != job.streams.model;
+            if (otherModel || result.reason != guard::Reason::LocalQuiet) {
+                item.rejection = otherModel ? KNTWR_TAIL_node_idle : Group(result, a, job.delta);
+                ++output.counts[item.rejection];
+                continue;
+            }
             item.timer = result.timer;
             item.actorBytes = ActorBytes(D(a) - job.delta);
             item.timerBytes = item.timer && D(item.timer) == job.delta + 0x132b300 ? 0x3c : 0x40;
-            job.admitted[i] = result.flags & guard::IdleDraw ? Idle : result.flags & guard::NativeStep ? Native : Quiet;
+            job.admitted[i] = result.flags & guard::DeferSubjects ? StopWithSubjects :
+                              result.flags & guard::IdleDraw ? Idle : result.flags & guard::NativeStep ? Native : Quiet;
+        } else if (job.admitted[i] == StopWithSubjects) {
+            // 811970 leaves the inline pointers intact. Suppress just the subject loop,
+            // not the label clear; replay after all workers finish and before callbacks.
+            output.releases[output.releaseCount++] = {B(i - first), B(D(a + 0x3bc))};
+            D(a + 0x3bc) = 0;
+            reinterpret_cast<Step>(D(D(a) + 0xc))(a);
         } else if (job.admitted[i] == Idle) {
             StepIdle(a, item.serial, job.streams, reinterpret_cast<Step>(D(D(a) + 0xc)), dispatch, false);
         } else if (job.admitted[i] == Native) {
@@ -369,11 +395,11 @@ bool AlreadyStepped(const Job& job, U a, U serial) {
     return false;
 }
 
-void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t start) {
+void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, uint64_t start) {
     const U count = D(manager + 0x260);
     if (!count) {
         byChunk.clear();
-        if (probe) row.stage = Qpc() - start;
+        row.stage = row.phaseA = Qpc() - start;
         return;
     }
     const auto* base = reinterpret_cast<const U*>(D(manager + 0x264));
@@ -394,15 +420,25 @@ void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t star
     const U chunks = (count + Chunk - 1) / Chunk;
     byChunk.resize(chunks);
     ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<true>), chunks, &job);
-    const auto classified = probe ? Qpc() : 0;
+    const auto classified = Qpc();
     row.admitted = ExcludeOverlaps(job);
-    const auto checked = probe ? Qpc() : 0;
+    const auto checked = Qpc();
     if (row.admitted) ntw_pool_dispatch(pool, reinterpret_cast<U>(&Compute<false>), chunks, &job);
-    const auto computed = probe ? Qpc() : 0;
+    const auto computed = Qpc();
+    const auto release = reinterpret_cast<void(__thiscall*)(U, U)>(delta + 0x6e8810);
+    for (U chunk = 0; chunk < chunks; ++chunk) {
+        const auto& output = byChunk[chunk];
+        for (U j = 0; j < output.releaseCount; ++j) {
+            const auto entry = output.releases[j];
+            const U a = job.roster[chunk * Chunk + entry.slot];
+            for (U k = 0; k < entry.subjects; ++k) release(D(a + 0x3ac + 4*k), D(a + 0x398));
+        }
+    }
     if (job.streams.model) D(job.streams.model + 0x50) = guard::NextSeed(job.streams.seed);
 
     // Reload both live operands after each callback, including a rebased append.
     IdleDispatch dispatch{};
+    U serialSteps = 0;
     for (U i = 0; i < D(manager + 0x260); ++i) {
         const U a = D(D(manager + 0x264) + 4*i);
         if (Byte(a + 0x30) != 1) continue;
@@ -411,20 +447,27 @@ void Walk(U manager, U delta, U pool, bool probe, ModeTotals& row, uint64_t star
         if (AlreadyStepped(job, a, serial)) continue;
         const U entry = D(D(a) + 0xc);
         const auto step = reinterpret_cast<Step>(entry);
-        if (job.streams.model && SoldierEntry(entry - delta) && D(a + 0x22c) == delta + 0x133405c &&
+        const bool privateIdle = job.streams.model && SoldierEntry(entry - delta) && D(a + 0x22c) == delta + 0x133405c &&
             Byte(a + 0x2c4) == 1 && !Byte(a + 0x234) && D(a + 0x230) == a &&
-            D(a + 0x240) == D(a + 0x28) && D(D(a + 0x28) + 8) == job.streams.model)
-            StepIdle(a, serial, job.streams, step, dispatch, true);
+            D(a + 0x240) == D(a + 0x28) && D(D(a + 0x28) + 8) == job.streams.model;
+        // Never charge an overlap, append or replacement to a stale phase-A refusal.
+        const bool sample = !(++serialSteps & 63) && i < count && job.admitted[i] == Refused &&
+            job.roster[i] == a && job.items[i].rejection < KNTWR_TAIL_REASON_COUNT && job.items[i].serial == serial;
+        const auto before = sample ? Qpc() : 0;
+        if (privateIdle) StepIdle(a, serial, job.streams, step, dispatch, true);
         else step(a);
+        if (sample) {
+            auto& s = samples[job.items[i].rejection];
+            s.ticks += Qpc() - before;
+            ++s.count;
+        }
     }
-    if (probe) {
-        row.phaseA = classified - start;
-        row.duplicateCheck = checked - classified;
-        row.phaseB = computed - checked;
-        const auto finished = Qpc();
-        row.phaseC = finished - computed;
-        row.stage = finished - start;
-    }
+    const auto finished = Qpc();
+    row.phaseA = classified - start;
+    row.duplicateCheck = checked - classified;
+    row.phaseB = computed - checked;
+    row.phaseC = finished - computed;
+    row.stage = finished - start;
 }
 } // namespace
 
@@ -437,11 +480,12 @@ void Run(U manager, U delta, U pool, bool probe) {
     running = true;
     const Mode mode = probe && !(nextStage++ & 1) ? Stock : TwoPhase;
     ModeTotals row{};
-    const auto start = probe ? Qpc() : 0;
+    Samples samples{};
+    const auto start = Qpc();
     if (mode == Stock) {
         stockLoop(manager);
         row.stage = Qpc() - start;
-    } else Walk(manager, delta, pool, probe, row, start);
+    } else Walk(manager, delta, pool, row, samples, start);
     running = false;
     AcquireSRWLockExclusive(&lock);
     auto& m = modes[mode];
@@ -452,8 +496,24 @@ void Run(U manager, U delta, U pool, bool probe) {
     m.duplicateCheck += row.duplicateCheck;
     m.phaseB += row.phaseB;
     m.phaseC += row.phaseC;
-    if (mode == TwoPhase) for (const auto& chunk : byChunk)
-        for (U j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j) rejected[j] += chunk.counts[j];
+    if (mode == TwoPhase) {
+        const bool slow = row.phaseC > heavyThreshold;
+        if (slow) {
+            ++heavy.stages;
+            heavy.admitted += row.admitted;
+            heavy.phaseC += row.phaseC;
+        }
+        auto& serial = slow ? heavy.serial : heavy.lightSerial;
+        U counts[KNTWR_TAIL_REASON_COUNT]{};
+        for (const auto& chunk : byChunk)
+            for (U j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j) counts[j] += chunk.counts[j];
+        for (U j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j) {
+            rejected[j] += counts[j];
+            if (slow) heavy.rejected[j] += counts[j];
+            serial[j].count += samples[j].count;
+            serial[j].ticks += samples[j].ticks;
+        }
+    }
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -461,10 +521,14 @@ void Reset() {
     AcquireSRWLockExclusive(&lock);
     std::memset(modes, 0, sizeof(modes));
     std::memset(rejected, 0, sizeof(rejected));
+    heavy = {};
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    heavyThreshold = frequency.QuadPart / 25;
     nextStage = 0;
     ReleaseSRWLockExclusive(&lock);
 }
-void Snapshot(volatile U* words) {
+void Snapshot(volatile U* words, volatile U* heavyWords) {
     AcquireSRWLockShared(&lock);
     const auto write64 = [&](uint64_t value) {
         *words++ = static_cast<U>(value);
@@ -474,7 +538,13 @@ void Snapshot(volatile U* words) {
         write64(m.stages); write64(m.stage); write64(m.admitted);
         write64(m.phaseA); write64(m.duplicateCheck); write64(m.phaseB); write64(m.phaseC);
     }
-    for (auto count : rejected) write64(count);
+    for (U i = 0; i < KNTWR_SOLDIER_TAIL_BASE_REASONS; ++i) write64(rejected[i]);
+    words = heavyWords;
+    write64(heavy.stages); write64(heavy.admitted); write64(heavy.phaseC);
+    for (U i = KNTWR_SOLDIER_TAIL_BASE_REASONS; i < KNTWR_TAIL_REASON_COUNT; ++i) write64(rejected[i]);
+    for (auto count : heavy.rejected) write64(count);
+    for (const auto& s : heavy.serial) { write64(s.count); write64(s.ticks); }
+    for (const auto& s : heavy.lightSerial) { write64(s.count); write64(s.ticks); }
     ReleaseSRWLockShared(&lock);
 }
 } // namespace kntwr_soldier_tail

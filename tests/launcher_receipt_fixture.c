@@ -15,9 +15,10 @@ int wmain(int argc, wchar_t **argv)
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
-    wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack"};
+    wchar_t *control[] = {L"kntwr", L"--no-soldier-tail", L"--features", L"all", L"--no-army-queue-pack", L"--no-army-queue-slots", L"--no-loco-worker-stores"};
     if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
-        g_run.opt.army_queue_pack || !g_run.opt.army_solver_memo) return 1;
+        g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || !g_run.opt.army_solver_memo ||
+        !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
     g_run.have_status = TRUE;
     g_run.cfg.ai_prepass_flags = 72;
@@ -26,14 +27,27 @@ int wmain(int argc, wchar_t **argv)
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
             parse_args((int)_countof(args) - 6 * (i == 1), args, &g_run.opt) || !g_run.opt.brain_target_cull ||
             !!(loco_flags_from(&g_run.opt) & KNTWR_LOCO_SINGLE_PASS) != (i == 2) ||
+            (loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) ||
             !!(loco_flags_from(&g_run.opt) & KNTWR_LOCO_REPLAY_PHASES) != (i == 2) ||
             !!g_run.opt.brain_stage_census != (i == 2) || !!g_run.opt.unit_update_phases != (i == 2)) return 1;
         if (i == 1) {
             if (g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL) || g_run.opt.soldier_tail_probe) return 1;
             uint32_t *two = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_MODE_WORDS;
-            two[0] = 1; two[4] = 2049;
+            LARGE_INTEGER frequency;
+            if (!QueryPerformanceFrequency(&frequency)) return 1;
+            const uint64_t hz = frequency.QuadPart;
+            const uint64_t phase[] = {2, 10*hz, 2049, hz, 2*hz, 3*hz, 4*hz};
+            memcpy(two, phase, sizeof(phase));
+            uint32_t *heavy = g_run.last.soldier_heavy_words;
+            const uint64_t slow[] = {1, 777, 4*hz};
+            memcpy(heavy, slow, sizeof(slow));
+            heavy[KNTWR_SOLDIER_HEAVY_REJECT_BASE + 2*KNTWR_TAIL_inactive] = 3;
+            const uint64_t slow_sample[] = {2, 3*hz}, fast_sample[] = {1, hz};
+            memcpy(heavy + KNTWR_SOLDIER_HEAVY_SERIAL_BASE + 4*KNTWR_TAIL_inactive, slow_sample, sizeof(slow_sample));
+            memcpy(heavy + KNTWR_SOLDIER_LIGHT_SERIAL_BASE + 4*KNTWR_TAIL_watcher_begin, fast_sample, sizeof(fast_sample));
             uint32_t *rejected = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_REJECT_BASE;
-            for (unsigned j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j) rejected[2*j] = j + 1;
+            for (unsigned j = 0; j < KNTWR_SOLDIER_TAIL_BASE_REASONS; ++j) rejected[2*j] = j + 1;
+            heavy[KNTWR_SOLDIER_EXTRA_REJECT_BASE] = 33;
             rejected[2*KNTWR_TAIL_idle_rng + 1] = 1;
             rejected[2*KNTWR_TAIL_driver_setup + 1] = 2;
             rejected[2*KNTWR_TAIL_node_1347270 + 1] = 3;
@@ -81,6 +95,9 @@ int wmain(int argc, wchar_t **argv)
         w[81] = 0x88760827u; /* weighted.single.draw_last_failure_hresult */
         LARGE_INTEGER phase_frequency;
         if (!QueryPerformanceFrequency(&phase_frequency)) return 1;
+        g_run.last.loco_words[1] = 4;
+        const uint32_t stores[] = {i == 1 ? 37 : 0, 31, 17, i == 1 ? 19 : 0, i == 1 ? 50 : 0, 81};
+        memcpy(g_run.last.loco_store_words, stores, sizeof(stores));
         g_run.last.loco_owned_phase_words[30] = 31;
         g_run.last.loco_owned_phase_words[31] = i == 1 ? 37 : 0;
         g_run.last.loco_owned_detail_words[14] = i == 1 ? 41 : 0;
@@ -100,6 +117,8 @@ int wmain(int argc, wchar_t **argv)
             uint32_t *row = g_run.last.army_regroup_words;
             g_run.last.queue_pack_words[0] = 147;
             g_run.last.queue_pack_words[1] = 23;
+            const uint32_t slots[] = {141, 128, 3, 10, 6, 7, 2};
+            memcpy(g_run.last.army_queue_words, slots, sizeof slots);
             row[0] = 24; row[1] = UINT32_MAX; row[2] = 7; row[3] = 1;
         }
         if (!write_receipt(&g_run, 0)) return 1;

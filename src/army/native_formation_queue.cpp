@@ -35,6 +35,8 @@ inline void Dispatch(U command, U vtable, U slot, const Probe* probe) {
         probe->begin(vtable, slot, frame)) {
         target = reinterpret_cast<Callback>(static_cast<uintptr_t>(probe->routePrivate));
         routed = true;
+    } else if (probe->timedEntry) {
+        target = reinterpret_cast<Callback>(probe->timedEntry(reinterpret_cast<U>(callback)));
     }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);

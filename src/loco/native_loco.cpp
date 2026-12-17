@@ -7,6 +7,7 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <bit>
 #include <new>
 #include <vector>
 #include <array>
@@ -169,7 +170,10 @@ constexpr U kOwnedBytes = 0x6C0, kOwnedPrefix = 0x200, kNoOccurrence = ~0u;
 constexpr U kOwnedChunkMin = 32, kOwnedChunkMax = 256, kOwnedHistogram = 8;
 constexpr U kOwnedClasses = 13, kOwnedVirtualWords = 0xF4 / 4;
 constexpr DWORD kOwnedUnsupported = 0xE042B201;
-enum OwnedState : unsigned char { OwnedUnprocessed, OwnedComputed, OwnedVerified, OwnedRefused, OwnedSkipped, OwnedCommitted, OwnedShadow };
+enum OwnedState : unsigned char {
+    OwnedUnprocessed, OwnedComputed, OwnedVerified, OwnedRefused, OwnedSkipped, OwnedCommitted, OwnedShadow,
+    OwnedStored, OwnedStoredRelink
+};
 template <class T> inline T Raw(const unsigned char* p) { T v; memcpy(&v, p, sizeof(v)); return v; }
 // Compact movement slot, one per worklist ordinal. The private receiver still gets the full 0x200 prefix, but
 // the slot retains only the audited footprint of the closed mover closure (all offsets are native receiver offsets):
@@ -351,6 +355,15 @@ struct CwEvent {
     unsigned short word;
     unsigned char submitted, served;
 };
+// The first three guard words (vptr, owner, pending) are dead after a verified store.
+struct StoredCells {
+    U oldHead, newHead, oldCount;
+};
+static_assert(sizeof(StoredCells) <= PackedOffset(kGuardSpans, 0x28));
+struct StoreTotals {
+    U records, active, wrapper, battle, f0, initialA3, services, skipped;
+    U gates[GateWordCount];
+};
 struct OwnedParticipant {
     kntwr_clone_set clones{};
     U first[5]{}, second[4]{}, third[4]{};
@@ -362,6 +375,8 @@ struct OwnedParticipant {
     // the join (no locked operation per chunk). Timing/CPU/histogram are measured only outside --loco-quiet.
     U computed = 0, refused = 0, chunks = 0, inlineChunks = 0, chunkTimeUs = 0, histogram[8] = {};
     bool isOwner = false;
+    volatile LONG storeHead = 0; // 1-based stack of this participant's kernel chunks
+    StoreTotals stores{};
     // Class-wrapper phase 2: first pooled event of the current occurrence, selector inputs for OwnedSelect, proxy children
     // ({private child vtable, child index}) and the private child array installed at work+0x670.
     U cwBase = 0;
@@ -386,6 +401,10 @@ struct OwnedArena {
     U* worklist = nullptr;
     // One bit per 1 KiB of x86 address space. Aliases can only cause an extra full guard.
     U touched[1u << 17];
+    U excluded[1u << 17]; // repeated receivers and child relocation targets, frozen at the kernel join
+    U storeNext[(kMaxPrimary + kOwnedChunkMin - 1) / kOwnedChunkMin];
+    void Exclude(U entity) { excluded[entity >> 15] |= 1u << ((entity >> 10) & 31); }
+    bool Excluded(U entity) const { return (excluded[entity >> 15] & (1u << ((entity >> 10) & 31))) != 0; }
     bool Touch(U entity) {
         U& word = touched[entity >> 15];
         const U bit = 1u << ((entity >> 10) & 31);
@@ -417,6 +436,7 @@ struct BattleGeometry {
 BattleGeometry* g_battleGeometry;
 U g_ownedWords[OwnedWordCount], g_locoBindings[KNTWR_BIND_COUNT];
 U g_ownedDetails[OwnedDetailWordCount], g_ownedPhase[OwnedPhaseWordCount];
+U g_storeWords[StoreWordCount];
 U g_ownedLoad[OwnedLoadWordCount];
 LONGLONG g_replayCommitTicks, g_replayFallbackTicks;
 U g_ownedReplaySeq, g_ownedFallbackSeq;
@@ -1969,19 +1989,19 @@ bool NodeDiagnosticOk(U a, U gate, bool& fault) {
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) { fault = true; return false; }
 }
-inline bool Detail(U word, bool failed) {
-    if (failed) ++g_gateWords[word];
-    return failed;
-}
 inline U GateBit(U reason) { return 1u << (reason - 1); }
-void CensusImpl(U a, U& reason) {
+void CensusImpl(U a, U& reason, U* gates) {
+    auto Detail = [gates](U word, bool failed) {
+        if (failed) ++gates[word];
+        return failed;
+    };
     if (!Candidate(D(a))) {
-        ++g_gateWords[GateClass];
-        ++g_gateWords[GateUnclassified];
+        ++gates[GateClass];
+        ++gates[GateUnclassified];
         reason = Class;
         return; // no soldier-layout reads on unrelated classes
     }
-    ++g_gateWords[GateCandidates];
+    ++gates[GateCandidates];
     U failed = ClassRouteOk(a) ? 0 : GateBit(Class);
     const U model = ContextModel(a);
     if (!model) failed |= GateBit(Lifetime);
@@ -2007,7 +2027,7 @@ void CensusImpl(U a, U& reason) {
     case 0x23: activityWord = GateActivity23; break;
     case 0xC: activityWord = GateActivity0C; break;
     }
-    ++g_gateWords[activityWord];
+    ++gates[activityWord];
     if (activity != 1 && activity != 9 && activity != 0x1D) failed |= GateBit(Activity);
     if (D(a + 0x1EC)) failed |= GateBit(Target);
     const bool charge = Detail(GateCharge4E8, D(a + 0x4E8) != 0);
@@ -2032,17 +2052,17 @@ void CensusImpl(U a, U& reason) {
     Detail(GateLatch619, B(a + 0x619) != 0);
     Detail(GateLatchF1, B(a + 0xF1) != 0);
     Detail(GateLatch5AB, B(a + 0x5AB) != 0);
-    if (diagnosticFault) ++g_gateWords[GateDiagnosticFaults];
-    for (U i = 0; i < 10; ++i) if (failed & (1u << i)) ++g_gateWords[GateClass + i];
-    if (!failed) ++g_gateWords[GateLegacyAdmitted];
-    if (reason == Eligible && failed) ++g_gateWords[GateNewlyAdmitted];
+    if (diagnosticFault) ++gates[GateDiagnosticFaults];
+    for (U i = 0; i < 10; ++i) if (failed & (1u << i)) ++gates[GateClass + i];
+    if (!failed) ++gates[GateLegacyAdmitted];
+    if (reason == Eligible && failed) ++gates[GateNewlyAdmitted];
 }
-U Census(U a) {
-    ++g_gateWords[GateEntities];
+U Census(U a, U* gates = g_gateWords) {
+    ++gates[GateEntities];
     U reason = Lifetime;
-    __try { CensusImpl(a, reason); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { ++g_gateWords[GateDiagnosticFaults]; }
-    if (reason == Eligible) ++g_gateWords[GateAdmitted];
+    __try { CensusImpl(a, reason, gates); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { ++gates[GateDiagnosticFaults]; }
+    if (reason == Eligible) ++gates[GateAdmitted];
     return reason;
 }
 void FinishServices() {
@@ -2405,8 +2425,7 @@ bool OwnedRunEntity(OwnedArena& arena, OwnedParticipant& participant, U index) {
         OwnedGuardMatches(slot, live) ? OwnedVerified : OwnedComputed;
     return true;
 }
-// ntw_pool_dispatch body: ONE dispatch per stage, chunk = contiguous worklist range claimed atomically by the pool.
-// The participant (clone pair, scratch, port contexts, receiver) is acquired once per thread per dispatch.
+// Kernel chunks are contiguous worklist ranges claimed atomically by the pool.
 ULONGLONG ThreadCpu100ns() {
     FILETIME created, exited, kernel, user;
     if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
@@ -2429,11 +2448,14 @@ void __fastcall OwnedChunk(void* context, U chunk) {
             acquired.computed = acquired.refused = acquired.chunks = acquired.inlineChunks = acquired.chunkTimeUs = 0;
             memset(acquired.histogram, 0, sizeof(acquired.histogram));
             acquired.isOwner = GetCurrentThreadId() == arena.owner;
+            acquired.storeHead = 0;
             g_ownedParticipant = &acquired;
         }
     }
     OwnedParticipant* const participant = g_ownedParticipant;
     if (!participant) { _InterlockedIncrement(&arena.overflow); return; }
+    arena.storeNext[chunk] = static_cast<U>(participant->storeHead);
+    participant->storeHead = static_cast<LONG>(chunk + 1);
     const U begin = chunk * arena.chunkSize;
     const U end = (std::min)(arena.count, begin + arena.chunkSize);
     const U savedCsr = _mm_getcsr();
@@ -2603,6 +2625,126 @@ void WarmOwnedClones(U model) {
         __asm { fxrstor fp }
     }
 }
+// 811ED0 unsplices the +A8 nodes; 7EFA80 prepends them row-major. Compare the *actual*
+// +18 head pointers, not a rectangle inferred from the input pose (which can be stale).
+bool SameStoredCells(const OwnedSlot& slot, StoredCells& cells) {
+    const U grid = D(D(GuardWord<0x28>(slot) + 8) + 0xA4);
+    const U heads = D(grid), shift = D(grid + 8);
+    const CoverGeometry geometry{Float(grid + 0x24), Float(V(0x1318038)), D(grid + 0x10), D(grid + 0x14)};
+    const U nodes = GuardWord<0xA8>(slot);
+    cells.oldCount = D(slot.entity + 0xAC);
+    cells.oldHead = cells.oldCount ? D(nodes + 0x18) : 0;
+    if (shift >= 32 || geometry.maximum >= (1u << shift)) return false;
+    const CoverRect r = CoverRecord(std::bit_cast<float>(OutputWord<0x48>(slot)),
+        std::bit_cast<float>(OutputWord<0x50>(slot)), std::bit_cast<float>(GuardWord<0x58>(slot)),
+        GuardByte<0x5C>(slot) == 1, geometry);
+    if (r.top > r.bottom || r.left > r.right) return !cells.oldCount;
+    cells.newHead = heads + 4 * ((r.top << shift) + r.left);
+    if (cells.oldHead != cells.newHead ||
+        uint64_t(r.right - r.left + 1) * (r.bottom - r.top + 1) != cells.oldCount) return false;
+    if (cells.oldCount == 1) return true;
+    U node = nodes;
+    for (U z = r.top; z <= r.bottom; ++z)
+        for (U x = r.left; x <= r.right; ++x, node += 0x1C)
+            if (D(node + 0x18) != heads + 4 * ((z << shift) + x)) return false;
+    return true;
+}
+void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals) {
+    if (arena.states[i] != OwnedVerified) return;
+    OwnedSlot& slot = arena.slots[i];
+    if (arena.Excluded(slot.entity) || OutputWord<0x10>(slot)) return;
+    StoredCells cells{};
+    bool relink = false;
+    if (slot.active) {
+        // MOVE emits exactly one unlink pair and one insert pair, then WRAP may query.
+        const U n = slot.serviceCount;
+        if (n < 4 || (slot.services & 0xFF) != (UnlinkGrid | (UnlinkOwner << 4))) return;
+        const U last = n - ((slot.services >> (4 * (n - 1))) == WrapperQuery);
+        if (((slot.services >> (4 * (last - 2))) & 0xFF) != (InsertOwner | (InsertGrid << 4))) return;
+        relink = !SameStoredCells(slot, cells);
+    } else if (slot.serviceCount && (slot.serviceCount != 1 || slot.services != WrapperQuery)) return;
+
+    if (!g_quiet) Census(slot.entity, totals.gates);
+    CommitOwnedFields(slot);
+    // OwnedReason proves +10/+18 null. 811D50 only clears +98; 7EFDD0 is a no-op.
+    if (slot.active) *static_cast<U*>(P(slot.entity + 0x98)) = 0;
+    memcpy(slot.guard, &cells, sizeof(cells));
+    ++totals.records;
+    totals.active += slot.active;
+    totals.wrapper += slot.wrapper;
+    totals.battle += slot.active && slot.wrapper;
+    totals.f0 += GuardByte<0xF0>(slot) != 0;
+    totals.initialA3 += !GuardByte<0xA3>(slot);
+    totals.services += slot.serviceCount;
+    totals.skipped += slot.active && !relink;
+    arena.states[i] = relink ? OwnedStoredRelink :
+        (g_quiet && !g_binding.use_spatial_census ? OwnedCommitted : OwnedStored);
+}
+// Pool chunk numbers are dynamic, not thread identities. Each returning thread claims its own
+// entire chain (hottest chunk first). A missing participant's chain can be claimed once by a
+// spare thread, including an inline pool fallback; no barrier waits for a particular thread.
+void __fastcall StoreOwnedChunks(void* context, U task) {
+    OwnedArena& arena = *static_cast<OwnedArena*>(context);
+    OwnedParticipant* lane = g_ownedEpoch == arena.epoch ? g_ownedParticipant : nullptr;
+    LONG head = lane ? _InterlockedExchange(&lane->storeHead, 0) : 0;
+    if (!head) {
+        const U used = (std::min)(arena.participantsCount, static_cast<U>(arena.nextParticipant));
+        do {
+            lane = arena.participants[task];
+            head = _InterlockedExchange(&lane->storeHead, 0);
+            if (++task == used) task = 0;
+        } while (!head);
+    }
+    StoreTotals& totals = lane->stores;
+    totals = {};
+    const U saved = _mm_getcsr();
+    unsigned short savedCw, cw = arena.cw;
+    __asm { fnstcw savedCw }
+    _mm_setcsr(arena.mxcsr);
+    __asm { fnclex }
+    __asm { fldcw cw }
+    for (U link = static_cast<U>(head); link; link = arena.storeNext[link - 1]) {
+        const U begin = (link - 1) * arena.chunkSize;
+        const U end = (std::min)(arena.count, begin + arena.chunkSize);
+        for (U i = begin; i < end; ++i) StoreVerified(arena, i, totals);
+    }
+    __asm { fnclex }
+    __asm { fldcw savedCw }
+    _mm_setcsr(saved);
+}
+void StoreOwned(OwnedArena& arena, U used) {
+    // WorkerSweep still consults live owner fields. Only the joined wave has a complete
+    // child set and can rule out a sticky fault that discards every private computation.
+    if (static_cast<U>(arena.cwNext) <= arena.slotCapacity)
+        for (LONG i = 0; i < arena.cwNext; ++i)
+            if (arena.cwEvents[i].submitted) arena.Exclude(arena.cwEvents[i].child);
+    const LONGLONG start = Now();
+    g_parallelInFlight = 1;
+    if (g_binding.dispatch)
+        g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&StoreOwnedChunks)), used, &arena);
+    else StoreOwnedChunks(&arena, 0);
+    g_parallelInFlight = 0;
+    g_storeWords[StoreDispatchUs] += Microseconds(Now() - start);
+    for (U i = 0; i < used; ++i) {
+        const StoreTotals& t = arena.participants[i]->stores;
+        if (!t.records) continue;
+        g_storeWords[StoreWorkerRecords] += t.records;
+        g_storeWords[StoreGridSkipped] += t.skipped;
+        g_words[Entities] += t.records; g_words[Admitted] += t.records; g_words[Cloned] += t.records;
+        g_words[WrapperBattle] += t.wrapper; g_words[Direct] += t.records - t.wrapper;
+        g_parallelWords[ParallelWorkerEntities] += t.records; g_parallelWords[ParallelCommitted] += t.records;
+        g_parallelWords[ParallelReplayedServices] += t.services;
+        g_ownedWords[OwnedActiveEntities] += t.active;
+        g_ownedWords[OwnedWorkerDirect] += t.active - t.battle;
+        g_ownedWords[OwnedWorkerBattle] += t.battle;
+        g_ownedWords[OwnedWorkerInactive] += t.records - t.active;
+        g_ownedDetails[OwnedDetailObservedF0] += t.f0; g_ownedDetails[OwnedDetailWorkerF0] += t.f0;
+        g_ownedDetails[OwnedDetailObservedInitialA3] += t.initialA3;
+        g_ownedPhase[OwnedPhaseUnguardedCommits] += t.records;
+        if (!g_quiet) for (U j = 0; j < GateWordCount; ++j) g_gateWords[j] += t.gates[j];
+        g_gridCommittedReady = true;
+    }
+}
 LONG g_ownedEpochCounter; // never reset: stale thread-local participants cannot match a recreated arena
 void PrepareOwned(U manager) {
     if (!g_owned || g_parallelWords[ParallelSticky]) return;
@@ -2618,7 +2760,15 @@ void PrepareOwned(U manager) {
     if (model != arena.activationModel) {
         ++g_ownedLoad[OwnedLoadModelChanges]; arena.failureReason = OwnedNeedsSweep; return;
     }
-    memcpy(arena.worklist, P(arena.list), arena.count * sizeof(U));
+    const bool stores = !g_binding.single_pass && !g_binding.no_worker_stores;
+    if (stores) {
+        memset(arena.excluded, 0, sizeof(arena.excluded));
+        memset(arena.touched, 0, sizeof(arena.touched));
+        for (U i = 0; i < arena.count; ++i) {
+            const U a = arena.worklist[i] = D(arena.list + 4 * i);
+            if (arena.Touch(a)) arena.Exclude(a); // exclude *all* occurrences, including the first
+        }
+    } else memcpy(arena.worklist, P(arena.list), arena.count * sizeof(U));
     memset(arena.states, OwnedUnprocessed, arena.count);
     arena.mxcsr = _mm_getcsr();
     unsigned short cw; __asm { fnstcw cw }
@@ -2650,7 +2800,7 @@ void PrepareOwned(U manager) {
     arena.valid = true;
     const LONGLONG kernel = Now();
     g_parallelInFlight = 1;
-    // One synchronous dispatch per stage; no live publication is permitted before the join.
+    // No live publication is permitted before the kernel join.
     if (g_binding.dispatch)
         g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&OwnedChunk)), arena.chunks, &arena);
     else for (U i = 0; i < arena.chunks; ++i) OwnedChunk(&arena, i);
@@ -2691,6 +2841,8 @@ void PrepareOwned(U manager) {
     U unprocessed = 0;
     for (U i = 0; i < arena.count; ++i) unprocessed += arena.states[i] == OwnedUnprocessed;
     g_ownedPhase[OwnedPhaseUnprocessed] += unprocessed;
+    if (stores && computed && !g_parallelWords[ParallelSticky])
+        StoreOwned(arena, (std::min)(participants, static_cast<U>(arena.nextParticipant)));
 }
 void CountCommitted(const OwnedSlot& slot) {
     ++g_words[Entities]; ++g_words[Admitted];
@@ -2835,7 +2987,7 @@ U SpatialArea(const CoverRect& rect) {
     const uint64_t area = uint64_t(rect.right - rect.left + 1) * (rect.bottom - rect.top + 1);
     return area > 64 ? 65 : static_cast<U>(area);
 }
-SpatialWord SpatialClassify(const OwnedSlot& slot, U (&oldCells)[64], U& oldCount, U& newCount, bool precisionSupported) {
+SpatialWord SpatialClassify(const OwnedSlot& slot, U (&oldCells)[64], U& oldCount, U& newCount, bool precisionSupported, bool stored) {
     if (slot.serviceCount > 8) return SpatialUnsupportedSignature;
     U unlinks = 0, inserts = 0, unlinkAt = 8, insertAt = 8;
     bool supported = true, commitBeforeUnlink = false;
@@ -2875,7 +3027,7 @@ SpatialWord SpatialClassify(const OwnedSlot& slot, U (&oldCells)[64], U& oldCoun
     const uint64_t lastCell = (uint64_t(maximum) << shift) + maximum;
     if (uint64_t(heads) + 4 * lastCell + sizeof(U) > ~0u) return SpatialInvalidGeometry;
     const U base = GuardWord<0xA8>(slot), capacity = GuardWord<0xB0>(slot);
-    oldCount = D(slot.entity + 0xAC); // Between the existing live guard reads at +A8 and +B0.
+    oldCount = stored ? Raw<StoredCells>(slot.guard).oldCount : D(slot.entity + 0xAC);
     if (oldCount > capacity || (capacity && (!base || (base & 3))) ||
         uint64_t(base) + uint64_t(capacity) * 0x1C > ~0u) return SpatialInvalidNodes;
     if (oldCount > 64) return SpatialOverLimit;
@@ -2933,7 +3085,7 @@ bool g_spatialFaultForTest;
 #endif
 // Mask before compiler EH-entry WAITs; never synchronize the restored caller state on exit.
 #pragma float_control(except, off, push)
-__declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefused = false) {
+__declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefused = false, bool stored = false) {
     SpatialScratch scratch;
     _fxsave(scratch.fp);
     const unsigned short savedControl = Raw<unsigned short>(scratch.fp);
@@ -2960,7 +3112,7 @@ __declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefuse
                 }
 #endif
                 U oldCount = 0, newCount = 0;
-                const SpatialWord reason = SpatialClassify(slot, scratch.cells, oldCount, newCount, (savedControl & 0x300) != 0x100);
+                const SpatialWord reason = SpatialClassify(slot, scratch.cells, oldCount, newCount, (savedControl & 0x300) != 0x100, stored);
                 SpatialAdd(reason);
             }
         } __except(EXCEPTION_EXECUTE_HANDLER) {
@@ -2972,6 +3124,33 @@ __declspec(noinline) void ObserveSpatial(const OwnedSlot& slot, bool guardRefuse
 inline void RecordReplay(U phase, LONGLONG ticks, U records = 1) {
     g_replayPhases[phase].records += records;
     g_replayPhases[phase].ticks += ticks;
+}
+template<bool timed> inline void ReplayLink(U service, U entity, U index) {
+    const LONGLONG start = timed ? Now() : 0;
+    if (g_relinkWindow && (service == UnlinkGrid || service == InsertGrid)) {
+        if (!RelinkLog(service == UnlinkGrid ? MoveUnlinkGrid : MoveInsertGrid, entity, index, MoveFromWorker))
+            Call(g_relinkNative[service == UnlinkGrid ? 0 : 1], entity);
+    } else Call(g_serviceTargets[service], entity);
+    if constexpr (timed) RecordReplay(ReplayUnlinkGrid + service, Now() - start);
+    ++g_ownedWords[OwnedReplayUnlinkGrid + service];
+    if (service == InsertGrid) ++g_storeWords[StoreGridRelinks];
+}
+template<bool timed> void FinishStored(OwnedArena& arena, U index, bool relink) {
+    const OwnedSlot& slot = arena.slots[index];
+    if (g_binding.use_spatial_census) ObserveSpatial(slot, false, true);
+    if (!g_quiet) {
+        ResetServiceTrace();
+        for (U i = 0; i < slot.serviceCount; ++i) {
+            const U service = (slot.services >> (4 * i)) & 15;
+            RecordService(service, slot.entity + (service == WrapperQuery ? 0xF4 : 0));
+        }
+        FinishServices();
+    }
+    if (relink) {
+        ReplayLink<timed>(UnlinkGrid, slot.entity, index);
+        ReplayLink<timed>(InsertGrid, slot.entity, index);
+    }
+    arena.states[index] = OwnedCommitted;
 }
 // The closed pass uses the worker ordinal directly. Only the interleaved path crosses arbitrary callbacks.
 template<bool timed, bool split> bool CommitOwned(U manager, U cursor, U index = 0) {
@@ -2996,7 +3175,7 @@ template<bool timed, bool split> bool CommitOwned(U manager, U cursor, U index =
     }
     OwnedSlot& slot = arena.slots[index];
     if constexpr (!split) if (D(cursor) != slot.entity) { InvalidateOwned(arena, cursor); return false; }
-    if (index + 6 < arena.count) {
+    if ((!split || g_binding.no_worker_stores) && index + 6 < arena.count) {
         const U ahead = D(arena.list + (index + 6) * 4);
         for (U line = 0; line < kOwnedPrefix; line += 64) _mm_prefetch(reinterpret_cast<const char*>(ahead + line), _MM_HINT_T0);
         _mm_prefetch(reinterpret_cast<const char*>(ahead + 0x5EC), _MM_HINT_T0);
@@ -3065,15 +3244,7 @@ template<bool timed, bool split> bool CommitOwned(U manager, U cursor, U index =
         ObserveOwned(slot.entity, service, index, OwnedTestReplay);
 #endif
         if (!g_quiet) RecordService(service, slot.entity + (service == WrapperQuery ? 0xF4 : 0));
-        if (service < Sweep) {
-            const LONGLONG start = timed ? Now() : 0;
-            if (g_relinkWindow && (service == UnlinkGrid || service == InsertGrid)) {
-                if (!RelinkLog(service == UnlinkGrid ? MoveUnlinkGrid : MoveInsertGrid, slot.entity, index, MoveFromWorker))
-                    Call(g_relinkNative[service == UnlinkGrid ? 0 : 1], slot.entity);
-            } else Call(g_serviceTargets[service], slot.entity);
-            if constexpr (timed) RecordReplay(ReplayUnlinkGrid + service, Now() - start);
-            ++g_ownedWords[OwnedReplayUnlinkGrid + service];
-        }
+        if (service < Sweep) ReplayLink<timed>(service, slot.entity, index);
         ++g_parallelWords[ParallelReplayedServices];
     }
     if (!committed) commitFields();
@@ -3086,6 +3257,7 @@ template<bool timed, bool split> bool CommitOwned(U manager, U cursor, U index =
     }
     const LONGLONG finishStart = timed ? Now() : 0;
     arena.states[index] = OwnedCommitted;
+    ++g_storeWords[StoreTickCommits];
     ++g_ownedPhase[guarded ? OwnedPhaseGuardedCommits : OwnedPhaseUnguardedCommits];
     g_gridCommittedReady = true;
     // Predicted transition events are env_untested and refuse before commit. No staging transaction is admitted.
@@ -3230,7 +3402,7 @@ bool Start(const Binding& binding) {
     if (binding.use_shadow && !binding.use_clone) return false;
     if (binding.use_owned_services && !binding.use_parallel && !binding.use_battle_dod) return false;
     if (binding.use_quiet && !binding.use_owned_services) return false;
-    if ((binding.use_spatial_census || binding.use_replay_phases || binding.single_pass) &&
+    if ((binding.use_spatial_census || binding.use_replay_phases || binding.single_pass || binding.no_worker_stores) &&
         (!binding.use_owned_services || binding.use_battle_dod)) return false;
     if (binding.use_relink_shadow && binding.use_relink_workers) return false;
     if ((binding.use_cw_shadow && binding.use_cw_workers) ||
@@ -3267,6 +3439,7 @@ bool Start(const Binding& binding) {
     g_ownedDetails[OwnedDetailVersion] = 1;
     g_ownedDetails[OwnedDetailQuiet] = g_quiet ? 1 : 0;
     memset(g_ownedPhase, 0, sizeof(g_ownedPhase));
+    memset(g_storeWords, 0, sizeof(g_storeWords));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -3528,9 +3701,17 @@ U __fastcall Stage(void* manager) {
             memset(split->touched, 0, sizeof(split->touched));
             // No native fallback can run in this pass. Both the ordinal and the closed receiver stay live.
             for (U i = 0; i < split->count; ++i) {
+                const unsigned char state = split->states[i];
+                if (state == OwnedCommitted) { ++entities; continue; }
+                const bool timed = profile && (i & 63) == residue;
+                if (state == OwnedStored || state == OwnedStoredRelink) {
+                    if (timed) FinishStored<true>(*split, i, state == OwnedStoredRelink);
+                    else FinishStored<false>(*split, i, state == OwnedStoredRelink);
+                    ++entities;
+                    continue;
+                }
                 const U at = first + 4 * i;
-                entities += profile && (i & 63) == residue ?
-                    CommitOwned<true, true>(m, at, i) : CommitOwned<false, true>(m, at, i);
+                entities += timed ? CommitOwned<true, true>(m, at, i) : CommitOwned<false, true>(m, at, i);
             }
             if (entities == split->count) ordinal = split->count;
             else if (g_relinkWindow) RelinkFlush(RelinkCauseFallback);
@@ -3656,6 +3837,7 @@ U __fastcall Stage(void* manager) {
             if (g_binding.use_replay_phases)
                 RecordReplay(profile ? ReplayProfiled : ReplayControl, replayTicks, split ? split->count : (cursor - first) / 4);
             const U replayUs = Microseconds(replayTicks);
+            g_storeWords[StoreTickUs] += replayUs;
             g_ownedWords[OwnedReplayUs] += replayUs;
             g_ownedPhase[OwnedPhaseReplayLoopUs] += replayUs;
             g_parallelWords[ParallelReplayUs] += replayUs;
@@ -3708,7 +3890,10 @@ bool SampleSpatial(U words[SpatialWordCount], U replay[ReplayPhaseWordCount]) {
 }
 void SampleOwned(U words[OwnedWordCount]) { memcpy(words, g_ownedWords, sizeof(g_ownedWords)); }
 void SampleOwnedDetails(U words[OwnedDetailWordCount]) { memcpy(words, g_ownedDetails, sizeof(g_ownedDetails)); }
-void SampleOwnedPhase(U words[OwnedPhaseWordCount]) { memcpy(words, g_ownedPhase, sizeof(g_ownedPhase)); }
+void SampleOwnedPhase(U words[OwnedPhaseWordCount], U stores[StoreWordCount]) {
+    memcpy(words, g_ownedPhase, sizeof(g_ownedPhase));
+    if (stores) memcpy(stores, g_storeWords, sizeof(g_storeWords));
+}
 void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, sizeof(g_ownedLoad)); }
 U StorageBytes() { return g_storageBytes; }
 void SampleStorage(U words[StorageWordCount]) { memcpy(words, g_storageWords, sizeof(g_storageWords)); }
