@@ -20,6 +20,7 @@ struct AiCtrlBatch {
     void* R;        // resolved region/scoring object, published by the geometry slice (ai_ctrl_batch_set_region), else null
     int open;
     uint32_t listRevision; // descriptor changes at scorer entry, including empty lists that skip the geometry loop
+    uint32_t pass; // invalidates cross-round ranks even if exit follows an already closed batch
 };
 enum AiCtrlEnd { AI_CTRL_END_ASSIGN = 1, AI_CTRL_END_REFRESH = 2, AI_CTRL_END_CALLBACK = 3, AI_CTRL_END_EXIT = 4 };
 // Modes are kntwr_config::ai_ctrl_flags (KNTWR_AI_CTRL_*): CENSUS is shadow-only, HISTOGRAM serves the seven counters from a private

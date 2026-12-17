@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define KNTWR_ABI 2u
+#define KNTWR_ABI 3u
 #define KNTWR_PATH 0x01u
 #define KNTWR_FORMATION 0x02u
 #define KNTWR_BALLISTICS 0x04u
@@ -490,9 +490,10 @@ enum kntwr_memory_word {
     "calls_cold", "guarded", "scanned_max", "empty_tables", "table_last", "cat_last", "patch_installed", "version"
 #define KNTWR_AI_CTRL_FLAGS_VALID (KNTWR_AI_CTRL_MODE_MASK | KNTWR_AI_CLAIM_BITS | KNTWR_AI_BRAIN_STEP_BITS)
 #define KNTWR_AI_CTRL_REUSE_WORDS 32u /* batch/histogram, target cull, retarget jitter, claim once */
-#define KNTWR_AI_CTRL_GEOMETRY_WORDS 8u
+#define KNTWR_AI_CTRL_GEOMETRY_WORDS 11u
 #define KNTWR_AI_CTRL_GEOMETRY_LABELS \
-    "id_calls", "id_served", "pose_served", "dist_calls", "dist_served", "distinct_RV", "dist_mismatch", "boundary_repeat"
+    "id_calls", "id_served", "pose_served", "dist_calls", "dist_served", "distinct_RV", "dist_mismatch", "boundary_repeat", \
+    "round_hits", "round_misses", "round_fallbacks"
 #define KNTWR_AI_CTRL_REUSE_LABELS \
     "batches", "scorer_calls", "eligible", "hist_calls", "hist_served", "hist_mismatch", "b44_b41_transitions_in_batch", \
     "hist_repeat_changed", "end_assign", "end_refresh", "end_callback", "end_exit", "max_scorer_calls_batch", \
@@ -550,7 +551,21 @@ enum kntwr_memory_word {
 /* Stock, two-phase. Each row holds low/high pairs for stages, stage QPC ticks,
    admitted soldiers, classification, duplicate check, quiet step and stock walk QPC ticks. */
 #define KNTWR_SOLDIER_TAIL_MODE_WORDS 14u
-#define KNTWR_SOLDIER_TAIL_WORDS (2u * KNTWR_SOLDIER_TAIL_MODE_WORDS)
+/* First rejection per active phase-A occurrence, low/high pairs after both rows. */
+#define KNTWR_SOLDIER_TAIL_REASONS(X) \
+    X(foreign_entry) X(foreign_slot) X(node_other) X(idle_rng) X(inactive) X(foreign_attachment) \
+    X(wrong_route) X(driver_setup) X(watcher) X(order) X(timer_due) X(activity) X(path_labels) X(terrain) X(command) X(tail) \
+    X(driver_owner) X(driver_frame) X(driver_phase) X(path_reset) X(path_gather) X(driver_secondary) X(path_unlink) \
+    X(node_move) X(node_idle) X(node_1347270) X(node_1333e3c) X(path_release) X(watcher_begin) X(tail_controller) \
+    X(foreign_mounted) X(foreign_group)
+#define KNTWR_TAIL_REASON(name) KNTWR_TAIL_##name,
+enum kntwr_soldier_tail_reason {
+    KNTWR_SOLDIER_TAIL_REASONS(KNTWR_TAIL_REASON)
+    KNTWR_TAIL_REASON_COUNT
+};
+#undef KNTWR_TAIL_REASON
+#define KNTWR_SOLDIER_TAIL_REJECT_BASE (2u * KNTWR_SOLDIER_TAIL_MODE_WORDS)
+#define KNTWR_SOLDIER_TAIL_WORDS (KNTWR_SOLDIER_TAIL_REJECT_BASE + 2u * KNTWR_TAIL_REASON_COUNT)
 #define KNTWR_FORMATION_RANK_LABELS \
     "version", "policy_version", "effective", "assignment_entries", "solve_entries", "eligible", "refused", "commits", \
     "members", "bypassed_search", "old_solver_calls", "validation_members", "materialized_entries", "pair_cost_calls", "faults", "pending", \
@@ -1759,7 +1774,7 @@ static_assert(sizeof(kntwr_config) == 76 && offsetof(kntwr_config, loco_flags) =
               offsetof(kntwr_config, va_watch_flags) == 48 && offsetof(kntwr_config, ai_deferred) == 52 &&
               offsetof(kntwr_config, ai_ctrl_flags) == 56 && offsetof(kntwr_config, ai_prepass_flags) == 60 &&
               offsetof(kntwr_config, gameplay_flags) == 64 && offsetof(kntwr_config, army_solver_flags) == 68 &&
-              offsetof(kntwr_config, scheduling_flags) == 72 && KNTWR_ABI == 2u,
+              offsetof(kntwr_config, scheduling_flags) == 72 && KNTWR_ABI == 3u,
               "configuration ABI is append-only");
 static_assert(offsetof(kntwr_status,grid_census) == 4 * (29 + 16 + 16 + 24 + 8 + 192 + 16 + 16 + 64 + 16 + 16 + 32 + 32 + KNTWR_BRAIN_WORDS + 32 + 80 + 8 + 8 + 32 + KNTWR_ALLOCATOR_WORDS + 2 + KNTWR_BRAIN_STATE_WORDS + KNTWR_COLLISION_WORDS + KNTWR_COLLIDE_WORDS + KNTWR_BRAIN2_WORDS + KNTWR_COLLIDE_LOD_WORDS + 16 + KNTWR_AI_SLICE_BUDGET_WORDS + 8 + KNTWR_LOCO_WORDS + KNTWR_LOCO_GATE_WORDS + KNTWR_LOCO_SERVICE_WORDS + KNTWR_LOCO_GRID_WORDS + KNTWR_LOCO_PARALLEL_WORDS + KNTWR_SWEEP_WORDS + KNTWR_RESOLVE_WORDS + KNTWR_ENV_WORDS + KNTWR_ENV_TARGET_WORDS + KNTWR_RESOLVE_FRAME_WORDS + KNTWR_LOCO_OWNED_WORDS + KNTWR_LOCO_OWNED_DETAIL_WORDS + KNTWR_LOCO_OWNED_PHASE_WORDS + KNTWR_LOCO_OWNED_LOAD_WORDS + KNTWR_LOCO_GRID_V2_WORDS + KNTWR_COLLIDE_SOURCE_WORDS + KNTWR_MEMORY_WORDS + KNTWR_AI_COMPLETION_WORDS), "status ABI prefix");
 static_assert(offsetof(kntwr_status,ai_slice_budget_words) == offsetof(kntwr_status,ai_ctrl_words) + 16 * sizeof(uint32_t) &&
@@ -1908,7 +1923,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_BRAIN_STAGE_WORDS == 71u && KNTWR_ARMY_REGROUP_WORDS == 4u &&
               offsetof(kntwr_status,army_regroup_words) + KNTWR_ARMY_REGROUP_WORDS * sizeof(uint32_t) == offsetof(kntwr_status,soldier_tail_words) &&
               offsetof(kntwr_status,soldier_tail_words) + KNTWR_SOLDIER_TAIL_WORDS * sizeof(uint32_t) == sizeof(kntwr_status) &&
-              KNTWR_AI_CTRL_GEOMETRY_WORDS == 8u &&
+              KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
               KNTWR_TICK_SPIN_ASSIST == 0x1u && KNTWR_POOL_CENSUS == 0x2u && KNTWR_SNAPSHOT_WORKERS == 0x4u && KNTWR_BATTLE_DOD == 0x8u &&

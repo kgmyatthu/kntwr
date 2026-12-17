@@ -572,6 +572,19 @@ static void TestScorer() {
     World(8); Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
     occupied = 1; Compare(0, Scan); occupied = 0;
 
+    World(8); Compare(0, Scan); Compare(1, Scan); Compare(0, Hit);
+    ai_ctrl_batch_end(AI_CTRL_END_ASSIGN);
+    ai_ctrl_batch_begin(nullptr, node[0], listObj);
+    Compare(0, Hit); Compare(1, Hit);
+    ai_ctrl_batch_end(AI_CTRL_END_ASSIGN);
+    SetPose(list[0], 100.f, 0); // still excluded by candidate 0; must invalidate for candidate 1
+    ai_ctrl_batch_begin(nullptr, node[0], listObj);
+    Compare(0, Hit); Compare(1, Scan); Compare(0, Scan); Compare(1, Hit);
+    ai_ctrl_batch_begin(nullptr, node[0], listObj);
+    SetPose(list[3], 100.f, 0); Compare(0, Scan);
+    G::Status rounds; Counters(rounds);
+    Require(rounds.round_hits == 3 && rounds.round_misses >= 3, "cross-round rank reuse and changed poses");
+
     for (bool candidate : {false, true}) {
         World(8);
         U foreign[] = {reinterpret_cast<U>(&Foreign)};

@@ -15,7 +15,9 @@ enum Flag : uint32_t {
     DirectEntry = 1u << 0, MoveNode = 1u << 1, Route4 = 1u << 2, Route5 = 1u << 3,
     ZeroDirect = 1u << 4, ZeroWatcher = 1u << 5, NonzeroPhase = 1u << 6,
     Commit = 1u << 7, HasTimer = 1u << 8, CommandReached = 1u << 9,
-    QueueReached = 1u << 10, CommitFrame = 1u << 11, FinalizerFrame = 1u << 12
+    QueueReached = 1u << 10, CommitFrame = 1u << 11, FinalizerFrame = 1u << 12,
+    NativeStep = 1u << 13, IdleDraw = 1u << 14,
+    DriverOwner = 1u << 15, DriverFrame = 1u << 16, DriverSecondary = 1u << 17
 };
 struct Result { Reason reason; uint32_t flags, timer; };
 // Owner only. Caller supplies the authenticated, resident image's relocation delta.
@@ -26,7 +28,7 @@ struct Stage {
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
 };
-// Live 585D10 occurrence only, before any mutation. Excludes all but the
-// two closed phase-zero drivers and frameless, warm, provider-free tails.
-bool SplitCandidate(uint32_t actor, uint32_t imageDelta, Stage& stage, uint32_t& timer) noexcept;
+// Live 585D10 occurrence only, before any mutation. NativeStep selects the
+// original entry for closed arms outside the translated quiet move.
+Result SplitCandidate(uint32_t actor, uint32_t imageDelta, Stage& stage) noexcept;
 } // namespace kntwr_move_guard

@@ -12,6 +12,14 @@ alignas(64) ntw_pool pool{};
 using Stats = std::array<U, KNTWR_SOLDIER_TAIL_WORDS>;
 constexpr U Two = KNTWR_SOLDIER_TAIL_MODE_WORDS;
 
+void CheckRejections(const Stats& words, U order, U entry = 0) {
+    for (U i = 0; i < KNTWR_TAIL_REASON_COUNT; ++i) {
+        const U index = KNTWR_SOLDIER_TAIL_REJECT_BASE + i*2;
+        assert(words[index] == (i == KNTWR_TAIL_order ? order : i == KNTWR_TAIL_foreign_entry ? entry : 0));
+        assert(!words[index + 1]);
+    }
+}
+
 void StartPool(U workers) {
     ntw_pool_config config{}; config.abi = NTW_POOL_ABI; config.workers = workers;
     config.api = {reinterpret_cast<U>(&CreateEventW), reinterpret_cast<U>(&CloseHandle), reinterpret_cast<U>(&SetEvent),
@@ -69,6 +77,7 @@ void Run(U count) {
         Stats words{};
         kntwr_soldier_tail::Snapshot(words.data());
         assert(!words[0] && words[Two] == 1 && words[Two+4] == quiet && !words[Two+2]);
+        CheckRejections(words, originals);
         assert(count <= 256 || pool.st_team == 2);
         assert(!pool.st_wake_fail && !pool.st_inline);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
@@ -94,12 +103,254 @@ void Run(U count) {
         assert(words[0] == stage / 2 + 1 && !words[4] && words[2]);
         const U* m = words.data() + Two;
         assert(m[0] == (stage + 1) / 2 && m[4] == m[0] * quiet);
+        CheckRejections(words, m[0] * originals);
         assert(m[2] == m[6] + m[8] + m[10] + m[12]);
         if (stage && count > 256) assert(m[6] && m[8] && m[10] && m[12]);
     }
     assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
 }
 
+// Step each occurrence alone at its original address, then restore the whole
+// roster. World and image remain read-only, including the model RNG word.
+void ClosedArms() {
+    // Keep the timer outside even the longest group object (69D0C0).
+    struct LargeActor { Actor base; B extra[0x94]; B timer[0x40]; };
+    DWORD old;
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READWRITE, &old));
+    Put(world->manager.data(), 0x14, 2u);
+    Put(world->group.data(), 0x194, 3u);
+    Put(world->db, 0x1c, A(world->clip.data()));
+    assert(VirtualProtect(world, sizeof(*world), PAGE_READONLY, &old));
+    const U action[] = {0x5d, A(world->clip.data()), 0};
+    const U nullOwner = A(At(0x1334218));
+    const U observer[0x20fc/4]{};
+    U provider[0x100/4]{A(At(0x1334250))};
+    Put(provider, 0x2c, 4.0f);
+    const U mounted[] = {0x132c0c8, 0x132c2f0, 0x132c528};
+    const U groups[] = {0x13394c0, 0x13396e4, 0x1339924, 0x1339b64, 0x1339da4, 0x133af78};
+    const U nodes[] = {0x1333f40, 0x1333ff4, 0x1334028, 0x1348df4, 0x1333e08, 0x1333e3c, 0x1333e70,
+        0x13488b8, 0x1348738, 0x13487b8, 0x1348838, 0x1333ed8, 0x1333f0c, 0x1333f74, 0x13340e4,
+        0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
+        0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
+        0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4};
+    constexpr U arms = 87 + std::size(nodes), count = 13 * arms;
+    std::vector<LargeActor> actors(count);
+    U entries[count];
+    B manager[0x268]{};
+    Put(manager, 0x260, count); Put(manager, 0x264, A(entries));
+    const U members[] = {A(actors[0].base.a), A(actors[17].base.a)};
+    auto leader = world->group;
+    leader[0xd9d] = 1;
+    U typeOne[10]{}; Put(typeOne, 0x18, 1u); Put(typeOne, 0x20, 2.5f);
+    for (U i = 0; i < count; ++i) {
+        Init(actors[i].base, i);
+        auto* a = actors[i].base.a;
+        auto* t = actors[i].timer;
+        std::memcpy(t, actors[i].base.timer, 0x40);
+        Put(a, 0x518, A(t));
+        entries[i] = A(a); a[0x30] = 1;
+        if (i & 1) {
+            Put(t, 0, A(At(0x132b300))); Put(t, 0x38, 1u + i%3);
+            if (i & 2) Put(t, 0x2c, A(world->manager.data()));
+            else Put(t, 0x28, A(world->group.data()));
+        }
+        if (i % 3 != 1) Put(t, 8, 10.0f);
+        if (i % 3 != 2) Put(t, 12, 0.0f);
+        Put(t, 0x10, -1.0f); Put(t, 0x18, -1.0f);
+        const U arm = i % arms;
+        const auto watch = [&](U table) {
+            a[0x35b] = a[0x35c] = 1; Put(a, 0x2d4, A(At(table))); Put(a, 0x2e0, A(a + 0x228));
+        };
+        switch (arm) {
+        case 0: break;
+        case 1: a[0xec] = 0; a[0x5ee] = 1; break;
+        case 2: a[0xec] = 0; a[0x5ee] = 1; Put(a, 0x1f0, 0u); Put(a, 0x444, A(action)); break;
+        case 3: a[0xec] = 0; Put(a, 0x1b8, 0x4bu); Put(a, 0x444, A(action)); break;
+        case 4: a[0xb4] = 1; Put(a, 0x50c, 7u); break;
+        case 5: a[0xb5] = 1; break;
+        case 6: Put(a, 0x444, A(action)); Put(a, 0x368, 2.0f); break;
+        case 7: Put(a, 0x1ec, A(actors[0].base.a)); a[0xa1] = 1; break;
+        case 8: Put(a, 0x5b8, A(actors[1].base.a)); break;
+        case 9: Put(a, 0, A(At(0x132b7d8))); break;
+        case 10: Put(a, 0, A(At(0x132ba04))); Put(a, 0x698, 1.0f); break;
+        case 11: a[0x35b] = a[0x2e4] = 1; Put(a, 0x2d4, A(At(0x1349054))); break;
+        case 12: a[0x35b] = a[0x35c] = 1; Put(a, 0x2d4, A(At(0x1348ac8))); Put(a, 0x2e0, A(a + 0x228)); break;
+        case 13: Put(a, 0x224, 1u); a[0x35b] = 1; Put(a, 0x2d4, A(At(0x13493b8))); break;
+        case 14: a[0x414] = 0; break;
+        case 15: a[0xec] = 0; Put(a, 0x1c0, 98u); break;
+        case 16: a[0xec] = 0; Put(a, 0x1b8, 0x4bu); break;
+        case 17: Put(a, 0, A(At(0x1347b70))); break;
+        case 18: Put(a, 0, A(At(0x132ba04))); Put(a, 0x1e8, A(typeOne)); break;
+        case 19: case 20: case 21: case 22:
+            Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x240, A(world->root.data()));
+            Put(a, 0x390, 0u); Put(a, 0x24c, arm == 19 ? 4u : 0x49u); a[0x250] = 0;
+            if (arm == 21) { a[0x250] = 1; Put(a, 0x444, A(action)); }
+            if (arm == 22) { a[0x250] = 1; a[0x18c] = 1; }
+            break;
+        case 23: Put(a, 0x22c, A(At(0x1347270))); a[0x280] = 1; break;
+        case 24: Put(a, 0x3a8, 1u); Put(a, 0x178, 1u); break;
+        case 25: a[0x619] = a[0x364] = 1; break;
+        case 26: watch(0x1348ea4); break;
+        case 27: watch(0x13493b8); a[0x2e4] = a[0x35e] = 1; break;
+        case 28: watch(0x1348ac8); a[0x35c] = 0; a[0x30c] = 1; break;
+        case 29: watch(0x1348eec); Put(a, 0x224, 1u); Put(a, 0x2f4, 2u); break;
+        case 30: watch(0x1349054); a[0x5c0] = 1; break;
+        case 31: a[0x5c0] = 1; Put(a, 0x5c4, A(members)); break;
+        case 32: a[0x5ab] = a[0x5ac] = 1; Put(a, 0x524, A(At(0x1349054))); Put(a, 0x530, A(a+0x228)); break;
+        case 33: watch(0x1349054); a[0x234] = 1; a[0x35e] = 1; break;
+        case 34: a[0x2c4] = 0; Put(a, 0x224, 1u); break;
+        case 35: a[0xec] = 0; Put(a, 0x1c0, 99u); Put(a, 0x22c, A(At(0x1333e3c))); break;
+        case 36: a[0xb4] = 1; Put(a, 0x224, 0x12u); Put(a, 0x22c, A(At(0x1333ff4))); break;
+        case 37: a[0xb4] = a[0x4b4] = a[0x234] = 1; break;
+        case 38: Put(a, 0, A(At(0x132ba04))); a[0xec] = 0; a[0x5ee] = 1; Put(a, 0x698, 1.f); break;
+        case 39: Put(a, 0, A(At(0x132b7d8))); Put(a, 0x66c, 2u); Put(a, 0x670, A(members)); break;
+        case 40: Put(a, 0, A(At(mounted[(i/arms)%3]))); break;
+        case 41: Put(a, 0, A(At(groups[(i/arms)%6]))); a[0xec] = 0; a[0x5ee] = 1; break;
+        case 42: case 43: case 44: case 45: case 46: case 47:
+            Put(a, 0x628, arm == 43 ? A(&nullOwner) : A(provider)); Put(a, 0x62c, arm-42);
+            Put(a, 0x630, 7u); Put(a, 0x390, 0u); Put<W16>(a, 0x648, Get<W16>(a, 0x64));
+            a[0x478] = 1; break;
+        case 48: Put(a, 0x390, 0u); Put(a, 0xf8, A(At(0x1454168 + 4*(i/arms)))); break;
+        case 49: a[0x18c] = 1; Put(a, 0x434, A(world->subject)); break;
+        case 50: Put(a, 0, A(At(0x13475e4))); Put(a, 0x1f0, A(leader.data())); break;
+        case 51: watch(0x1348e5c); Put(a, 0x2dc, A(a + 0x228)); a[0x35e] = 1; break;
+        case 52: watch(0x1349328); Put(a, 0x2f4, A(observer)); break;
+        case 53: watch(0x1349054); a[0x35c] = 0; a[0x117] = 1; Put(a, 0x2dc, A(a + 0x228)); break;
+        case 54: watch(0x1349054); a[0x5c0] = 1; Put(a, 0x5c4, A(members)); break;
+        case 55: case 56:
+            if (arm == 55) { Put(a, 0x22c, A(At(0x133405c))); a[0x23c] = 0; }
+            else a[0x619] = 1;
+            Put(a, 0x3bc, 0u); Put(a, 0x3e0, 0u); Put(a, 0x390, 0u); a[0x18c] = 1; break;
+        case 57: Put(a, 0x22c, A(At(0x13472ec))); Put(a, 0x248, A(members)); break;
+        case 58: Put(a, 0x22c, A(At(0x13485d8))); Put(a, 0x1d8, 0u); break;
+        case 59: Put(a, 0x22c, A(At(0x1348cf8))); Put(a, 0x1d8, 0x17u); break;
+        case 60: Put(a, 0x22c, A(At(0x1347270))); Put(a, 0x278, A(provider)); break;
+        case 61: watch(0x13493b8); Put(a, 0x224, 0xcu); break;
+        case 62: Put(a, 0x390, 0u); Put(a, 0x3d0, 74u); break;
+        case 63: Put(a, 0x390, 0u); a[0x174] = 1; break;
+        case 64: Put(a, 0x390, 0u); Put(a, 0x184, 2u); a[0x117] = 1; break;
+        case 65: Put(a, 0x390, 0u); Put(a, 0x184, 2u); Put(a, 0x3a8, A(provider)); break;
+        case 66: case 67: Put(a, 0x390, arm-60); Put(a, 0x3d0, 74u); a[0x174] = a[0x270] = 1; break;
+        case 68: Put(a, 0x390, 2u); Put(a, 0x39c, A(provider)); a[0x174] = 1; break;
+        case 69: case 70:
+            if (arm == 69) Put(a, 0x390, 3u);
+            a[0x3a4] = a[0x117] = 1; Put(a, 0x184, 2u); Put(a, 0x3bc, 0u); Put(a, 0x178, A(provider)); break;
+        case 71: watch(0x13472a4); a[0x31c] = a[0xa1] = 1; break;
+        case 72: watch(0x13472a4); Put(a, 0x224, 0xcu); break;
+        case 73: watch(0x13486bc); break;
+        case 74: watch(0x13490e8); a[0x35c] = 0; a[0x30c] = 1; break;
+        case 75: Put(a, 0x1f0, 0u); a[0xa1] = 1; break;
+        case 76: Put(a, 0, A(At(0x132ba04))); Put(a, 0x67c, 1u); Put(a, 0x22c, A(At(0x133405c)));
+            Put(a, 0x1d8, 0u); break;
+        case 77: Put(a, 0, A(At(0x132b7d8))); Put(a, 0xf4, A(At(0x132b9ac))); break;
+        case 78: Put(a, 0, A(At(0x132ba04))); Put(a, 0xf4, A(At(0x132bbc0))); break;
+        case 79: Put(a, 0, A(At(0x132c0c8))); Put(a, 0xf4, A(At(0x132c298))); break;
+        case 80: Put(a, 0, A(At(0x13477f8))); Put(a, 0xf4, A(At(0x13477a0))); break;
+        case 81: a[0xb5] = 1; Put(a, 0xf4, 0u); Put(a, 0xf8, 0x1234u); break;
+        case 82: watch(0x1348e5c); a[0x35c] = 0; a[0x300] = 1; Put(a, 0x2dc, A(a+0x228)); break;
+        case 83: watch(0x1349328); a[0x35c] = 0; Put(a, 0x2f4, A(observer)); break;
+        case 84: watch(0x13492e0); Put(a, 0x2e0, 0u); break;
+        case 85: watch(0x13472a4); a[0x31c] = a[0x5c0] = 1; Put(a, 0x5c4, A(members)); break;
+        case 86: Put(a, 0x22c, A(At(0x1348704))); a[0x5c0] = 1;
+            Put(a, 0x248, 1u); Put(a, 0x24c, 0u);
+            if ((i/arms) & 1) { a[0x117] = 1; Put(a, 0x1d8, 9u); }
+            break;
+        default: {
+            const U node = nodes[arm - 87];
+            Put(a, 0x22c, A(At(node)));
+            if (node == 0x1333e3c) a[0x29d] = 1;
+            if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
+                node == 0x1348838 || node == 0x134860c || node == 0x1348954 || node == 0x1348988) {
+                Put(a, 0x444, A(action)); Put(a, 0x1d8, 8u);
+            }
+            if (node == 0x1333f0c) a[0x25c] = a[0x25d] = 1;
+            if (node == 0x1333f74) Put(a, 0x250, 1u);
+            if (node == 0x133414c) a[0x260] = 1;
+            if (node == 0x1334180) Put(a, 0x248, A(actors[1].base.a));
+            if (node == 0x1347358) a[0x117] = 1;
+            if (node == 0x134738c) { Put(a, 0x254, 1u); Put(a, 0x248, 2.f); }
+            if (node == 0x13489bc || node == 0x1348a14 || node == 0x1348a6c) Put(a, 0x24c, 1.f);
+            if (node == 0x1348bc0) { a[0x117] = 1; Put(a, 0x24c, 1u); }
+            if (node == 0x1348bf4) Put(a, 0x250, 4u);
+            break;
+        }
+        }
+    }
+    const auto initial = actors;
+    ResetFp();
+    phase = "individual stock arm";
+    for (auto& actor : actors)
+        reinterpret_cast<void(__thiscall*)(void*)>(Get<U>(reinterpret_cast<void*>(Get<U>(actor.base.a, 0)), 0xc))(actor.base.a);
+    const auto expected = actors;
+    assert(Get<float>(expected[0].timer, 0x10) == 0 && Get<float>(expected[0].timer, 0x18) == 0);
+    assert(Get<float>(expected[1].timer, 0x18) != -1 && Get<float>(expected[5].timer, 0x10) != -1);
+    assert(Get<U>(expected[6].base.a, 0x1b8) == 0x1d && !Get<U>(expected[10].base.a, 0x698));
+    assert(!expected[27].base.a[0x35b] && expected[35].base.a[0x5ee]);
+    assert(Get<U>(expected[42].base.a, 0x1b8) == 7 && Get<U>(expected[42].base.a, 0x224) == 2);
+    assert(Get<U>(expected[50].base.a, 0x22c) == A(At(0x1348bf4)));
+    assert(Get<U>(expected[53].base.a, 0x22c) == A(At(0x1334028)) && expected[53].base.a[0x234]);
+    assert(Get<U>(expected[56].base.a, 0x22c) == A(At(0x133405c)) && expected[56].base.a[0x23c]);
+    assert(Get<U>(expected[61].base.a, 0x224) == 0xc);
+    for (U i : {66u, 67u}) assert(expected[i].base.a[0x234]);
+    for (U i : {69u, 70u}) {
+        assert(Get<U>(expected[i].base.a, 0x390) == 6);
+        assert(Get<U>(expected[i].base.a, 0x178) == A(provider));
+    }
+    assert(!expected[73].base.a[0x35c] && Get<U>(expected[74].base.a, 0x2e8) == 1);
+    assert(expected[82].base.a[0x2e4] && expected[83].base.a[0x2e4] && !expected[84].base.a[0x2e4]);
+    std::vector<LargeActor> one;
+    for (U workers : {1u, 3u}) {
+        phase = "closed worker arms";
+        std::memcpy(actors.data(), initial.data(), sizeof(LargeActor)*count);
+        StartPool(workers);
+        kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+        Stats words{};
+        kntwr_soldier_tail::Snapshot(words.data());
+        if (words[Two+4] != count) {
+            for (U j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j)
+                if (const U n = words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*j])
+                    std::fprintf(stderr, "rejected bucket %u: %u\n", j, n);
+            std::abort();
+        }
+        CheckRejections(words, 0);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+        for (U i = 0; i < count; ++i)
+            CompareBytes(&expected[i], &actors[i], sizeof(LargeActor), phase);
+        if (workers == 1) one = actors;
+        else assert(!std::memcmp(one.data(), actors.data(), sizeof(LargeActor)*count));
+    }
+}
+// A disallowed owner, a foreign node receiver and a nonlocal frame are all
+// valid stock inputs. Cross chunk boundaries to exercise the receipt reduction.
+void SplitRejections() {
+    constexpr U count = 514;
+    std::vector<Actor> actors(count);
+    U entries[count];
+    B manager[0x268]{}, frame[0x200]{};
+    Put(manager, 0x260, count); Put(manager, 0x264, A(entries));
+    for (U i = 0; i < count; ++i) {
+        Init(actors[i], i);
+        auto* a = actors[i].a;
+        entries[i] = A(a); a[0x30] = 1;
+        switch (i % 4) {
+        case 0: Put(a, 0x228, A(actors[i+1].a)); break;
+        case 1: Put(a, 0x230, A(actors[i-1].a)); break;
+        case 2: Put(a, 0x404, A(frame)); break;
+        case 3: Put(a, 0x22c, A(At(0x1347270))); Put(a, 0x230, A(actors[i-1].a)); break;
+        }
+    }
+    phase = "split refusal counters";
+    StartPool(3);
+    kntwr_soldier_tail::Run(A(manager), delta, A(&pool), false);
+    Stats words{};
+    kntwr_soldier_tail::Snapshot(words.data());
+    assert(!words[Two+4]);
+    const U* r = words.data() + KNTWR_SOLDIER_TAIL_REJECT_BASE;
+    assert(r[2*KNTWR_TAIL_driver_owner] == 129 && r[2*KNTWR_TAIL_node_move] == 129);
+    assert(r[2*KNTWR_TAIL_driver_frame] == 128 && r[2*KNTWR_TAIL_node_1347270] == 128);
+    for (const auto& actor : actors) assert(Get<U>(actor.a, 0x238) == 1);
+    assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+}
 constexpr U N = 515;
 Actor live[N+1];
 B manager[0x268];
@@ -152,11 +403,15 @@ void LiveChanges() {
         }
         Put(live[0].a, 0, A(mutator));
         entries[N] = A(live[1].a);
+        Put(live[2].timer, 0, A(At(0x132b300)));
+        Put(live[2].timer, 8, 0.0f); Put(live[2].timer, 12, 0.0f);
         Put(live[3].a, 0x518, A(live[2].timer));
-        // Three 0x40-byte timers in a chain. Their accessed prefixes do not overlap.
+        // Both verified tables are due. The tails overlap despite disjoint stores.
         for (U i = 4; i <= 6; ++i) {
             B* t = timers + (i-4)*0x30;
             std::memcpy(t, live[i].timer, 0x40);
+            if (i == 5) Put(t, 0, A(At(0x132b300)));
+            Put(t, 8, 10.0f);
             Put(live[i].a, 0x518, A(t));
         }
         // The tail of a 0x660-byte actor overlaps another actor's timer.
@@ -169,9 +424,11 @@ void LiveChanges() {
         Stats words{};
         kntwr_soldier_tail::Snapshot(words.data());
         assert(words[Two+4] == N-9 && calls[0] == 1 && calls[N] == 1);
+        CheckRejections(words, 0, 1); // Phase A only: spans and appends are not guard refusals.
         for (U i = 1; i <= 8; ++i) assert(calls[i] == 1);
         for (U i = 1; i <= N; ++i) assert(Get<U>(live[i].a, 0x238) == 1);
         assert(Get<float>(live[300].timer, 8) == 0.0f);
+        assert(Get<float>(live[2].timer, 8) > 10.0f && Get<float>(live[2].timer, 12) > 10.0f);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         if (workers == 1) one.assign(live, live + N+1);
         else assert(!std::memcmp(one.data(), live, sizeof(live)));
@@ -184,7 +441,7 @@ int main(int argc, char** argv) {
     else if (argc == 4 && !std::strcmp(argv[3], "--stock")) Map(argv[1]);
     else return 2;
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
-    Run(17); Run(3079); LiveChanges();
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); SplitRejections();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

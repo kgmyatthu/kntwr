@@ -3,6 +3,7 @@
 #include "native_brain_hot_helpers.h"
 #include "native_region_table.h"
 #include <intrin.h>
+#include <cmath>
 #pragma fenv_access(on)
 
 namespace kntwr_move_guard {
@@ -25,11 +26,18 @@ __forceinline Reason Activity(U a, float now, U delta) noexcept {
     return Reason::LocalQuiet;
 }
 
-template<class Readable>
+template<bool live, class Readable>
 __forceinline Reason Timer(U timer, U root, float now, U delta, Readable can) noexcept {
     if (!timer) return Reason::LocalQuiet;
     if (!can(timer, 4, 12)) return Reason::Unreadable;
     const U timerRoot = Load<U>(timer, 4);
+    if constexpr (live) {
+        // 602E3D/68: both providers are read-only (5B6B30 or 5B7010/5B6B40).
+        // Only 602E00 stores, inside the full record indexed by ExcludeOverlaps.
+        const U table = Load<U>(timer) - delta;
+        if (table == 0x132b308 || table == 0x132b300)
+            return timerRoot == root || (timerRoot && Load<U>(timerRoot, 8)) ? Reason::LocalQuiet : Reason::Unreadable;
+    }
     if (timerRoot != root) {
         if (!can(timerRoot, 8, 4)) return Reason::Unreadable;
         const U model = Load<U>(timerRoot, 8);
@@ -45,14 +53,22 @@ __forceinline Reason Timer(U timer, U root, float now, U delta, Readable can) no
 
 template<bool live, class Readable>
 __forceinline Reason TailInputs(U a, U delta, U unit, U root, U model, bool commit,
-                                Readable can, Stage* cache, bool same) noexcept {
+                                Readable can, Stage* cache, bool same, bool motion = true) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
     if constexpr (live) {
         if (!d(0x514) || !d(0x218) || !d(0x1e8) || d(0x19c) >= 25) return Reason::TerrainUnknown;
         if (!same && (!Load<U>(model, 0x9c) || !Load<U>(model, 0xa0))) return Reason::TerrainUnknown;
     }
-    if (commit || d(0xf8)) {
-        if (d(0xf4) != delta + 0x13338c4 && d(0xf4) != delta + 0x134758c) return Reason::Controller;
+    if (motion && (commit || d(0xf8))) {
+        const U controller = d(0xf4) - delta;
+        if (controller != 0x13338c4 && controller != 0x134758c) {
+            // +04..+3C are identical singleton getters. 5FB947 writes only
+            // actor+E8. 5ECF3A skips the mounted chain with no +678.
+            if (!live || (controller != 0x132b9ac && controller != 0x13477a0 &&
+                !(controller == 0x132bbc0 && d(0) == delta + 0x132ba04) &&
+                !(controller == 0x132c298 && (d(0) == delta + 0x132c0c8 || d(0) == delta + 0x132c2f0 ||
+                                             d(0) == delta + 0x132c528) && !d(0x678)))) return Reason::Controller;
+        }
         const U state = d(0xf8) - (delta + 0x1454168);
         if (d(0xf8) && (state > 48 || (state & 3))) return Reason::Singleton;
         if (!live || !cache->singletons) {
@@ -75,6 +91,7 @@ __forceinline Reason TailInputs(U a, U delta, U unit, U root, U model, bool comm
     U stats, classes;
     if (!config(root, 0x6c0, stats)) return Reason::Unreadable;
     if (!stats) return Reason::ColdStats;
+    if constexpr (live) if (!unit) return Reason::LocalQuiet; // 67112E skips the class lookup.
     if (!can(model, 0, 4) || !config(Load<U>(model), 0x2c0, classes)) return Reason::Unreadable;
     if (!classes) return Reason::ColdClasses;
     if (!can(unit, 0xd48, 1) || !can(classes, 0xc, 8)) return Reason::Unreadable;
@@ -87,7 +104,7 @@ __forceinline Reason TailInputs(U a, U delta, U unit, U root, U model, bool comm
     return Reason::LocalQuiet;
 }
 
-template<class Readable>
+template<bool live, class Readable>
 Reason Dispatch(U table, U delta, Readable can, bool& queueKind) noexcept {
     const auto slot = [=](U o) { return Load<U>(table, o) - delta; };
     if (slot(0xa8) != 0x461180) {
@@ -95,8 +112,10 @@ Reason Dispatch(U table, U delta, Readable can, bool& queueKind) noexcept {
         if (!can(table, 0x1b0, 4)) return Reason::Unreadable;
         switch (slot(0x1b0)) {
         case 0x461180: case 0x47af90: case 0x4cdc40: case 0x4cdc50: case 0x4cdc70: case 0x66ba90: break;
-        case 0x4cdc60: case 0x4cdc80: queueKind = true; break;
-        case 0x4cdc90: return Reason::Type6;
+        case 0x4cdc60: case 0x4cdc80: case 0x4cdc90:
+            if constexpr (!live) if (slot(0x1b0) == 0x4cdc90) return Reason::Type6;
+            queueKind = true; // 66D688 joins kinds 5 and 7 at the same queue test.
+            break;
         default: return Reason::UnknownKind;
         }
     }
@@ -110,6 +129,256 @@ Reason Dispatch(U table, U delta, Readable can, bool& queueKind) noexcept {
 // walk has typed, resident objects, but only after the direct entry test.
 constexpr auto resident = [](U base, U, U) { return base != 0; };
 
+// 6A7DD0 stops at the first non-null +A8. Only null/self leaves followed by
+// a constant kind are stable while other soldiers are advancing.
+bool Members(U a, U delta, bool& queueKind) noexcept {
+    const U count = Load<U>(a, 0x66c), members = Load<U>(a, 0x670);
+    if (!members) return !count;
+    for (U i = 0; i < count; ++i) {
+        const U table = Load<U>(Load<U>(members, 4*i));
+        const U get = Load<U>(table, 0xa8) - delta;
+        if (get == 0x461180) continue;
+        if (get != 0x4470b0) return false;
+        return Dispatch<true>(table, delta, resident, queueKind) == Reason::LocalQuiet;
+    }
+    return true;
+}
+
+// 670F65 always calls +20, even when 658F55/64DEE7 skip the node.
+bool LocalTailSlot(U node, U delta) noexcept {
+    if (node - delta < 0x1307000 || node - delta >= 0x144b000) return false;
+    const U slot = Load<U>(node, 0x20) - delta;
+    return slot == 0x462cb0 || slot == 0x447880;
+}
+
+// 646C20, also inlined at 818C31 and 818867.
+bool Stopped(U a, U delta) noexcept {
+    return Load<B>(a, 0x117) == 1 && Above(Load<float>(delta + 0x1318034), std::fabs(Load<float>(a, 0x194)));
+}
+
+// Begun +08 methods. Admit only the part before a target access, order
+// change, event emission or controller dispatch. The prefix never changes +444.
+bool LocalNode(U a, U node, U delta) noexcept {
+    const auto d = [a](U o) { return Load<U>(a, o); };
+    const auto b = [a](U o) { return Load<B>(a, o); };
+    const auto f = [a](U o) { return Load<float>(a, o); };
+    const bool playing = d(0x444) != 0;
+    const auto waiting = [&](U elapsed, U duration) {
+        return !_mm_comige_ss(_mm_set_ss(g::Add(f(elapsed), Load<float>(delta + 0x131a7b0))), _mm_set_ss(f(duration)));
+    };
+    switch (node) {
+    case 0x1347270: // 818550/81865E: no retarget with null frame, +10 and +18.
+        return d(0x390) - 6 > 1 && (b(0x280) == 1 || b(0x117) != 1) &&
+               (!d(0x278) || (!d(0x254) && d(0x240) == d(0x28)));
+    case 0x1348c28: case 0x1348c5c: case 0x1348c90: case 0x1348cc4:
+    case 0x13336b0: case 0x13341b4: return true; // begun +08 = 444B60
+    case 0x1333f40: case 0x1333ff4: case 0x1334028: case 0x1348df4:
+        return true; // 66DC30/D0/F0 and 818490 only mark local completion.
+    case 0x1333e08: return playing || b(0x24c) != 1; // 66D71D/22
+    case 0x1333e3c: // 675710: no action, already emitted, or before its trigger.
+        return b(0x29d) && (!playing || b(0x29e) ||
+            !_mm_comige_ss(_mm_set_ss(Mul(g::UnsignedFloat(d(0x1c0)), Load<float>(delta + 0x131a7b0))),
+                           _mm_set_ss(Load<float>(Load<U>(d(0x444), 4), 0x6c))));
+    case 0x1333e70: case 0x13488b8: // 66D770/818D30 skip foreign +24 stores.
+    case 0x1348738: case 0x13487b8: case 0x1348838: // 818CCD skips 10FBBD0.
+        return playing;
+    case 0x1333ed8: // 66D9B3/DB/DA22: no begin, target query or contact.
+        if (b(0x264) && !b(0x26a)) return playing;
+        return b(0x268) || (!b(0x26b) && (b(0x269) ? b(0x117) != 1 : d(0x390) - 6 > 1));
+    case 0x1333f0c: return b(0x25c) && b(0x25d); // 66DAB7, 66DB22: event already sent.
+    case 0x1333f74: return d(0x250) || b(0x24d); // 66DCA8 countdown
+    case 0x13340e4: return !playing; // 66E060
+    case 0x1334118: return !playing && d(0x240) == d(0x28); // 66E220
+    case 0x133414c: return b(0x260) && d(0x240) == d(0x28); // 66E5B5
+    case 0x1334180: return d(0x248) && !Load<B>(d(0x248), 0xec); // 6758E2
+    case 0x13472ec: return d(0x248) && d(0x390) != 6; // 818832, 81884E
+    case 0x13485d8: case 0x1348cf8: { // 818AED/81831D: not due or unchanged order.
+        if (d(0x240) != d(0x28) || !d(0x240) || !Load<U>(d(0x240), 8)) return false;
+        const float now = Mul(g::UnsignedFloat(Load<U>(Load<U>(d(0x240), 8), 0x58)), Load<float>(delta + 0x131a7b0));
+        return !_mm_comige_ss(_mm_set_ss(now), _mm_set_ss(f(0x250))) ||
+            (node == 0x1348cf8 ? d(0x1d8) == 0x17 : !d(0x1d8) && Load<U>(d(0), 0xa8) == delta + 0x461180);
+    }
+    case 0x1347320: // 8188AA: moving in battle; otherwise 8188D5/8FA/91F compare the current order.
+        if (d(0x240) != d(0x28) || !d(0x240) || !Load<U>(d(0x240), 8)) return false;
+        return d(0x248) > 2 || d(0x1d8) == 0x3e + d(0x248) ||
+               (!Stopped(a, delta) && Load<U>(Load<U>(Load<U>(d(0x240), 8), 0xb0), 0x14) > 1);
+    case 0x1347358: return b(0x117) == 1; // 818962
+    case 0x1348704: return d(0x240) == d(0x28); // 818C00: check order after mode lookup.
+    case 0x134738c: return !d(0x254) || d(0x250) > 3 || waiting(0x24c, 0x248); // 818A46
+    case 0x13489bc: case 0x1348a14: case 0x1348a6c:
+        return d(0x254) > 4 || waiting(0x250, 0x24c); // 819009
+    case 0x134860c: case 0x1348954: case 0x1348988:
+        return playing || (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117)));
+    case 0x1348920: return b(0x117) != 1 || (d(0x248) && d(0x248) != 10 && d(0x248) == d(0x1d8));
+    case 0x1348bc0: return !b(0x117) || b(0x250) || !d(0x24c) || Load<U>(d(0), 0x90) == delta + 0x461180;
+    case 0x1348bf4: return d(0x240) == d(0x28) && d(0x250) && d(0x250) != 10 && d(0x250) == d(0x1d8);
+    default: return false;
+    }
+}
+
+// 66E780: +8 observer reads this actor's node, not another soldier's.
+// Deleting with flag 1 only restores 1321210 in these embedded destructors.
+bool LocalWatcher(U a, U base, U delta) noexcept {
+    const U wt = Load<U>(base, 8);
+    if (!wt) return false;
+    if (Load<B>(base, 0x92)) {
+        switch (Load<U>(wt) - delta) {
+        case 0x7edd90: case 0x7eddc0: case 0x7eddf0: case 0x7ede20: case 0x7ede50:
+        case 0x7ede80: case 0x7edeb0: case 0x7edee0: case 0x7edf10: case 0x7edf70: case 0x529db0: case 0x529cc0: break;
+        default: return false;
+        }
+    }
+    if (Load<B>(base, 0x18)) return true;
+    if (Load<U>(wt, 0x14) != delta + 0x462cb0 && wt != delta + 0x13472a4) return false;
+    if (!Load<B>(base, 0x90)) {
+        if (Load<B>(base, 0x91) == 1) return false; // 66E7AF pre-begin hook
+        switch (wt - delta) {
+        case 0x1348ac8: case 0x13490e8: // 7FF9D4 / 7FF62A
+            if (!Load<B>(base, 0x40)) return false;
+            break;
+        case 0x1348e5c: // 7FF3AA
+            if (!Load<B>(base, 0x34)) return false;
+            break;
+        case 0x1349328: { // 7FF9BC completes without calling 80A170
+            const U unit = Load<U>(base, 0x28);
+            if (!unit) return false;
+            const U link = Load<U>(unit, 0x20f8);
+            return !link || Load<U>(link, 0x44) != unit;
+        }
+        default: return false;
+        }
+    }
+    if (wt == delta + 0x13492e0) return true; // +08 = 444B60
+    if (Load<U>(base, 0x14) != a + 0x228) return false;
+    const U step = Load<U>(wt, 8) - delta;
+    if (step == 0x819430) { // 64F940 is false without either attachment.
+        const U owner = Load<U>(base, 0x10);
+        return owner && Load<U>(owner) == a;
+    }
+    if (step == 0x819740) return Load<U>(base, 0x28) != 0; // unit +20F8 / +44, then own node
+    return step == 0x819690 || step == 0x8196b0 || step == 0x8196d0;
+}
+
+// 67A050: verified +628 providers return null or the immutable action owner.
+// 67A272 copies pose into this soldier; 67A529 samples owner/clip into +5F0/4.
+bool Controlled(U a, U delta) noexcept {
+    const auto d = [a](U o) { return Load<U>(a, o); };
+    const auto b = [a](U o) { return Load<B>(a, o); };
+    if (d(0x10) || d(0x18) || d(0x1ec) || (b(0xec) && b(0xa1) == 1) ||
+        Load<U>(d(0), 0x1a8) != delta + 0x67a050 ||
+        (Load<U>(d(0), 0xfc) != delta + 0x447880 && Load<U>(d(0), 0xfc) != delta + 0x5b3280)) return false;
+    const U owner = d(0x628), vt = Load<U>(owner) - delta;
+    if (vt == 0x1334250) {
+        if (Load<U>(owner, 0x64) && Load<B>(owner, 0x9c) == 1 && Load<U>(owner, 0x78)) return false;
+        if (!d(0x224) && b(0x478) == 1 && b(0x35b) == 1 && b(0x2e4) != 1 &&
+            (!d(0x2d4) || Load<U>(d(0x2d4), 0x38) != delta + 0x461180)) return false;
+    } else if (vt != 0x1334218) return false;
+    const U kind = d(0x62c);
+    if (kind == 2 && Load<uint16_t>(a, 0x64) != Load<uint16_t>(a, 0x648)) return false; // 67A1A3 resets motion.
+    if (kind <= 2) return !b(0xec) || kind == 1 || d(0x630) != 0xd;
+    if (kind > 4) return !b(0xec) || d(0x1b8) != 0xd;
+    if (!b(0xec)) return kind == 3;
+    // 67A1D5: only route zero, and never enter the allocation at 67A21E.
+    return !d(0x390) && !d(0x170) && d(0x1d8) <= 0x48 && d(0x220) <= 1 &&
+           (!d(0x444) || Load<U>(d(0), 0xcc) == delta + 0x660020) &&
+           (vt == 0x1334218 || d(0x220) || (d(0x1e8) && Load<U>(d(0x1e8), 0x18) != 1));
+}
+
+// 66CEA8 and 66D1D5 bypass the sequencer and motion. E5F760 selects a
+// read-only clip by variant; never follow a completed displacement into 7FD070.
+Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, Stage& stage) noexcept {
+    const auto d = [a](U o) { return Load<U>(a, o); };
+    const auto b = [a](U o) { return Load<B>(a, o); };
+    out.flags = NativeStep;
+    if (d(0x628) && !Load<uint16_t>(a, 0xb4) &&
+        (b(0xec) == 1 || (b(0x37a) && (specialTable || d(0x1b8) != 0x4b)))) {
+        if (!Controlled(a, delta)) return Reason::Inactive;
+    } else if (!b(0xec)) {
+        const auto clip = [&]() -> U {
+            if (!d(0x218) || d(0x1bc) >= 0x360) return 0;
+            const U db = Load<U>(d(0x218)), rows = Load<U>(db, 0x2c);
+            if (!Load<U>(rows, 24*d(0x1bc) + 0x14)) return 0;
+            return reinterpret_cast<U(__thiscall*)(U, U, U)>(delta + 0xe5f760)(db, d(0x1bc), d(0x1e0));
+        };
+        if (!specialTable && d(0x1b8) == 0x4b) {
+            // 679300 returns before the timer; outside the clip only 67950A
+            // avoids both order changes and the weighted draw at 67952C.
+            const U action = d(0x444);
+            if (action && d(0x1c0) <= Load<U>(Load<U>(action, 4), 0x50)) return Reason::LocalQuiet;
+            if (d(0x1d8) - 0x3c <= 1 || d(0x1bc) - 0x32a <= 4) return Reason::Inactive;
+            const U row = clip();
+            if (!row || (Load<B>(row, 0x60) && (Load<U>(row, 0x5c) || Load<U>(row, 0x54))))
+                return Reason::Inactive;
+            return Reason::LocalQuiet;
+        }
+        if (b(0x37a) && d(0x628)) return Reason::Inactive;
+        if (!b(0x5ee)) {
+            const U row = clip();
+            if (!row) return Reason::Inactive;
+            if (d(0x1c0) + 1 >= Load<U>(row, 0x50)) {
+                // 66D00B..DF: only F uses a destination, 14/15 sample a curve.
+                const U kind = Load<U>(row, 0x1c);
+                if (kind - 0x14 <= 1) return Reason::Inactive;
+                const float x = kind == 0xf ? g::Sub(Load<float>(a, 0x5f0), Load<float>(a, 0x48)) : Load<float>(delta + 0x14d0848);
+                const float z = kind == 0xf ? g::Sub(Load<float>(a, 0x5f4), Load<float>(a, 0x50)) : Load<float>(delta + 0x14d084c);
+                if (Above(g::Add(Mul(x, x), Mul(z, z)), Load<float>(delta + 0x131a7a4))) return Reason::Inactive;
+            }
+        }
+    } else {
+        if (b(0xec) != 1) return Reason::Inactive;
+        if (b(0xb5) != 1) {
+            if (b(0xb4) != 1) return Reason::Inactive;
+            if (d(0x224) == 0x12 || b(0x4b4)) {
+                // 66C160 skips absent/completed nodes. Otherwise use a pure +08.
+                if (b(0x2c4) == 1 && !b(0x234) &&
+                    (!b(0x23c) || d(0x230) != a || d(0x22c) == delta + 0x1347270 || d(0x22c) == delta + 0x1348704 ||
+                     !LocalNode(a, d(0x22c) - delta, delta))) return Reason::Inactive;
+                if (d(0x224) == 0x12 ? d(0x1d8) > 0x48 : d(0x1b8) == 0xd) return Reason::Inactive;
+            } else if (!specialTable && d(0x50c) == 0xd) return Reason::Inactive;
+        }
+        if (d(0x10) || b(0xa1) == 1) return Reason::ForeignAttachment;
+    }
+    if (d(0x5b8)) return Reason::ForeignAttachment;
+    if (!LocalTailSlot(d(0x22c), delta)) return Reason::WrongNode;
+    const U root = d(0x28), unit = d(0x1f0);
+    if (!root || !Load<U>(root, 8)) return Reason::Unreadable;
+    const U model = Load<U>(root, 8);
+    const float now = Mul(g::UnsignedFloat(Load<U>(model, 0x58)), Load<float>(delta + 0x131a7b0));
+    if (b(0xec) && g::AgentActive(a, now, delta + 0x176cff8)) return Reason::AgentActive;
+    if (unit && queueKind && Load<U>(Load<U>(model, 0xb0), 0x14) - 2 <= 3 &&
+        Load<U>(Load<U>(unit, 0xadc), 0x460)) return Reason::UnresolvedQueue;
+    out.timer = d(0x518);
+    const auto timed = Timer<true>(out.timer, root, now, delta, resident);
+    if (timed != Reason::LocalQuiet) return timed;
+    // Only 67A1D5 reaches movement; a stopped/dead actor goes straight to 670F40.
+    const bool motion = b(0xec) == 1 && !Load<uint16_t>(a, 0xb4) && d(0x628) && d(0x62c) - 3 <= 1;
+    return TailInputs<true>(a, delta, unit, root, model, false, resident, &stage, false, motion);
+}
+
+// 66DD10 after the initial unchanged-order checks. Return only before a draw
+// or on an explicit order that 663217 will leave unchanged.
+Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out) noexcept {
+    const auto d = [a](U o) { return Load<U>(a, o); };
+    const auto b = [a](U o) { return Load<B>(a, o); };
+    if (d(0x240) != root) return Reason::WrongNode;
+    if (d(0x444) || (mode > 1 && (b(0x18c) || (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117))))))
+        return Reason::LocalQuiet;
+    if (!first && !b(0x250)) {
+        if (d(0x24c) != 0x49) {
+            // 6631E1 can remap order zero to four on related kinds 0/1.
+            if (d(0x24c) == order && order != 10 && (order || Load<U>(d(0), 0xa8) == delta + 0x461180))
+                return Reason::LocalQuiet;
+            return Reason::ChangedOrder;
+        }
+        if (b(0x378)) return Reason::ChangedOrder;
+        if (unit && Load<int32_t>(unit, 0x194) >= 3 && Load<U>(Load<U>(Load<U>(d(0x218)), 0x2c), 0x59c))
+            return order == 4 ? Reason::LocalQuiet : Reason::ChangedOrder;
+        if (order) return Reason::ChangedOrder;
+    }
+    out.flags |= IdleDraw;
+    return Reason::WrongNode;
+}
+
 template<bool live, class Readable>
 __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable can) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
@@ -119,11 +388,45 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const U table = d(0);
     if (!can(table, 0xc, 4)) return Reason::Unreadable;
     const bool knownTable = live && table == stage->table;
-    if (!knownTable && Load<U>(table, 0xc) != delta + 0x66ce00) return Reason::ForeignEntry;
+    const U type = table - delta;
+    const bool extended = live && type == 0x132ba04;
+    const bool mounted = live && (type == 0x132c0c8 || type == 0x132c2f0 || type == 0x132c528);
+    const bool group = live && (type == 0x13394c0 || type == 0x13396e4 || type == 0x1339924 ||
+                                type == 0x1339b64 || type == 0x1339da4 || type == 0x133af78);
+    const bool wrapper = live && (type == 0x132b7d8 || extended || mounted || group);
+    if (!knownTable && !wrapper && Load<U>(table, 0xc) != delta + 0x66ce00) return Reason::ForeignEntry;
     if constexpr (!live) out.flags |= DirectEntry;
     if (!can(a, 0, 0x62c) || !can(table, 0x28, 0x180)) return Reason::Unreadable;
+    const bool stationary = live && (b(0xec) != 1 || Load<uint16_t>(a, 0xb4) || d(0x628));
+    const U node = d(0x22c) - delta;
+    const bool running = live && !stationary && b(0x2c4) == 1 && !b(0x234);
+    const bool idle = running && node == 0x133405c && !mounted;
+    const bool move = running && (node == 0x1348b44 || node == 0x1347270);
+    bool beginIdle = idle && !b(0x23c);
+    bool replaceNode = false;
+    bool queueKind = false;
     if constexpr (live) {
-        if (d(0x22c) != delta + 0x1348b44) return Reason::WrongNode;
+        // 6F466F skips member updates when dead. Empty 6FB080 reads no
+        // other actor's +370/+374; the unframed 6FA2E7 uses only terrain.
+        if (group && (b(0xec) || d(0x66c) || d(0x1ec) || d(0x18) || d(0x10) ||
+                      (b(0xb4) == 1 && d(0x508)) || (b(0x37a) && d(0x628)))) return Reason::ForeignEntry;
+        if (wrapper && d(0x66c) && !Members(a, delta, queueKind)) return Reason::ForeignEntry;
+        // 602EC7 cannot see activity D. Dead or attached actors also bypass 5B7B20.
+        if (extended && (!d(0x1e8) || (b(0xec) && !d(0x1ec) && (d(0x698) & 0x7fffffff) &&
+            Load<U>(d(0x1e8), 0x18) == 1))) return Reason::ForeignEntry;
+        // 5FCEB0: no pending command, pose copy, chain or constraints. The
+        // suffix only clears +69C and copies +58 to +620 (610752/60754C).
+        if (mounted && (d(0x674) || d(0x684) || b(0x69c) == 1 ||
+            (b(0xec) == 1 && ((!b(0xb4) && !d(0x628) && !d(0x224) && (d(0x6a0) || b(0x6a6) == 1)) ||
+                               (b(0x69d) == 1 && d(0x6a8)))))) return Reason::ForeignEntry;
+        if (!stationary) {
+            if (running && (d(0x230) != a || (!b(0x23c) && !beginIdle))) return Reason::WrongNode;
+            if (node != 0x1348b44 && node != 0x133405c &&
+                (running ? !LocalNode(a, node, delta) : !LocalTailSlot(d(0x22c), delta))) return Reason::WrongNode;
+            if (b(0xa1) == 1 && Load<U>(d(0x22c), 0x18) != delta + 0x462cb0 &&
+                Load<U>(d(0x22c), 0x18) != delta + 0x447880) return Reason::WrongNode;
+            if (!running || node != 0x1348b44) out.flags = NativeStep;
+        }
     }
     const auto local = [&] {
         if (b(0xec) != 1 || Load<uint16_t>(a, 0xb4) || d(0x628)) return Reason::Inactive;
@@ -131,25 +434,38 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         return Reason::LocalQuiet;
     };
     if constexpr (live) {
-        const auto reason = local();
-        if (reason != Reason::LocalQuiet) return reason;
+        if (!stationary) {
+            if (d(0x18) || d(0x10)) return Reason::ForeignAttachment;
+            // A false +F0 leaf bypasses 66D313. A dead reference is cleared
+            // at 659110 before the angle read. No admitted path writes +EC.
+            if (d(0x1ec) && Load<U>(Load<U>(d(0x1ec)), 0xf0) != delta + 0x462cb0)
+                return Reason::ForeignAttachment;
+            if (d(0x5b8) && Load<B>(d(0x5b8), 0xec) == 1) return Reason::ForeignAttachment;
+            if (d(0x444) && Load<U>(table, 0xcc) != delta + 0x660020) return Reason::ForeignSlot;
+            if (wrapper || d(0x444) || d(0x1ec) || d(0x5b8)) out.flags = NativeStep;
+        }
     }
-    bool queueKind = false;
     if (knownTable) queueKind = stage->queueKind;
-    else {
-        const auto reason = Dispatch(table, delta, can, queueKind);
+    else if (!wrapper) {
+        const auto reason = Dispatch<live>(table, delta, can, queueKind);
         if (reason != Reason::LocalQuiet) return reason;
         if constexpr (live) {
             stage->table = table;
             stage->queueKind = queueKind;
         }
     }
+    if constexpr (live) if (stationary) return Stationary(a, delta, queueKind, extended || mounted || group, out, *stage);
     if constexpr (!live) {
         const auto reason = local();
         if (reason != Reason::LocalQuiet) return reason;
     }
     const U unit = d(0x1f0), root = d(0x28);
-    if (!unit) return Reason::MissingUnit;
+    if (!unit) {
+        // 659017, 654463/49A/4C3, 671134, 66D51B and 66D619 skip the
+        // unit dependencies. 649535 may still use an alternate stats holder.
+        if constexpr (live) out.flags = NativeStep;
+        else return Reason::MissingUnit;
+    }
     if (!can(root, 8, 4)) return Reason::Unreadable;
     const bool same = live && unit == stage->unit && root == stage->root;
     const U model = same ? stage->model : Load<U>(root, 8);
@@ -160,41 +476,127 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         const auto reason = Activity(a, now, delta);
         if (reason != Reason::LocalQuiet) return reason;
     }
-    if ((!live && d(0x22c) != delta + 0x1348b44) || d(0x230) != a || b(0x234) || !b(0x23c) || b(0x2c4) != 1)
+    if constexpr (!live) if (node != 0x1348b44 || d(0x230) != a || b(0x234) || !b(0x23c) || b(0x2c4) != 1)
         return Reason::WrongNode;
     if constexpr (!live) out.flags |= MoveNode;
     const U route = d(0x390);
-    if (route - 4 > 1) return Reason::WrongRoute;
-    if constexpr (!live) out.flags |= route == 4 ? Route4 : Route5;
+    if constexpr (!live) {
+        if (route - 4 > 1) return Reason::WrongRoute;
+        out.flags |= route == 4 ? Route4 : Route5;
+    }
     const U phase = d(0x224);
     if constexpr (live) {
-        // 6718F0 must return directly. 658FA1 must not replace the node.
-        if (phase || d(0x228) != a || d(0x3a8) || b(0x414) != 1 ||
-            (!(d(0x438) & 1) && b(0x440)) || d(0x434) || d(0x404))
-            return Reason::Driver;
+        if (d(0x228) != a) { out.flags = DriverOwner; return Reason::Driver; }
+        if (phase && d(0x5b8)) return Reason::ForeignAttachment;
+        if (phase) out.flags = NativeStep;
     }
-    if (phase == 2 || phase == 0xc) return Reason::Phase;
+    if (phase == 2) return Reason::Phase;
+    if (phase == 0xc) {
+        // 671B08/17 retain C only for a pending observer with an embedded
+        // descriptor. Otherwise 671B21 resets +618 and re-enters 658C50.
+        if constexpr (live) {
+            const U wt = d(0x2d4);
+            if (b(0x35b) != 1 || b(0x2e4) || !wt || (wt == delta + 0x13472a4 && b(0x31c)) ||
+                (Load<U>(wt, 0x3c) != delta + 0x6da680 &&
+                 (Load<U>(wt, 0x3c) != delta + 0x461180 || Load<U>(wt, 0x40) != delta + 0x6da680)))
+                return Reason::Phase;
+        } else return Reason::Phase;
+    }
     const auto watcher = [&] { return d(0x2d4) == delta + 0x13493b8 || d(0x2d4) == delta + 0x1349054; };
     if (!phase) {
-        if (b(0x5c0) || (b(0x5ab) == 1 && !b(0x534))) return Reason::Driver;
-        if (!can(unit, 0xd9d, 1)) return Reason::Unreadable;
-        if (Load<B>(unit, 0xd9d) && !b(0x36c)) return Reason::Driver;
-        if (b(0x35b) == 1) {
-            if (!b(0x35c) || b(0x2e4) || d(0x2e0) != a + 0x228 || !watcher()) return Reason::Watcher;
-            if constexpr (!live) out.flags |= ZeroWatcher;
+        const bool secondary = b(0x5ab) == 1 && !b(0x534);
+        if (unit && !can(unit, 0xd9d, 1)) return Reason::Unreadable;
+        const bool leader = unit && Load<B>(unit, 0xd9d) && !b(0x36c);
+        if constexpr (live) {
+            const bool primary = b(0x35b) == 1;
+            const U wt = d(0x2d4);
+            // 67191E: an empty target with a pending watcher returns at 671A75.
+            // An existing target with no pending watcher returns at 671939/46.
+            if (b(0x5c0)) {
+                const bool target = d(0x5c4) && Load<U>(d(0x5c4));
+                const bool pending = primary && !b(0x2e4);
+                // 671AA0 skips node replacement for an existing 1348704 descriptor.
+                if (!target && !pending && (node != 0x1348704 || d(0x248) != 1 || b(0x24c))) return Reason::Driver;
+                if (target && pending && !(wt == delta + 0x13472a4 && b(0x31c)) &&
+                    (!wt || Load<U>(wt, 0x14) != delta + 0x462cb0 ||
+                     Load<U>(wt, 0x3c) != delta + 0x461180 || Load<U>(wt, 0x40) != delta + 0x461180)) return Reason::Driver;
+                out.flags = NativeStep;
+            }
+            if (leader) {
+                // 809D10 replaces a simple embedded node with 7E2D30. The
+                // other +128 (650560) draws the model seed at 61D896.
+                if (Load<U>(table, 0x128) != delta + 0x809d10 || d(0x5b8) ||
+                    (b(0x2c4) == 1 && (d(0x230) != a || (!move && !idle))) || !d(0x2c8)) {
+                    return Reason::Driver;
+                }
+                out.flags = NativeStep;
+            }
+            if (secondary) {
+                if (!LocalWatcher(a, a + 0x51c, delta) || (primary && !b(0x2e4) &&
+                    (!wt || Load<U>(wt, 0x14) != delta + 0x462cb0))) {
+                    out.flags = DriverSecondary;
+                    return Reason::Driver;
+                }
+                out.flags = NativeStep;
+            } else if (primary) {
+                // 7FF5C0 -> 650600 constructs 1334028. If already stopped,
+                // 665E42 marks it complete without 6669B0's path reset.
+                if (wt == delta + 0x1349054 && !b(0x35c) && !b(0x2e4) && !b(0x35d) &&
+                    d(0x2dc) && Load<U>(d(0x2dc)) == a && d(0x2e0) == a + 0x228 &&
+                    (move || idle) && !leader && Load<U>(table, 0x134) == delta + 0x650600 && Stopped(a, delta)) {
+                    replaceNode = true;
+                    beginIdle = false;
+                    out.flags = NativeStep;
+                } else if (wt == delta + 0x13486bc && !b(0x619)) {
+                    // +0C = 47AF90: 658CA8 takes the direct driver instead.
+                    if (!b(0x618) || !running) return Reason::Driver;
+                    out.flags = NativeStep;
+                } else {
+                    if (!wt || (!b(0x619) && Load<U>(wt, 0xc) != delta + 0x461180) ||
+                        !LocalWatcher(a, a + 0x2cc, delta)) return Reason::Watcher;
+                    // 55C3E0 reads descriptor+48. Unlike a constant-false
+                    // watcher it can suppress 66D550, so use the native step.
+                    if (wt == delta + 0x13472a4) out.flags = NativeStep;
+                }
+            } else if (b(0x619)) {
+                if (!b(0x364)) {
+                    if ((!move && !idle) || Load<U>(table, 0x138) != delta + 0x650650 ||
+                        d(0x2c8) != root || d(0x1ec) || leader) { out.flags = DriverSecondary; return Reason::Driver; }
+                    replaceNode = beginIdle = true;
+                }
+                out.flags = NativeStep;
+            } else if (!b(0x618) || !running) return Reason::Driver;
         } else {
-            if (b(0x619) || !b(0x618)) return Reason::Driver;
-            if constexpr (!live) out.flags |= ZeroDirect;
+            if (b(0x5c0) || secondary || leader) return Reason::Driver;
+            if (b(0x35b) == 1) {
+                if (!b(0x35c) || b(0x2e4) || d(0x2e0) != a + 0x228 || !watcher()) return Reason::Watcher;
+                out.flags |= ZeroWatcher;
+            } else {
+                if (b(0x619) || !b(0x618)) return Reason::Driver;
+                out.flags |= ZeroDirect;
+            }
         }
+    } else if constexpr (live) {
+        if (b(0x35b) == 1) {
+            const U wt = d(0x2d4);
+            const bool descriptor = wt == delta + 0x13472a4 &&
+                (b(0x2e4) || b(0x31c) != 1 || phase == 5 || phase - 0xe <= 6 || (b(0x5ab) == 1 && b(0x534) != 1));
+            if (!wt || (!descriptor && Load<U>(wt, 0x14) != delta + 0x462cb0) || Load<U>(wt, 0x28) != delta + 0x47ba10 ||
+                (phase == 1 && Load<U>(wt, 0x24) != delta + 0x462cb0 && Load<U>(wt, 0x24) != delta + 0x8058f0))
+                return Reason::Watcher;
+        }
+        if ((!running || node != 0x1348b44 || route - 6 <= 1) && (phase == 0xe || phase == 0x11 || phase == 0x12))
+            return Reason::WrongNode; // 64DFA7 can replace a newly completed node.
     } else {
         if (b(0x35b) == 1 && !watcher()) return Reason::Watcher;
-        if constexpr (!live) out.flags |= NonzeroPhase;
+        out.flags |= NonzeroPhase;
     }
     const U order = d(0x1d8);
-    if (order > 5 || d(0x220) > 1) return Reason::Order;
+    if (order > (live ? 0x48u : 5u) || d(0x220) > 1) return Reason::Order;
+    if constexpr (live) if (order > 5) out.flags = NativeStep;
     if constexpr (live) {
         out.timer = d(0x518);
-        const auto timed = Timer(out.timer, root, now, delta, can);
+        const auto timed = Timer<true>(out.timer, root, now, delta, can);
         if (timed != Reason::LocalQuiet) return timed;
         const auto active = Activity(a, now, delta);
         if (active != Reason::LocalQuiet) return active;
@@ -206,7 +608,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         mode = Load<U>(manager, 0x14);
         return true;
     };
-    if (!can(unit, 0xd9e, 0xe)) return Reason::Unreadable;
+    if (unit && !can(unit, 0xd9e, 0xe)) return Reason::Unreadable;
     bool known = true;
     const bool first = same ? stage->first : g::First(unit, delta + 0x1325d24, [&](U u) {
         U mode = 0;
@@ -216,19 +618,41 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         return mode;
     });
     if (!known) return Reason::Unreadable;
-    if (first ? order != 5 : order == 5 && d(0x260) != 5) return Reason::ChangedOrder;
+    const bool special = first && !extended && !mounted && !d(0x1ec);
+    // 818536 selects the alternate move's first order from node+30, not +34.
+    if (!replaceNode && (!live || move || idle) && (special ? order != 5 : order == 5 && (idle ||
+        d(node == 0x1347270 ? 0x25c : 0x260) != 5))) return Reason::ChangedOrder;
 
-    bool changed;
-    if (!g::LabelsMatch(a + 0x394, can, changed)) return Reason::Unreadable;
-    if (changed) return Reason::LabelsChanged;
-    if (!Above(f(0x4f4), f(0x148)) && !Above(f(0x4f4), f(0x14c))) {
-        bool blocked;
-        if (!g::TerrainProbe(a, Load<float>(delta + 0x1325cac), delta, can, blocked)) return Reason::TerrainUnknown;
-        if (blocked && !Above(f(0x5d4), now)) return Reason::TerrainBlocked;
+    // 665E60 resets the route before 659600. 807490 always reads labels,
+    // but 659629 discards its result outside routes 4/5; 65975D skips all
+    // gather/commit work for zero, completed routes and a pending request.
+    const U path = beginIdle ? 0 : route;
+    const bool tracking = path - 4 <= 1;
+    if (tracking) {
+        bool changed;
+        if (!g::LabelsMatch(a + 0x394, can, changed)) return Reason::Unreadable;
+        if (changed) return Reason::LabelsChanged;
+        if (!Above(f(0x4f4), f(0x148)) && !Above(f(0x4f4), f(0x14c))) {
+            bool blocked;
+            if (!g::TerrainProbe(a, Load<float>(delta + 0x1325cac), delta, can, blocked)) return Reason::TerrainUnknown;
+            if (blocked && !Above(f(0x5d4), now)) return Reason::TerrainBlocked;
+        }
+        if (b(0x174) && !b(0x117) && (!b(0x3a4) || !b(0x13c))) return Reason::Reset;
+    } else if (path == 1 || path > 7 || (path == 2 && (!d(0x39c) || Load<B>(d(0x39c), 0x20) == 1))) {
+        return Reason::WrongRoute;
     }
-    if (b(0x174) && !b(0x117) && (!b(0x3a4) || !b(0x13c))) return Reason::Reset;
-    if (d(0x184) == 2 && (b(0x117) == 1 || d(0x3a8))) return Reason::Gather;
-    const bool commit = live || (!d(0x3a8) && b(0x414) == 1 && ((d(0x438) & 1) || !b(0x440)));
+    const bool gather = path == 3 || (tracking && d(0x184) == 2 && (b(0x117) == 1 || d(0x3a8)));
+    // 6597B2 only clears the local holder if neither a request (811933)
+    // nor subjects (6E881D) need releasing. 6597B7 then selects route 6.
+    if (gather && (!live || b(0x3a4) != 1 || d(0x39c) || d(0x3bc) || d(0x3c8))) return Reason::Gather;
+    const bool commit = tracking && !gather && !d(0x3a8) && b(0x414) == 1 && ((d(0x438) & 1) || !b(0x440));
+    if constexpr (live) {
+        if (commit ? d(0x404) || (d(0x434) && b(0x18c) != 1) : d(0x170) && b(0x18c) != 1) {
+            out.flags = DriverFrame;
+            return Reason::Driver;
+        }
+        if (!commit) out.flags = NativeStep;
+    }
     if (commit) {
         if constexpr (!live) {
             out.flags |= Commit;
@@ -245,10 +669,10 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     if constexpr (!live) {
         out.timer = d(0x518);
         if (out.timer) out.flags |= HasTimer;
-        const auto reason = Timer(out.timer, root, now, delta, can);
+        const auto reason = Timer<false>(out.timer, root, now, delta, can);
         if (reason != Reason::LocalQuiet) return reason;
     }
-    const bool command = b(0xa1) == 1;
+    const bool command = unit && b(0xa1) == 1 && !d(0x1ec);
     if (command && (!same || !stage->commandChecked)) {
         if constexpr (!live) out.flags |= CommandReached;
         if (!can(unit, 0x930, 4)) return Reason::Unreadable;
@@ -274,7 +698,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     U mode;
     if (same) mode = stage->mode;
     else if (!modeOf(model, mode)) return Reason::Unreadable;
-    const bool queue = mode - 2 <= 3 && queueKind;
+    const bool queue = unit && mode - 2 <= 3 && queueKind;
     if (queue && (!same || !stage->queueChecked)) {
         if constexpr (!live) out.flags |= QueueReached;
         if (!can(unit, 0xadc, 4)) return Reason::Unreadable;
@@ -283,6 +707,29 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         if (Load<U>(entries, 0x460)) return Reason::UnresolvedQueue;
     }
     if constexpr (live) {
+        if (running && node == 0x1348704) {
+            // 818C27/8D/A6 submit 5, 9 or 8. All must hit 663217 unchanged.
+            if (special ? order != 5 : (Stopped(a, delta) || mode <= 1) && d(0x248) <= 1 &&
+                order != 8 + d(0x248)) return Reason::ChangedOrder;
+        } else if (idle && !replaceNode && extended && d(0x67c)) {
+            // 5DB820 true: 66DD52 submits zero (or 1D for an attachment)
+            // directly, before the ordinary idle checks. Exclude the kind remap.
+            if (beginIdle || d(0x240) != root || (d(0x1ec) ? order != 0x1d : order || d(0x66c)))
+                return Reason::ChangedOrder;
+        } else if (beginIdle) {
+            // 665E60 -> 6669B0: no request, subjects or attached list for
+            // 8120F0/811970/7F7380 to release. 816F10 resets +110 before 66DDE2.
+            if (d(0x39c) || d(0x3bc) || d(0x3c8) || d(0x178) || !d(0xf8) || d(0x444) ||
+                d(0x170) || (!replaceNode && d(0x240) != root) || (special ? order != 5 : order == 5) ||
+                mode <= 1 || (!b(0x18c) && (b(0x118) != 1 || b(0x117)))) {
+                if (!replaceNode) return Reason::WrongNode;
+                out.flags = DriverSecondary;
+                return Reason::Driver;
+            }
+        } else if (idle && !replaceNode) {
+            const auto reason = Idle(a, root, unit, mode, order, special, delta, out);
+            if (reason != Reason::LocalQuiet) return reason;
+        }
         if (!same) {
             stage->unit = unit;
             stage->root = root;
@@ -323,10 +770,9 @@ Result Classify(U actor, U imageDelta) noexcept {
     _fxrstor(state);
     return result;
 }
-bool SplitCandidate(U actor, U imageDelta, Stage& stage, U& timer) noexcept {
+Result SplitCandidate(U actor, U imageDelta, Stage& stage) noexcept {
     Result result{};
-    if (Observe<true>(actor, imageDelta, result, &stage, resident) != Reason::LocalQuiet) return false;
-    timer = result.timer;
-    return true;
+    result.reason = Observe<true>(actor, imageDelta, result, &stage, resident);
+    return result;
 }
 } // namespace kntwr_move_guard

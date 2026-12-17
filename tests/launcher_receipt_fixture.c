@@ -28,6 +28,12 @@ int wmain(int argc, wchar_t **argv)
             if (g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL) || g_run.opt.soldier_tail_probe) return 1;
             uint32_t *two = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_MODE_WORDS;
             two[0] = 1; two[4] = 2049;
+            uint32_t *rejected = g_run.last.soldier_tail_words + KNTWR_SOLDIER_TAIL_REJECT_BASE;
+            for (unsigned j = 0; j < KNTWR_TAIL_REASON_COUNT; ++j) rejected[2*j] = j + 1;
+            rejected[2*KNTWR_TAIL_idle_rng + 1] = 1;
+            rejected[2*KNTWR_TAIL_driver_setup + 1] = 2;
+            rejected[2*KNTWR_TAIL_node_1347270 + 1] = 3;
+            rejected[2*KNTWR_TAIL_path_gather + 1] = 4;
         } else if (g_run.opt.mask & KNTWR_SOLDIER_TAIL) return 1;
         /* Two new slots straddle the end of the ring. Work must stay paired with the correct tick. */
         copy.trace.entries = KNTWR_TRACE_ENTRIES;

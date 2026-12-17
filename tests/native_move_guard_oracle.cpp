@@ -281,13 +281,12 @@ void SharedChanges() {
     Put(unit, 0x930, 1u); Put(unit, 0x398, A(At(0x1321250 - 0x34)));
     const auto change = [&](void* base, U offset, U value, Reason expected) {
         guard::Stage stage{};
-        U timer;
-        assert(guard::SplitCandidate(A(a), delta, stage, timer));
+        assert(guard::SplitCandidate(A(a), delta, stage).reason == Reason::LocalQuiet);
         const U old = Get<U>(base, offset);
         Put(base, offset, value);
         guard::Stage nextChunk{};
         assert(guard::Classify(A(next.a), delta).reason == expected);
-        assert(!guard::SplitCandidate(A(next.a), delta, nextChunk, timer));
+        assert(guard::SplitCandidate(A(next.a), delta, nextChunk).reason == expected);
         Put(base, offset, old);
     };
     change(table, 0x28, A(At(0x461180)), Reason::ForeignSlot);
@@ -303,8 +302,94 @@ void SharedChanges() {
     unit[0xda4] = 0;
     change(unit, 0xd9e, 1, Reason::ChangedOrder);
     unit[0xda4] = 1;
+    Put(next.timer, 0, A(At(0x132b310))); // Unknown providers still require future deadlines.
     change(world->model.data(), 0x58, 1000, Reason::TimerDue);
     Put(unit, 0x930, 0u); Put(unit, 0x398, 0u);
+}
+void LiveGuard() {
+    const auto check = [](Reason expected) {
+        guard::Stage stage{};
+        auto result = guard::SplitCandidate(A(a), delta, stage);
+        if (result.reason != expected) {
+            std::fprintf(stderr, "%s: expected %u, got %u\n", phase, U(expected), U(result.reason));
+            std::abort();
+        }
+        return result;
+    };
+    for (U table : {0x132b308u, 0x132b300u, 0x132b310u}) {
+        Start("due provider table");
+        Put(row.timer, 0, A(At(table)));
+        Put(row.timer, 8, 10.0f); Put(row.timer, 12, 0.0f);
+        check(table == 0x132b310 ? Reason::TimerDue : Reason::LocalQuiet);
+    }
+    Start("latched idle draw");
+    Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x240, A(world->root.data()));
+    Put(a, 0x24c, 0x49u); a[0x250] = 1;
+    assert(check(Reason::WrongNode).flags & guard::IdleDraw);
+    a[0x250] = 0; check(Reason::ChangedOrder);
+    Put(a, 0x1d8, 0u);
+    assert(check(Reason::WrongNode).flags & guard::IdleDraw);
+    Start("watcher teardown");
+    a[0x35b] = a[0x35e] = a[0x2e4] = 1; Put(a, 0x2d4, A(At(0x13493b8)));
+    check(Reason::LocalQuiet);
+    a[0x2e4] = 0; check(Reason::Watcher);
+    Start("bypassed route with stale labels"); Put(a, 0x390, 0u); Put(a, 0x3d0, 74u);
+    check(Reason::LocalQuiet);
+    Start("bypassed route with reset"); Put(a, 0x390, 0u); a[0x174] = 1; check(Reason::LocalQuiet);
+    Start("bypassed route with gather"); Put(a, 0x390, 0u); Put(a, 0x184, 2u); a[0x117] = 1;
+    check(Reason::LocalQuiet);
+    Start("route four stale labels"); Put(a, 0x3d0, 74u); check(Reason::LabelsChanged);
+    Start("route four reset"); a[0x174] = 1; check(Reason::Reset);
+    Start("route four gather"); Put(a, 0x184, 2u); a[0x117] = 1; check(Reason::Gather);
+    a[0x3a4] = 1; Put(a, 0x39c, 1u); check(Reason::Gather);
+    Put(a, 0x39c, 0u); check(Reason::Gather);
+    Put(a, 0x3bc, 0u); check(Reason::LocalQuiet);
+    Start("route five unlink", 1); Put(a, 0x178, 1u); check(Reason::Unlink);
+    Start("legacy pending self observer with teardown"); a[0x35b] = a[0x35c] = a[0x35e] = 1;
+    Put(a, 0x2d4, A(At(0x13493b8))); Put(a, 0x2e0, A(a + 0x228)); check(Reason::LocalQuiet);
+    Start("descriptor watcher"); a[0x35b] = a[0x35c] = a[0x31c] = 1;
+    Put(a, 0x2d4, A(At(0x13472a4))); Put(a, 0x2e0, A(a+0x228));
+    assert(check(Reason::LocalQuiet).flags & guard::NativeStep);
+    Start("null unit no attachment"); Put(a, 0x1f0, 0u); check(Reason::LocalQuiet);
+    Start("extended idle retained order"); Put(a, 0, A(At(0x132ba04))); Put(a, 0x67c, 1u);
+    Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x1d8, 0u); check(Reason::LocalQuiet);
+    Put(a, 0x1d8, 4u); check(Reason::ChangedOrder);
+    Start("alternate move retarget"); Put(a, 0x22c, A(At(0x1347270)));
+    Put(a, 0x278, 1u); Put(a, 0x254, 1u); check(Reason::WrongNode);
+    Put(a, 0x278, 0u); a[0x117] = 1; check(Reason::WrongNode);
+    a[0x280] = 1; check(Reason::LocalQuiet);
+    Start("foreign completion store"); Put(a, 0x22c, A(At(0x1333e70))); check(Reason::WrongNode);
+    Start("timed dispatch"); Put(a, 0x22c, A(At(0x13489bc))); Put(a, 0x24c, 0.1f);
+    check(Reason::WrongNode);
+    Start("controller phase"); Put(a, 0x224, 2u); check(Reason::Phase);
+    Start("controller reset"); a[0x618] = 0; check(Reason::Driver);
+    Start("secondary replacement"); a[0x619] = 1; assert(check(Reason::Driver).flags & guard::DriverSecondary);
+    Start("target replacement"); a[0x5c0] = 1; check(Reason::Driver);
+    Put(a, 0x22c, A(At(0x133405c))); Put(a, 0x248, 1u); Put(a, 0x24c, 0u); check(Reason::Driver);
+    Put(a, 0x22c, A(At(0x1348704))); a[0x117] = 1; check(Reason::ChangedOrder);
+    Start("mounted pose read"); Put(a, 0, A(At(0x132c0c8))); a[0x69d] = 1; Put(a, 0x6a8, A(a));
+    check(Reason::ForeignEntry);
+    Start("mounted chain"); Put(a, 0, A(At(0x132c528))); Put(a, 0x674, A(a)); check(Reason::ForeignEntry);
+    Start("group updates"); Put(a, 0, A(At(0x13394c0))); check(Reason::ForeignEntry);
+    Start("unknown action provider"); Put(a, 0x628, A(a)); check(Reason::Inactive);
+    Start("action label write"); U action = A(At(0x1334218)); Put(a, 0x628, A(&action));
+    Put(a, 0x630, 0xdu); check(Reason::Inactive);
+    Start("live reference"); Put(a, 0x5b8, A(a)); check(Reason::ForeignAttachment);
+    Start("attached target"); Put(a, 0, A(At(0x132ba04))); Put(a, 0x1ec, A(a)); check(Reason::ForeignAttachment);
+    Start("wrapper members"); Put(a, 0, A(At(0x132b7d8))); Put(a, 0x66c, 1u); check(Reason::ForeignEntry);
+    Start("wrapper effects"); Put(a, 0, A(At(0x132ba04))); Put(world->speed, 0x18, 1u);
+    Put(a, 0x698, 1.0f); check(Reason::ForeignEntry);
+    Put(world->speed, 0x18, 0u);
+    Start("inactive displacement"); a[0xec] = 0; Put(a, 0x1c0, 99u); check(Reason::LocalQuiet);
+    Put(world->clip.data(), 0x1c, 0xfu); check(Reason::Inactive);
+    Put(a, 0x5f0, Get<float>(a, 0x48)); Put(a, 0x5f4, Get<float>(a, 0x50)); check(Reason::LocalQuiet);
+    Put(world->clip.data(), 0x1c, 0u);
+    Put(a, 0x1b8, 0x4bu); Put(a, 0x1d8, 0x3cu); check(Reason::Inactive);
+    Start("type six queue"); Put(a, 0, A(At(0x1347b70))); Put(world->manager.data(), 0x14, 2u);
+    Put(world->followerData.data(), 0x460, 1u); check(Reason::UnresolvedQueue);
+    Put(world->manager.data(), 0x14, 0u); Put(world->followerData.data(), 0x460, 0u);
+    Start("stop writes label"); a[0xb4] = 1; Put(a, 0x50c, 0xdu); check(Reason::Inactive);
+    Start("uncommitted frame"); Put(a, 0x390, 0u); Put(a, 0x170, 1u); check(Reason::Driver);
 }
 void Suffix() {
     for (U off : {8u, 12u}) {
@@ -348,7 +433,7 @@ int main(int argc, char** argv) {
     Map(argv[1]); AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     auto* memory = VirtualAlloc(nullptr, sizeof(Extra), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert(memory); extra = new(memory) Extra;
-    Drivers(); Traffic(); CellRounding(); CommitAndFatigue(); Commands(); SharedChanges(); Suffix();
+    Drivers(); Traffic(); CellRounding(); CommitAndFatigue(); Commands(); SharedChanges(); LiveGuard(); Suffix();
     std::printf("move guard: %u authentic steps, %u refusals\n", passed, refused);
     return 0;
 }

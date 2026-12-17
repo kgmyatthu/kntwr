@@ -78,6 +78,14 @@ def main():
                 subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
         subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
         probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        rejected = dict(foreign_entry=1, foreign_slot=2, node_other=3, idle_rng=(1 << 32) + 4,
+                        inactive=5, foreign_attachment=6, wrong_route=7, driver_setup=(2 << 32) + 8, watcher=9,
+                        order=10, timer_due=11, activity=12, path_labels=13, terrain=14, command=15, tail=16,
+                        driver_owner=17, driver_frame=18, driver_phase=19, path_reset=20,
+                        path_gather=(4 << 32) + 21, driver_secondary=22, path_unlink=23, node_move=24,
+                        node_idle=25, node_1347270=(3 << 32) + 26, node_1333e3c=27, path_release=28,
+                        watcher_begin=29, tail_controller=30, foreign_mounted=31, foreign_group=32)
+        assert probe['soldier_tail']['rejected'] == rejected
         modes = probe['soldier_tail']['modes']
         assert modes == {
             'stock': dict(stages=1, stage_us=5000000000),
@@ -105,7 +113,7 @@ def main():
             if flags:
                 assert 'soldier_tail' not in receipt
             else:
-                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049)
+                assert receipt['soldier_tail'] == dict(stages=1, admitted=2049, rejected=rejected)
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup
@@ -120,7 +128,8 @@ def main():
             assert ctrl['batches'] == ctrl['end_exit'] == 1 and 'id_calls' not in ctrl, ctrl
             assert (cull['mode'], cull['calls'], cull['candidates']) == ('live', 1, 0), cull
             assert geometry == dict(id_calls=2, id_served=1, pose_served=0, dist_calls=0, dist_served=0,
-                                    distinct_RV=0, dist_mismatch=0, boundary_repeat=1), geometry
+                                    distinct_RV=0, dist_mismatch=0, boundary_repeat=1,
+                                    round_hits=0, round_misses=0, round_fallbacks=0), geometry
 
 
 if __name__ == '__main__':

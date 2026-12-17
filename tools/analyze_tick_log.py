@@ -137,8 +137,9 @@ def analyze(ticks, receipt, window=None):
         raise ValueError("expected an inclusive window FIRST <= LAST of uint32 model ticks")
     with receipt.open(encoding="utf-8") as stream:
         meta = json.load(stream, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
-    if not isinstance(meta, dict) or meta.get("tool") != "KNTWR.exe" or _uint(meta, "abi") != 2:
-        raise ValueError("expected KNTWR.exe ABI 2 receipt")
+    # ABI 3 only resized status rows; the tick-log fields read here are unchanged.
+    if not isinstance(meta, dict) or meta.get("tool") != "KNTWR.exe" or _uint(meta, "abi") not in (2, 3):
+        raise ValueError("expected KNTWR.exe ABI 2 or 3 receipt")
     log = meta.get("tick_log")
     if not isinstance(log, dict) or not isinstance(log.get("file"), str) or not log["file"]:
         raise ValueError("missing tick_log.file")

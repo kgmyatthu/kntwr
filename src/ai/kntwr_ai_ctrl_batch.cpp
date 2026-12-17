@@ -187,6 +187,7 @@ void ai_ctrl_batch_begin(void* P, void* N, void* C) {
 }
 
 void ai_ctrl_batch_end(int reason) {
+    if (reason == AI_CTRL_END_EXIT || reason == AI_CTRL_END_CALLBACK) ++g_batch.pass;
     if (!g_batch.open) return;
     switch (reason) {
     case AI_CTRL_END_ASSIGN: ++g_words[WEndAssign]; break;

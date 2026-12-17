@@ -6381,8 +6381,14 @@ static BOOL write_receipt(Run *r, int exit_code)
     if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
         const uint32_t *tail = r->last.soldier_tail_words;
         const uint32_t *two = tail + KNTWR_SOLDIER_TAIL_MODE_WORDS;
-        sb_fmt(&b, "  \"soldier_tail\": {\"stages\":%I64u,\"admitted\":%I64u",
+#define KNTWR_TAIL_NAME(name) #name,
+        static const char *reasons[] = { KNTWR_SOLDIER_TAIL_REASONS(KNTWR_TAIL_NAME) };
+#undef KNTWR_TAIL_NAME
+        sb_fmt(&b, "  \"soldier_tail\": {\"stages\":%I64u,\"admitted\":%I64u,\"rejected\":{",
                s0_u64(tail) + s0_u64(two), s0_u64(two + 4));
+        for (unsigned i = 0; i < _countof(reasons); ++i)
+            sb_fmt(&b, "%s\"%s\":%I64u", i ? "," : "", reasons[i], s0_u64(tail + KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*i));
+        sb_fmt(&b, "}");
         if (r->opt.soldier_tail_probe) {
             static const char *names[] = {"stock", "two_phase"};
             LARGE_INTEGER frequency;

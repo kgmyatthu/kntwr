@@ -17,12 +17,13 @@
 namespace kntwr_ai_ctrl_geometry {
 
 constexpr uint32_t kCapacity = 8192;   // list index slots; larger lists fall back to native per call
-constexpr uint32_t kStatusWords = 8;
+constexpr uint32_t kStatusWords = 11;
 
 // B half of the ai_ctrl status row, in order: id_calls id_served pose_served dist_calls dist_served distinct_RV
 // dist_mismatch (any identity/pose/distance verify mismatch) boundary_repeat.
 struct Status {
     uint32_t id_calls, id_served, pose_served, dist_calls, dist_served, distinct_rv, dist_mismatch, boundary_repeat;
+    uint32_t round_hits, round_misses, round_fallbacks;
 };
 
 // imageBase = load address of the (unrelocated 0x400000-based) game image.  Publishes the binding addresses and pins

@@ -25,9 +25,21 @@ struct ById {
         return id < b.id || (id == b.id && distance < b.distance);
     }
 };
+// Keep sorted ranks, not scores: the candidate rectangle threshold and dynamic bonuses remain native.
+constexpr U kRoundUnits = 256, kRoundRegions = 16;
+struct RoundRank {
+    U pass, c, list, count, r, rx, rz, cw, mxControl, sticky;
+    struct Input { U v, id, px, pz; } inputs[kRoundUnits];
+    U sorted[kRoundUnits];
+    ById byId[kRoundUnits];
+};
+RoundRank g_rounds[kRoundRegions];
 struct Rank {
     U list, count, cw, mxControl, sticky, gathered, expected;
     bool ready, rejected, scanning, checking, bypass;
+    RoundRank* reused;
+    U excluded;
+    bool tried, deferred;
 };
 constexpr U kScan = ~0u;
 Rank g_rank;
@@ -121,6 +133,7 @@ void Region(U r) {
     g_r = r; g_rx = rx; g_rz = rz; g_rValid = 1;
     if (++g_dgen == 0) { std::memset(g_e, 0, sizeof g_e); g_dgen = 1; }
     g_rank.gathered = 0; g_rank.ready = g_rank.rejected = false;
+    g_rank.reused = nullptr; g_rank.tried = false;
 }
 
 // Positive normal binary32 has unsigned bit order; both zero encodings have the same rank.
@@ -149,13 +162,77 @@ struct alignas(16) Fx {
 };
 static_assert(sizeof(Fx) == 512 && offsetof(Fx, mx) == 24, "FXSAVE layout");
 
+RoundRank& RoundSlot(U r) {
+    return g_rounds[((r >> 4) * 2654435761u) >> 28];
+}
+void SaveRound(U c) {
+    if (g_rank.count > kRoundUnits) return;
+    RoundRank& row = RoundSlot(g_r);
+    row.pass = ai_ctrl_batch_current()->pass;
+    row.c = c; row.list = g_rank.list; row.count = g_rank.count;
+    row.r = g_r; row.rx = g_rx; row.rz = g_rz;
+    row.cw = g_rank.cw; row.mxControl = g_rank.mxControl; row.sticky = g_rank.sticky;
+    for (U i = 0; i < row.count; ++i) {
+        const Entry& e = g_e[i];
+        row.inputs[i] = {e.v, e.id, e.px, e.pz};
+    }
+    std::memcpy(row.sorted, g_sorted, row.count * sizeof(U));
+    std::memcpy(row.byId, g_byId, row.count * sizeof(ById));
+}
+// 7B1495 skips equal IDs before touching V+ADC. Validate those poses only when first needed.
+bool MatchRound(const RoundRank& row, U id, bool deferred) {
+    for (U i = 0; i < row.count; ++i) {
+        const auto& in = row.inputs[i];
+        if (deferred) {
+            if (in.id != g_rank.excluded) continue;
+        } else {
+            if (Rd(row.list + i * 4) != in.v || Rd(Rd(in.v + 0x10)) != g_getter || Rd(in.v + 4) != in.id)
+                return false;
+            if (in.id == id) { g_rank.deferred = true; continue; }
+        }
+        // 53FBE0 / 80E9D0: direct X/Z or the full 7F4950 parent transform under current MXCSR.
+        const U q = Rd(in.v + 0xADC) + 0x6DC;
+        U x, z;
+        if (Rd(q + 0x10)) NativePose(in.v, x, z);
+        else { x = Rd(q); z = Rd(q + 8); }
+        if (x != in.px || z != in.pz) return false;
+    }
+    // A changed parent can yield the same X/Z but raise a new exception computing Y.
+    return (_mm_getcsr() & 0x3fu & ~g_rank.sticky) == 0;
+}
+void TryRound(U c, U id, U sticky) {
+    if (g_rank.tried) {
+        if (g_rank.reused && g_rank.deferred && id != g_rank.excluded) {
+            g_rank.deferred = false;
+            if (!MatchRound(*g_rank.reused, id, true)) {
+                g_rank.reused = nullptr;
+                ++g_st.round_misses;
+            }
+        }
+        return;
+    }
+    g_rank.tried = true;
+    if (g_rank.count > kRoundUnits) { ++g_st.round_fallbacks; return; }
+    RoundRank& row = RoundSlot(g_r);
+    g_rank.sticky |= sticky;
+    g_rank.excluded = id; g_rank.deferred = false;
+    if (row.count != g_rank.count || row.pass != ai_ctrl_batch_current()->pass || row.c != c ||
+        row.list != g_rank.list || row.r != g_r || row.rx != g_rx || row.rz != g_rz ||
+        row.cw != g_rank.cw || row.mxControl != g_rank.mxControl || (row.sticky & ~sticky) ||
+        !MatchRound(row, id, false)) {
+        ++g_st.round_misses;
+        return;
+    }
+    g_rank.reused = &row;
+    g_rank.sticky |= row.sticky;
+}
 U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
     const U count = c && c == reinterpret_cast<U>(ai_ctrl_batch_current()->C) ? Rd(c + 0xC) : 0;
     // Native 0x76DCD0 and its consumer use a balanced fld/fstp, exact for admitted
     // distances. Only skip with empty x87, C1 already clear and all exceptions masked.
     if (!count || count > kCapacity ||
         fx.tags || (fx.sw & 0x3a40u) || (fx.cw & 0x3fu) != 0x3fu || (fx.mx & 0x1f80u) != 0x1f80u) {
-        Bump(); g_rank.bypass = true;
+        Bump(); g_rank.bypass = true; ++g_st.round_fallbacks;
         return kScan;
     }
     const U list = Rd(c + 0x10), mxControl = fx.mx & ~0x3fu;
@@ -169,20 +246,25 @@ U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
     Region(r);
     g_rank.bypass = false;
     if (!Ordered(t) || g_rank.rejected || Rd(Rd(uThis)) != g_getter) {
-        g_rank.bypass = true;
+        g_rank.bypass = true; ++g_st.round_fallbacks;
         return kScan;
     }
+    const U id = Rd(uThis - 0xC);
+    TryRound(c, id, Sticky(fx.sw, fx.mx));
     g_rank.scanning = true;
-    if (g_rank.gathered != count) return kScan;
-    if (!g_rank.ready) {
+    if (!g_rank.reused && g_rank.gathered != count) return kScan;
+    if (!g_rank.reused && !g_rank.ready) {
         if (!BuildRank()) { g_rank.rejected = true; g_rank.bypass = true; return kScan; }
         g_rank.ready = true;
+        SaveRound(c);
     }
     t &= 0x7fffffffu;
-    const U id = Rd(uThis - 0xC);
-    const U closer = static_cast<U>(std::lower_bound(g_sorted, g_sorted + count, t) - g_sorted);
-    ById* begin = std::lower_bound(g_byId, g_byId + count, ById{id, 0});
-    ById* end = std::lower_bound(begin, g_byId + count, ById{id, t});
+    if (g_rank.reused) ++g_st.round_hits;
+    const U* sorted = g_rank.reused ? g_rank.reused->sorted : g_sorted;
+    const ById* byId = g_rank.reused ? g_rank.reused->byId : g_byId;
+    const U closer = static_cast<U>(std::lower_bound(sorted, sorted + count, t) - sorted);
+    const ById* begin = std::lower_bound(byId, byId + count, ById{id, 0});
+    const ById* end = std::lower_bound(begin, byId + count, ById{id, t});
     const U result = count - closer + static_cast<U>(end - begin);
     if (g_mode & kModeVerify) {
         g_rank.expected = result; g_rank.checking = true;
@@ -373,12 +455,14 @@ bool Bind(uint32_t imageBase, uint32_t* bindings) {
 void Configure(bool census, bool live, bool verify) {
     g_mode = (census ? kModeCensus : 0u) | (live ? kModeLive : 0u) | ((live && verify) ? kModeVerify : 0u);
     g_off = 0; g_epoch = ~0u;
+    for (auto& row : g_rounds) row.count = 0;
     Bump();
     if (g_mode) ai_ctrl_batch_register_retire(&Retire);
 }
 void Reset() {
     std::memset(&g_st, 0, sizeof g_st); std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs);
     g_off = 0; g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
+    for (auto& row : g_rounds) row.count = 0;
     g_rank = {};
 }
 void FillStatus(uint32_t words[kStatusWords]) { std::memcpy(words, &g_st, sizeof g_st); }
