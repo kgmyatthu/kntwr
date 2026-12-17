@@ -26,7 +26,9 @@ enum Word : U { Bounds, BoundsFallback, Fatigue, FatigueFallback, Aggregate, Agg
     Ordinary = Dominant + 2*KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE,
     Reissues = Ordinary + 18, ReissueMen, ReissueUs, ReissueUsHi, Requests,
     Batch, BatchFallback, Packed, PackedFallback, ParallelRows, SerialRows, WideTargets, WideFallback,
-    TargetReason, LargestTarget = TargetReason + 10, Words };
+    TargetReason, LargestTarget = TargetReason + 10, BatchUnit, BatchUnitFallback, Seed, SeedFallback,
+    TargetSeed, TargetSeedFallback, Nearby, NearbyFallback, Nearest, NearestFallback, Cursor, CursorFallback,
+    Regions, RegionsFallback, Words };
 static_assert(Words == KNTWR_ARMY_SAMPLE_WORDS);
 inline std::atomic<U> counts[Words];
 inline void Add(Word w) {
@@ -44,9 +46,34 @@ struct SlowRow { U va, n, men; uint64_t q, solver; };
 inline SlowRow slow[2][KNTWR_ARMY_DOMINANT_ROWS];
 enum Part : U { CheckBounds, CheckFatigue, Geometry, Slots, R2, Fsm, Command, Reissue, Other, Parts };
 inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
-inline bool batch;
+inline bool batch, reads, stageRows, bidCache, steep;
+enum Tail : U { SnapshotRows, SnapshotMiss, BidHits, BidMiss, Steep, SteepMiss,
+    ResolveCalls, ResolveFallback, Detail, Flanks=Detail+11*4, FlankMiss, Threshold, ThresholdMiss, TailWords };
+static_assert(TailWords==KNTWR_ARMY_TAIL_WORDS);
+inline std::atomic<U> tail[TailWords];
+inline void Count(Tail w, U n=1) {
+    const U v=tail[w].load(std::memory_order_relaxed);
+    tail[w].store(n>UINT32_MAX-v ? UINT32_MAX : v+n,std::memory_order_relaxed);
+}
+inline void SnapshotTail(volatile U* out) {
+    for (U i=0;i<TailWords;++i) out[i]=tail[i].load(std::memory_order_relaxed);
+}
+struct DetailRow { U va, calls; uint64_t ticks; };
+// Keep the seven fixed call sites and the four most expensive commands
+// in the receipt, even if a cheap command appeared first in the battle.
+inline DetailRow details[32];
+inline uint64_t detailTime[_countof(details)];
+inline U DetailIndex(U va) {
+    U i=7;
+    while (i<_countof(details)-1 && details[i].va && details[i].va!=va) ++i;
+    details[i].va=i==_countof(details)-1 ? UINT32_MAX : va;
+    return i;
+}
 inline uint64_t Clock() { LARGE_INTEGER now; QueryPerformanceCounter(&now); return now.QuadPart; }
-inline void BeginUnit() { memset(current,0,sizeof current); }
+inline void BeginUnit() {
+    memset(current,0,sizeof current);
+    memset(detailTime,0,sizeof detailTime);
+}
 inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     const auto scaled = q * 10000;
     const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
@@ -60,6 +87,10 @@ inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
             left -= part;
         }
         ordinary[Other] += left;
+        for (U k=0;k<_countof(details);++k) if (detailTime[k]) {
+            details[k].ticks+=detailTime[k];
+            ++details[k].calls;
+        }
         return;
     }
     auto& rows = slow[i >= 3];
@@ -81,6 +112,19 @@ inline void PublishDurations() {
     };
     for (U k=0; k<Parts; ++k) storeTime(Ordinary+2*k,ordinary[k]);
     storeTime(ReissueUs,reissueTicks);
+    U order[]={0,1,2,3,4,5,6,7,8,9,10};
+    for (U k=11;k<_countof(details) && details[k].va;++k) {
+        U least=7;
+        for (U t=8;t<_countof(order);++t) if (details[order[t]].ticks<details[order[least]].ticks) least=t;
+        if (details[k].ticks>details[order[least]].ticks) order[least]=k;
+    }
+    for (U k=0;k<_countof(order);++k) {
+        const auto& row=details[order[k]];
+        const auto us=Micros(row.ticks);
+        const U at=Detail+4*k;
+        tail[at]=row.va; tail[at+1]=row.calls;
+        tail[at+2]=U(us); tail[at+3]=U(us>>32);
+    }
     for (U i = 0; i < 5; ++i) {
         const uint64_t us = Micros(duration[i]);
         counts[Histogram+3*i].store(calls[i], std::memory_order_relaxed);
@@ -118,24 +162,42 @@ struct Roster {
         return D(list) == n && D(list + 4) == data && !memcmp(men, reinterpret_cast<void*>(data), n * 4);
     }
 };
+// The 582292 scan reads the side's +44/+48 array. Present a private
+// subsequence to its owner loop; the actual side and its array never change.
+struct Candidates {
+    U side, formation, radius, x, z;
+    U original[maxJobs];
+    U header[0x44/4], count, data, nearby[maxJobs];
+};
 struct Unit {
     Roster roster;
     U model, limits[4], sumA, sumB;
     U formEnd, slotEnd;
+    Candidates candidates;
+    U flank[3], width, angle, flankSide;
     bool inside, getters;
 };
 struct Record { U man, x, z, angle, radius, a, b; };
 static_assert(sizeof(Record) == 28);
+struct Region { U area, n; float x, z; };
+struct RegionSummary {
+    Region groups[16];
+    U count, front, grid;
+    bool any;
+};
 struct Formation {
     Roster roster;
     U before[0x98/4], after[0x98/4], tick;
     Record records[maxMen];
     float distances[maxMen];
+    U nearest[19]; // live locals [esp+30..78] at 53C5FF
+    RegionSummary regions;
     bool ready;
 };
 struct Storage { Unit units[maxJobs]; Formation formations[maxJobs]; };
 inline Storage* storage;
-inline Method geometry;
+inline Method geometry, nearest;
+inline bool filter;
 inline U delta, pending, unitCount, formCount, unitKeys[maxJobs], formKeys[maxJobs], mxcsr;
 inline uint16_t control;
 inline bool Start(U imageDelta, bool enabled) {
@@ -149,7 +211,13 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     memset(ordinary, 0, sizeof ordinary);
     reissueTicks = 0;
-    batch = false;
+    batch = reads = filter = false;
+    stageRows = bidCache = steep = false;
+    for (auto& c : tail) c.store(0,std::memory_order_relaxed);
+    memset(details,0,sizeof details);
+    constexpr U sites[]={0x57F08E,0x57F099,0x57F138,0x580B85,0x582002,0x58202E,0x58214A};
+    for (U i=0;i<_countof(sites);++i) details[i].va=sites[i];
+    nearest = nullptr;
     tick = 0;
     if (enabled) storage = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     return !enabled || storage;
@@ -185,7 +253,80 @@ template<class Body> bool BindGeometry(const Body& b) {
     return true;
 }
 inline bool Environment() { return (_mm_getcsr() & ~63u) == mxcsr && Control() == control; }
+// 80E9D0 reads the position, optionally through a frame transform. The
+// only game inputs sampled early here are the other units' centers/radii.
+inline const float* Center(U formation, float* temp) {
+    return reinterpret_cast<const float* (__thiscall*)(U,float*)>(delta+0x80E9D0)(formation+0x6DC,temp);
+}
+inline void Filter(Candidates& c, U unit) {
+    c.side=0;
+    const U parent=D(unit+0x1EC), f=D(unit+0xADC);
+    if (!parent || !f) return;
+    const U side=D(parent+0xD8);
+    if (!side) return;
+    const U n=D(side+0x44);
+    if (!n || n>maxJobs) return;
+    memcpy(c.original,reinterpret_cast<void*>(D(side+0x48)),4*n);
+    c.formation=f;
+    c.radius=D(f+0x670);
+    float local[3];
+    const float* p=Center(f,local);
+    memcpy(&c.x,p,4); memcpy(&c.z,p+2,4);
+    const float radius=F(f+0x670)+F(delta+0x1318064);
+    c.count=0;
+    c.data=reinterpret_cast<U>(c.nearby);
+    for (U i=0;i<n;++i) {
+        const U other=D(c.original[i]+0xADC);
+        if (!other) return;
+        float temp[3];
+        const auto* q=Center(other,temp);
+        const float dx=p[0]-q[0], dz=p[2]-q[2], r=F(other+0x670)+radius;
+        if (r*r>dx*dx+dz*dz) c.nearby[c.count++]=c.original[i];
+    }
+    c.header[0]=n;
+    c.side=side;
+}
+// 5557E0 calls the flank classifier with a null exclusion. Its only
+// writes are six output words. On the allied pass it asks each unit for
+// its ID; never speculate an unknown virtual method on a worker.
+inline bool PlainId(U unit) {
+    const U vt=D(unit+0x10);
+    if (!vt || !D(vt)) return false;
+    const auto* fn=reinterpret_cast<const uint8_t*>(D(vt));
+    return (fn[0]==0x8B && fn[1]==0x41 && fn[3]==0xC3) ||
+           (fn[0]==0x8B && fn[1]==0x81 && fn[6]==0xC3);
+}
+inline void SampleFlanks(Unit& j,U unit) {
+    const auto& c=j.candidates;
+    const U side=c.side;
+    // 6C9D50 and 701260 each use a 100-entry stack vector.
+    if (!side || c.header[0]>100 || !D(unit+0x14) || !D(D(unit+0x14)+8)) return;
+    U total=0;
+    for (U i=0;i<D(side+0x20);++i) {
+        const U ally=D(D(side+0x24)+4*i);
+        const U n=D(ally+0xF0);
+        if (n>100-total || (n && !PlainId(unit))) return;
+        total+=n;
+        for (U k=0;k<n;++k) {
+            const U other=D(D(ally+0xF4)+4*k);
+            if (!D(other+0xADC) || !PlainId(other)) return;
+        }
+    }
+    U scratch;
+    j.width=D(c.formation+0x650);
+    j.angle=*reinterpret_cast<const uint16_t*>(c.formation+0x64C);
+    const U center[]={c.x,c.z};
+    using Classify=void (__thiscall*)(U,U*,U*,U*,U*,U*,U*,const U*,U,U,U);
+    reinterpret_cast<Classify>(delta+0x554E40)(unit,&scratch,&scratch,&scratch,
+        j.flank,j.flank+1,j.flank+2,center,j.angle,0,0);
+    j.flankSide=side;
+}
 inline void SampleUnit(Unit& j, U unit) {
+    j.flankSide=0;
+    if (filter) {
+        Filter(j.candidates,unit);
+        if (stageRows) SampleFlanks(j,unit);
+    }
     j.getters = j.inside = false;
     if (!j.roster.Read(unit + 0x2CC) || !D(unit + 0x14)) return;
     j.model = D(D(unit + 0x14) + 8);
@@ -203,6 +344,66 @@ inline void SampleUnit(Unit& j, U unit) {
     }
     j.sumA = a / j.roster.n;
     j.sumB = b / j.roster.n;
+}
+// 67A790 -> 6498B0: a uniform 2x2 neighborhood needs neither the
+// polygon test nor the global growable candidate vector. Leave exceptional
+// cells, attachment virtuals and all allocations to the ordered owner.
+inline U Grid(U model) {
+    const U nav=D(model+0xB4);
+    return nav ? D(D(D(nav)+8)+0xB8) : 0;
+}
+inline U GridCell(float p, float scale, U origin, U limit) {
+    const float f=p*scale;
+    int cell;
+    const float half=0.5f;
+    __asm {
+        fld f
+        fadd st(0),st(0)
+        fsub half
+        fistp cell
+    }
+    const U v=origin+(cell>>1);
+    return v<limit ? v : limit;
+}
+inline bool SummarizeRegions(Formation& j,U model) {
+    auto& r=j.regions;
+    r.grid=Grid(model);
+    if (!r.grid) return false;
+    const U grid=r.grid, bounds=D(D(grid+0x38)+8), cells=D(grid), shift=D(grid+8);
+    const U origin=D(grid+0x10), limit=D(grid+0x14), dim=D(grid+12), areas=D(D(grid+0x3C)+0x50);
+    const float scale=F(grid+0x24);
+    r.count=r.front=0;
+    r.any=false;
+    for (U i=0;i<j.roster.n;++i) {
+        const auto& row=j.records[i];
+        if (row.a) return false;
+        const float x=F(reinterpret_cast<U>(&row.x)), z=F(reinterpret_cast<U>(&row.z));
+        if (!(x>=F(bounds+0x74) && x<=F(bounds+0x7C) && z>=F(bounds+0x78) && z<=F(bounds+0x80))) return false;
+        const U a=GridCell(x,scale,origin,limit), b=GridCell(z,scale,origin,limit);
+        if (a>=dim-1 || b>=dim-1) return false;
+        const U cell=cells+8*((b<<shift)+a)+4, stride=8u<<shift;
+        const U id=D(cell)&0xFFFF;
+        if (id>=0xFFFE || (D(cell+8)&0xFFFF)!=id ||
+            (D(cell+stride)&0xFFFF)!=id || (D(cell+stride+8)&0xFFFF)!=id) return false;
+        const U area=D(areas+4*id);
+        if (D(area+0x18)==1) return false;
+        if (row.man==j.nearest[18]) r.front=area;
+        r.any |= row.b!=0;
+        U k=0;
+        while (k<r.count && r.groups[k].area!=area) ++k;
+        if (k==r.count) {
+            if (k==_countof(r.groups)) return false;
+            r.groups[r.count++]={area,0,F(delta+0x14A3BB8),F(delta+0x14A3BBC)};
+        }
+        auto& g=r.groups[k];
+        ++g.n; g.x+=x; g.z+=z;
+    }
+    for (U i=0;i<r.count;++i) {
+        auto& g=r.groups[i];
+        const float inv=1.f/static_cast<float>(g.n);
+        g.x*=inv; g.z*=inv;
+    }
+    return true;
 }
 inline void SampleFormation(Formation& j, U agg) {
     j.ready = false;
@@ -225,6 +426,11 @@ inline void SampleFormation(Formation& j, U agg) {
     reinterpret_cast<Method>(delta + 0x53A390)(j.after, vector);
     reinterpret_cast<Method>(delta + 0x53A1D0)(j.after, vector);
     geometry(j.after, vector);
+    if (nearest) {
+        vector[0]=reinterpret_cast<U>(j.nearest);
+        nearest(j.after,vector);
+        if (!SummarizeRegions(j,model)) j.regions.count=0;
+    }
     j.ready = true;
 }
 inline void __fastcall Compute(void*, U i) {
@@ -264,6 +470,23 @@ inline void Begin(U army, Dispatch dispatch, U pool) {
 inline Unit* FindUnit(U u) {
     for (U i = 0; i < unitCount; ++i) if (unitKeys[i] == u) return &storage->units[i];
     return nullptr;
+}
+inline void __fastcall PublishFlanks(U unit) {
+    auto* j=FindUnit(unit);
+    if (j && j->flankSide && D(unit+0x1EC) && D(D(unit+0x1EC)+0xD8)==j->flankSide &&
+        D(unit+0xADC)==j->candidates.formation && Environment()) {
+        const U f=j->candidates.formation;
+        float temp[3];
+        const auto* p=Center(f,temp);
+        if (D(f+0x650)==j->width && *reinterpret_cast<const uint16_t*>(f+0x64C)==j->angle &&
+            !memcmp(p,&j->candidates.x,4) && !memcmp(p+2,&j->candidates.z,4)) {
+            memcpy(reinterpret_cast<void*>(unit+0xD5C),j->flank,sizeof j->flank);
+            Count(Flanks);
+            return;
+        }
+    }
+    Count(FlankMiss);
+    reinterpret_cast<void (__thiscall*)(U)>(delta+0x5557E0)(unit);
 }
 inline bool Inside(U u) {
     Unit* j = FindUnit(u);
@@ -317,7 +540,45 @@ inline __declspec(naked) void FatigueEntry() {
         jmp dword ptr [fatigueLoop]
     }
 }
+inline U __fastcall SelectCandidates(U unit, const U* frame) {
+    const auto* j=FindUnit(unit);
+    if (j) {
+        const auto& c=j->candidates;
+        // 582275 still has the owner's unexpanded radius and world center.
+        if (c.side && c.side==frame[0x24/4] && D(unit+0xADC)==c.formation &&
+            c.radius==frame[3] && c.x==frame[7] && c.z==frame[8] && Environment() &&
+            D(c.side+0x44)==c.header[0] && !memcmp(c.original,reinterpret_cast<void*>(D(c.side+0x48)),4*c.header[0])) {
+            Add(Nearby);
+            return reinterpret_cast<U>(c.header);
+        }
+    }
+    Add(NearbyFallback);
+    return 0;
+}
+inline U* navigationFrame;
+inline RegionSummary* regions;
+inline void __fastcall PublishRegions(U agg,U,U vector,U front) {
+    const auto* r=regions;
+    regions=nullptr;
+    const U model=D(D(agg)+8);
+    if (!r || !r->count || r->count>D(agg+0xF4) || Grid(model)!=r->grid ||
+        D(delta+0x14D0A7C)==0 || D(delta+0x14D0A74) || D(delta+0x14D0A70)<1) {
+        Add(RegionsFallback);
+        reinterpret_cast<void (__thiscall*)(U,U,U)>(delta+0x53E500)(agg,vector,front);
+        return;
+    }
+    Add(Regions);
+    memcpy(reinterpret_cast<void*>(D(agg+0xFC)),r->groups,r->count*sizeof(Region));
+    auto* out=reinterpret_cast<U*>(agg);
+    out[0x98/4]=r->front;
+    out[0xF8/4]=r->count;
+    out[0xEC/4]=out[0x104/4]=out[0x114/4]=out[0x11C/4]=0;
+    *reinterpret_cast<uint16_t*>(agg+0x100)=0;
+    *reinterpret_cast<uint8_t*>(agg+0x108)=r->any;
+}
 inline bool __fastcall Apply(U agg, U padding) {
+    navigationFrame=nullptr;
+    regions=nullptr;
     auto* vector = reinterpret_cast<U*>(delta + 0x14A3ED8);
     for (U i = 0; i < formCount; ++i) if (formKeys[i] == agg) {
         Formation& j = storage->formations[i];
@@ -335,6 +596,10 @@ inline bool __fastcall Apply(U agg, U padding) {
         }
         vector[2] = j.roster.n;
         memcpy(reinterpret_cast<void*>(agg + 12), j.after + 3, sizeof j.after - 12);
+        if (nearest) {
+            navigationFrame=j.nearest;
+            regions=&j.regions;
+        }
         Add(Aggregate);
         return true;
     }

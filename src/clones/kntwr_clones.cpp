@@ -121,6 +121,7 @@ constexpr uint32_t kGridGateBytes = 48;
 struct GridArena { uint32_t magic, image_base, callback, entries[KNTWR_CLONE_COUNT]; };
 constexpr uint32_t kGridHeaderBytes = (sizeof(GridArena) + 15u) & ~15u;
 uint32_t gridCallback;
+kntwr_tick_instrument_fn tickInstrument;
 
 constexpr uint32_t kSourceCount = static_cast<uint32_t>(sizeof(kntwr_sources) / sizeof(kntwr_sources[0]));
 static_assert(kSourceCount != 0, "generated source table is empty");
@@ -580,6 +581,10 @@ uint32_t Build(uint32_t image_base, const uint32_t* bindings, void** region_out,
         rc = EmitClone(e, c, detail);
         if (rc != KNTWR_CLONE_OK) return rc;
     }
+    if (tickInstrument && !tickInstrument(e.region + e.offsets[KNTWR_CLONE_TICK], kntwr_specs[KNTWR_CLONE_TICK].size)) {
+        *detail = KNTWR_CLONE_TICK;
+        return KNTWR_CLONE_ERR_FIXUP_TARGET;
+    }
 
     DWORD old = 0;
     if (!VirtualProtect(mem, static_cast<SIZE_T>(rounded), PAGE_EXECUTE_READ, &old)) {
@@ -601,6 +606,7 @@ uint32_t Build(uint32_t image_base, const uint32_t* bindings, void** region_out,
 }  // namespace
 
 extern "C" void kntwr_clones_grid_callback(uint32_t callback) { gridCallback = callback; }
+extern "C" void kntwr_clones_tick_callback(kntwr_tick_instrument_fn instrument) { tickInstrument = instrument; }
 extern "C" const kntwr_exclusion_clone_site* kntwr_exclusion_clone_sites(uint32_t* count) {
     *count = kntwr_exclusion_site_count;
     return kntwr_exclusion_sites;

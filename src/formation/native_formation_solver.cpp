@@ -6,6 +6,7 @@
 //              runtime dispatch, else SSE 4 lanes) and a tournament tree for the worst-cost scan
 #include "native_formation_solver.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -121,7 +122,7 @@ StepResult LimitedStep(StepRow* rows, const float* xz, uint32_t n, const float* 
 
 constexpr uint32_t kPad = kMaxTargets + 8;
 constexpr uint32_t kS = (kMaxTargets + 4u) & ~3u;
-constexpr uint32_t kP = 2048;                   // leaves of the worst-scan tournament tree (power of two >= kMaxM)
+constexpr uint32_t kP = 4096;                   // leaves of the worst-scan tournament tree
 static_assert(kP >= kMaxTargets && (kP & (kP - 1)) == 0, "tournament tree capacity");
 static_assert(kMaxM < 65535u, "list positions / tournament-tree entries are uint16_t");
 
@@ -161,7 +162,7 @@ struct Workspace {
         tableT = table + stride*stride;
     }
     // Immutable row-fill description while the synchronous dispatcher is running.
-    uint32_t rowM, rowStride, rowBlocks;
+    uint32_t rowM, rowStride, rowBlocks, nullMan;
     float rowZero, rowOne, rowWeight, rowDefault;
     bool rowOwned, targets;
     float facing[kMaxTargets];
@@ -597,7 +598,11 @@ void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool o
     const uint32_t S = (m + 1u + 3u) & ~3u;
     w.rowM = m;
     w.rowStride = S;
-    w.rowBlocks = S / 4u;
+    // Ranged callers pad the shooter tail to the target count. One sentinel
+    // column in TT represents every absent shooter, even in a wide solve.
+    w.nullMan = m;
+    if (w.targets) while (w.nullMan && !w.manPtr[w.nullMan-1]) --w.nullMan;
+    w.rowBlocks = w.nullMan / 4u + 1;
     w.rowZero = env.zero;
     w.rowOne = env.one;
     w.rowWeight = env.pairWeight;
@@ -615,6 +620,75 @@ void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool o
         w.gmx[i] = w.gmz[i] = w.gt0[i] = w.gt1[i] = w.gsx[i] = w.gsz[i] = 0.0f;
         w.ghs[i] = 0u;
     }
+}
+
+// Pair location quantiles on the longer axis of each slot rectangle.
+// Index is the final tie-breaker, never a game pointer or worker ordinal.
+static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uint32_t n) {
+    while (n > 1) {
+        auto lo = w.slot[*slots], hi = lo;
+        for (uint32_t i=1; i<n; ++i) {
+            const auto& s=w.slot[slots[i]];
+            if (s.x < lo.x) lo.x=s.x;
+            if (s.z < lo.z) lo.z=s.z;
+            if (s.x > hi.x) hi.x=s.x;
+            if (s.z > hi.z) hi.z=s.z;
+        }
+        const bool alongX = hi.x-lo.x >= hi.z-lo.z;
+        const uint32_t half=n/2;
+        auto split = [&](uint32_t* ids, const auto* points) {
+            std::nth_element(ids, ids+half, ids+n, [=](uint32_t a, uint32_t b) {
+                const auto& p=points[a]; const auto& q=points[b];
+                if (alongX && p.x!=q.x) return p.x<q.x;
+                if (p.z!=q.z) return p.z<q.z;
+                if (p.x!=q.x) return p.x<q.x;
+                return a<b;
+            });
+        };
+        split(men,w.man);
+        split(slots,w.slot);
+        MatchRegions(w,men,slots,half);
+        men+=half; slots+=half; n-=half;
+    }
+}
+static bool Seed(Workspace& w, uint32_t m) {
+    // Reuse list scratch before RunSimd initializes it. A null slot's
+    // effective and raw costs differ; keep native initialization there.
+    auto* men=w.lman;
+    auto* slots=w.lslot;
+    uint32_t n=0;
+    for (uint32_t i=0;i<m;++i) {
+        if (!w.hasSlot[i] || !std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return false;
+        if (!w.manPtr[i]) continue;
+        if (!std::isfinite(w.man[i].x) || !std::isfinite(w.man[i].z)) return false;
+        men[n++]=i;
+    }
+    if (n<2) return false;
+    for (uint32_t i=0;i<m;++i) slots[i]=i;
+    if (n<m) {
+        // Select the n target slots with lowest attainable cost. The
+        // unselected slots remain eligible partners in the stock scan.
+        for (uint32_t i=0;i<m;++i) {
+            const auto* row=w.tableT+i*w.rowStride;
+            float best=FLT_MAX;
+            for (uint32_t k=0;k<n;++k) if (row[men[k]]<best) best=row[men[k]];
+            w.cost[i]=best;
+        }
+        std::nth_element(slots,slots+n,slots+m,[&](uint32_t a,uint32_t b) {
+            return w.cost[a]==w.cost[b] ? a<b : w.cost[a]<w.cost[b];
+        });
+    }
+    MatchRegions(w,men,slots,n);
+    double original=0, candidate=0;
+    for (uint32_t i=0;i<n;++i) {
+        const auto* row=w.table+men[i]*w.rowStride;
+        original+=row[men[i]];
+        candidate+=row[slots[i]];
+    }
+    if (!(candidate<original)) return false;
+    for (uint32_t i=0;i<n;++i) w.curMan[slots[i]]=men[i];
+    for (uint32_t i=n;i<m;++i) w.curMan[slots[i]]=-1;
+    return true;
 }
 
 // RunSimd = the first-improvement solver (limit == 0) re-expressed over
@@ -651,21 +725,21 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         if (mnNon) {
             if (hs) {
                 if constexpr (Tel) ++evals;
-                c = w.targets ? T[i*S+i] : PairCost(man[w.curMan[i]], slot[i], vzs, vos, vws);
+                c = w.targets ? T[w.curMan[i]*S+i] : PairCost(man[w.curMan[i]], slot[i], vzs, vos, vws);
             }
             else c = nos;
         }
         lcost[i] = c;
         leff[i] = hs ? c : def;
         lkey[i] = (mnNon && thr > c) ? c : kNegInf;
-        lman[i] = mnNon ? static_cast<uint32_t>(w.curMan[i]) : m;
+        lman[i] = mnNon ? static_cast<uint32_t>(w.curMan[i]) : w.nullMan;
         lslot[i] = i;
         lhasMan[i] = mnNon ? 0xFFFFFFFFu : 0u;
         lhasSlot[i] = hs ? 0xFFFFFFFFu : 0u;
     }
     const uint32_t m8 = (m + 7u) & ~7u;
     for (uint32_t i = m; i < m8; ++i) {                      // padding of the last 8-lane block: never eligible (+inf leff), indices stay valid
-        lcost[i] = 0.0f; leff[i] = kPosInf; lkey[i] = kNegInf; lman[i] = m; lslot[i] = 0; lhasMan[i] = 0u; lhasSlot[i] = 0u;
+        lcost[i] = 0.0f; leff[i] = kPosInf; lkey[i] = kNegInf; lman[i] = w.nullMan; lslot[i] = 0; lhasMan[i] = 0u; lhasSlot[i] = 0u;
     }
 
     // ---- tournament tree over list positions (leaves tree[P + u]); winner = greater key, ties -> smaller position ----
@@ -739,6 +813,20 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 // (T[wm][O] = rowT[O], T[om][W] = rowTT[om]; the packed fill executes the scalar PairCost's IEEE operations per lane), so
                 // non-NaN values are read back instead of re-running the sqrt/div chain; a NaN entry is recomputed with the scalar cost so
                 // its payload bits match the native x87 round trip.
+                // A long run of near-tied first improvements can move the
+                // same man one slot at a time. Once a solve has made a full
+                // roster's worth of exchanges, inspect the next window for
+                // a larger strict reduction. Preserve the first tie. Never
+                // change whether this worst row is retired or exchanged.
+                if (env.steep && !w.targets && m>=128 && swaps>=m) {
+                    const uint32_t end=oPos+64<ln ? oPos+64 : ln;
+                    float gain=(leff[oPos]+cA)-(rowT[lslot[oPos]]+rowTT[lman[oPos]]);
+                    for (uint32_t u=oPos+1;u<end;++u) {
+                        if (!(thr>leff[u])) continue;
+                        const float delta=(leff[u]+cA)-(rowT[lslot[u]]+rowTT[lman[u]]);
+                        if (delta>gain) { gain=delta; oPos=u; }
+                    }
+                }
                 const uint32_t O = lslot[oPos];
                 if (env.observeSwap) env.observeSwap(W, O);
                 const uint32_t om = lman[oPos];
@@ -779,7 +867,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 lslot[widx] = lslot[last]; lcost[widx] = lcost[last]; leff[widx] = leff[last]; lkey[widx] = lkey[last];
                 lman[widx] = lman[last]; lhasMan[widx] = lhasMan[last]; lhasSlot[widx] = lhasSlot[last];
             }
-            lkey[last] = kNegInf; leff[last] = kPosInf; lhasMan[last] = 0u; lhasSlot[last] = 0u; lman[last] = m;
+            lkey[last] = kNegInf; leff[last] = kPosInf; lhasMan[last] = 0u; lhasSlot[last] = 0u; lman[last] = w.nullMan;
             if (widx != last) Update2(widx, last); else Update(last);
             --ln;
             ++removals;
@@ -899,6 +987,10 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (owned && !CanonicalOwnedFp()) return Fail(counters, kReasonFpEnv);
         if (!filled) return Fail(counters, kReasonDispatch);
         tot.fillTicks = __rdtsc() - f0;
+        if (env.spatialSeed && !owned && !snapshot && m>=128 && def==0 && thr==FLT_MAX) {
+            const bool seeded=Seed(w,m);
+            if (counters) counters->seeded=seeded;
+        }
     }
     if (simd) {
         if (policy == kIndexed && !tel && def >= 0 && env.one == 1.0f) {
@@ -927,6 +1019,7 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         counters->distinct = tot.distinct;
         counters->iterations = tot.iter;
         counters->swaps = tot.swaps;
+        counters->steep = env.steep && !targets && simd && m>=128 && tot.swaps>m;
         counters->removals = tot.removals;
         counters->scans = tot.scans;
         counters->gatherTicks = t1 - t0;

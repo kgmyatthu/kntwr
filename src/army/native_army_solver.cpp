@@ -395,6 +395,10 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     const ntw_solver::Outcome out = ntw_solver::SolveWith(SearchPolicy(),
         true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
+    if (g_env.steep && m>=128) kntwr_army_samples::Count(c.steep ?
+        kntwr_army_samples::Steep : kntwr_army_samples::SteepMiss);
+    if (g_env.spatialSeed && m>=128) kntwr_army_samples::Add(c.seeded ?
+        kntwr_army_samples::Seed : kntwr_army_samples::SeedFallback);
     if (g_env.rows && m>=128) kntwr_army_samples::Add(out==ntw_solver::kSolved ?
         kntwr_army_samples::ParallelRows : kntwr_army_samples::SerialRows);
     if (out == ntw_solver::kSolved) {
@@ -448,6 +452,7 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
             return true;
         }
         sm::Add(sm::PackedFallback);
+        if (sm::stageRows) sm::Count(sm::SnapshotMiss);
     }
     U packed[ntw_solver::kMaxM], freeCount = 0, anchored = n, chosen = 0, selectedAnchor = n;
     for (U i = 0; i < n; ++i) {
@@ -506,6 +511,7 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     const U f = static_cast<U>(reinterpret_cast<uintptr_t>(formation));
     const U members = Bits(f + kMembersOffset);
     ++g_total.assignCalls; g_total.membersSum += members;
+    if (origin != Origin::Ordinary || (a2 & 255u)) kntwr_army_queue_slots::Invalidate(f);
     if (origin == Origin::Cache) ++g_total.cacheAssignCalls;
     else if (origin == Origin::Command) ++g_total.cmdAssignCalls;
     if (members > g_total.maxMembers) g_total.maxMembers = members;
@@ -623,6 +629,7 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
         sm::Add(static_cast<sm::Word>(sm::TargetReason+c.fallback));
         eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
     }
+    if (env.spatialSeed && n>=128) sm::Add(c.seeded ? sm::TargetSeed : sm::TargetSeedFallback);
     if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
     kntwr_unit_phases::solves.q += Now()-start;
     kntwr_unit_phases::solves.iterations += c.iterations;
@@ -900,6 +907,8 @@ bool Start(const Binding& binding) {
     g_env.tlsIndex = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(V(0x1841bb8)));
     namespace qs = kntwr_army_queue_slots;
     g_wide = binding.targets && binding.mode == ModeMemo && qs::solverRows.dispatch;
+    g_env.spatialSeed = binding.spatialSeed && binding.mode == ModeMemo;
+    g_env.steep = g_env.spatialSeed && kntwr_army_samples::steep;
     if (qs::solverRows.dispatch && binding.mode == ModeMemo) {
         g_env.rows = &qs::RowDispatch::Run;
         g_env.rowContext = &qs::solverRows;

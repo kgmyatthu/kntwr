@@ -425,7 +425,8 @@ void LiveGuard() {
     Put(a, 0x630, 0xdu); check(Reason::Inactive);
     Put(a, 0x630, 7u); Put(a, 0x62c, 2u);
     Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) - 910)); check(Reason::LocalQuiet);
-    Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) + 911)); check(Reason::Inactive);
+    Put<W16>(a, 0x648, W16(Get<W16>(a, 0x64) + 911)); check(Reason::LocalQuiet);
+    Put(a, 0x184, 2u); check(Reason::Inactive);
     Put(a, 0x62c, 4u); a[0xec] = 0; a[0x37a] = 1; check(Reason::Inactive);
     a[0x18c] = 1; check(Reason::LocalQuiet);
     Start("stationary acquisition"); a[0xb4] = a[0x4b4] = 1;
@@ -451,6 +452,13 @@ void LiveGuard() {
     Put(a, 0x1ec, A(parent)); check(Reason::LocalQuiet);
     a[0x5bc] = 1; check(Reason::ForeignAttachment);
     a[0x5bc] = 0; Put(parent, 0x628, A(&action)); check(Reason::ForeignAttachment);
+    Start("controller live route"); Put(a, 0x628, A(&action)); Put(a, 0x62c, 3u);
+    Put(a, 0x390, 1u); check(Reason::Inactive);
+    Put(a, 0x390, 4u); Put(a, 0x184, 2u); check(Reason::LocalQuiet);
+    a[0x117] = 1; check(Reason::Gather);
+    Start("timed destination release"); Put(a, 0x22c, A(At(0x13488ec)));
+    Put(a, 0x3bc, 0u); check(Reason::LocalQuiet);
+    Put(a, 0x178, 1u); check(Reason::WrongNode);
     Start("action before event"); Put(a, 0x22c, A(At(0x1333f0c)));
     Put(a, 0x260, 10000.f); Put(a, 0x264, 5.f); check(Reason::LocalQuiet);
     Put(a, 0x260, 0.f); check(Reason::WrongNode);

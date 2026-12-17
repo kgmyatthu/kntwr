@@ -1209,6 +1209,69 @@ static void EnemyTrackerCases() {
         ++cases;
     }
 }
+static U __fastcall EnemyPredicate(void*) {
+    Require(GetCurrentThreadId()==ownerThread,"unrecognized enemy predicate stays on owner");
+    return 1;
+}
+static void EnemyWindowCases() {
+    namespace S=kntwr_collide;
+    currentCase="enemy predicates separating three dispatchable LAND windows";
+    Spec spec=ClusterWorld();
+    for (U i=0;i<spec.input.size();++i) {
+        spec.input[i].flags=3;
+        if (i%200==199) spec.input[i].team=2;
+    }
+    Fixture f(spec);
+    MakeLand(f);
+    U table[61]{};
+    table[16]=A(At(0x64cad0)); table[17]=A(At(0x64cc70)); table[0xec/4]=Fn(&EnemyPredicate);
+    B combat[0x100]{};
+    Put(combat,4,A(f.root.data())); Put(combat,0x90,A(f.avoidBits.data()));
+    Put(f.model.data(),0xc8,A(combat)); Put(f.manager.data(),0x1f0,U(65538));
+    struct Host { B object[0x74c+0x2034]; uint16_t keys[256]; };
+    std::vector<Host> hosts(4);
+    for (auto& host:hosts) {
+        Put(host.object,0x74c+0x2028,U(256));
+        Put(host.object,0x74c+0x2030,A(host.keys));
+    }
+    for (U i=0;i<f.records.size();++i) {
+        B* r=f.records[i].bytes;
+        Put(r,0,A(table));
+        if (i%200>=195) continue;
+        Put(r,0x388,A(hosts[i/200].object)); Put(r,0x1f0,A(r));
+    }
+    const auto records=f.records;
+    const auto initial=hosts;
+    std::vector<Record> soldiers;
+    std::vector<Host> expected;
+    U prior=0;
+    for (U mode:{0u,4u,1u,3u}) {
+        const U workers=mode==4?3:mode;
+        if (workers) StartPool(workers);
+        auto bind=Binding(workers); bind.contact_mode=kntwr_contact::ModeWorkers; bind.no_tail=mode==4;
+        Require(S::Start(bind),"enemy window solver starts");
+        std::copy(records.begin(),records.end(),f.records.begin());
+        std::copy(initial.begin(),initial.end(),hosts.begin());
+        ActivateFixture(f); Execute(f,false);
+        U pipeline[S::PipelineWordCount],tail[S::TailWordCount],contacts[kntwr_contact::WordCount];
+        S::SamplePipeline(pipeline); S::SampleTail(tail); kntwr_contact::Sample(contacts);
+        Require(contacts[kntwr_contact::OwnerDiffTeam]==12 && contacts[kntwr_contact::Contacts]==1280 &&
+                contacts[kntwr_contact::Replays]==1268 && contacts[kntwr_contact::OwnerCallbacks]==12 &&
+                tail[S::EnemyDeferred]==(bind.no_tail?0u:12u),"all LAND and enemy effects run once");
+        if (!workers) { soldiers=f.records; expected=hosts; }
+        else {
+            Require(!memcmp(hosts.data(),expected.data(),hosts.size()*sizeof(Host)) &&
+                    !memcmp(soldiers.data(),f.records.data(),soldiers.size()*sizeof(Record)),
+                    "disjoint enemy effects preserve all soldiers and ordered tracker vectors");
+            if (bind.no_tail) prior=pipeline[S::Dispatches];
+            else Require(prior==13 && pipeline[S::Dispatches]==8 && pipeline[S::FusedValidations]==1,
+                    "three validation and run windows collapse to a single tracker dispatch");
+        }
+        S::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"enemy window pool drains");
+        ++cases;
+    }
+}
 // Real image-backed geometry and actual large registries/worklists, not a forged count
 // over a tiny vector. High-serial collision arithmetic uses the full-identity audit path.
 struct GuardRecord { B bytes[0xb4]{}; };
@@ -1612,6 +1675,134 @@ static void BuildView(const Fixture& f, U tick, OwnedView& v, bool dense = false
     g.row_shift = 5; g.origin = 16; g.maximum = 31; g.inverse_scale = 0.25f;
     g.cell_dense = v.cellDense.data(); g.node_type = v.nodeType.data();
 }
+static void RepairViewCases(bool benchmark=false) {
+    namespace S=kntwr_collide;
+    currentCase="stale owned radius and new memberships, weighted packet partitions";
+    Spec spec=ClusterWorld(benchmark?10:5);
+    spec.nodeCapacity=4; spec.reverseInsertion=true;
+    Input inactive; inactive.inserted=false; inactive.active=0;
+    spec.input.resize(8192,inactive);
+    Fixture reference(spec);
+    Put(reference.manager.data(),0x1f0,U(65538));
+    const kntwr_workload::Capacity cap{8192,8192,1024,8192,262144};
+    Require(S::Start(Binding(0)) && S::Activate(reference.manager.data(),cap),"audit reference starts");
+    Execute(reference,false); S::Stop();
+    Require(reference.calls.size()==(benchmark?5760u:1280u),"all live contacts reach reference callbacks");
+    for (U mode:{0u,1u,3u,4u,5u,6u}) {
+        if (benchmark ? mode<3 : mode>4) continue;
+        const U workers=mode>=3?3:mode;
+        const bool stale=mode<5;
+        if (workers) StartPool(workers);
+        Fixture actual(spec);
+        Put(actual.manager.data(),0x1f0,U(65538));
+        OwnedView view;
+        // The previous publication lacks one soldier. The current native
+        // chains and live insertion already include it.
+        B* added=actual.records[18].bytes;
+        const U count=Get<U>(added,0xac);
+        if (stale) Put(added,0xac,U(0));
+        BuildView(actual,spec.tick,view,true);
+        if (stale) { Put(added,0xac,count); view.radius[2]=0.025f; }
+        gView=&view.view;
+        auto binding=Binding(workers); binding.read_grid=&ReadView; binding.no_tail=mode==4 || mode==6;
+        binding.contact_mode=kntwr_contact::ModeWorkers;
+        Require(S::Start(binding) && S::Activate(actual.manager.data(),cap),"stale publication activates");
+        const auto initial=actual.records;
+        U first[S::TailWordCount],start[S::PipelineWordCount];
+        constexpr U repeats=12;
+        for (U n=1;n<=(benchmark?repeats+2:2);++n) {
+            std::copy(initial.begin(),initial.end(),actual.records.begin());
+            Execute(actual,false);
+            CompareExact(reference,actual,"local repair and weighted scheduling equal native audit");
+            U tail[S::TailWordCount],pipeline[S::PipelineWordCount],source[S::SourceWordCount];
+            S::SampleTail(tail); S::SamplePipeline(pipeline); S::SampleSource(source);
+            if (benchmark && n==2) { S::SampleTail(first); S::SamplePipeline(start); }
+            if (benchmark && n==repeats+2) {
+                auto avg=[&](U word) { return double(tail[word]-first[word])/repeats; };
+                auto wall=[&](U word) { return double(pipeline[word]-start[word])/repeats; };
+                std::printf("stale=%d tail=%d workers=3 repeats=%u stage=%.1f us "
+                    "packet wall/mean/max/wait=%.1f/%.1f/%.1f/%.1f plan=%.1f/%.1f/%.1f/%.1f\n",
+                    stale,!binding.no_tail,repeats,wall(S::DispatchUs)+wall(S::BetweenUs),
+                    wall(S::DispatchDetail+3*4+1),avg(S::PacketMeanUs),avg(S::PacketLongestUs),avg(S::PacketTailUs),
+                    wall(S::DispatchDetail+3*9+1),avg(S::PlanMeanUs),avg(S::PlanLongestUs),avg(S::PlanTailUs));
+            }
+            if (!stale) continue;
+            Require(view.radius[2]==0.025f && !view.inserted[18],"borrowed publication remains immutable");
+            if (binding.no_tail)
+                Require(source[S::NativeStages]==n && tail[S::RepairFallbacks]==n &&
+                        pipeline[S::DispatchDetail]==2*n && pipeline[S::DispatchDetail+3]==n,
+                        "unrepaired publication needs a second gather and full audit");
+            else Require(source[S::OwnedStages]==n && tail[S::RepairUses]==n &&
+                    tail[S::RepairMembership]==n && tail[S::RepairGeometry]==n &&
+                    tail[S::BalanceUses]==n && pipeline[S::DispatchDetail]==n && !pipeline[S::DispatchDetail+3],
+                    "dirty cells alone are refreshed, with a single gather and no audit dispatch");
+        }
+        S::Stop(); gView=nullptr;
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"repair pool drains");
+        ++cases;
+    }
+}
+static void SlotOrderCases(bool benchmark=false) {
+    namespace S=kntwr_collide;
+    currentCase="full-ID registry ranks on requested and periodic rebuilds";
+    Spec spec=ClusterWorld();
+    spec.nodeCapacity=4; spec.reverseInsertion=true;
+    // Interleave the clusters across chunks. BFS consumes a whole cluster
+    // before the next seed; registry order instead visits every seed first.
+    const auto input=spec.input;
+    for (U i=0;i<input.size();++i) {
+        spec.input[i]=input[(i%128)*5+i/128];
+        spec.input[i].flags=0x21; spec.input[i].label=1000-i;
+        spec.input[i].vx=i%2?-1.f:2.f;
+    }
+    Fixture slots(spec);
+    spec.rebuild=1;
+    Fixture bfs(spec);
+    for (Fixture* ref:{&slots,&bfs}) {
+        Put(ref->manager.data(),0x1f0,U(65538));
+        Require(S::Start(Binding(0)),"serial order reference starts");
+        ActivateFixture(*ref); Execute(*ref,false); S::Stop();
+        Require(ref->calls.size()==1280,"serial order reference selects all clusters");
+    }
+    Require(slots.Order()!=bfs.Order() && PairSet(slots.calls,"slots")==PairSet(bfs.calls,"BFS"),
+            "the two orders cover the same contacts exactly once");
+    for (U workers:{0u,1u,3u}) for (bool legacy:{false,true}) {
+        if (benchmark && workers!=3) continue;
+        if (workers) StartPool(workers);
+        Fixture actual(spec);
+        Put(actual.manager.data(),0x1f0,U(65538));
+        OwnedView view; BuildView(actual,spec.tick,view,true); gView=&view.view;
+        auto binding=Binding(workers); binding.read_grid=&ReadView; binding.no_slot_order=legacy;
+        binding.contact_mode=kntwr_contact::ModeWorkers;
+        Require(S::Start(binding),"owned rank path starts");
+        ActivateFixture(actual);
+        const auto initial=actual.records;
+        const U runs=benchmark?32:3;
+        for (U n=0;n<runs;++n) {
+            std::copy(initial.begin(),initial.end(),actual.records.begin());
+            const bool rebuild=benchmark || n!=1;
+            if (rebuild) std::fill(actual.worklist.begin(),actual.worklist.end(),0u);
+            Put(actual.model.data(),0x58,U(rebuild && n?100:1));
+            Execute(actual,false);
+            CompareExact(legacy?bfs:slots,actual,"ranks, callbacks and numeric state match the serial traversal");
+        }
+        U order[S::OrderWordCount],source[S::SourceWordCount];
+        S::SampleOrder(order); S::SampleSource(source);
+        const U rebuilds=benchmark?runs:2;
+        Require(order[S::SlotUses]==(legacy?0:rebuilds) && order[S::SlotFallbacks]==(legacy?rebuilds:0) &&
+                order[S::SlotRecords]==(legacy?0:rebuilds*input.size()) && source[S::OwnedStages]==runs,
+                "only complete owned rebuilds assign slot ranks; reuse consumes the committed permutation");
+        if (benchmark) {
+            U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
+            std::printf("slot_order=%u records=%u workers=%u repeats=%u order_us=%.2f stage_us=%.2f\n",
+                !legacy,U(input.size()),workers,runs,double(pipeline[S::OwnerOrder])/runs,
+                double(pipeline[S::DispatchUs]+pipeline[S::BetweenUs])/runs);
+        }
+        S::Stop(); gView=nullptr;
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"rank pool drains");
+        ++cases;
+    }
+}
 static void FullIdentityCases() {
     Spec spec; spec.input.resize(3); spec.rebuild=1;
     for (U i=0;i<3;++i) {
@@ -1639,6 +1830,9 @@ static void FullIdentityCases() {
         if (mode==3) view.serial[2]=2;
         auto binding=Binding(0);
         if (mode) binding.read_grid=&ReadView;
+        // Compare the native-chain orientation here; SlotOrderCases separately
+        // compares the default traversal against an explicit serial permutation.
+        binding.no_slot_order=true;
         Require(kntwr_collide::Start(binding) &&
             kntwr_collide::Activate(actual.manager.data(),capacity),"actual high-serial storage activates");
         const U bytes=kntwr_collide::StorageBytes();
@@ -2962,10 +3156,14 @@ static void NativeAuditBenchmark() {
 
 int main(int argc, char** argv) {
     const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--bench-native-audit");
-    if (argc != 2 && !benchmark) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit]\n"); return 2; }
+    const bool tail = argc == 3 && !std::strcmp(argv[2], "--bench-tail");
+    const bool order = argc == 3 && !std::strcmp(argv[2], "--bench-order");
+    if (argc != 2 && !benchmark && !tail && !order) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
-    if (benchmark) {
-        NativeAuditBenchmark();
+    if (benchmark || tail || order) {
+        if (order) SlotOrderCases(true);
+        else if (tail) RepairViewCases(true);
+        else NativeAuditBenchmark();
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
         return 0;
     }
@@ -2978,6 +3176,8 @@ int main(int argc, char** argv) {
     RegistryMapLifecycleCase();
     GuardedStageCases();
     FullIdentityCases();
+    SlotOrderCases();
+    RepairViewCases();
     DenseContactGrowthCases();
     for (U workers : {0u,3u}) {
         if (workers) StartPool(workers);
@@ -3019,6 +3219,7 @@ int main(int argc, char** argv) {
     TrackerCases();
     MultiWindowCases();
     EnemyTrackerCases();
+    EnemyWindowCases();
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);
         OwnedCases(workers);

@@ -105,6 +105,7 @@ def main():
         assert not probe['soldier_search_workers']['enabled'] and not probe['soldier_span_cache']['enabled']
         assert not probe['soldier_linked_begin']['enabled']
         assert not any(probe['soldier_commit'][key] for key in ('approach', 'reuse', 'leaves'))
+        assert not probe['soldier_batch']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -146,6 +147,29 @@ def main():
                 names.extend(f'{phase}_{key}' for key in ('dispatches', 'dispatch_us', 'chunks'))
             assert [pipeline[name] for name in names] == receipt['last_status']['collide_pipeline_words'] == list(range(111, 182))
             assert pipeline['per_solver_tick'] == {name: None if flags else pipeline[name] / 4 for name in names}
+            tail = receipt['collide']['tail']
+            assert tail['enabled'] is (not flags) and tail['slow_above_us'] == 18000
+            names = ('repair_uses repair_fallbacks repair_records repair_cells repair_geometry repair_membership '
+                     'refused_identity refused_topology enemy_last_uses enemy_last_fallbacks enemy_last_rows '
+                     'balance_uses balance_fallbacks packet_mean_us packet_longest_us packet_tail_us '
+                     'plan_mean_us plan_longest_us plan_tail_us slow_stages slow_stage_us slow_audit_retries '
+                     'slow_repaired slow_balanced slow_enemy_last slow_growth_stops slow_dispatches slow_dispatch_us '
+                     'slow_barrier_us slow_between_us slow_contacts slow_pairs slow_rebuilds slow_validations slow_runs').split()
+            names.extend(f'slow_{p}_us' for p in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split())
+            names.extend(f'slow_owner_{p}_us' for p in 'registry bin rank order fold scatter stores walk drain other'.split())
+            assert [tail[name] for name in names] == receipt['last_status']['collide_tail_words'] == list(range(182, 240))
+            order = receipt['collide']['slot_order']
+            assert order['enabled'] is (not flags)
+            names = ['uses', 'fallbacks', 'records']
+            names.extend(f'{p}_cpu_us' for p in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split())
+            assert [order[name] for name in names] == receipt['last_status']['collide_order_words'] == list(range(240, 256))
+            parts = ('entry call_6063c0 model_c8 model_cc call_6f73c0 spatial_817d20 call_6f3d00 call_600910 '
+                     'curve_57e052 curve_57e0a4 cavalry_scan cavalry_sweep reclaim ai_start ai_publish final_hold '
+                     'battle_begin battle_finish unattributed').split()
+            assert receipt['tick_remainder'] == {
+                part: dict(calls=(1 << 32) + j, sum_us=(5000+j)*1000000, max_us=(1+j)*1000000)
+                for j, part in enumerate(parts)}
+            assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
             loco = receipt['loco']
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
@@ -162,8 +186,16 @@ def main():
                 enabled=not flags, stored=201, fallbacks=202, restored=203, relocating_parents=204, early_children=205,
                 tick_commits=dict(guarded=206, duplicate=207, relocating=208, child=209, other=210))
             assert loco['owned']['repeat'] == dict(
-                enabled=not flags, hits=301, misses=302, grid_reused=303, pool_us=304,
+                enabled=False, hits=301, misses=302, grid_reused=303, pool_us=304,
                 barrier_us=305, join_us=306, fold_us=307, participant_cpu_us=308)
+            assert loco['owned']['narrow_stores'] == dict(enabled=not flags, uses=309, fallbacks=310)
+            assert loco['owned']['grid_fusion'] == dict(
+                enabled=not flags and loco['grid_build']['incremental'], uses=311, fallbacks=312, worker_records=313, late_records=314,
+                world_candidates=321, late_by_reason=dict(child=322, inactive=323, uncommitted=324, invalid=325))
+            assert loco['owned']['ordinal_map'] == dict(
+                enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327)
+            assert loco['owned']['lanes'] == dict(
+                owner_us=315, idle_us=316, owner_idle_us=317, min_chunks_sum=318, max_chunks_sum=319, capacity_us=320)
             for j, name in enumerate('walk relinks closed opaque stage other worker_relinks owner_relinks mixed'.split()):
                 assert tick[name] == dict(records=101 + 2*j, us=102 + 2*j)
             assert phase['metrics']['guarded_commits'] == 31
@@ -204,12 +236,17 @@ def main():
                 assert receipt['soldier_node_1333e3c'] == dict(enabled=True, uses=21, fallbacks=5)
                 assert receipt['soldier_search_workers'] == dict(enabled=True, uses=(1 << 32) + 17, fallbacks=4)
                 assert receipt['soldier_span_cache'] == dict(enabled=True, uses=32, fallbacks=2)
+                batch = receipt['soldier_batch']
+                assert batch['enabled'] and batch['light']['folded'] == 7 << 32 and batch['heavy']['fallbacks'] == 33
+                assert batch['light']['a_cpu_us'] == 5432 and batch['heavy']['prioritized'] == 654
                 commit = receipt['soldier_commit']
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
                 assert commit['linked_transaction_us'] == 3000000
                 assert commit['roster_us'] == 3000000 and commit['roster_members'] == 1 << 32
                 assert commit['reissue_workers'] == 2 << 32
+                assert commit['reissue_edges'] == 1 << 32
+                assert commit['control_route'] == 12 and commit['node_other_va'] == 0x1333ea4
                 assert commit['class_us'] == commit['class_other_us'] == 3000000
                 fields = ('steps repeated same_watcher reissued adjusted installed not_installed reused allocated '
                           'released succeeded pending failed no_submission uses fallbacks').split()
@@ -260,6 +297,11 @@ def main():
                 assert summaries['solver_rows'] == dict(enabled=True, uses=base+28, fallbacks=base+29)
                 assert summaries['target_misses']['too_large'] == base+33
                 assert summaries['target_max_rows'] == base+42
+                for i, name in enumerate(('batch_units','formation_seed','target_seed','nearby','nearest','cursor','regions')):
+                    assert summaries[name] == dict(enabled=True, uses=base+43+2*i, fallbacks=base+44+2*i)
+                for i, name in enumerate(('stage_rows','bid_scores','steep_search','bid_resolver')):
+                    assert summaries[name] == dict(enabled=True, uses=1+2*i, fallbacks=2+2*i)
+                assert summaries['under_1ms_detail'][0] == dict(va=9, units=10, sum_us=(12<<32)+11)
                 for j, name in enumerate(('1_to_10ms', '10ms_plus')):
                     assert summaries['dominant'][name] == [
                         dict(command_type_va=k, calls=k+1, sum_us=((k+3)<<32)+(k+2), solve_us=((k+5)<<32)+(k+4), men=k+6)

@@ -45,7 +45,7 @@ namespace ntw_solver {
 // floats dominate).
 constexpr uint32_t kMaxM = 800;
 // Ranged rows count the larger of two lists, not the firing formation.
-constexpr uint32_t kMaxTargets = 2*kMaxM;
+constexpr uint32_t kMaxTargets = 3*kMaxM;
 struct Workspace;
 using CostRowDispatcher = bool (*)(void* context, Workspace&, uint32_t fourRowBlocks);
 
@@ -69,6 +69,8 @@ struct Env {                   // every address already relocated
     void (*observeSwap)(uint32_t worstSlot, uint32_t otherSlot) = nullptr; // oracle: compare ordered swaps
     CostRowDispatcher rows = nullptr;
     void* rowContext = nullptr;
+    bool spatialSeed = false;   // unrestricted owner solves only; opt-out retains native swap order
+    bool steep = false;
 };
 
 struct Counters {              // all per call; evals = native-equivalent 0x5281D0 calls
@@ -90,6 +92,8 @@ struct Counters {              // all per call; evals = native-equivalent 0x5281
     uint64_t fillTicks;        // rdtsc: kSimd eager cost-table fill (INCLUDED in loopTicks), else 0
     uint64_t loopTicks;        // rdtsc: the solver loop (kSimd: including its table fill)
     uint64_t totalTicks;       // rdtsc: whole call (checks, gather, loop, list growth, commit)
+    bool seeded;
+    bool steep;
 };
 
 enum FallbackReason : uint32_t {

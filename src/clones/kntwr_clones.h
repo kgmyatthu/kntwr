@@ -519,6 +519,10 @@ const kntwr_grid_edge_spec* kntwr_grid_edge_specs(uint32_t* count);
 /* Monitor-only, before building unpublished clones. Zero keeps the old layout
    and call destinations exactly unchanged. Callback is cdecl void(edge_index). */
 void kntwr_clones_grid_callback(uint32_t callback);
+/* Monitor-only: finish the relocated private TICK before sealing the arena.
+   A rejected call pin discards the entire unpublished allocation. */
+typedef int (*kntwr_tick_instrument_fn)(uint8_t* tick, uint32_t bytes);
+void kntwr_clones_tick_callback(kntwr_tick_instrument_fn instrument);
 /* Sampler-only: maps an EIP in a census-built private arena (primary or participant) to a reader index, or
    UINT32_MAX. Arena headers carry the clone entries, so no global allocation registry can dangle. Never
    treats gate time as reader time. Call only after the sampled thread has been resumed. */

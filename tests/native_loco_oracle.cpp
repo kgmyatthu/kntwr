@@ -242,6 +242,7 @@ struct Scenario {
     bool capsule = false; // the obstacle grid holds a real four-node capsule cycle ordinary movers query and resolve
     float capsuleZ = 20.0f;
     bool opaqueSweep = false; // real other-owner eligibility domain, outside capsule/edge resolver policy closure
+    bool wideSoftGrid = false; // spread the mapped movement benchmark across 256 x 256 soft cells
 };
 static Scenario Move(const Spec& subject) {
     Scenario s; s.agents.push_back(subject); s.plane = subject.owner == 2;
@@ -385,6 +386,10 @@ World::World(const Scenario& s) : sc(s) {
     for (B* g : {soft.p(), obs.p()}) {
         Put(g, 8, U(5)); Put(g, 0x10, U(16)); Put(g, 0x14, U(31)); Put(g, 0x24, 0.25f);
     }
+    if (sc.wideSoftGrid) {
+        softCells.v.resize(256 * 256 * sizeof(U));
+        Put(soft.p(), 8, U(8)); Put(soft.p(), 0x10, U(128)); Put(soft.p(), 0x14, U(255)); Put(soft.p(), 0x24, 2.f);
+    }
     Put(soft.p(), 0, A(softCells.p())); Put(obs.p(), 0, A(obsCells.p()));
     // Terrain sampled by the original 0x64C5F0 (first float of each 8-byte cell) and 0x679C50 (second float): constant planes
     // so bilinear weights sum to the exact expectation.
@@ -473,6 +478,7 @@ World::World(const Scenario& s) : sc(s) {
     Reg(root.p(), root.size()); Reg(model.p(), model.size()); Reg(soft.p(), soft.size()); Reg(softCells.p(), softCells.size());
     Reg(obs.p(), obs.size()); Reg(obsCells.p(), obsCells.size()); Reg(terr.p(), terr.size()); Reg(terrTable.p(), terrTable.size());
     Reg(hobj.p(), hobj.size()); Reg(pend.p(), pend.size()); Reg(qo.p(), qo.size()); Reg(ro.p(), ro.size()); Reg(so.p(), so.size());
+    if (sc.list.size() > list.size()) list.resize(sc.list.size());
     Reg(mgr.p(), mgr.size()); Reg(list.data(), U(list.size() * 4));
     Reg(plane.p(), plane.size()); Reg(ring.p(), ring.size()); Reg(o2.p(), o2.size()); Reg(grp.p(), grp.size());
     Reg(group.p(), group.size()); Reg(ev.p(), ev.size()); Reg(node.p(), node.size()); Reg(kd.p(), kd.size()); Reg(tree.p(), tree.size());
@@ -4571,6 +4577,96 @@ static void Register(GridRegistry& registry, const World& world) {
     for (U i = 0; i < world.agents.size(); ++i) ids.push_back(i);
     registry.Set(ids, {});
 }
+// The live stage has 94% World receivers, but only ~5% are submitted by a
+// class wrapper. Include children on both sides of their parent ordinal.
+static Scenario WorldMix(U count, bool wide) {
+    Scenario sc;
+    sc.wideSoftGrid = wide;
+    for (U i = 0; i < count; ++i) {
+        Spec s = OwnedActive(i & 15, true);
+        // Three of sixteen alternate across a cell edge (~19% changed);
+        // the other straddling records bring occupancy to ~2 cells/row.
+        const float offset = i % 16 >= 3 && i % 16 <= 5 ? .375f : i % 4 == 2 ? 0.f : .25f;
+        s.pos[0] = offset + .5f * float(int(i % 200) - 100);
+        s.pos[2] = (i % 2 ? .25f : .0f) + .5f * float(int(i / 200) - 80);
+        s.radius = .1f;
+        s.disp[0] = s.disp[2] = s.v80 = s.v84 = s.v8c = s.v90 = s.v94 = 0.f;
+        for (float& push : s.push) push = 0.f;
+        if (i % 16 == 8) {
+            s.vt = VtClass;
+            if (i % 64 != 56) s.kids = {i % 128 == 8 ? i + 1 : i - 1};
+        } else if (i % 64 < 3) s.a1 = 0;
+        sc.agents.push_back(s); sc.list.push_back(i);
+    }
+    return sc;
+}
+static void StepWorldMix(World& world, U stage) {
+    for (U i = 0; i < world.agents.size(); ++i) {
+        B* p = world.agents[i]->b.p();
+        // Roughly half the late children retain the parent's exact pose.
+        if (world.agents.size() >= 256 && i % 256 == 9) continue;
+        Put(p, 0xa1, B(i % 64 >= 3));
+        if (i % 8 && (i % 16 != 6 || i % 64 == 6)) Put(p, 0xd4, stage & 1 ? -.0625f : .0625f);
+    }
+    PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
+    CallStageModule(world.mgr.p()); FpOk();
+}
+static void WorldMixBench() {
+    StageGatherPatch gather;
+    constexpr U count = 32768, stages = 16;
+    const Scenario sc = WorldMix(count, true);
+    Pool pool(false, 8);
+    // Pair each variant with the reference in both orders to limit frequency drift.
+    for (U mode : {5u, 13u, 9u, 13u, 12u, 13u, 7u, 13u, 13u, 7u, 13u, 12u, 13u, 9u, 13u, 5u}) {
+        World world(sc);
+        GridRegistry registry(world);
+        // The live registry and movement list have different orders.
+        auto primary = world.list;
+        std::reverse(primary.begin(), primary.end());
+        Put(world.mgr.p(), 0x24c, count); Put(world.mgr.p(), 0x250, A(primary.data()));
+        auto binding = MakeBinding();
+        binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
+        binding.use_grid = binding.grid_incremental = true;
+        binding.no_narrow_stores = !(mode & 1); binding.use_grid_fusion = (mode & 2) != 0;
+        binding.use_repeat = !(mode & 4);
+        binding.no_ordinal_map = !(mode & 8);
+        binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
+        auto capacity = FixtureCapacity(world, count);
+        capacity.memberships = count * 8;
+        Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), capacity), "World mix activates");
+        U phase[loco::OwnedPhaseWordCount]{}, repeat[2][loco::RepeatWordCount]{}, reason[2][loco::GridReasonWordCount]{};
+        U tick[2][loco::TickPassWordCount]{};
+        for (U i = 0; i < 4; ++i) StepWorldMix(world, i);
+        loco::SampleOwnedPhase(phase, nullptr, tick[0], nullptr, repeat[0], reason[0]);
+        const auto start = bulk::BuildWords();
+        for (U i = 0; i < stages; ++i) StepWorldMix(world, i);
+        const auto end = bulk::BuildWords();
+        loco::SampleOwnedPhase(phase, nullptr, tick[1], nullptr, repeat[1], reason[1]);
+        const auto ns = [](U delta) { return delta * 1000. / (stages * count); };
+        const auto duration = [&](U index) { return ns(end[index] - start[index]); };
+        const auto value = [&](U index) { return ns(repeat[1][index] - repeat[0][index]); };
+        const auto rows = [&](U index) { return (reason[1][index] - reason[0][index]) / stages; };
+        const auto grid = GridStatus();
+        Require(grid[loco::GridCaptures] == stages + 4, "every measured stage publishes");
+        const U changed = (end[loco::GridBuildChanged] - start[loco::GridBuildChanged]) / stages;
+        Require(changed > count / 6 && changed < count / 4, "mapped stage changes the live share of footprints");
+        if (mode & 2) {
+            EqU("all mapped warm stages use the projected grid", repeat[1][loco::GridFusedStages] - repeat[0][loco::GridFusedStages], stages);
+            EqU("mapped blanket exclusion share", rows(loco::GridWorldCandidates) + rows(loco::GridLateInactive), count * 15 / 16);
+        }
+        const auto part = [&](U index) { return ns(tick[1][index] - tick[0][index]); };
+        std::printf("World mix %u rows, ns/row mode=%u fusion=%u repeat=%u: pool %.2f busy %.2f capture %.2f plan %.2f build %.2f stage %.2f; "
+                    "fused %u world %u child %u inactive %u uncommitted %u invalid %u, changed %u memberships %u hits %u closed %u %.2f opaque %.2f\n",
+            count, mode, (mode >> 1) & 1, binding.use_repeat, value(loco::RepeatPoolUs), value(loco::PumpCapacityUs) - value(loco::PumpIdleUs),
+            duration(loco::GridBuildCaptureWallUs),
+            duration(loco::GridBuildPlanUs), duration(loco::GridBuildWallUs), ns(tick[1][loco::TickStageUs] - tick[0][loco::TickStageUs]),
+            repeat[1][loco::GridFusedStages] - repeat[0][loco::GridFusedStages], rows(loco::GridWorldCandidates), rows(loco::GridLateChild),
+            rows(loco::GridLateInactive), rows(loco::GridLateUncommitted), rows(loco::GridLateInvalid),
+            changed, grid[loco::GridMemberships] / (stages + 4), (repeat[1][loco::RepeatHits] - repeat[0][loco::RepeatHits]) / stages,
+            (tick[1][loco::TickClosed] - tick[0][loco::TickClosed]) / stages, part(loco::TickClosedUs), part(loco::TickOpaqueUs));
+        CallStop();
+    }
+}
 static void WorkerStoreCases() {
     StageGatherPatch gather;
     currentCase = "stationary MOVE and WRAP preserve every byte and ordered grid across repeat hits and misses";
@@ -4591,7 +4687,7 @@ static void WorkerStoreCases() {
             auto binding = MakeBinding();
             binding.use_parallel = binding.use_owned_services = binding.use_quiet = true;
             binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
-            binding.no_repeat = disabled;
+            binding.use_repeat = !disabled;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding), "stationary oracle starts");
             Require(loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "stationary arena activates");
@@ -4627,6 +4723,120 @@ static void WorkerStoreCases() {
             }
             EqU("dispatch is pool through last worker plus barrier and commit join", phase[loco::OwnedPhaseDispatchWallUs],
                 repeat[loco::RepeatPoolUs] + repeat[loco::RepeatBarrierUs] + repeat[loco::RepeatJoinUs]);
+            CallStop(); ++cases;
+        }
+    }
+    currentCase = "ordinary World receivers project on workers; only real children need relocation repair";
+    {
+        const Scenario sc = WorldMix(128, false);
+        std::vector<U> reference[3];
+        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+            Pool pool(false, workers);
+            World world(sc);
+            GridRegistry registry(world);
+            auto order = sc.list; std::reverse(order.begin(), order.end()); registry.Set(order, {});
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
+            binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
+            binding.use_grid_fusion = !disabled; binding.no_narrow_stores = disabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "mixed World grid starts");
+            for (U stage = 0; stage < 3; ++stage) {
+                StepWorldMix(world, stage);
+                CheckGrid(registry);
+                auto bytes = Canon(world);
+                const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+                bytes.insert(bytes.end(), grid.begin(), grid.end());
+                if (reference[stage].empty()) reference[stage] = bytes;
+                else Require(reference[stage] == bytes, "World children, native links and ordered CSR agree with standalone capture");
+            }
+            U phase[loco::OwnedPhaseWordCount]{}, repeat[loco::RepeatWordCount]{}, reasons[loco::GridReasonWordCount]{};
+            loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, repeat, reasons);
+            EqU("all warm stages use the projected grid", repeat[loco::GridFusedStages], disabled ? 0 : 2);
+            EqU("old blanket exclusion plus inactive accounts for 94 percent", reasons[loco::GridWorldCandidates] + reasons[loco::GridLateInactive],
+                disabled ? 0 : 240);
+            EqU("exactly six active children per stage require a final read", reasons[loco::GridLateChild], disabled ? 0 : 12);
+            EqU("only the six inactive and six submitted receivers per stage need late capture", repeat[loco::GridLateRecords], disabled ? 0 : 24);
+            CallStop(); ++cases;
+        }
+    }
+    currentCase = "reverse grid ordinals survive only an unchanged registry and movement order";
+    {
+        const Scenario sc = WorldMix(128, false);
+        std::vector<U> reference[6];
+        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+            Pool pool(false, workers);
+            World world(sc);
+            GridRegistry registry(world);
+            auto order = sc.list;
+            std::reverse(order.begin(), order.end());
+            registry.Set(order, {});
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
+            binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
+            binding.no_ordinal_map = disabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "ordinal-map grid starts");
+            for (U stage = 0; stage < 6; ++stage) {
+                if (stage == 2) std::swap(world.list[3], world.list[4]);
+                if (stage == 4) { std::swap(order[3], order[4]); registry.Set(order, {}); }
+                StepWorldMix(world, stage);
+                CheckGrid(registry);
+                auto bytes = Canon(world);
+                const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+                bytes.insert(bytes.end(), grid.begin(), grid.end());
+                const auto v2 = GridV2Status();
+                bytes.push_back(v2[loco::GridV2CommittedRecords]);
+                bytes.push_back(v2[loco::GridV2RecordReads]);
+                if (reference[stage].empty()) reference[stage] = bytes;
+                else Require(reference[stage] == bytes, "mapped ordinals preserve records, source counts and ordered CSR");
+            }
+            U phase[loco::OwnedPhaseWordCount]{}, map[loco::GridMapWordCount]{};
+            loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, nullptr, nullptr, map);
+            EqU("stable permutations reuse the reverse ordinal map", map[loco::GridMapUses], disabled ? 0 : 3);
+            EqU("cold and changed orders rebuild the reverse ordinal map", map[loco::GridMapFallbacks], disabled ? 0 : 3);
+            CallStop(); ++cases;
+        }
+    }
+    currentCase = "moving grid preserves registry order and recaptures opaque pose changes";
+    {
+        Scenario moving = OwnedScenario(128, true);
+        moving.agents[0].vt = VtClass; moving.agents[0].classMutate = true; moving.agents[0].arg = 73;
+        std::vector<U> reversed, reference[4];
+        for (U i = 0; i < 128; ++i) reversed.push_back(127 - i);
+        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+            Pool pool(false, workers);
+            World world(moving);
+            GridRegistry registry(world); registry.Set(reversed, {});
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_quiet = true;
+            binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
+            binding.no_narrow_stores = disabled; binding.use_grid_fusion = !disabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "moving arena starts");
+            U phase[loco::OwnedPhaseWordCount]{}, repeat[loco::RepeatWordCount]{};
+            for (U stage = 0; stage < 4; ++stage) {
+                for (auto& agent : world.agents) Put(agent->b.p(), 0xd4, stage & 1 ? -2.f : 2.f);
+                classMutateOffset = stage == 2 ? 0x54 : 0xd4;
+                PrepareStagingFixture(); cur = &world; vlog = &world.log; ResetFp();
+                CallStageModule(world.mgr.p()); FpOk();
+                CheckGrid(registry);
+                auto bytes = Canon(world);
+                const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+                bytes.insert(bytes.end(), grid.begin(), grid.end());
+                if (reference[stage].empty()) reference[stage] = bytes;
+                else Require(bytes == reference[stage], "moving records, native chains and ordered CSR match opt-out");
+                loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, repeat);
+                if (stage == 1) {
+                    EqU("only one opaque row needs final capture", repeat[loco::GridLateRecords], disabled ? 0 : 1);
+                }
+                if (stage == 2)
+                    EqU("opaque extent rewrite survives scratch-grid rejection", Get<U>(world.agents[73]->b.p(), 0x54), classMutateBits);
+            }
+            EqU("cold and stale stages use standalone capture", repeat[loco::GridFusedStages], disabled ? 0 : 2);
+            EqU("stale projection and cold start are recorded", repeat[loco::GridFusedFallbacks], disabled ? 0 : 2);
+            EqU("moving path bypasses output packing only when enabled", repeat[loco::NarrowStores] != 0, !disabled);
+            EqU("fused and full publications agree", bulk::BuildWords()[loco::GridBuildShadowMismatches], 0);
             CallStop(); ++cases;
         }
     }
@@ -5687,13 +5897,17 @@ static int SpatialPublicationCasesGuarded() {
 
 
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --relink-cases | --owned-service-cases | --spatial-census-cases | --spatial-census-fault-case | --spatial-publication-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
+    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--brain-k0-cases | --owned-restart | --movement-cases | --relink-cases | --owned-service-cases | --world-mix-bench | --spatial-census-cases | --spatial-census-fault-case | --spatial-publication-cases | --battle-movement-cases | --geometry-admission-case | --grid-bench [lanes [stages [moving%%]]] | --relink-bench [lanes [movers]]]\n"); return 2; }
     Map(argv[1]); InstallHostSlots();
     if (argc == 3 && !std::strcmp(argv[2], "--relink-cases")) {
         relinkcase::KernelCases(6, 63, 16); // Full existing matrix/assertions on a small input; no production-shape sweep.
         relinkcase::NetEffectCases(); relinkcase::ShadowDetectionCases();
         relinkcase::RelinkStubAbiCase(); relinkcase::OwnedRelinkCases();
         std::printf("PASS focused relink cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    if (argc == 3 && !std::strcmp(argv[2], "--world-mix-bench")) {
+        battlecap::WorldMixBench();
         return 0;
     }
     if (argc == 3 && !std::strcmp(argv[2], "--owned-service-cases")) {

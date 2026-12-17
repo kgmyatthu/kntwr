@@ -261,8 +261,14 @@ enum FusionWord : uint32_t {
     OwnerGuarded, OwnerDuplicate, OwnerRelocating, OwnerChild, OwnerOther, FusionWordCount
 };
 enum RepeatWord : uint32_t {
-    RepeatHits, RepeatMisses, RepeatGrid, RepeatPoolUs, RepeatBarrierUs, RepeatJoinUs, RepeatFoldUs, RepeatCpuUs, RepeatWordCount
+    RepeatHits, RepeatMisses, RepeatGrid, RepeatPoolUs, RepeatBarrierUs, RepeatJoinUs, RepeatFoldUs, RepeatCpuUs,
+    NarrowStores, NarrowFallbacks, GridFusedStages, GridFusedFallbacks, GridFusedRecords, GridLateRecords,
+    PumpOwnerUs, PumpIdleUs, PumpOwnerIdleUs, PumpMinChunks, PumpMaxChunks, PumpCapacityUs, RepeatWordCount
 };
+enum GridReasonWord : uint32_t {
+    GridWorldCandidates, GridLateChild, GridLateInactive, GridLateUncommitted, GridLateInvalid, GridReasonWordCount
+};
+enum GridMapWord : uint32_t { GridMapUses, GridMapFallbacks, GridMapWordCount };
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -370,7 +376,10 @@ struct Binding {
     bool no_tile_relinks;
     bool no_parked_workers;
     bool no_fused_stores;
-    bool no_repeat;
+    bool use_repeat;
+    bool no_narrow_stores;
+    bool use_grid_fusion;
+    bool no_ordinal_map;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -399,7 +408,8 @@ void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
 void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr,
                       uint32_t tick[TickPassWordCount] = nullptr, uint32_t fusion[FusionWordCount] = nullptr,
-                      uint32_t repeat[RepeatWordCount] = nullptr);
+                      uint32_t repeat[RepeatWordCount] = nullptr, uint32_t gridReasons[GridReasonWordCount] = nullptr,
+                      uint32_t gridMap[GridMapWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);

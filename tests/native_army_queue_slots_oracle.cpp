@@ -85,7 +85,7 @@ struct Fixture {
         Put<U>(m.cmdObj, 0x24, Addr(m.unit));
         Put<uint8_t>(m.formation, 0x278C, 1);
     }
-    void Run(U entry, DumpResult& result, bool warm = false) {
+    void Run(U entry, DumpResult& result, bool warm = false, U moved = UINT32_MAX) {
         ResetList();
         std::vector<U> list;
         if (warm) {
@@ -108,6 +108,9 @@ struct Fixture {
         // These two fixture-owned pointers aren't among Capture's normalized regions.
         Put<U>(m.formation, 0x420, 0);
         Put<U>(m.unit, 0xAB4, 0);
+        // Stock twin runs on the snapshot; model the intervening pose
+        // update before comparing its final image to the live member.
+        if (moved!=UINT32_MAX) Put<float>(m.men[moved],0x48,-1000);
         Capture(m, result);
         result.hashes.emplace_back("command progress", Get<U>(m.cmdObj, 0xC));
         result.hashes.emplace_back("cursor", Get<U>(m.cmdObj, 0x38));
@@ -147,9 +150,121 @@ __declspec(naked) void __fastcall Aggregate(void*, U) {
     }
 }
 U navigations;
-void __fastcall Navigation(void*, void*, U vector) {
-    Check(vector == NativeAddress(0x14A3ED8) && sm::D(vector+8), "navigation receives the native nonempty vector");
-    ++navigations;
+U corners[4];
+__declspec(naked) void Navigation() {
+    // Observe the four selected men at the actual query boundary.
+    __asm {
+        inc navigations
+        mov corners[0], ecx
+        mov eax, [esp+0x68]
+        mov corners[4], eax
+        mov eax, [esp+0x64]
+        mov corners[8], eax
+        mov eax, [esp+0x60]
+        mov corners[12], eax
+        pop edi
+        pop esi
+        add esp, 0x74
+        ret 4
+    }
+}
+U __fastcall SideSize(void*) { return 4; }
+U __fastcall LayoutCapacity(void*, U, U, U n) { return n; }
+U __fastcall MarkNearby(U* record, U, U, U) { return record[3]=1; }
+U __fastcall FirstNearby(U* records, U, U, U) { return records[3]; }
+U __fastcall CandidateIndex(U* index) { return index[1]; }
+void Candidates(ntw_pool& pool) {
+    Fixture f;
+    f.Init(200,false);
+    auto& m=f.m;
+    U army[0x1B0/4]{}, side[0x50/4]{}, parent[0xDC/4]{}, unit=Addr(m.unit);
+    U others[4][0xAE0/4]{}, forms[4][0x2790/4]{}, indices[4]{}, members[4]{}, entries[4][4]{};
+    U vt=Addr(&CandidateIndex), layoutVt[5]={0,0,0,0,Addr(&LayoutCapacity)}, layout=Addr(layoutVt);
+    army[0xF0/4]=1; army[0xF4/4]=Addr(&unit);
+    Put<U>(m.unit,0x1EC,Addr(parent)); parent[0xD8/4]=Addr(side);
+    Put<U>(m.unit,0xADC,f.formation);
+    Put<U>(m.unit,0x14,Addr(m.tickObj)); Put<U>(m.formation,0x628,Addr(&layout));
+    Put<float>(m.formation,0x670,5.f);
+    side[0x44/4]=4; side[0x48/4]=Addr(members);
+    U* scan=reinterpret_cast<U*>(m.unit+0xA80);
+    scan[0]=unit; scan[2]=scan[3]=4; scan[4]=Addr(entries); scan[5]=Addr(indices); scan[6]=4;
+    for(U i=0;i<4;++i) {
+        others[i][0x10/4]=Addr(&vt); others[i][0x14/4]=i;
+        others[i][0xADC/4]=Addr(forms[i]);
+        Put<float>(reinterpret_cast<uint8_t*>(forms[i]),0x6DC,(i&1) ? 100000.f : 1.f);
+        entries[i][0]=members[i]=Addr(others[i]);
+    }
+    sm::stageRows=true;
+    sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+    U expected[3];
+    reinterpret_cast<void (__thiscall*)(U)>(NativeAddress(0x5557E0))(unit);
+    memcpy(expected,m.unit+0xD5C,sizeof expected);
+    memset(m.unit+0xD5C,0xFF,sizeof expected);
+    sm::PublishFlanks(unit);
+    Check(sm::tail[sm::Flanks]==1 && !memcmp(expected,m.unit+0xD5C,sizeof expected),"worker produces native flank classes");
+    sm::stageRows=false;
+    const U before=sm::counts[sm::Nearby];
+    using Scan=void (__thiscall*)(U*);
+    reinterpret_cast<Scan>(NativeAddress(0x5821B0))(scan);
+    Check(scan[3]==2 && indices[0] && indices[2] && !indices[1] && !indices[3],"stock candidate order");
+    const U first=entries[0][0], second=entries[1][0];
+    for(U i=0;i<4;++i) entries[i][0]=members[i];
+    scan[3]=4;
+    const auto routed=reinterpret_cast<Scan>(phases::candidateFiltered-0xCE);
+    routed(scan);
+    Check(sm::counts[sm::Nearby]==before+1 && scan[3]==2 && entries[0][0]==first && entries[1][0]==second &&
+          indices[0] && indices[2] && !indices[1] && !indices[3],"worker side filter preserves ordered owner updates");
+    side[0x44/4]=0;
+    routed(scan);
+    Check(!scan[3] && sm::counts[sm::NearbyFallback],"side mutation runs the native empty scan");
+}
+void Regions(ntw_pool& pool,U n) {
+    Fixture f;
+    f.Init(n,false);
+    auto& m=f.m;
+    U army[0x1B0/4]{}, manager[0x2B48/4]{}, unit=Addr(m.unit);
+    U nav=Addr(m.tickObj), grid[16]{}, terrain[0x54/4]{};
+    U area[2][8]{}, areas[]={Addr(area[0]),Addr(area[1])}, cells[2*8*8]{};
+    sm::Region out[2]{}, expected[2]{};
+    army[0xF0/4]=1; army[0xF4/4]=Addr(&unit);
+    Put<U>(m.tickObj2,0xB0,Addr(manager)); Put<U>(m.tickObj2,0xB4,Addr(&nav));
+    Put<U>(m.tickObj2,0xB8,Addr(grid)); Put<U>(m.unit,0x14,Addr(m.tickObj));
+    grid[0]=Addr(cells); grid[2]=3; grid[3]=8; grid[4]=4; grid[5]=6; grid[9]=0x3F800000;
+    grid[14]=Addr(m.tickObj); grid[15]=Addr(terrain);
+    terrain[0x50/4]=Addr(areas); terrain[0x4C/4]=2;
+    for (U i=0;i<4;++i) {
+        Put<float>(m.tickObj2,0x74+4*i,i<2 ? -4.f : 4.f);
+        Put<float>(m.tickObj2,0x84+4*i,i<2 ? -4.f : 4.f);
+    }
+    for(U i=0;i<64;++i) cells[i*2+1]=(i%8)>=4;
+    auto* agg=m.formation+0x62C;
+    Put<U>(agg,0,nav); Put<U>(agg,4,Addr(m.formation+12));
+    Put<U>(agg,0xF4,2); Put<U>(agg,0xFC,Addr(out));
+    for (U i=0;i<n;++i) {
+        Put<float>(m.men[i],0x48,(i&1) ? 1.25f : -2.25f);
+        Put<float>(m.men[i],0x50,(i%7)*0.2f);
+        Put<float>(m.men[i],0x620,1.25f);
+        Put<U>(m.men[i],0x10,0); Put<U>(m.men[i],0x18,i==2);
+    }
+    sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+    auto& j=sm::storage->formations[0];
+    Check(j.ready && j.regions.count==2,"uniform grid neighborhoods reduced on worker");
+    U vec[]={0,n,n,Addr(j.records)}, scratch[4]{};
+    auto* global=reinterpret_cast<U*>(NativeAddress(0x14D0A6C));
+    global[1]=4; global[2]=0; global[3]=Addr(scratch); global[4]=0x80000000;
+    uint8_t before[0x120], after[0x120];
+    memcpy(before,agg,sizeof before);
+    reinterpret_cast<void (__thiscall*)(U,U,U)>(NativeAddress(0x53E500))(Addr(agg),Addr(vec),j.nearest[18]);
+    memcpy(after,agg,sizeof after); memcpy(expected,out,sizeof out);
+    memcpy(agg,before,sizeof before); memset(out,0,sizeof out);
+    const U uses=sm::counts[sm::Regions];
+    sm::regions=&j.regions;
+    sm::PublishRegions(Addr(agg),0,Addr(vec),j.nearest[18]);
+    Check(sm::counts[sm::Regions]==uses+1 && !memcmp(agg,after,sizeof after) && !memcmp(out,expected,sizeof out),
+          "region order, counts, centroids and front member match 53E500");
+    for(U i=0;i<64;++i) cells[i*2+1]=0xFFFE;
+    Check(!sm::SummarizeRegions(j,Addr(m.tickObj2)),"polygon neighborhoods stay on owner");
+    global[1]=global[3]=global[4]=0;
 }
 void Summaries(ntw_pool& pool, U n, bool changed) {
     Fixture f;
@@ -208,11 +323,13 @@ void Summaries(ntw_pool& pool, U n, bool changed) {
     std::memcpy(original, agg, sizeof original);
     navigations = 0;
     Aggregate(agg, NativeAddress(0x53C180));
+    U selected[4]; memcpy(selected,corners,sizeof selected);
     std::memcpy(expected, agg, sizeof expected);
     const auto gathered = records;
     std::memcpy(agg, original, sizeof original);
     std::memset(records.data(), 0xDD, n * sizeof(sm::Record));
     Aggregate(agg, phases::Aggregate());
+    Check(!memcmp(selected,corners,sizeof selected),"same four nearest soldiers at navigation handoff");
     Check(navigations == 2 && !scratch[2] && !dist[2] && !std::memcmp(expected, agg, sizeof expected),
           "aggregate geometry/history bytes and exactly one navigation/clear");
     Check(!std::memcmp(records.data(), gathered.data(), n * sizeof(sm::Record)), "native gather including stack padding");
@@ -239,6 +356,60 @@ void Summaries(ntw_pool& pool, U n, bool changed) {
 }
 std::vector<U> swaps;
 void Observe(U worst, U other) { swaps.push_back((worst << 16) | other); }
+void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_solver::Env env,
+            const std::vector<ntw_solver::Entry12>& rows, const std::vector<ntw_solver::Entry12>& stock,
+            U iterations, uint64_t exactUs) {
+    namespace ns=ntw_solver;
+    const U n=U(rows.size());
+    const float ctx[]={0,FLT_MAX};
+    auto actual=rows;
+    env.spatialSeed=true;
+    env.steep=true;
+    env.observeSwap=nullptr;
+    ns::Counters c{};
+    U eax=0;
+    uint64_t best=UINT64_MAX;
+    for (U i=0;i<3;++i) {
+        actual=rows;
+        const auto start=phases::Clock();
+        const auto outcome=targets ?
+            ns::SolveTargets(ns::kIndexed,ws,env,ctx,actual.data(),actual.data()+n,&eax,&c) :
+            ns::SolveWith(ns::kIndexed,false,ws,env,ctx,actual.data(),actual.data()+n,0,FLT_MAX,&eax,&c);
+        best=(std::min)(best,phases::Clock()-start);
+        Check(outcome==ns::kSolved && (eax&255)==1,"seeded search reaches terminal iteration");
+    }
+    auto score=[](const auto& a) {
+        double total=0;
+        float worst=0;
+        for (const auto& e:a) if (e.man && e.slot) { total+=e.cost; worst=(std::max)(worst,e.cost); }
+        return std::make_pair(worst,total);
+    };
+    const auto old=score(stock), now=score(actual);
+    printf("seed workers=%u target=%u n=%u shape=%u used=%u iter=%u/%u us=%llu/%llu worst=%.9g/%.9g sum=%.12g/%.12g\n",
+           workers,U(targets),n,shape,U(c.seeded),iterations,c.iterations,exactUs,sm::Micros(best),
+           old.first,now.first,old.second,now.second);
+    Check(now.first<=old.first && now.second<=old.second,"no worse than native worst or total cost");
+    if (!targets && shape==1)
+        Check(!c.seeded && c.steep && c.iterations*2<iterations,"skew ranks escape adjacent swaps after seed rejection");
+    if (!targets && (n==shape || n==787))
+        Check(c.seeded && c.iterations*2<=iterations,"at least halve displaced-line search");
+    std::vector<U> normalized;
+    std::vector<bool> seen(n);
+    for (U i=0;i<n;++i) {
+        Check(actual[i].slot==stock[i].slot,"target slots never change");
+        U k=0;
+        while(k<n && (seen[k] || rows[k].man!=actual[i].man)) ++k;
+        Check(k<n,"every shooter and padding row preserved");
+        if(k<n) seen[k]=true;
+        normalized.push_back(k);
+        normalized.push_back(sm::D(Addr(&actual[i].cost)));
+    }
+    normalized.push_back(c.iterations);
+    static std::vector<std::vector<U>> expected;
+    static size_t index;
+    if(workers==1) expected.push_back(normalized);
+    else Check(index<expected.size() && expected[index++]==normalized,"worker count independent assignment and cost");
+}
 void Search(U workers, U n, U width=40) {
     namespace ns = ntw_solver;
     using Entry = ns::Entry12;
@@ -249,6 +420,19 @@ void Search(U workers, U n, U width=40) {
         c.z[i] = static_cast<float>(i/width);
         c.sx[i] = static_cast<float>((n-i-1)%width + (width==n ? n : 0));
         c.sz[i] = static_cast<float>((n-i-1)/width);
+        // A steep diagonal rank splits on Z, but the two ranks have
+        // positive dot product. Spatial matching proposes the starting
+        // order; improving it requires the unrestricted exchange search.
+        if (width==1) {
+            c.x[i]=8.f*i; c.z[i]=-float(i);
+            c.sx[i]=16.f*n-4.f*i; c.sz[i]=8.f*n-7.f*i;
+        }
+        if (width==393 && n==787) {
+            // 392 reversed plus a final insertion with 301 inversions.
+            // The second rank stays at its own slots throughout.
+            c.x[i]=static_cast<float>(i); c.z[i]=c.sz[i]=i<393 ? 0.f : 2000.f;
+            c.sx[i]=static_cast<float>(i>=393 ? i : 393+(i==392 ? 91 : 392-i-(i>=301)));
+        }
     }
     Mock m;
     Build(c, m);
@@ -302,8 +486,10 @@ void Search(U workers, U n, U width=40) {
             }
             printf("workers=%u n=%u width=%u limit=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
                 workers,n,width,limit,static_cast<U>(policy),stockUs,n>ns::kMaxM ? stockUs : sm::Micros(best),iterations,cost.swaps);
+            if (!limit && n<=ns::kMaxM && policy==ns::kIndexed)
+                Seeded(workers,width,false,*workspace,env,rows,reference,iterations,sm::Micros(best));
         }
-        if (limit && n <= ns::kMaxM && width!=n) {
+        if (limit && n <= ns::kMaxM && width!=n && width!=393) {
             std::vector<ns::StepRow> step(n);
             std::vector<float> xz(2*n);
             for (U i=0; i<n; ++i) {
@@ -312,8 +498,11 @@ void Search(U workers, U n, U width=40) {
                 xz[2*i+1] = c.sz[i];
             }
             const auto swap = ns::LimitedStep(step.data(),xz.data(),n,env.angleTable,threshold);
-            Check(iterations==1 && sequence.size()==1 && sequence.front()==((swap.a<<16)|swap.b),
-                  "projected single step chooses the same pair on tied rows");
+            if (width==1)
+                Check(iterations==1 && sequence.empty() && swap.a==swap.b,"distant rank has no eligible limited swap");
+            else
+                Check(iterations==1 && sequence.size()==1 && sequence.front()==((swap.a<<16)|swap.b),
+                      "projected single step chooses the same pair on tied rows");
             std::swap(step[swap.a].man,step[swap.b].man);
             for (U i=0; i<n; ++i)
                 Check(reference[i].man==step[i].man && !memcmp(&reference[i].cost,&step[i].cost,4),
@@ -364,11 +553,13 @@ void Targets(U workers, U n) {
         Put<float>(p,0x48,static_cast<float>(i%40)*1.37f);
         Put<float>(p,0x50,static_cast<float>(i/40)*2.13f);
     }
-    for (U variant : {0u,1u}) {
+    for (U variant : {0u,1u,2u}) {
+        if (variant==2 && n<=ns::kMaxM) continue;
+        if (n>1000 && variant==1) continue;
         Put<U>(m.unit,0xDC0,variant ? 14u : 0u);
         for (U i=0; i<n; ++i)
-            rows[i]={variant && i>=n-11 ? 0 : Addr(m.men[i]),Addr(m.men[(n-1-i)%(variant ? n : n-5)]),-1};
-        if (variant) rows[3].slot=0;
+            rows[i]={i>=(variant==2 ? 790u : variant ? n-11 : n) ? 0 : Addr(m.men[i]),Addr(m.men[(n-1-i)%(variant ? n : n-5)]),-1};
+        if (variant==1) rows[3].slot=0;
         auto reference=rows;
         const auto t=phases::Clock();
         const U expected=native(ctx,nullptr,reference.data(),reference.data()+n,0,FLT_MAX);
@@ -403,6 +594,8 @@ void Targets(U workers, U n) {
             }
             printf("targets workers=%u n=%u variant=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
                    workers,n,variant,U(policy),stock,n>ns::kMaxTargets ? stock : sm::Micros(best),iterations,cost.swaps);
+            if (n<=ns::kMaxTargets && policy==ns::kIndexed)
+                Seeded(workers,variant,true,*w,env,rows,reference,iterations,sm::Micros(best));
         }
     }
     env.listGlobal[0]=env.listGlobal[2]=0;
@@ -474,6 +667,52 @@ void Reissue(U workers,U n) {
     }
     Check(sm::counts[sm::Requests]==before+8*n,"per-loop request tally");
 }
+void Bids(U workers) {
+    namespace b=phases::bids;
+    Check(b::entry && b::resolve,"known planner and resolver pinned");
+    if (!b::resolve) return;
+    constexpr U count=72;
+    U manager[0x98/4]{}, row[count][0x70/4]{}, units[count], offers[count][4]{};
+    U tasks[4][0x78/4]{}, bids[count][4][0x44/4]{}, model[0x9c/4]{};
+    model[2]=Addr(model);
+    std::vector<U> unit(count*0xB64/4);
+    tasks[0][0]=NativeAddress(0x1343FE4);
+    tasks[1][0]=NativeAddress(0x13441B4);
+    tasks[2][0]=NativeAddress(0x1344228);
+    tasks[3][0]=NativeAddress(0x1344058); // missile scorer with zero priority
+    manager[0x6C/4]=count;
+    manager[0x70/4]=Addr(units);
+    for (U i=0;i<count;++i) {
+        units[i]=Addr(row[i]);
+        row[i][0x10/4]=4;
+        row[i][0x14/4]=Addr(offers[i]);
+        auto* u=unit.data()+i*0xB64/4;
+        u[0x14/4]=u[0x2C/4]=Addr(model);
+        u[0xB34/4]=7; // native melee scorer: unavailable
+        row[i][0x60/4]=Addr(u);
+        for (U k=0;k<4;++k) {
+            bids[i][k][0]=Addr(tasks[k]);
+            bids[i][k][0x38/4]=0x3F800000;
+            offers[i][k]=Addr(bids[i][k]);
+        }
+    }
+    auto run=[&](b::ResolveFn fn) {
+        manager[0x90/4]=count;
+        for (auto& r:row) r[0x5C/4]=r[0x68/4]=0;
+        for (auto& t:tasks) t[0x38/4]=t[0x48/4]=0;
+        const auto start=phases::Clock();
+        fn(Addr(manager));
+        const auto us=sm::Micros(phases::Clock()-start);
+        Check(!manager[0x90/4] && tasks[1][0x48/4]==count && !tasks[2][0x48/4],"each unit committed once");
+        for (U i=0;i<count;++i)
+            Check(row[i][0x5C/4]==offers[i][1] && row[i][0x68/4]==256,"native winner and assigned flag");
+        return us;
+    };
+    const auto stock=run(reinterpret_cast<b::ResolveFn>(NativeAddress(0x7496E0)));
+    const auto fast=run(reinterpret_cast<b::ResolveFn>(&b::Resolve));
+    Check(b::hits && b::misses && sm::tail[sm::ResolveCalls]==1,"repeated bids reused within one resolver call");
+    printf("bids workers=%u rows=%u stock_us=%llu memo_us=%llu hits=%u misses=%u\n",workers,count,stock,fast,b::hits,b::misses);
+}
 void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     Fixture stock, live;
     stock.Init(n, false); live.Init(n, false);
@@ -485,6 +724,7 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     U army[0x1B0/4]{}, unit = Addr(live.m.unit);
     army[0xF0/4] = 1; army[0xF4/4] = Addr(&unit);
     qs::limited = true;
+    U moved=UINT32_MAX;
     qs::BeginBatch(Addr(army), &ntw_pool_dispatch, Addr(&pool));
     if (n <= ntw_solver::kMaxM) {
         Check(qs::count == 1, "R2 projection");
@@ -513,9 +753,26 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
         Check(job.active && job.swap.a != job.swap.b, "predicted a real best-improvement swap");
         if (repeat) Check(job.prefix == 3, "anchored rows followed by the selected man");
         if (changed) for (auto* f : {&stock, &live}) Put<float>(f->m.men[n-3], 0x48, -1000);
+        if (sm::stageRows) {
+            // The projected role and pose are this stage's inputs. Test a
+            // change which would undo the predicted swap on a live retry.
+            moved=repeat ? pair-1 : pair;
+            Put<float>(live.m.men[moved],0x48,-1000);
+            auto& j=qs::jobs[0];
+            const auto vector=j.vector;
+            U slot[4]{}, original=j.original[0];
+            ntw_solver::Entry12 out[ntw_solver::kMaxM]{};
+            j.vector=Addr(slot);
+            qs::command=j.command;
+            j.original[0]=j.original[1];
+            Check(!qs::CommitPacked(j.formation,Addr(slot),out,j.requested,n,false) && !j.vector && !out[0].man,
+                  "ordered roster mismatch rejects projection before any publish");
+            j.original[0]=original;
+            j.vector=vector;
+        }
     } else Check(qs::count == 1 && !qs::jobs[0].ready, "over-cap projection refused by worker");
     DumpResult a, b;
-    stock.Run(NativeAddress(0x581AE0), a, true);
+    stock.Run(NativeAddress(0x581AE0), a, true, moved);
     const U used = sm::counts[sm::Limited], missed = sm::counts[sm::LimitedFallback], distance = sm::counts[sm::Distance];
     const U packed=sm::counts[sm::Packed];
     qs::command = Addr(live.m.cmdObj);
@@ -597,6 +854,9 @@ void Stage(U workers, bool timed) {
     Check(ntw_pool_init(&pool, &cfg) == NTW_POOL_OK, "pool start");
     Check(sm::Start(g_delta, true), "worker summaries");
     sm::batch = !timed;
+    sm::reads = !timed;
+    sm::bidCache = !timed;
+    sm::stageRows = false;
     qs::solverRows={&ntw_pool_dispatch,Addr(&pool)};
     Check(qs::Start(g_delta, true, g_clones.entries[KNTWR_CLONE_SOLVER_57AFC0]), "queue workspace");
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
@@ -649,6 +909,11 @@ void Stage(U workers, bool timed) {
     Summaries(pool, 760, false);
     Summaries(pool, 96, true);
     if (!timed) {
+        Check(sm::nearest && sm::filter && sm::counts[sm::Nearest]==2 && sm::counts[sm::NearestFallback]==1 &&
+              sm::counts[sm::Cursor],"private navigation and cursor reads used");
+        Candidates(pool);
+        Bids(workers);
+        for (U n : {200u,790u}) Regions(pool,n);
         for (U n : {200u,790u,801u}) {
             Search(workers,n);
             // A displaced rank makes every adjacent exchange profitable,
@@ -658,12 +923,23 @@ void Stage(U workers, bool timed) {
             Reissue(workers,n);
             Limited(pool,n,false);
         }
+        Search(workers,394,394);
+        Search(workers,200,1);
+        Search(workers,787,393);
+        Targets(workers,1600);
+        Targets(workers,2361);
         Limited(pool,200,true);
         Limited(pool,790,false,true);
+        sm::stageRows=true;
+        Limited(pool,200,false);
+        Limited(pool,790,false,true);
+        Check(sm::tail[sm::SnapshotRows]==2,"ordered roster uses current-stage poses and roles");
         for (bool batch : {true,false}) {
             if (!batch) {
                 phases::Stop();
-                sm::batch=false;
+                sm::reads=sm::batch=false;
+                sm::nearest=nullptr;
+                sm::filter=false;
                 Check(phases::Start(NativeAddress(0x581F30),g_delta,g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
                     false,&qs::Generate,Addr(&qs::Forced),Addr(&qs::Distance))!=0,"clean opt-out paths");
             }
@@ -684,7 +960,14 @@ int main(int argc, char** argv) {
     PatchJump(0xFF7F20, reinterpret_cast<const void*>(&TrackAlloc));
     PatchJump(0xFF7EF0, reinterpret_cast<const void*>(&TrackFree));
     SetUnitPredicate(0);
-    PatchJump(0x53C3D0, reinterpret_cast<const void*>(&Navigation));
+    PatchJump(0x53C5FF, reinterpret_cast<const void*>(&Navigation));
+    // Mapped image has no game TLS. Enter 67A790 with a prewarmed vector
+    // after its one-time TLS initialization check, preserving its native frame.
+    memcpy(reinterpret_cast<void*>(NativeAddress(0x67A790)),"\x83\xEC\x14\x56\x57\x8B\xF9",7);
+    PatchJump(0x67A797,reinterpret_cast<const void*>(NativeAddress(0x67A7B7)));
+    PatchJump(0x564190, reinterpret_cast<const void*>(&SideSize));
+    PatchJump(0x544220, reinterpret_cast<const void*>(&MarkNearby));
+    PatchJump(0x564420, reinterpret_cast<const void*>(&FirstNearby));
     auto binding = CommandBinding(as::ModeMemo, true);
     binding.pathAssignments = true;
     binding.targets = binding.indexSearch = true;

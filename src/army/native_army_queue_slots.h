@@ -41,7 +41,7 @@ struct RowDispatch {
 inline RowDispatch solverRows;
 struct Job {
     U command, formation, layout, generator, selected, man, x, z, cursor[2], mxcsr;
-    U height, header[10];
+    U height, header[10], path, mode, prior[2], owner;
     nf::HeightField terrain;
     nf::Input input;
     nf::Piece pieces[maxPieces];
@@ -133,6 +133,10 @@ inline bool Project(Job& j, U f, U cmd) {
     U copy[0x3C / 4];
     memcpy(copy, reinterpret_cast<void*>(cmd), sizeof copy);
     using Projector = void (__thiscall*)(void*);
+    j.owner=D(f+0x510);
+    j.path=path;
+    j.mode=copy[0x20/4];
+    memcpy(j.prior,copy+0x34/4,sizeof j.prior);
     reinterpret_cast<Projector>(delta + 0x572B00)(copy);
     reinterpret_cast<Projector>(delta + 0x531A70)(copy);
     j.selected = copy[0x30 / 4];
@@ -174,6 +178,25 @@ inline bool Project(Job& j, U f, U cmd) {
     in.terrain = &h;
     return true;
 }
+// 531A70 projects just the selected soldier onto the command's path.
+// 572B00 has already clamped the index on the owner. The path nodes are
+// stage-entry inputs; changes of path, cursor or selected pose are misses.
+inline void __fastcall ProjectCursor(U cmd) {
+    namespace sm=kntwr_army_samples;
+    for (U i=0;i<count;++i) {
+        const auto& j=jobs[i];
+        if (j.command!=cmd || !j.ready) continue;
+        if (j.formation!=D(cmd+4) || j.path!=D(cmd+0x18) || j.mode!=D(cmd+0x20) ||
+            j.selected!=D(cmd+0x30) || D(j.formation+0x18)!=j.input.men ||
+            D(D(j.formation+0x1C)+4*j.selected)!=j.man || D(j.man+0x48)!=j.x || D(j.man+0x50)!=j.z ||
+            memcmp(j.prior,reinterpret_cast<void*>(cmd+0x34),sizeof j.prior) || !sm::Environment()) break;
+        memcpy(reinterpret_cast<void*>(cmd+0x34),j.cursor,sizeof j.cursor);
+        sm::Add(sm::Cursor);
+        return;
+    }
+    sm::Add(sm::CursorFallback);
+    reinterpret_cast<void (__thiscall*)(U)>(delta+0x531A70)(cmd);
+}
 inline void Gather(U f) {
     if (!f || D(f) != delta + va::kFormationVtable || count == maxJobs) return;
     const U n = D(f + 0x460);
@@ -187,8 +210,8 @@ inline void Gather(U f) {
     } else if (Project(jobs[count], f, cmd)) ++count;
 }
 // Predict the common 5373F0 anchored prefix followed by the selected man.
-// An unusual role, a different prefix (including tail anchoring), or a
-// changed pose is a miss, never permission to publish the wrong rows.
+// Unknown roles or tail anchoring need the native partition. The legacy
+// path also compares every pose; stage rows use this dispatch's poses.
 inline void Predict(Job& j) {
     const U n = j.roster.n;
     const U selected = *reinterpret_cast<const uint8_t*>(j.command + 0x7C) ? j.selected : UINT32_MAX;
@@ -222,6 +245,15 @@ inline void Predict(Job& j) {
     out[j.swap.a] = j.rows[j.swap.b].man;
     out[j.swap.b] = j.rows[j.swap.a].man;
 }
+// An intervening assignment can replace the layout even when it happens
+// to rebuild the same member list. Do not reuse the earlier projection.
+inline void Invalidate(U f) {
+    if (!kntwr_army_samples::stageRows) return;
+    for (U i=0;i<count;++i) if (jobs[i].formation==f) {
+        jobs[i].ready=false;
+        jobs[i].vector=jobs[i].active=0;
+    }
+}
 // The same role partition and best exchange that produced the distance
 // prediction also supply the final rows. Validate against the original order,
 // never the predicted (post-exchange) member array.
@@ -230,11 +262,26 @@ inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U
         auto& j = jobs[i];
         if (j.command!=command || j.formation!=f || j.vector!=vector) continue;
         if (!j.active || j.requested!=selected || j.roster.n!=n || (_mm_getcsr()&~63u)!=j.mxcsr ||
-            memcmp(j.original,reinterpret_cast<void*>(D(f+0x1C)),4*n)) return false;
-        // Predict appended free rows in roster order. Validate each scattered
-        // soldier once, including role and pose, before publishing any row.
+            j.owner!=D(f+0x510) || j.roster.data!=D(f+0x1C) ||
+            memcmp(j.original,reinterpret_cast<void*>(j.roster.data),4*n)) {
+            j.vector=0;
+            return false;
+        }
+        // These rows only copy pointers into the still-live formation's
+        // assignment vector. Its ordered roster is the lifetime authority.
+        // No sampled soldier is dereferenced or written through on this path.
+        // On an overlay-capable side only an anchored officer can trigger
+        // the geometry overlay; retain its live tag check if any exist.
+        const bool stage=kntwr_army_samples::stageRows;
+        if (stage && overlay) for (U k=0;k<j.prefix;++k) {
+            const U m=j.roster.men[k];
+            if (D(m)==delta+0x134841C && D(m+0x66C)-0x57460001u<2) {
+                j.vector=0;
+                return false;
+            }
+        }
         U free=0;
-        for (U k=0; k<n; ++k) {
+        if (!stage) for (U k=0; k<n; ++k) {
             const U m=j.original[k], vt=D(m);
             if (j.roles[k]!=vt || (overlay && vt==delta+0x134841C && D(m+0x66C)-0x57460001u<2)) return false;
             if (k==selected || vt!=delta+0x1333714) continue;
@@ -246,6 +293,7 @@ inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U
                 return false;
             }
         }
+        if (stage) kntwr_army_samples::Count(kntwr_army_samples::SnapshotRows);
         const U data=D(vector+12);
         for (U k=0; k<j.prefix; ++k) rows[k]={j.roster.men[k],data+36*k,0};
         for (U k=j.prefix; k<n; ++k) rows[k]={j.roster.men[k],data+36*k,j.rows[k-j.prefix].cost};

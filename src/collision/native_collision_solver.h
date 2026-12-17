@@ -81,6 +81,8 @@ struct Binding {
     bool no_fused_gather;
     bool no_pipeline;
     bool no_stream;
+    bool no_tail;
+    bool no_slot_order;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -111,6 +113,18 @@ enum PipelineWord : uint32_t {
     OwnerWalk, OwnerDrain, OwnerOther,
     // Three words (dispatch count, wall us, chunk count) per Phase in declaration order.
     DispatchDetail, PipelineWordCount=DispatchDetail+13*3
+};
+enum TailWord : uint32_t {
+    RepairUses, RepairFallbacks, RepairRecords, RepairCells, RepairGeometry, RepairMembership,
+    RefusedIdentity, RefusedTopology, EnemyUses, EnemyFallbacks, EnemyDeferred, BalanceUses, BalanceFallbacks,
+    PacketMeanUs, PacketLongestUs, PacketTailUs, PlanMeanUs, PlanLongestUs, PlanTailUs,
+    SlowStages, SlowStageUs, SlowAudit, SlowRepaired, SlowBalanced, SlowEnemy, SlowGrowth,
+    SlowDispatches, SlowDispatchUs, SlowBarrierUs, SlowBetweenUs, SlowContacts, SlowPairs, SlowRebuilds,
+    SlowValidations, SlowRuns, SlowPhases, SlowOwner=SlowPhases+13, TailWordCount=SlowOwner+10
+};
+enum OrderWord : uint32_t {
+    SlotUses, SlotFallbacks, SlotRecords,
+    DispatchCpu, OrderWordCount=DispatchCpu+13
 };
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
@@ -154,6 +168,8 @@ void SampleSource(uint32_t words[SourceWordCount]);
 void SamplePhases(uint32_t words[PhaseWordCount]);
 void SampleEffects(uint32_t words[EffectWordCount]);
 void SamplePipeline(uint32_t words[PipelineWordCount]);
+void SampleTail(uint32_t words[TailWordCount]);
+void SampleOrder(uint32_t words[OrderWordCount]);
 // Internal oracle seam, owner-only between stages; not part of the runtime status ABI.
 // Counts registry-map build attempts and exact-registry reuse hits since Start.
 void RegistryMapOperations(uint32_t& builds, uint32_t& hits);

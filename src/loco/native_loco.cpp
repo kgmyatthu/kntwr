@@ -101,6 +101,7 @@ struct GridIdentity {
 struct alignas(64) GridChunkStat {
     U committed, fromRecord, births, reused, deactivations, removals;
     U birthBase, removed, multis, changed, tallied, reusedGrid;
+    U world, inactive, uncommitted, invalid;
 };
 // Everything besides the record bytes themselves that a published rectangle and a native cell address depend on. An
 // incremental build requires it to equal the previous publication's, rounding control included.
@@ -135,7 +136,7 @@ struct GridStore {
     U *cnt, *sigNodes, *sigCap, *sigBump;
     U totalMembers[kGridStrips], totalRows[kGridStrips];
     GridGeometry geometry;
-    bool incremental, incValid;
+    bool incremental, incValid, mapped;
     U hold, holdLevel; // full builds still to run after an incremental build whose change share was too high; backoff level
     // Dense-map invariant: every word outside a live strip is zero. Dirty = a build started and never completed, so
     // the map may hold residual tallies anywhere and the next build clears all of it before counting.
@@ -175,7 +176,7 @@ enum OwnedState : unsigned char {
     OwnedStored, OwnedStoredRelink
 };
 template <class T> inline T Raw(const unsigned char* p) { T v; memcpy(&v, p, sizeof(v)); return v; }
-// Compact movement slot, one per worklist ordinal. The private receiver still gets the full 0x200 prefix, but
+// Compact movement slot, one per worklist ordinal. The private receiver uses native offsets, but
 // the slot retains only the audited footprint of the closed mover closure (all offsets are native receiver offsets):
 //  * GUARD = every receiver byte the closure can read before writing it (live-in): MOVE 7F08F0 and WRAP 7F0260
 //    operands, vf+74 (64C780 -> +1D8), 80DBF0 (+44), 80E9D0 (+160..+16B,+170), 814AA0 (+110,+116), the resolve/
@@ -297,6 +298,28 @@ inline void GatherGuard(OwnedSlot& slot, const unsigned char* live) {
         memcpy(slot.guard + kGuardStart[decltype(i)::value], live + s.offset, s.bytes);
     });
 }
+// The private vptr and selector latches are installed separately. Keep native
+// offsets for the clone and its ports without copying padding or cold tails.
+inline void GatherReceiver(unsigned char* work, const unsigned char* live) {
+    memcpy(work + 0x10, live + 0x10, 12);
+    memcpy(work + 0x28, live + 0x28, 0xF4 - 0x28);
+    EachSpanOf<kGuardSpanCount>([&](auto i) {
+        constexpr Span s = kGuardSpans[decltype(i)::value];
+        if constexpr (s.offset >= 0x110 && s.offset < kOwnedPrefix)
+            memcpy(work + s.offset, live + s.offset, s.bytes);
+    });
+}
+inline void StoreReceiver(unsigned char* live, const unsigned char* work, bool wrapper) {
+    EachSpanOf<kOutputSpanCount>([&](auto i) {
+        constexpr Span s = kOutputSpans[decltype(i)::value];
+        memcpy(live + s.offset, work + s.offset, s.bytes);
+    });
+    if (wrapper) EachSpanOf<kWrapperSpanCount>([&](auto i) {
+        constexpr Span s = kWrapperSpans[decltype(i)::value];
+        memcpy(live + s.offset, work + s.offset, s.bytes);
+    });
+    memcpy(live + 0x5EC, work + 0x5EC, 2);
+}
 inline void GatherOutput(OwnedSlot& slot, const unsigned char* work) {
     EachSpanOf<kOutputSpanCount>([&](auto i) {
         constexpr Span s = kOutputSpans[decltype(i)::value];
@@ -382,8 +405,8 @@ struct OwnedParticipant {
     // Per-dispatch chunk accounting, written only by the thread that acquired this participant and folded by PrepareOwned after
     // the join (no locked operation per chunk). Timing/CPU/histogram are measured only outside --loco-quiet.
     U computed = 0, refused = 0, chunks = 0, inlineChunks = 0, chunkTimeUs = 0, histogram[8] = {};
-    U hits = 0, misses = 0;
-    LONGLONG finished = 0;
+    U hits = 0, misses = 0, narrow = 0;
+    LONGLONG started = 0, finished = 0;
     ULONGLONG runCpu = 0;
     U lane = 0;
     bool isOwner = false;
@@ -438,7 +461,7 @@ struct OwnedArena {
     U list = 0, count = 0, participantsCount = 0, owner = 0, mxcsr = 0, chunkSize = 0, chunks = 0;
     U failureReason = OwnedNeedsUnit;
     unsigned short cw = 0;
-    bool valid = false, fused = false;
+    bool valid = false, fused = false, narrow = false, unique = false;
     volatile LONG epoch = 0, nextParticipant = 0, overflow = 0;
 };
 static_assert(sizeof(OwnedSlot) == kOwnedSlotBytes, "published movement slot width");
@@ -458,6 +481,8 @@ U g_storeWords[StoreWordCount];
 U g_tickPass[TickPassWordCount];
 U g_fusion[FusionWordCount];
 U g_repeat[RepeatWordCount];
+U g_gridReasons[GridReasonWordCount];
+U g_gridMap[GridMapWordCount];
 U g_ownedLoad[OwnedLoadWordCount];
 LONGLONG g_replayCommitTicks, g_replayFallbackTicks;
 U g_ownedReplaySeq, g_ownedFallbackSeq;
@@ -486,7 +511,9 @@ enum GridPhase : U { GridPhaseCapture, GridPhaseBuild, GridPhaseVerify };
 // Contiguous run of active strips owned by one build task: it scans those strips' cells, assigns rows and
 // membership offsets from the exact bases the owner computed, and scatters the records that touch them.
 struct GridTask { U first, last, rowBase, rowEnd, memberBase, memberEnd; };
-// One normal build = exactly two dispatches, with only owner work in between:
+// A standalone build uses two dispatches. A fused build takes the first
+// dispatch's tallies from movement. Without late rows, relink workers also bucket;
+// otherwise capture workers patch late rows after replay before bucketing.
 //   1. capture (record chunks): snapshot, identity, node validation, bounds, per-cell tally, per-chunk strip totals,
 //      committed-ordinal -> slot mapping;
 //   2. build (tasks, then record chunks): per-strip cell scan -> rows/offsets/dense, in-order scatter, and
@@ -504,13 +531,18 @@ struct GridJob {
     U stable, stripBits; // stable: registry shared with the previous publication; stripBits: log2(stripHeight), 32 if not a power of two
     CoverGeometry geometry;
     U incremental, shadow; // incremental: patch the previous publication's counts; shadow: diagnostic rebuild, no global accounting
-    bool alignedList;
+    bool alignedList, fused, map, mapped;
+    U reasons[GridReasonWordCount], late;
     unsigned short cw;
     volatile LONG failure, mismatches, unsupported, nativeMembers;
     LONGLONG wallTicks[3]; // owner QPC wall of each dispatch kind (capture, build, verify)
     U active[kGridStrips], stripRows[kGridStrips], stripMembers[kGridStrips];
     GridTask task[kGridMaxTasks];
 };
+// Stage owns the invalidated grid until publication. A stable unique
+// worklist can be a permutation of the registry, not necessarily aligned.
+GridJob g_nextGrid;
+constexpr U kGridLate = 1u << 31, kGridCheckNodes = 1u << 30;
 
 inline U Address(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 inline void* P(U address) { return reinterpret_cast<void*>(static_cast<uintptr_t>(address)); }
@@ -811,12 +843,15 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     GridChunkStat& stat = s.stats[chunk];
     const U record = b.record[i];
     if (!record) { b.serial[i] = b.incarnation[i] = b.active[i] = b.inserted[i] = 0; return; } // slot was empty in both publications
-    const U serial = D(record + 0x2C), inserted = D(record + 0xAC), oldInserted = old.inserted[i];
+    // A submitted child may already have contributed its worker prediction to
+    // the counts. Correct from that rectangle, not from last tick a second time.
+    const bool projected = job.fused && (s.committed[i] & kGridCheckNodes);
+    const U serial = D(record + 0x2C), inserted = D(record + 0xAC), oldInserted = projected ? b.inserted[i] : old.inserted[i];
     const uint8_t activity = B(record + 0x30);
     // An opaque callback or child relocation can still change a hit after the join. Check
     // exactly the published fields before retaining the snapshot; never trust a hash or skip
     // the ordered bucket pass. The alternate identity buffer still needs its four words.
-    if (job.alignedList && g_owned->repeat[i] == 2 && serial == old.serial[i] && activity == old.active[i] &&
+    if (!projected && job.alignedList && g_owned->repeat[i] == 2 && serial == old.serial[i] && activity == old.active[i] &&
         inserted == oldInserted && D(record + 0x44) == s.team[i] && D(record + 0x38) == s.flags[i] &&
         D(record + 0x48) == std::bit_cast<U>(s.x[i]) && D(record + 0x4C) == std::bit_cast<U>(s.y[i]) &&
         D(record + 0x50) == std::bit_cast<U>(s.z[i]) && D(record + 0x54) == std::bit_cast<U>(s.extent[i]) &&
@@ -832,7 +867,7 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     if (sameIdentity) {
         b.incarnation[i] = old.incarnation[i];
         stat.deactivations += old.active[i] && !activity;
-        stat.removals += oldInserted && !inserted;
+        stat.removals += old.inserted[i] && !inserted;
     } else { b.incarnation[i] = 0; ++stat.births; ++stat.reused; } // the slot held this record before: an address reuse
     U pose[5], was[3];
     memcpy(pose, P(record + 0x48), sizeof(pose)); // x, y, z, extent, radius
@@ -851,7 +886,7 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
         }
         return;
     }
-    if (sameIdentity && inserted == oldInserted && pose[0] == was[0] && pose[2] == was[1] && pose[4] == was[2] &&
+    if (!projected && sameIdentity && inserted == oldInserted && pose[0] == was[0] && pose[2] == was[1] && pose[4] == was[2] &&
         bump == (s.sigBump[i] != 0) && nodes == s.sigNodes[i] && cap == s.sigCap[i]) return;
     ++stat.changed;
     const CoverRect rect = CoverRecord(s.x[i], s.z[i], s.radius[i], bump, job.geometry);
@@ -879,6 +914,83 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     s.left[i] = left; s.right[i] = right; s.top[i] = top; s.bottom[i] = bottom;
     s.nodeType[i] = D(nodes);
     s.sigNodes[i] = nodes; s.sigCap[i] = cap; s.sigBump[i] = bump;
+}
+// The movement kernel already computed the final footprint, including the
+// native FISTP rounding mode. Tally its delta while the receiver is hot.
+// Each participant has its own strip totals. Only cell counts are shared.
+void GridStageRecord(U ordinal, U lane, const CoverRect* rect, bool stored) {
+    GridJob& job = g_nextGrid;
+    GridStore& s = *job.store;
+    const GridIdentity& old = *job.old;
+    GridIdentity& next = *job.next;
+    const U a = g_owned->worklist[ordinal];
+    const U i = job.alignedList ? ordinal : GridSlot(s, old, a);
+    if (i == kNoSlot) { GridFail(job); return; }
+    const U source = ordinal + 1;
+    GridChunkStat& stat = s.stats[lane];
+    if (!rect) {
+        ++(stored ? stat.inactive : stat.uncommitted);
+        s.committed[i] = source | kGridLate;
+        return;
+    }
+    // The World vtable identifies the whole class, not the submitted children.
+    // JoinFused marks actual relocation targets once all wrapper events exist.
+    stat.world += g_owned->cwInfo && D(a) == V(kCwChildTable);
+    if (!old.active[i] || D(a + 0x2C) != old.serial[i] ||
+        rect->left > rect->right || rect->top > rect->bottom ||
+        D(D(a + 0x28) + 8) != g_gridModel) {
+        ++stat.invalid;
+        s.committed[i] = source | kGridLate;
+        return;
+    }
+    const U inserted = (rect->right - rect->left + 1) * (rect->bottom - rect->top + 1);
+    const U nodes = D(a + 0xA8), cap = D(a + 0xB0);
+    if (!nodes || inserted > cap) { ++stat.invalid; s.committed[i] = source | kGridLate; return; }
+    next.serial[i] = old.serial[i]; next.incarnation[i] = old.incarnation[i];
+    next.active[i] = 1; next.inserted[i] = inserted;
+    const U x = D(a + 0x48), z = D(a + 0x50), radius = D(a + 0x58);
+    const bool bump = B(a + 0x5C) == 1;
+    const bool same = old.inserted[i] == inserted && std::bit_cast<U>(s.x[i]) == x &&
+        std::bit_cast<U>(s.z[i]) == z && std::bit_cast<U>(s.radius[i]) == radius &&
+        s.sigNodes[i] == nodes && s.sigCap[i] == cap && s.sigBump[i] == bump;
+    if (same && g_owned->repeat[ordinal] == 2 && D(a + 0x44) == s.team[i] && D(a + 0x38) == s.flags[i] &&
+        D(a + 0x4C) == std::bit_cast<U>(s.y[i]) && D(a + 0x54) == std::bit_cast<U>(s.extent[i])) ++stat.reusedGrid;
+    GridStoreChanged(s.team[i], D(a + 0x44)); GridStoreChanged(s.flags[i], D(a + 0x38));
+    GridStoreBitsChanged(s.x[i], x); GridStoreBitsChanged(s.y[i], D(a + 0x4C)); GridStoreBitsChanged(s.z[i], z);
+    GridStoreBitsChanged(s.extent[i], D(a + 0x54)); GridStoreBitsChanged(s.radius[i], radius);
+    s.committed[i] = source | (same ? 0 : kGridCheckNodes);
+    if (same) return;
+    ++stat.changed;
+    const GridRect fresh{rect->left, rect->right, rect->top, rect->bottom};
+    const GridRect prior{s.left[i], s.right[i], s.top[i], s.bottom[i]};
+    if (!old.inserted[i] || memcmp(&fresh, &prior, sizeof(fresh))) {
+        if (old.inserted[i]) GridDeltaRect(job, s, lane, prior, &fresh, -1);
+        GridDeltaRect(job, s, lane, fresh, old.inserted[i] ? &prior : nullptr, 1);
+        ++stat.tallied;
+        s.left[i] = fresh.left; s.right[i] = fresh.right; s.top[i] = fresh.top; s.bottom[i] = fresh.bottom;
+    }
+    GridStoreChanged(s.nodeType[i], 8); GridStoreChanged(s.sigNodes[i], nodes);
+    GridStoreChanged(s.sigCap[i], cap); GridStoreChanged(s.sigBump[i], bump);
+}
+// Opaque callbacks may change even an unrelated, already committed receiver.
+// Finish reads live coverage and checks the actual nodes after native relinks.
+// Drift invalidates this scratch CSR, never the authoritative native step.
+bool GridStageMatches(const GridJob& job, U i) {
+    const GridStore& s = *job.store;
+    const GridIdentity& b = *job.next;
+    const U a = b.record[i];
+    if (D(a + 0x2C) != b.serial[i] || B(a + 0x30) != b.active[i] || D(a + 0xAC) != b.inserted[i] ||
+        D(a + 0x44) != s.team[i] || D(a + 0x38) != s.flags[i] || D(a + 0x48) != std::bit_cast<U>(s.x[i]) ||
+        D(a + 0x4C) != std::bit_cast<U>(s.y[i]) || D(a + 0x50) != std::bit_cast<U>(s.z[i]) ||
+        D(a + 0x54) != std::bit_cast<U>(s.extent[i]) || D(a + 0x58) != std::bit_cast<U>(s.radius[i]) ||
+        (B(a + 0x5C) == 1) != (s.sigBump[i] != 0) || D(a + 0xA8) != s.sigNodes[i] ||
+        D(a + 0xB0) != s.sigCap[i]) return false;
+    if (!(s.committed[i] & kGridCheckNodes)) return true;
+    U node = s.sigNodes[i];
+    for (U z = s.top[i]; z <= s.bottom[i]; ++z) for (U x = s.left[i]; x <= s.right[i]; ++x, node += 0x1C)
+        if (D(node) != 8 || D(node + 4) != b.serial[i] || D(node + 8) != a + 0x30 ||
+            D(node + 12) != a || D(node + 24) != job.nativeCells + 4 * ((z << job.shift) + x)) return false;
+    return true;
 }
 // Dispatch 1, end of a record chunk: the chunk's inserted records bucketed by the z strip they sit in, ascending by record
 // slot inside a bucket; records that span several strips go to the chunk's multi list. One entry per record per list, so
@@ -920,6 +1032,14 @@ void GridCapturePhase(GridJob& job, U chunk) {
     U begin, end;
     GRID_PROF_MARK(p0);
     GridRange(b.count, job.chunks, chunk, begin, end);
+    if (job.fused) {
+        // Replay is complete. Capture the exceptions in parallel and bucket
+        // once, by final strip, rather than scanning every exception per strip.
+        for (U i = begin; i < end && !job.failure; ++i)
+            if (s.committed[i] & kGridLate) GridCaptureRecordDelta(job, i, chunk);
+        if (!job.failure) GridBucketChunk(job, chunk, begin, end);
+        return;
+    }
     for (U i = begin; i < end && !job.failure; ++i) {
         if (!job.incremental && i + kGridPrefetchNear < end) GridPrefetchNodes(b.record[i + kGridPrefetchNear]); // nodes are only read by a recompute
         if (i + kGridPrefetchFar < end) GridPrefetchRecord(job, b.record[i + kGridPrefetchFar]);
@@ -929,13 +1049,15 @@ void GridCapturePhase(GridJob& job, U chunk) {
     GRID_PROF_ADD(0, p0); GRID_PROF_MARK(p1);
     // Committed ordinals -> registry slots, split by worklist range. The registry hash is complete and read-only
     // during this dispatch; s.committed is read only by the build dispatch's finish chunks, after the join.
-    if (job.committedCount && !job.alignedList) {
+    if (job.committedCount && !job.alignedList && !job.mapped) {
         const OwnedArena& arena = *g_owned;
         GridRange(job.committedCount, job.chunks, chunk, begin, end);
         for (U ordinal = begin; ordinal < end; ++ordinal) {
-            if (arena.states[ordinal] != OwnedCommitted) continue;
-            const U slot = GridSlot(s, *job.next, arena.worklist[ordinal]);
-            if (slot < job.next->count) GridRaiseCommitted(s.committed[slot], ordinal + 1);
+            if (!job.map && arena.states[ordinal] != OwnedCommitted) continue;
+            const U slot = GridSlot(s, b, arena.worklist[ordinal]);
+            if (slot >= b.count) continue;
+            if (job.map) s.committed[slot] = ordinal + 1;
+            else GridRaiseCommitted(s.committed[slot], ordinal + 1);
         }
     }
     GRID_PROF_ADD(1, p1);
@@ -1079,7 +1201,13 @@ void GridFinishPhase(GridJob& job, U chunk) {
     for (U i = begin; i < end; ++i) {
         if (!b.record[i]) continue;
         if (!b.incarnation[i]) b.incarnation[i] = ++incarnation;
-        const U committed = job.alignedList ? (g_owned->states[i] == OwnedCommitted ? i + 1 : 0) : s.committed[i];
+        if (job.fused && !(s.committed[i] & kGridLate)) {
+            if (!GridStageMatches(job, i)) { GridFail(job); return; }
+            ++stat.committed;
+            continue;
+        }
+        const U ordinal = job.alignedList ? i + 1 : s.committed[i] & ~(kGridLate | kGridCheckNodes);
+        const U committed = ordinal && (job.fused || job.alignedList || job.map) && g_owned->states[ordinal - 1] != OwnedCommitted ? 0 : ordinal;
         bool direct = false;
         if (committed && g_owned) {
             const OwnedSlot& slot = g_owned->slots[committed - 1];
@@ -1241,6 +1369,40 @@ enum GridFallback : U { FallbackNone, FallbackFirst, FallbackRegistry, FallbackG
 // realistic fixture of the oracle (--grid-bench). Above it the next build or builds run in full, with exponential backoff.
 constexpr U kGridIncrementalMaxPercent = 35;
 struct GridBuildReport { U births, removed, reused, deactivations, removals, committed, fromRecord, changed, tallied; };
+void ClearGridTallies(GridStore& s) {
+    memset(s.stats, 0, static_cast<size_t>(s.chunks) * sizeof(GridChunkStat));
+    memset(s.stripMembers, 0, static_cast<size_t>(s.chunks) * kGridStrips * sizeof(U));
+    memset(s.stripRows, 0, static_cast<size_t>(s.chunks) * kGridStrips * sizeof(U));
+}
+void BeginGridStage(const OwnedArena& arena) {
+    if (!g_grid || !g_grid->incremental || !g_grid->incValid || g_grid->hold ||
+        g_grid->id[g_grid->current].count != arena.count || g_gridModel != arena.activationModel) return;
+    GridStore& s = *g_grid;
+    s.mapped = false;
+    const GridGeometry& prior = s.geometry;
+    const U grid = D(g_gridModel + 0xA4);
+    if (!grid || D(grid) != prior.nativeCells || D(grid + 8) != prior.shift || D(grid + 0x10) != prior.origin ||
+        D(grid + 0x14) != prior.maximum || D(grid + 0x24) != prior.scaleBits || D(V(0x1318038)) != prior.bumpBits ||
+        (arena.mxcsr & 0xFFC0u) != prior.mxcsr || arena.cw != prior.cw) return;
+    GridJob& job = g_nextGrid;
+    job.store = &s; job.old = &s.id[s.current]; job.next = &s.id[s.current ^ 1];
+    job.fused = true; job.failure = 0;
+    memset(job.reasons, 0, sizeof(job.reasons));
+    job.late = 0;
+    job.chunks = s.chunks; job.shift = prior.shift; job.stripHeight = s.liveStripHeight;
+    unsigned long bit;
+    job.stripBits = (job.stripHeight & (job.stripHeight - 1)) == 0 && _BitScanForward(&bit, job.stripHeight) ? bit : 32u;
+    job.alignedList = SameWords(arena.worklist, job.old->record, arena.count);
+    job.next->count = arena.count;
+    s.incValid = false; // partial tallies can only be consumed by this stage's successful join
+    s.denseDirty = true; // interrupted deltas can leave counts even outside the previous live strips
+    ClearGridTallies(s);
+}
+void BucketGridStage(U chunk) {
+    U begin, end;
+    GridRange(g_nextGrid.next->count, g_nextGrid.chunks, chunk, begin, end);
+    GridBucketChunk(g_nextGrid, chunk, begin, end);
+}
 // One build of `s`. shadow = diagnostic full rebuild into the shadow store: no process-wide accounting, no registry
 // sharing, never incremental. False = refusal or failed build (nothing published); `view` is written only on success.
 bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuildReport& report, GridView& view) {
@@ -1276,9 +1438,20 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     job.committedCount = g_stage && g_gridCommittedReady && g_owned && g_owned->count <= g_owned->slotCapacity ? g_owned->count : 0;
     // A primary registry is unique. When its order equals the worklist, ordinal == slot:
     // no hash probes, per-record atomic maximum or committed-array initialization.
-    job.alignedList = !g_binding.no_repeat && job.committedCount && job.committedCount == next.count &&
+    job.alignedList = job.committedCount && job.committedCount == next.count &&
         SameWords(g_owned->worklist, next.record, next.count);
-    if (!job.alignedList) memset(s.committed, 0, static_cast<size_t>(next.count) * sizeof(U));
+    const bool attempted = !shadow && g_nextGrid.store == &s;
+    job.fused = attempted && !g_nextGrid.failure && job.stable && job.committedCount == next.count &&
+        g_owned->valid && !g_parallelWords[ParallelSticky] && static_cast<U>(g_owned->cwNext) <= g_owned->slotCapacity &&
+        !memcmp(&geometry, &s.geometry, sizeof(geometry));
+    if (attempted) g_nextGrid.store = nullptr;
+    // A unique permutation needs just one hash pass. Keep the reverse map in
+    // committed[] and recheck this stage's commit state in GridFinishPhase.
+    job.map = !g_binding.no_ordinal_map && !job.fused && !job.alignedList && job.committedCount &&
+        job.committedCount == next.count && g_owned->unique && g_owned->valid && !shadow && s.incremental;
+    job.mapped = job.map && job.stable && s.mapped;
+    s.mapped = false;
+    if (!job.alignedList && !job.fused && !job.mapped) memset(s.committed, 0, static_cast<size_t>(next.count) * sizeof(U));
     const LONGLONG registryEnd = Now();
     job.incarnationBase = incarnationBase;
     job.stripHeight = (job.maximum + 1 + kGridStrips - 1) / kGridStrips;
@@ -1288,7 +1461,7 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     // registry slots, the same geometry and rounding, and a recent change share below the break-even.
     U reason = FallbackNone;
     if (s.incremental && !shadow) {
-        if (!s.incValid) reason = FallbackFirst;
+        if (!s.incValid && !job.fused) reason = FallbackFirst;
         else if (!job.stable) reason = FallbackRegistry;
         else if (memcmp(&geometry, &s.geometry, sizeof(geometry)) != 0) reason = FallbackGeometry;
         else if (s.hold) { --s.hold; reason = FallbackShare; }
@@ -1299,19 +1472,17 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     // different strip geometry voids it, so the map is cleared whole (rare; never on the normal path).
     bool anyLive = false;
     for (const bool live : s.stripLive) anyLive |= live;
-    if (s.denseDirty || (anyLive && (s.liveStripHeight != job.stripHeight || s.liveShift != job.shift))) {
+    if (!job.fused && (s.denseDirty || (anyLive && (s.liveStripHeight != job.stripHeight || s.liveShift != job.shift)))) {
         memset(s.dense, 0, static_cast<size_t>(s.cap.cells) * sizeof(U));
         if (s.cnt) memset(s.cnt, 0, static_cast<size_t>(s.cap.cells) * sizeof(U));
         memset(s.stripLive, 0, sizeof(s.stripLive));
     }
     s.denseDirty = true; // from here the map holds tallies; only a completed publication clears this
-    memset(s.stats, 0, static_cast<size_t>(job.chunks) * sizeof(GridChunkStat));
-    memset(s.stripMembers, 0, static_cast<size_t>(job.chunks) * kGridStrips * sizeof(U));
-    memset(s.stripRows, 0, static_cast<size_t>(job.chunks) * kGridStrips * sizeof(U));
+    if (!job.fused) ClearGridTallies(s);
     const U captureUs = Microseconds(Now() - captureStart);
     if (!shadow) { g_gridWords[GridCaptureUs] += captureUs; g_parallelWords[ParallelCaptureUs] += captureUs; }
     LONGLONG verifyTicks = 0;
-    GridDispatch(job, GridPhaseCapture, job.chunks);
+    if (!job.fused || g_nextGrid.late) GridDispatch(job, GridPhaseCapture, job.chunks);
     if (!job.failure) {
         U births = 0;
         for (U c = 0; c < job.chunks; ++c) { s.stats[c].birthBase = births; births += s.stats[c].births; }
@@ -1320,6 +1491,19 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
             next.memberships = job.members;
             GridDispatch(job, GridPhaseBuild, job.tasks + job.chunks);
             if (!job.failure) { s.offsets[job.rows] = job.members; next.occupied = job.rows; }
+        }
+    }
+    if (job.fused && job.failure) {
+        // An opaque callback changed another ordinal's prediction. Scratch
+        // was never published; rebuild only the grid, never rerun movement.
+        return GridBuild(s, manager, false, incarnationBase, report, view);
+    }
+    if (!shadow && g_stage && g_owned && g_owned->fused && s.incremental && g_binding.use_grid_fusion) {
+        ++g_repeat[job.fused ? GridFusedStages : GridFusedFallbacks];
+        if (job.fused) {
+            g_repeat[GridFusedRecords] += next.count - g_nextGrid.late;
+            g_repeat[GridLateRecords] += g_nextGrid.late;
+            for (U i = 0; i < GridReasonWordCount; ++i) g_gridReasons[i] += g_nextGrid.reasons[i];
         }
     }
     if (!job.failure && !shadow && g_binding.verify_grid) {
@@ -1355,6 +1539,9 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     }
     if (job.failure) return false;
     s.regValid = true;
+    s.mapped = job.map;
+    if (!shadow && !g_binding.no_ordinal_map && s.incremental && job.committedCount && !job.alignedList && !job.fused)
+        ++g_gridMap[job.mapped ? GridMapUses : GridMapFallbacks];
     s.denseDirty = false; s.liveStripHeight = job.stripHeight; s.liveShift = job.shift;
     for (U k = 0; k < kGridStrips; ++k) s.stripLive[k] = k < job.strips && job.stripRows[k] != 0;
     if (s.incremental) { // the next build may patch: counts, rectangles, totals and geometry all describe this publication
@@ -2379,7 +2566,7 @@ __declspec(noinline) void OwnedRaiseFault(OwnedCurrent& current) {
     __except(OwnedFilter(current, GetExceptionInformation())) {}
 }
 bool CwStillMatches(const OwnedArena& arena, U a, U info);
-void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals);
+void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned char* work = nullptr);
 // Only cache the path that bypassed 7F0FCE (sweep/resolve). With no owner, B4=0 and
 // empty scratch, 81AE40 returns before consulting geometry or any live predicate.
 // 7F114C still samples mutable heights; compare the actual native result, not a
@@ -2430,10 +2617,12 @@ bool OwnedRunEntity(OwnedArena& arena, OwnedParticipant& participant, U index) {
         arena.states[index] = OwnedRefused; return true;
     }
     slot.active = B(a + 0xA1) != 0; slot.wrapper = B(a + 0xEC) == 1; slot.classWrapper = D(a) == V(0x132BA04);
-    // The private receiver keeps the whole prefix; the slot keeps only the audited live-in guard footprint.
+    // A unique receiver cannot be mutated by another kernel. Until this call
+    // returns all links, callbacks and child writes are behind the join.
+    const bool narrow = arena.narrow && !arena.Excluded(a) && !arena.predicateLinkByte[classIndex];
     const unsigned char* const live = static_cast<const unsigned char*>(P(a));
     unsigned char* const work = participant.work;
-    memcpy(work, live, kOwnedPrefix);
+    if (narrow) GatherReceiver(work, live); else memcpy(work, live, kOwnedPrefix);
     GatherGuard(slot, live);
     slot.inputLatch = live[0x5EC];
     slot.readsPredicate = slot.active && arena.predicate67C[classIndex];
@@ -2494,8 +2683,19 @@ bool OwnedRunEntity(OwnedArena& arena, OwnedParticipant& participant, U index) {
     }
     slot.reason = 0; slot.detail = 0;
     slot.services = current.services; slot.serviceCount = current.serviceCount;
-    GatherOutput(slot, work);
     slot.resultLatches[0] = work[0x5EC]; slot.resultLatches[1] = work[0x5ED];
+    // Moving results cannot hit the stationary cache. Only the post-store
+    // pose is retained: a revocation gathers the full result before undo.
+    if (narrow && !Raw<U>(work + 0x10) &&
+        (!arena.reuse || slot.classWrapper || (slot.active && ((slot.services >> 8) & 15) == Sweep)) &&
+        (!slot.classWrapper || CwStillMatches(arena, a, children ? arena.cwInfo[index] : 0))) {
+        memcpy(slot.output + PackedOffset(kOutputSpans, 0x48), work + 0x48, 16);
+        memcpy(slot.output + PackedOffset(kOutputSpans, 0x64), work + 0x64, 4);
+        arena.states[index] = OwnedVerified;
+        StoreVerified(arena, index, participant.stores, work);
+        if (arena.states[index] != OwnedVerified) { ++participant.narrow; return true; }
+    }
+    GatherOutput(slot, work);
     // The child gate reads only vptrs; relocation never targets a class wrapper. A +4 predicate
     // still needs an ordinal guard because an earlier child's owner unlink can splice its neighbour.
     if (!g_binding.single_pass && !g_binding.no_worker_stores && arena.Excluded(a)) slot.detail = OwnerDuplicate;
@@ -2523,7 +2723,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
             acquired.second[1] = acquired.second[2] = acquired.second[3] = 0;
             acquired.third[1] = acquired.third[2] = acquired.third[3] = 0;
             acquired.maximum = 0;
-            acquired.hits = acquired.misses = 0;
+            acquired.hits = acquired.misses = acquired.narrow = 0;
             acquired.cpu100ns = acquired.cpuAtMaximum100ns = 0;
             acquired.computed = acquired.refused = acquired.chunks = acquired.inlineChunks = acquired.chunkTimeUs = 0;
             memset(acquired.histogram, 0, sizeof(acquired.histogram));
@@ -2572,8 +2772,11 @@ void __fastcall OwnedChunk(void* context, U chunk) {
                 }
                 if (!OwnedRunEntity(arena, *participant, i)) break;
                 const unsigned char state = arena.states[i];
-                if (state == OwnedComputed || state == OwnedVerified) ++computed; else if (state == OwnedRefused) ++refused;
+                if (state == OwnedRefused) ++refused;
+                else if (state != OwnedSkipped) ++computed;
                 if (arena.fused && state == OwnedVerified) StoreVerified(arena, i, participant->stores);
+                if (g_nextGrid.store && arena.states[i] < OwnedStored && arena.states[i] != OwnedCommitted)
+                    GridStageRecord(i, participant->lane, nullptr, false);
             }
         }
     } __finally {
@@ -2604,6 +2807,7 @@ void __fastcall OwnedPump(void* context, U) {
     OwnedArena& arena = *static_cast<OwnedArena*>(context);
     U chunk = static_cast<U>(_InterlockedIncrement(&arena.nextChunk) - 1);
     if (chunk >= arena.chunks || g_parallelWords[ParallelSticky]) return;
+    const LONGLONG entered = Now();
     const ULONGLONG start = ThreadCpu100ns();
     do {
         OwnedChunk(context, chunk);
@@ -2612,6 +2816,7 @@ void __fastcall OwnedPump(void* context, U) {
     const LONGLONG done = Now();
     const ULONGLONG end = ThreadCpu100ns();
     if (g_ownedEpoch == arena.epoch && g_ownedParticipant) {
+        if (!g_ownedParticipant->started) g_ownedParticipant->started = entered;
         g_ownedParticipant->finished = done;
         if (end >= start) g_ownedParticipant->runCpu += end - start;
     }
@@ -2731,7 +2936,7 @@ void WarmOwnedClones(U model) {
 }
 // 811ED0 unsplices the +A8 nodes; 7EFA80 prepends them row-major. Compare the *actual*
 // +18 head pointers, not a rectangle inferred from the input pose (which can be stale).
-U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& cells) {
+U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& cells, CoverRect& r) {
     constexpr U serial = OwnedStoredRelink + kTileTasks;
     const U grid = D(D(GuardWord<0x28>(slot) + 8) + 0xA4);
     const U heads = D(grid), shift = D(grid + 8);
@@ -2739,7 +2944,7 @@ U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& c
     const U nodes = GuardWord<0xA8>(slot);
     cells.oldCount = D(slot.entity + 0xAC);
     if (shift >= 32 || geometry.maximum >= (1u << shift)) return serial;
-    const CoverRect r = CoverRecord(std::bit_cast<float>(OutputWord<0x48>(slot)),
+    r = CoverRecord(std::bit_cast<float>(OutputWord<0x48>(slot)),
         std::bit_cast<float>(OutputWord<0x50>(slot)), std::bit_cast<float>(GuardWord<0x58>(slot)),
         GuardByte<0x5C>(slot) == 1, geometry);
     if (r.top > r.bottom || r.left > r.right) return cells.oldCount ? serial : OwnedStored;
@@ -2823,12 +3028,13 @@ template<bool undo> void CountStore(const OwnedSlot& slot, U state, StoreTotals&
     if (GuardWord<0x628>(slot)) (slot.wrapper ? totals.parkedWrap : totals.parkedDirect) += n;
     totals.skipped += n * (slot.active && (state == OwnedStored || state == OwnedCommitted));
 }
-void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals) {
+void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned char* work) {
     if (arena.states[i] != OwnedVerified) return;
     OwnedSlot& slot = arena.slots[i];
-    if (slot.detail == OwnerDuplicate || OutputWord<0x10>(slot)) return;
+    if (slot.detail == OwnerDuplicate || (!work && OutputWord<0x10>(slot))) return;
     if (!arena.fused && arena.Excluded(slot.entity)) { slot.detail = OwnerChild; return; }
     StoredCells cells{};
+    CoverRect rect{};
     U state = OwnedStored;
     if (slot.active) {
         // MOVE emits exactly one unlink pair and one insert pair, then WRAP may query.
@@ -2836,13 +3042,14 @@ void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals) {
         if (n < 4 || (slot.services & 0xFF) != (UnlinkGrid | (UnlinkOwner << 4))) return;
         const U last = n - ((slot.services >> (4 * (n - 1))) == WrapperQuery);
         if (((slot.services >> (4 * (last - 2))) & 0xFF) != (InsertOwner | (InsertGrid << 4))) return;
-        state = StoredGridState(arena, slot, cells);
+        state = StoredGridState(arena, slot, cells, rect);
     } else if (slot.serviceCount && (slot.serviceCount != 1 || slot.services != WrapperQuery)) return;
 
     CountStore<false>(slot, state, totals);
     if (arena.fused) {
         const StoreUndo undo = SaveUndo(slot);
-        if (arena.repeat[i] == 2) {
+        if (work) StoreReceiver(static_cast<unsigned char*>(P(slot.entity)), work, slot.wrapper);
+        else if (arena.repeat[i] == 2) {
             // Reapply transient outputs (including +F0, latches and WRAP) even if
             // the producer refreshed them. Recompute the live grid pair above.
             CommitOwnedFields<true>(slot);
@@ -2864,6 +3071,7 @@ void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals) {
     // OwnedReason proves +10/+18 null. 811D50 only clears +98; 7EFDD0 is a no-op.
     if (slot.active) *static_cast<U*>(P(slot.entity + 0x98)) = 0;
     if (g_binding.use_spatial_census) memcpy(slot.guard, &cells, sizeof(cells));
+    if (g_nextGrid.store) GridStageRecord(i, g_ownedParticipant->lane, slot.active ? &rect : nullptr, true);
     if (state == OwnedStored && g_quiet && !g_binding.use_spatial_census) state = OwnedCommitted;
     if (arena.fused && arena.cwInfo) {
         if (slot.classWrapper && arena.cwInfo[i]) state |= kParent;
@@ -2965,8 +3173,17 @@ void JoinFused(OwnedArena& arena) {
         const U entity = arena.worklist[i];
         OwnedSlot& slot = arena.slots[i];
         if (state & kWorld) {
+            const bool submitted = (arena.touched[entity >> 15] & (1u << ((entity >> 10) & 31))) != 0;
+            if (submitted && g_nextGrid.store && !g_nextGrid.failure) {
+                GridStore& grid = *g_nextGrid.store;
+                const U id = g_nextGrid.alignedList ? i : GridSlot(grid, *g_nextGrid.old, entity);
+                if (!(grid.committed[id] & kGridLate)) {
+                    grid.committed[id] |= kGridLate | kGridCheckNodes;
+                    ++g_nextGrid.reasons[GridLateChild];
+                }
+            }
             if (!arena.Excluded(entity)) {
-                if (arena.touched[entity >> 15] & (1u << ((entity >> 10) & 31))) ++g_fusion[FusionEarlyChildren];
+                if (submitted) ++g_fusion[FusionEarlyChildren];
                 continue;
             }
             slot.detail = OwnerChild;
@@ -3007,19 +3224,24 @@ void PrepareOwned(U manager) {
     }
     const bool stores = !g_binding.single_pass && !g_binding.no_worker_stores;
     arena.fused = stores && !g_binding.no_fused_stores && g_cwMode != 1 && !g_relinkMode && !g_binding.grid_window;
+    bool unique = true;
+    if (g_grid && g_grid->mapped && (g_grid->id[g_grid->current].count != arena.count ||
+        !SameWords(P(arena.list), arena.worklist, arena.count))) g_grid->mapped = false;
     if (stores) {
         memset(arena.excluded, 0, sizeof(arena.excluded));
         memset(arena.touched, 0, sizeof(arena.touched));
         for (U i = 0; i < arena.count; ++i) {
             const U a = arena.worklist[i] = D(arena.list + 4 * i);
-            if (arena.Touch(a)) arena.Exclude(a); // exclude *all* occurrences, including the first
+            if (arena.Touch(a)) { unique = false; arena.Exclude(a); } // exclude *all* occurrences, including the first
         }
     } else memcpy(arena.worklist, P(arena.list), arena.count * sizeof(U));
+    arena.unique = stores && unique;
     memset(arena.states, OwnedUnprocessed, arena.count);
     arena.mxcsr = _mm_getcsr();
     unsigned short cw; __asm { fnstcw cw }
     arena.cw = cw; arena.owner = GetCurrentThreadId();
-    arena.reuse = arena.fused && !g_binding.no_repeat && !g_binding.use_spatial_census;
+    arena.reuse = arena.fused && g_binding.use_repeat && !g_binding.use_spatial_census;
+    arena.narrow = arena.fused && !g_binding.no_narrow_stores;
     const U participants = arena.participantsCount;
     U size = arena.count / (participants * 32);
     // Cached runs and sweep-heavy runs have different costs; bound the last
@@ -3048,7 +3270,7 @@ void PrepareOwned(U manager) {
         OwnedParticipant& p = *arena.participants[i];
         p.ctx->sweep.fp = p.ctx->resolve.fp = p.ctx->env.fp = {arena.mxcsr, arena.cw};
         p.maximum = 0; p.cpu100ns = p.cpuAtMaximum100ns = 0;
-        p.finished = 0; p.runCpu = 0;
+        p.started = p.finished = 0; p.runCpu = 0;
     }
     const U workerUs = Microseconds(Now() - fpStart);
     const U prepareUs = Microseconds(Now() - begin);
@@ -3060,6 +3282,7 @@ void PrepareOwned(U manager) {
     g_ownedPhase[OwnedPhaseListEntities] += arena.count;
     if (!ready) { ++g_ownedLoad[OwnedLoadModelChanges]; arena.failureReason = OwnedNeedsSweep; return; }
     arena.valid = true;
+    if (unique && arena.fused && g_binding.use_grid_fusion) BeginGridStage(arena);
     const LONGLONG kernel = Now();
     g_parallelInFlight = 1;
     // Grid chains, child operations and service publication remain behind the join.
@@ -3087,11 +3310,23 @@ void PrepareOwned(U manager) {
         (std::min)(arena.chunkSize, arena.count));
     // Fold the per-participant chunk accounting (acquired participants only; the rest were reset or never ran).
     U computed = 0, refused = 0, chunkTimeUs = 0;
+    U minChunks = arena.chunks, maxChunks = 0, busy = 0, owner = 0;
     for (U i = 0; i < (std::min)(participants, static_cast<U>(arena.nextParticipant)); ++i) {
         const OwnedParticipant& p = *arena.participants[i];
         computed += p.computed; refused += p.refused; chunkTimeUs += p.chunkTimeUs;
         g_repeat[RepeatHits] += p.hits;
         g_repeat[RepeatMisses] += p.misses;
+        if (arena.narrow) {
+            g_repeat[NarrowStores] += p.narrow;
+            g_repeat[NarrowFallbacks] += p.computed + p.refused - p.narrow;
+        }
+        if (p.started) {
+            const U active = Microseconds(p.finished - p.started);
+            busy += active;
+            if (p.isOwner) owner = active;
+            minChunks = (std::min)(minChunks, p.chunks + p.inlineChunks);
+            maxChunks = (std::max)(maxChunks, p.chunks + p.inlineChunks);
+        }
         last = (std::max)(last, p.finished);
         g_repeat[RepeatCpuUs] += static_cast<U>(p.runCpu / 10);
         g_parallelWords[ParallelChunks] += p.chunks; g_parallelWords[ParallelInlineChunks] += p.inlineChunks;
@@ -3099,6 +3334,13 @@ void PrepareOwned(U manager) {
     }
     if (arena.fused) {
         const U poolUs = Microseconds(joined - kernel), workUs = Microseconds(last - kernel);
+        const U lanes = (std::min)(participants, arena.chunks);
+        g_repeat[PumpCapacityUs] += lanes * poolUs;
+        g_repeat[PumpIdleUs] += lanes * poolUs - busy;
+        g_repeat[PumpOwnerUs] += owner;
+        g_repeat[PumpOwnerIdleUs] += poolUs - owner;
+        g_repeat[PumpMinChunks] += static_cast<U>(arena.nextParticipant) < lanes ? 0 : minChunks;
+        g_repeat[PumpMaxChunks] += maxChunks;
         g_repeat[RepeatPoolUs] += workUs;
         g_repeat[RepeatBarrierUs] += poolUs - workUs;
         g_repeat[RepeatJoinUs] += elapsed - poolUs;
@@ -3462,6 +3704,10 @@ void __fastcall RelinkTiles(void* context, U task) {
     __asm { fldcw savedCw }
     _mm_setcsr(saved);
 }
+void __fastcall RelinkAndBucket(void* context, U task) {
+    if (task < kTileTasks) RelinkTiles(context, task);
+    else BucketGridStage(task - kTileTasks);
+}
 inline LONGLONG TickPart(U part, U records, LONGLONG begin) {
     const LONGLONG end = Now();
     g_tickPass[part] += records;
@@ -3492,16 +3738,31 @@ U ScheduleStored(OwnedArena& arena, U& entities, LONGLONG& edge) {
         tail = i + 1;
         arena.touched[i] = 0;
     }
+    if (g_nextGrid.store && !g_nextGrid.failure) {
+        U* const reasons = g_nextGrid.reasons;
+        for (U c = 0; c < g_nextGrid.chunks; ++c) {
+            const GridChunkStat& stat = g_nextGrid.store->stats[c];
+            reasons[GridWorldCandidates] += stat.world;
+            reasons[GridLateInactive] += stat.inactive;
+            reasons[GridLateUncommitted] += stat.uncommitted;
+            reasons[GridLateInvalid] += stat.invalid;
+        }
+        g_nextGrid.late = reasons[GridLateChild] + reasons[GridLateInactive] + reasons[GridLateUncommitted] + reasons[GridLateInvalid];
+    }
+    const bool bucket = g_nextGrid.store && !g_nextGrid.failure && !g_nextGrid.late;
     edge = TickPart(TickWalk, arena.count, edge);
     const LONGLONG start = edge;
     if (batch.workers) {
         g_parallelInFlight = 1;
         if (g_binding.dispatch)
-            g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&RelinkTiles)), kTileTasks, &batch);
+            g_binding.dispatch(g_binding.pool, Address(reinterpret_cast<void*>(&RelinkAndBucket)),
+                kTileTasks + (bucket ? g_nextGrid.chunks : 0), &batch);
         else for (U i = 0; i < kTileTasks; ++i) RelinkTiles(&batch, i);
         g_parallelInFlight = 0;
         edge = TickPart(TickWorkerRelinks, batch.workers, edge);
     }
+    if (bucket && (!batch.workers || !g_binding.dispatch))
+        for (U c = 0; c < g_nextGrid.chunks; ++c) BucketGridStage(c);
     if (batch.owner) {
         RelinkTiles(&batch, kTileTasks);
         edge = TickPart(TickOwnerRelinks, batch.owner, edge);
@@ -3811,6 +4072,8 @@ bool Start(const Binding& binding) {
     memset(g_tickPass, 0, sizeof(g_tickPass));
     memset(g_fusion, 0, sizeof(g_fusion));
     memset(g_repeat, 0, sizeof(g_repeat));
+    memset(g_gridReasons, 0, sizeof(g_gridReasons));
+    memset(g_gridMap, 0, sizeof(g_gridMap));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -4053,6 +4316,7 @@ U __fastcall Stage(void* manager) {
     const LONGLONG dispatchStart = Now();
     const U namedBefore = NamedStageUs();
     g_gridValid = false; g_gridCommittedReady = false; // publication occurs only after replay
+    g_nextGrid.store = nullptr;
     if (g_shadowEnabled) {
         __try { kntwr_sweep::Activate(D(D(m)+8)); }
         __except(EXCEPTION_EXECUTE_HANDLER) { /* Before records a failed capture without changing gameplay. */ }
@@ -4257,6 +4521,7 @@ U __fastcall Stage(void* manager) {
         g_stagingActive = false;
         g_stageEntity = g_stageOrdinal = 0;
         g_parallelInFlight = 0;
+        g_nextGrid.store = nullptr;
         if (g_owned) g_owned->valid = false;
     }
     return end;
@@ -4291,12 +4556,14 @@ bool SampleSpatial(U words[SpatialWordCount], U replay[ReplayPhaseWordCount]) {
 void SampleOwned(U words[OwnedWordCount]) { memcpy(words, g_ownedWords, sizeof(g_ownedWords)); }
 void SampleOwnedDetails(U words[OwnedDetailWordCount]) { memcpy(words, g_ownedDetails, sizeof(g_ownedDetails)); }
 void SampleOwnedPhase(U words[OwnedPhaseWordCount], U stores[StoreWordCount], U tick[TickPassWordCount], U fusion[FusionWordCount],
-                      U repeat[RepeatWordCount]) {
+                      U repeat[RepeatWordCount], U gridReasons[GridReasonWordCount], U gridMap[GridMapWordCount]) {
     memcpy(words, g_ownedPhase, sizeof(g_ownedPhase));
     if (stores) memcpy(stores, g_storeWords, sizeof(g_storeWords));
     if (tick) memcpy(tick, g_tickPass, sizeof(g_tickPass));
     if (fusion) memcpy(fusion, g_fusion, sizeof(g_fusion));
     if (repeat) memcpy(repeat, g_repeat, sizeof(g_repeat));
+    if (gridReasons) memcpy(gridReasons, g_gridReasons, sizeof(g_gridReasons));
+    if (gridMap) memcpy(gridMap, g_gridMap, sizeof(g_gridMap));
 }
 void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, sizeof(g_ownedLoad)); }
 U StorageBytes() { return g_storageBytes; }
