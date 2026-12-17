@@ -7,6 +7,7 @@
 #include "native_formation_solver.h"
 
 #include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -154,7 +155,9 @@ struct Workspace {
     // Immutable row-fill description while the synchronous dispatcher is running.
     uint32_t rowM, rowStride, rowBlocks;
     float rowZero, rowOne, rowWeight, rowDefault;
-    bool rowOwned;
+    bool rowOwned, targets;
+    float facing[kMaxM];
+    uint8_t moved[(kMaxM+7)/8]; // list blocks whose slot order changed on swap-removal
     uint8_t rowDone[kS / 4];
 };
 static_assert(sizeof(Workspace) <= 12u * 1024u * 1024u, "workspace budget");
@@ -208,7 +211,21 @@ bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
             if (a < m && w.manPtr[a]) {
                 const __m128 bx = _mm_set1_ps(w.gmx[a]), bz = _mm_set1_ps(w.gmz[a]);
                 const __m128 b0 = _mm_set1_ps(w.gt0[a]), b1 = _mm_set1_ps(w.gt1[a]);
-                for (uint32_t s0 = 0; s0 < S; s0 += 4) {
+                if (w.targets) {
+                    // 5280D0: double distance outside the firing arc, then
+                    // square the rounded distance (not the original d²).
+                    const auto facing = _mm_set1_ps(w.facing[a]);
+                    for (uint32_t s0 = 0; s0 < S; s0 += 4) {
+                        const auto dx = _mm_sub_ps(_mm_load_ps(w.gsx+s0), bx);
+                        const auto dz = _mm_sub_ps(_mm_load_ps(w.gsz+s0), bz);
+                        const auto d = _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(dx,dx),_mm_mul_ps(dz,dz)));
+                        const auto inv = _mm_div_ps(vo, d);
+                        const auto dot = _mm_add_ps(_mm_mul_ps(b1,_mm_mul_ps(inv,dz)),_mm_mul_ps(b0,_mm_mul_ps(inv,dx)));
+                        const auto penalty = _mm_and_ps(_mm_cmpgt_ps(d,vz),_mm_cmpgt_ps(facing,dot));
+                        const auto distance = Select(penalty,_mm_add_ps(d,d),d);
+                        _mm_store_ps(row+s0,_mm_mul_ps(distance,distance));
+                    }
+                } else for (uint32_t s0 = 0; s0 < S; s0 += 4) {
                     const __m128 c = PairCostPs(_mm_load_ps(w.gsx + s0), _mm_load_ps(w.gsz + s0),
                                                bx, bz, b0, b1, vz, vo, vw);
                     _mm_store_ps(row + s0, Select(
@@ -273,6 +290,32 @@ void Gather(Workspace& w, const Env& env, const Entry12* e, uint32_t m) {
             w.slot[i].z = out[2];
         }
     }
+}
+
+bool GatherTargets(Workspace& w, const Env& env, const Entry12* e, uint32_t m) {
+    auto real = [](uint32_t address) { return *reinterpret_cast<const float*>(address); };
+    auto word = [](uint32_t address) { return *reinterpret_cast<const uint32_t*>(address); };
+    for (uint32_t i = 0; i < m; ++i) {
+        const uint32_t a = e[i].man, b = e[i].slot;
+        if (!b) return false;
+        w.hasSlot[i] = 1;
+        w.slot[i] = {real(b+0x48),real(b+0x50)};
+        if (!std::isfinite(w.slot[i].x) || !std::isfinite(w.slot[i].z)) return false;
+        w.manPtr[i] = a;
+        w.curMan[i] = a ? int32_t(i) : -1;
+        if (!a) continue; // more targets than shooters
+        const uint32_t pose = word(a+0x388), unit = word(a+0x1F0);
+        if (!pose || !unit) return false;
+        w.man[i] = {real(a+0x48),real(a+0x50),real(pose+0x668),real(pose+0x66C)};
+        if (!std::isfinite(w.man[i].x) || !std::isfinite(w.man[i].z)) return false;
+        if (word(unit+0xDC0) == 14) w.facing[i] = env.angleTable[2*4096+1];
+        else {
+            const uint32_t weapon = word(unit+0xE30);
+            if (!weapon) return false;
+            w.facing[i] = real(weapon+0x64);
+        }
+    }
+    return true;
 }
 
 // The worker form gathers the same SoA without dereferencing a native object. Entry ids are 1-based; zero is null.
@@ -464,7 +507,7 @@ constexpr uint32_t kNoAccept = 0xFFFFFFFFu;
 // native-equivalent 0x5281D0 call count of every scanned candidate up to and including the accepted one.  Per-lane IEEE ops only (add,
 // ordered signalling greater-than == CMPPS lt with swapped operands, the same predicate _mm_cmpgt_ps compiles to); no FMA, no
 // reassociation: the decision is bit-for-bit the scalar `orig > nB + nA`.
-template <bool Tel>
+template <bool Tel, bool Indexed>
 __forceinline uint32_t ScanSse(const Workspace& w, const float* rowT, const float* rowTT, uint32_t ln, float thr, float cA, bool wSlot,
                                bool wmNon, uint32_t& evals, uint32_t first) {
     const __m128 vthr = _mm_set1_ps(thr), vcA = _mm_set1_ps(cA);
@@ -475,7 +518,8 @@ __forceinline uint32_t ScanSse(const Workspace& w, const float* rowT, const floa
         if (!actBits) continue;
         const uint32_t* const ps = w.lslot + u0;
         const uint32_t* const pm = w.lman + u0;
-        const __m128 nB = _mm_set_ps(rowT[ps[3]], rowT[ps[2]], rowT[ps[1]], rowT[ps[0]]);     // worst's man at slot o
+        const __m128 nB = Indexed && !w.moved[u0/8] ? _mm_load_ps(rowT+u0) :
+            _mm_set_ps(rowT[ps[3]], rowT[ps[2]], rowT[ps[1]], rowT[ps[0]]);
         const __m128 nA = _mm_set_ps(rowTT[pm[3]], rowTT[pm[2]], rowTT[pm[1]], rowTT[pm[0]]); // man o at the worst's slot
         const __m128 orig = _mm_add_ps(cB, vcA);      // cB + cA
         const __m128 sum = _mm_add_ps(nB, nA);        // nB + nA
@@ -496,7 +540,7 @@ __forceinline uint32_t ScanSse(const Workspace& w, const float* rowT, const floa
 // dispatched (Workspace::avx2).  Not inlined on purpose: the 256-bit state is dirtied only inside, and the explicit VZEROUPPER keeps the
 // legacy-SSE scalar PairCost code of the caller free of transition penalties.  Needs 32-byte aligned SoA arrays and eight readable lanes
 // past ln (kPad; RunSimd pads to a multiple of eight).
-template <bool Tel>
+template <bool Tel, bool Indexed>
 __declspec(noinline) uint32_t ScanAvx2(const Workspace& w, const float* rowT, const float* rowTT, uint32_t ln, float thr, float cA,
                                        bool wSlot, bool wmNon, uint32_t& evals, uint32_t first) {
     const __m256 vthr = _mm256_set1_ps(thr), vcA = _mm256_set1_ps(cA), vzero = _mm256_setzero_ps();
@@ -506,7 +550,10 @@ __declspec(noinline) uint32_t ScanAvx2(const Workspace& w, const float* rowT, co
         const __m256 act = _mm256_cmp_ps(vthr, cB, _CMP_GT_OS);
         const int actBits = _mm256_movemask_ps(act);
         if (!actBits) continue;
-        const __m256 nB = _mm256_mask_i32gather_ps(vzero, rowT, _mm256_load_si256(reinterpret_cast<const __m256i*>(w.lslot + u0)), act, 4);
+        // An active man has id < m, so even the last partial 8-lane
+        // load can only overlap the sentinel row. Ineligible lanes are masked.
+        const __m256 nB = Indexed && !w.moved[u0/8] ? _mm256_loadu_ps(rowT+u0) :
+            _mm256_mask_i32gather_ps(vzero, rowT, _mm256_load_si256(reinterpret_cast<const __m256i*>(w.lslot + u0)), act, 4);
         const __m256 nA = _mm256_mask_i32gather_ps(vzero, rowTT, _mm256_load_si256(reinterpret_cast<const __m256i*>(w.lman + u0)), act, 4);
         const __m256 orig = _mm256_add_ps(cB, vcA);   // cB + cA
         const __m256 sum = _mm256_add_ps(nB, nA);     // nB + nA
@@ -562,7 +609,7 @@ void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool o
 // Tel = count Totals::evals / scans (hoisted out of the loop at compile time: two instantiations, no per-iteration branch).
 // Preconditions (checked by the caller): limit == 0, all MXCSR exception masks set, def/nos >= -FLT_MAX (so -inf is a safe
 // "not eligible" key), pairWeight >= 0 (so every PairCost >= 0 or NaN).  Writes w.curMan / w.cost (entry indexed) and Totals.
-template <bool Avx2, bool Tel, bool Prune = false>
+template <bool Avx2, bool Tel, bool Prune = false, bool Indexed = false>
 void RunSimd(Workspace& w, const Env& env, const float def, const float nos, const uint32_t m, const float thr, Totals& tot) {
     const float kNegInf = -std::numeric_limits<float>::infinity();
     const float kPosInf = std::numeric_limits<float>::infinity();
@@ -583,7 +630,10 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         const bool mnNon = w.curMan[i] >= 0, hs = w.hasSlot[i] != 0;
         float c = def;
         if (mnNon) {
-            if (hs) { if constexpr (Tel) ++evals; c = PairCost(man[w.curMan[i]], slot[i], vzs, vos, vws); }
+            if (hs) {
+                if constexpr (Tel) ++evals;
+                c = w.targets ? T[i*S+i] : PairCost(man[w.curMan[i]], slot[i], vzs, vos, vws);
+            }
             else c = nos;
         }
         lcost[i] = c;
@@ -635,6 +685,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
     // prefix T is contiguous, and nA >= 0, so reject whole blocks without
     // gathering either permutation. Retain exact list order thereafter.
     uint32_t ordered = m & ~7u;
+    if constexpr (Indexed) std::memset(w.moved,0,m8/8);
     uint32_t ln = m, iter = 0, done = 0, swaps = 0, removals = 0, scans = 0;
     for (;;) {                                               // 0x502887 with limit == 0
         if (ln == 0) { done = 1; ++iter; break; }            // 0x502BC2
@@ -649,9 +700,9 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         bool swapped = false;
         if (thr > cA) {                                      // 0x502910 first-improvement pass
             leff[widx] = kPosInf;                            // the worst is not its own candidate; rewritten below however the iteration ends
-            const float* const rowT = T + static_cast<size_t>(wm) * S;     // man wm at slot s (row of def when wm is the null id)
+            float* const rowT = T + static_cast<size_t>(wm) * S;
             const float* const rowTT = TT + static_cast<size_t>(W) * S;    // man a at slot W (row of def when W has no slot)
-            uint32_t oPos;
+            uint32_t oPos = kNoAccept;
             uint32_t first = 0;
             if constexpr (Prune) {
                 const auto base = _mm_set1_ps(cA), limit = _mm_set1_ps(thr);
@@ -662,8 +713,8 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                     if (_mm_movemask_ps(_mm_or_ps(p, q))) break;
                 }
             }
-            if constexpr (Avx2) oPos = ScanAvx2<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
-            else oPos = ScanSse<Tel>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
+            if constexpr (Avx2) oPos = ScanAvx2<Tel,Indexed>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
+            else oPos = ScanSse<Tel,Indexed>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
             if (oPos != kNoAccept) {
                 // 0x5029DF accept: exchange the men and recost both entries.  The recost values ARE the table entries the scan just compared
                 // (T[wm][O] = rowT[O], T[om][W] = rowTT[om]; the packed fill executes the scalar PairCost's IEEE operations per lane), so
@@ -698,6 +749,9 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
             w.curMan[W] = wmNon ? static_cast<int32_t>(wm) : -1;
             w.cost[W] = lcost[widx];
             const uint32_t last = ln - 1;
+            // Swaps exchange men, never slots. A removal dirties only the
+            // containing block; all other blocks retain direct table indexing.
+            if constexpr (Indexed) w.moved[widx/8] = 1;
             if constexpr (Prune) {
                 if (widx < ordered) ordered = widx & ~7u;
                 if (last < ordered) ordered = last & ~7u;
@@ -766,7 +820,7 @@ FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, con
 Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, const float* ctx, Entry12* begin,
                   Entry12* end, uint32_t limit, float thr, uint32_t* eax, Counters* counters,
                   const Snapshot* snapshot = nullptr,
-                  CostRowDispatcher dispatch = nullptr, void* dispatchContext = nullptr, bool owned = false) {
+                  CostRowDispatcher dispatch = nullptr, void* dispatchContext = nullptr, bool owned = false, bool targets = false) {
     const uint64_t t0 = __rdtsc();
     const bool census = counters && counters->profile != 0;
     const bool tel = counters && counters->telemetry != 0;   // INPUT flag: survives the clear below
@@ -785,14 +839,22 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (!ListInitialized(env)) return Fail(counters, kReasonGuard);
     }
     const float def = ctx[0], nos = ctx[1];
-    const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2 || policy == kPruned) && limit == 0 && !census;
+    const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2 || policy == kPruned || policy == kIndexed) && limit == 0 && !census;
     const bool useAvx2 = policy != kSimdSse && w.avx2 != 0;
     if (simd) {                                              // packed path preconditions: nothing written yet on failure
         if ((_mm_getcsr() & 0x1F80u) != 0x1F80u) return Fail(counters, kReasonFpEnv);   // an unmasked exception could trap in garbage lanes
         if (!(def >= -FLT_MAX) || !(nos >= -FLT_MAX) || !(env.pairWeight >= 0.0f)) return Fail(counters, kReasonCtx);
     }
 
-    if (snapshot) GatherSnapshot(w, *snapshot, begin, m);
+    w.targets = targets;
+    if (targets) {
+        // x87 squares a binary32 input. With round-to-nearest, its exact
+        // product is representable in 53 bits, then rounded once to float.
+        uint16_t cw;
+        __asm fnstcw cw
+        if ((cw & 0xC3F) != 0x3F || (_mm_getcsr() & 0xE040u)) return Fail(counters,kReasonFpEnv);
+        if (!simd || !GatherTargets(w,env,begin,m)) return Fail(counters,kReasonEnv);
+    } else if (snapshot) GatherSnapshot(w, *snapshot, begin, m);
     else Gather(w, env, begin, m);
     const uint64_t t1 = __rdtsc();
     Totals tot;
@@ -810,7 +872,10 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         tot.fillTicks = __rdtsc() - f0;
     }
     if (simd) {
-        if (policy == kPruned && !tel && def >= 0 && env.one == 1.0f) {
+        if (policy == kIndexed && !tel && def >= 0 && env.one == 1.0f) {
+            if (useAvx2) RunSimd<true, false, true, true>(w, env, def, nos, m, thr, tot);
+            else RunSimd<false, false, true, true>(w, env, def, nos, m, thr, tot);
+        } else if (policy == kPruned && !tel && def >= 0 && env.one == 1.0f) {
             if (useAvx2) RunSimd<true, false, true>(w, env, def, nos, m, thr, tot);
             else RunSimd<false, false, true>(w, env, def, nos, m, thr, tot);
         }
@@ -844,6 +909,11 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
 }
 
 }  // namespace
+
+Outcome SolveTargets(Policy policy, Workspace& w, const Env& env, const float* ctx, Entry12* begin, Entry12* end,
+                     uint32_t* eax, Counters* counters) {
+    return SolveImpl(policy, true, w, env, ctx, begin, end, 0, FLT_MAX, eax, counters, nullptr, nullptr, nullptr, false, true);
+}
 
 Outcome Solve(Workspace& w, const Env& env, const float* ctx, Entry12* begin, Entry12* end, uint32_t limit, float thr,
               uint32_t* eax, Counters* counters) {

@@ -79,6 +79,7 @@ struct Binding {
     bool no_contact_validation_workers;
     bool no_effect_log;
     bool no_fused_gather;
+    bool no_pipeline;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -99,6 +100,11 @@ enum EffectWord : uint32_t {
     LogUses, LogFallbacks, SerialContacts, TrackerOnly, WriteContacts, AvoidContacts,
     EnemyContacts, OpaqueContacts, UnsupportedContacts, UnplannedContacts,
     LogRuns, FusedGathers, UnfusedGathers, EffectWordCount
+};
+enum PipelineWord : uint32_t {
+    PipelineUses, PipelineFallbacks, OrderHits, OrderLookups, PacketReservations, RankRejects,
+    Dispatches, DispatchUs, BarrierUs, BetweenUs, ValidationUs, DrainUs, TrackerDispatchUs,
+    WorkerTrackerRows, OwnerTrackerRows, ExtraChunks, PipelineWordCount
 };
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
@@ -141,6 +147,7 @@ void Sample(uint32_t words[WordCount]);
 void SampleSource(uint32_t words[SourceWordCount]);
 void SamplePhases(uint32_t words[PhaseWordCount]);
 void SampleEffects(uint32_t words[EffectWordCount]);
+void SamplePipeline(uint32_t words[PipelineWordCount]);
 // Internal oracle seam, owner-only between stages; not part of the runtime status ABI.
 // Counts registry-map build attempts and exact-registry reuse hits since Start.
 void RegistryMapOperations(uint32_t& builds, uint32_t& hits);

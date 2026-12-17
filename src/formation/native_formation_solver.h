@@ -160,7 +160,12 @@ Outcome SolveGatheredOwned(Workspace&, const Snapshot&, uint32_t manCount, uint3
 // Oracle/benchmark hook: force the loop policy.  kDirect = scalar loop (any limit), kSimd = packed loop for limit == 0 (limit != 0 and
 // census mode still run the scalar loop) with the best ISA of this CPU (AVX2 when Avx2Supported(), else SSE); kSimdSse / kSimdAvx2 force
 // the packed loop's ISA (kSimdAvx2 on a CPU without AVX2 runs SSE).  Results are bit-identical by construction; only speed differs.
-enum Policy : int { kDirect = 0, kSimd = 1, kSimdSse = 2, kSimdAvx2 = 3, kPruned = 4 };
+enum Policy : int { kDirect = 0, kSimd = 1, kSimdSse = 2, kSimdAvx2 = 3, kPruned = 4, kIndexed = 5 };
+
+// 0x502C50 unlimited ranged assignment: slots are target soldiers, not poses.
+// Supply its separate native list and initialization guard in env.
+Outcome SolveTargets(Policy, Workspace&, const Env&, const float* ctx, Entry12* begin, Entry12* end,
+                     uint32_t* eax, Counters*);
 
 // One R2 best-improvement iteration, posed non-null rows only. The caller
 // validates the original man order and poses again before publishing the swap.

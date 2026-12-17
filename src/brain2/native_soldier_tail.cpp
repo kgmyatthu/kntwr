@@ -32,18 +32,27 @@ static_assert(KNTWR_TAIL_watcher_begin_1348ea4 == KNTWR_SOLDIER_TAIL_BASE_REASON
 struct Visit {
     U cell, link, serial, other, identity, reverseOwner;
     bool duplicate;
+    B obstruction;
 };
 struct Approach {
     U target, serial;
     float x, z, endX, endZ;
     float distance, speed;
-    B distant, destination;
+    B distant, destination, blocked, clear;
+    B left, right, closeLeft, closeRight;
+};
+struct RosterChoice {
+    U unit, count, members, last, best, index, serial;
+    float distance;
 };
 struct Search {
     U actor, identity, unit, mode, elapsed, route, team, mask, grid, first, end, contacts, best;
     float distance;
-    bool full, expand, prepared;
+    bool full, expand, installing, clearTracker;
+    U refusal, facingUnit;
+    uint16_t facing;
     Approach approach;
+    RosterChoice roster;
     U checks;
     uint64_t gridTicks, expansionTicks, reachTicks;
 };
@@ -61,8 +70,10 @@ WorkerTotals workerTotals, publishedWorkers;
 struct alignas(64) ChunkResult {
     U counts[KNTWR_TAIL_REASON_COUNT];
     U releaseCount;
-    U candidates, newCount, leaves, refusedLeaves;
+    U candidates, newCount, leaves;
+    U refused[KNTWR_COMMIT_leaf_refused_overlap - KNTWR_COMMIT_leaf_refused_control + 1];
     B newSlots[Chunk], leafSlots[Chunk];
+    std::vector<U> facing;
     std::vector<Search> searches;
     std::vector<Begin> begins;
     std::vector<Visit> visits;
@@ -179,13 +190,13 @@ AfterSearch afterSearch, publishedAfter;
 uint64_t commit[KNTWR_COMMIT_COUNT], publishedCommit[KNTWR_COMMIT_COUNT];
 static_assert(sizeof(linked) + sizeof(AfterSearch) + sizeof(commit) ==
               (KNTWR_SOLDIER_WATCHER_WORDS - KNTWR_SOLDIER_LINKED_BASE) * sizeof(U));
-U afterSequence, linkedSequence, soldierFlags, trackedTick;
+U afterSequence, linkedSequence, actionSequence, soldierFlags, trackedTick;
 U pendingReason;
 uint64_t outerStart, outerEnd;
 U nodeDelta, nodeBody, nodeContinue, nodeFlags, nodeSequence, searchEntry, queryEntry;
 const volatile U* cullCandidates;
 volatile LONG* queryDepth;
-bool phaseC, samplingNode;
+bool phaseC, samplingNode, rosterEnabled;
 
 // 676FD0's frame at 6771D6. EDI and [esp+10] carry the winner to the
 // tracker and mode-2 arms respectively. The original epilogue undoes this.
@@ -202,7 +213,7 @@ __declspec(naked) void __fastcall FinishCombat(U /*node*/, U /*best*/) {
     }
 }
 
-// Mode 2 with no enemy: 639C10 returns speed in ST(0), distance and the
+// Mode 2 destination arm: 639C10 returns speed in ST(0), distance and the
 // near/far decision through two stack locals. Rejoin before action/RNG.
 __declspec(naked) void __fastcall FinishDestination(U /*node*/, const Approach* /*decision*/) {
     __asm {
@@ -265,15 +276,22 @@ __declspec(naked) void __fastcall FinishLane(U /*node*/, const Approach* /*decis
     onPath:
         movups xmm0, [edx+8]
         movups [esp+30h], xmm0
-        mov byte ptr [esp+44h], 1
-        mov byte ptr [esp+2eh], 0
-        mov edx, 1
+        mov al, [edx+24h]
+        mov [esp+0ch], al
+        mov al, [edx+25h]
+        mov [esp+44h], al
+        mov al, [edx+26h]
+        mov [esp+0fh], al
+        mov al, [edx+27h]
+        mov [esp+2eh], al
+        movzx edx, byte ptr [edx+23h]
         mov eax, nodeBody
         add eax, 9abh
         jmp eax
     }
 }
-static_assert(offsetof(Approach, x) == 8 && offsetof(Approach, endZ) == 20);
+static_assert(offsetof(Approach, x) == 8 && offsetof(Approach, endZ) == 20 &&
+              offsetof(Approach, clear) == 0x23 && offsetof(Approach, closeRight) == 0x27);
 // 6497D0 -> 649560. Claim the same whole-query lease as the capacity
 // clone, but resolve the full-serial bank once, not once per cell link.
 // Native callbacks, low-word dirty list and clear delimit its lifetime.
@@ -367,10 +385,12 @@ bool PureCandidate(U a, U c, U delta) {
     return true;
 }
 
-// 6776C4..E4 tests each friendly against the same segment. Compute the
-// reciprocal once. Any possible obstruction leaves 63E2E0 on the owner.
-bool ClearLane(const Search& s, const Visit* visits) {
-    const auto& p = s.approach;
+// 6776C4..677977: project once per friendly on the worker. Keep the
+// ordered path queries (shared polygon scratch) only for actual overlaps.
+enum : B { Block = 1, BlockLeft = 2, BlockRight = 4, Close = 8, Beyond = 16 };
+void PrepareLane(Search& s, Visit* visits) {
+    auto& p = s.approach;
+    const float radius = g::Load<float>(s.actor, 0x58);
     const float dx = g::Sub(p.endX, p.x), dz = g::Sub(p.endZ, p.z);
     const float length = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(g::Add(g::Mul(dx, dx), g::Mul(dz, dz)))));
     const float inv = g::Above(length, 0.f) ? _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(1.f), _mm_set_ss(length))) : 0.f;
@@ -383,54 +403,155 @@ bool ClearLane(const Search& s, const Visit* visits) {
         if (!(t >= 0.f && t <= 1.f)) continue;
         const float ex = g::Sub(g::Add(p.x, g::Mul(t, dx)), x);
         const float ez = g::Sub(g::Add(p.z, g::Mul(t, dz)), z);
-        const float r = g::Add(g::Load<float>(c, 0x58), g::Load<float>(s.actor, 0x58));
-        if (g::Above(g::Mul(r, r), g::Add(g::Mul(ex, ex), g::Mul(ez, ez)))) return false;
+        const float r = g::Add(g::Load<float>(c, 0x58), radius);
+        if (!g::Above(g::Mul(r, r), g::Add(g::Mul(ex, ex), g::Mul(ez, ez)))) continue;
+        p.blocked = 1;
+        B flags = Block;
+        if (s.mode && !D(s.actor + 0x254)) {
+            const float sx = g::Sub(x, p.x), sz = g::Sub(z, p.z);
+            const float d = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(g::Add(g::Mul(sx,sx), g::Mul(sz,sz)))));
+            if (g::Above(g::Add(r, g::Load<float>(nodeDelta + 0x1325d14)), d)) {
+                flags |= g::Sub(g::Mul(dz, sx), g::Mul(dx, sz)) >= 0.f ? BlockLeft : BlockRight;
+                if (g::Above(g::Add(r, g::Load<float>(nodeDelta + 0x1335a2c)), d)) flags |= Close;
+            }
+            const float ox = g::Sub(g::Add(p.x, g::Mul(t, dx)), p.x);
+            const float oz = g::Sub(g::Add(p.z, g::Mul(t, dz)), p.z);
+            if (g::Above(g::Add(g::Mul(ox,ox), g::Mul(oz,oz)), g::Mul(radius,radius))) flags |= Beyond;
+        }
+        visits[i].obstruction = flags;
     }
-    return true;
 }
 
-bool PrepareApproach(Search& s, const Visit* visits) {
+// 66D47C and 6781BE use the current x87 precision and rounding mode.
+uint16_t Bearing(float x, float z, U delta) {
+    float angle;
+    int bearing;
+    __asm {
+        fld x
+        fld z
+        fpatan
+        fstp angle
+    }
+    angle = g::Mul(angle, g::Load<float>(delta + 0x1325dac));
+    __asm {
+        fld angle
+        fistp bearing
+    }
+    return uint16_t(bearing);
+}
+
+U FollowSerial(U a, U delta) {
+    const U target = D(a + 0x5b8);
+    if (!(Byte(target + 0x34) & 3)) return 0x10000;
+    const uint16_t direction = Bearing(g::Sub(g::Load<float>(a, 0x48), g::Load<float>(target, 0x48)),
+        g::Sub(g::Load<float>(a, 0x50), g::Load<float>(target, 0x50)), delta);
+    const int16_t turn = int16_t(g::Load<uint16_t>(target, 0x64) - direction - g::Load<uint16_t>(delta + 0x14d05ac));
+    const int16_t arc = g::Load<int16_t>(delta + 0x14d0844);
+    return std::abs(int(turn)) < (arc == INT16_MIN ? 32768 : int(arc)) ? D(target + 0x2c) : 0x10000;
+}
+
+U PrepareApproach(Search& s, Visit* visits) {
     const U a = s.actor, node = a + 0x22c;
     auto& p = s.approach;
     if (s.mode == 2) {
-        if (s.best || D(node + 0x40) || !D(a + 0x1e8)) return false;
+        if (s.installing || D(node + 0x40)) return KNTWR_COMMIT_approach_refused_frame;
+        if (!D(a + 0x1e8)) return KNTWR_COMMIT_approach_refused_speed;
+        if (s.best) {
+            const float dx = g::Sub(g::Load<float>(node, 0x30), g::Load<float>(a, 0x48));
+            const float dz = g::Sub(g::Load<float>(node, 0x38), g::Load<float>(a, 0x50));
+            if (g::Above(1.f, g::Add(g::Mul(dx,dx), g::Mul(dz,dz)))) return KNTWR_COMMIT_approach_refused_winner;
+        }
         p.speed = reinterpret_cast<float(__thiscall*)(U,U,B*,float*)>(nodeDelta + 0x639c10)(
             node, node + 0x30, &p.distant, &p.distance);
-        return true;
+        return 0;
     }
-    p.target = s.best ? s.best : D(node + 0x58);
-    if (!p.target || (!s.best && !s.mode)) return false;
+    // 677574..5BE: a clear preceding an assignment is subsumed by
+    // 662960's own clear. Mode zero always drops a missing winner.
+    s.clearTracker = !s.best && (!s.mode || (!s.installing && (!D(node + 0x28) || s.route == 7) &&
+        !D(node + 0x24) && !((D(D(D(node + 0x14) + 8) + 0x58) ^ s.identity) & 63)));
+    p.target = s.best ? s.best : s.clearTracker || s.installing ? 0 : D(node + 0x58);
+    if (!p.target) {
+        // 678195 -> 654A80 -> 53FBE0: an unframed unit destination
+        // provides a private heading. The owner still draws and submits.
+        const U unit = s.mode == 1 ? D(a + (s.installing ? 0x2f8 : 0x24c)) : 0;
+        if (unit && !D(a + 0x178) && !D(a + 0x18) && !D(a + 0x444) && D(unit + 0xadc)) {
+            const U point = D(unit + 0xadc) + 0x62c + 0xb0;
+            if (!D(point + 0x10)) {
+                s.facingUnit = unit;
+                s.facing = Bearing(g::Sub(g::Load<float>(point), g::Load<float>(a, 0x48)),
+                    g::Sub(g::Load<float>(point, 8), g::Load<float>(a, 0x50)), nodeDelta);
+            }
+        }
+        return 0;
+    }
+    p.clear = p.left = p.right = 1;
     p.serial = D(p.target + 0x2c);
     p.x = g::Load<float>(a, 0x48);
     p.z = g::Load<float>(a, 0x50);
-    if (p.target != D(node + 0x6c) || (s.route - 4 > 1 && Byte(node + 0x68) != 1)) {
+    if (s.installing || p.target != D(node + 0x6c) || (s.route - 4 > 1 && Byte(node + 0x68) != 1)) {
         p.endX = g::Load<float>(p.target, 0x48);
         p.endZ = g::Load<float>(p.target, 0x50);
-        return true;
+        return 0;
     }
-    if (s.route - 4 <= 1 && D(a + 0x434)) return false;
+    if (s.route - 4 <= 1 && D(a + 0x434)) return KNTWR_COMMIT_approach_refused_frame;
     const U point = s.route - 4 <= 1 ? a + 0x424 : node + 0x60;
     p.destination = 1;
     p.endX = g::Load<float>(point);
     p.endZ = g::Load<float>(point, s.route - 4 <= 1 ? 8 : 4);
-    return ClearLane(s, visits);
+    PrepareLane(s, visits);
+    return 0;
 }
 
-U PrepareSearch(U a, bool full, ChunkResult& out) {
+// Every eligible contact in 553420 scans the SAME target unit. The
+// distance bound changes; the score doesn't. Compute the unbounded
+// winner once. The owner checks that a live bound admits it before use.
+void PrepareRoster(Search& s) {
+    const U a = s.actor, delta = nodeDelta;
+    if (!s.unit || s.mode == 2 || s.best || s.expand || s.approach.target ||
+        (!s.installing && D(a + 0x288) > 1) || !D(s.unit + 0xa8c)) return;
+    const U key = D(a + (s.installing ? 0x2f8 : 0x274));
+    if (!key || !D(key + 0x2cc)) return;
+    RosterChoice r{key, D(key + 0x2cc), D(key + 0x2d0)};
+    U score = UINT32_MAX;
+    for (U i = 0; i < r.count; ++i) {
+        const U c = D(r.members + 4*i);
+        if (D(D(c) + 0xb4) != delta + 0x62a230) return;
+        r.last = c;
+        if (!Byte(c + 0xec)) continue;
+        const float distance = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(Distance2(c,a))));
+        const float value = g::Add(g::Mul(g::UnsignedFloat(D(c + 0x474)), 10.f), distance);
+        if (!g::Above(g::UnsignedFloat(score), value)) continue;
+        if (!PureCandidate(a, c, delta)) return;
+        if (reinterpret_cast<B(__thiscall*)(U)>(delta + 0x679750)(c) != 1 ||
+            reinterpret_cast<B(__thiscall*)(U,U)>(delta + 0x679700)(c, a) != 1) continue;
+        score = U(_mm_cvttss_si32(_mm_set_ss(value)));
+        r.best = c;
+        r.index = i;
+        r.serial = D(c + 0x2c);
+        r.distance = distance;
+    }
+    s.roster = r;
+}
+
+U PrepareSearch(U a, bool full, ChunkResult& out, bool installing) {
     const U delta = nodeDelta;
     // 665860 begins the embedded node on the owner before 66D750.
     // Its order may change; ConsumeSearch rechecks the inputs at dispatch.
-    if (Byte(a + 0x29d) || Byte(a + 0x2c4) != 1 || Byte(a + 0x234) ||
-        (!Byte(a + 0x23c) && (soldierFlags & KNTWR_NO_SOLDIER_APPROACH)) ||
-        D(a + 0x230) != a || Byte(a + 0xec) != 1 || D(D(a) + 0xf0) != delta + 0x462cb0) return KNTWR_COMMIT_entry;
+    if (!installing && (Byte(a + 0x29d) || Byte(a + 0x2c4) != 1 || Byte(a + 0x234) ||
+        (!Byte(a + 0x23c) && (soldierFlags & KNTWR_NO_SOLDIER_APPROACH)) || D(a + 0x230) != a))
+        return KNTWR_COMMIT_entry;
+    if (Byte(a + 0xec) != 1 || D(D(a) + 0xf0) != delta + 0x462cb0) return KNTWR_COMMIT_entry;
     const bool measure = nodeFlags & KNTWR_SOLDIER_NODE_PHASES;
     const auto start = measure ? Qpc() : 0;
     Search s{};
     s.actor = a;
     s.identity = D(a + 0x2c);
     s.unit = D(a + 0x1f0);
-    s.mode = D(a + 0x248);
-    s.elapsed = D(a + 0x238);
+    // 1348EEC -> 7FF490 -> 6502C0 -> 61D420 installs a fresh melee
+    // descriptor from watcher+20. The old embedded node is unrelated.
+    s.installing = installing;
+    s.mode = D(a + (installing ? 0x2f4 : 0x248));
+    s.elapsed = installing ? 0 : D(a + 0x238);
     s.route = D(a + 0x390);
     s.team = D(a + 0x44);
     s.mask = Byte(a + 0x34) & 3;
@@ -466,7 +587,7 @@ U PrepareSearch(U a, bool full, ChunkResult& out) {
                 while (seen[slot] && out.visits[s.first + seen[slot] - 1].serial != serial) ++slot;
                 if (seen[slot]) continue;
                 if (out.visits.size() - s.first >= 255) return KNTWR_COMMIT_density;
-                out.visits.push_back({cell, link, serial, 0, 0, 0, false});
+                out.visits.push_back({cell, link, serial, 0, 0, 0, false, 0});
                 seen[slot] = B(out.visits.size() - s.first);
                 const U other = D(link + 12);
                 if (other == a || Byte(other + 0xec) != 1) continue;
@@ -518,8 +639,9 @@ U PrepareSearch(U a, bool full, ChunkResult& out) {
         s.gridTicks = queried - start;
         s.expansionTicks = Qpc() - queried - s.reachTicks;
     }
-    if (!s.expand && !(soldierFlags & KNTWR_NO_SOLDIER_APPROACH))
-        s.prepared = PrepareApproach(s, out.visits.data());
+    s.refusal = (soldierFlags & KNTWR_NO_SOLDIER_APPROACH) ? KNTWR_COMMIT_approach_refused_disabled :
+                s.expand ? KNTWR_COMMIT_approach_refused_provider : PrepareApproach(s, out.visits.data());
+    if (rosterEnabled) PrepareRoster(s);
     out.searches.push_back(s);
     return KNTWR_COMMIT_COUNT;
 }
@@ -548,38 +670,98 @@ struct Tracker {
 };
 
 const Search* pending;
+const Search* resolving;
+bool timeRoster;
 const Visit* pendingVisits;
 
-void ContinueSearch(const Search& s, U node, U best) {
-    if (!s.prepared || best != s.best) {
-        ++commit[KNTWR_COMMIT_approach_fallbacks];
-        return FinishCombat(node, best);
-    }
-    const auto& p = s.approach;
+void ApproachRefusal(U reason) {
+    ++commit[KNTWR_COMMIT_approach_fallbacks];
+    ++commit[reason];
+}
+
+void ContinueSearch(const Search& s, U node, U best, uint64_t start) {
+    const U refusal = s.refusal ? s.refusal : best != s.best ? KNTWR_COMMIT_approach_refused_winner : 0;
+    if (refusal) ApproachRefusal(refusal);
     if (s.mode == 2) {
+        if (refusal) return FinishCombat(node, best);
         ++commit[KNTWR_COMMIT_approach_uses];
-        return FinishDestination(node, &p);
+        return FinishDestination(node, &s.approach);
     }
-    // 677574..5C9. A failed prediction resumes *after* the bound call:
-    // never retry a clear, target reference update or jittered roster search.
+    if (refusal == KNTWR_COMMIT_approach_refused_disabled) return FinishCombat(node, best);
+    // 677574..5C9. Clear and assign share the same reference release.
+    // Never replay the bound tracker, even on a failed prediction.
     const U a = s.actor, tracker = node + 0x48;
-    if ((!D(node + 0x28) || s.route == 7) && !D(node + 0x24) &&
-        !((D(D(D(node + 0x14) + 8) + 0x58) ^ s.identity) & 63))
-        reinterpret_cast<Step>(nodeDelta + 0x63ce00)(tracker);
     if (best) reinterpret_cast<void(__thiscall*)(U,U)>(nodeDelta + 0x662960)(tracker, best);
+    else if (refusal ? (!s.mode || ((!D(node + 0x28) || s.route == 7) && !D(node + 0x24) &&
+             !((D(D(D(node + 0x14) + 8) + 0x58) ^ s.identity) & 63))) : s.clearTracker)
+        reinterpret_cast<Step>(nodeDelta + 0x63ce00)(tracker);
+    resolving = &s;
+    timeRoster = start != 0;
     const U target = reinterpret_cast<U(__thiscall*)(U,U)>(trackedTick)(tracker, a);
-    if (target != p.target || D(target + 0x2c) != p.serial ||
-        (D(node + 0x6c) == target && Byte(node + 0x68) == 1) != bool(p.destination)) {
-        ++commit[KNTWR_COMMIT_approach_fallbacks];
+    resolving = nullptr;
+    timeRoster = false;
+    if (start) {
+        ++commit[KNTWR_COMMIT_tracker_samples];
+        commit[KNTWR_COMMIT_tracker_us] += Qpc() - start;
+    }
+    if (refusal) return FinishLane(node, nullptr, target, best);
+    const auto& p = s.approach;
+    if (target != p.target || (target && D(target + 0x2c) != p.serial)) {
+        ApproachRefusal(KNTWR_COMMIT_approach_refused_target);
+        return FinishLane(node, nullptr, target, best);
+    }
+    if (!target) {
+        ++commit[KNTWR_COMMIT_approach_uses];
+        ++commit[KNTWR_COMMIT_approach_empty];
+        if (s.facingUnit && D(node + 0x20) == s.facingUnit && !D(a + 0x178) && !D(a + 0x18)) {
+            if (D(node + 0x6c)) {
+                Byte(node + 0x68) = 0;
+                D(node + 0x6c) = 0;
+            }
+            reinterpret_cast<Step>(nodeDelta + 0x659da0)(node);
+            if (!D(a + 0x444)) {
+                U pose[]{D(a + 0x48), D(a + 0x4c), D(a + 0x50), s.facing, D(a + 0x98)};
+                reinterpret_cast<Step>(nodeDelta + 0x7f6720)(reinterpret_cast<U>(pose));
+                reinterpret_cast<void(__thiscall*)(U,U*,U)>(nodeDelta + 0x66b9d0)(a, pose, 0);
+            }
+            D(nodeDelta + 0x14525b0) = 0;
+            return;
+        }
+        return FinishLane(node, nullptr, 0, best);
+    }
+    if ((D(node + 0x6c) == target && Byte(node + 0x68) == 1) != bool(p.destination)) {
+        ApproachRefusal(KNTWR_COMMIT_approach_refused_route);
         return FinishLane(node, nullptr, target, best);
     }
     if (D(node + 0x6c) != target) {
         Byte(node + 0x68) = 0;
         D(node + 0x6c) = target;
     }
-    const bool same = target == best || reinterpret_cast<B(__thiscall*)(U,U)>(nodeDelta + 0x63e2e0)(a, target);
-    ++commit[same ? KNTWR_COMMIT_approach_uses : KNTWR_COMMIT_approach_fallbacks];
-    FinishLane(node, &p, target, same);
+    ++commit[KNTWR_COMMIT_approach_uses];
+    const auto reachable = reinterpret_cast<B(__thiscall*)(U,U)>(nodeDelta + 0x63e2e0);
+    if (target != best && !reachable(a, target)) {
+        ++commit[KNTWR_COMMIT_approach_unreachable];
+        return FinishLane(node, &p, target, 0);
+    }
+    if (!p.blocked) return FinishLane(node, &p, target, 1);
+    ++commit[KNTWR_COMMIT_approach_blocked];
+    Approach lane = p;
+    for (U i = s.first; i < s.end; ++i) {
+        const auto& v = pendingVisits[i];
+        const B flags = v.obstruction;
+        if (!flags || reachable(a, v.other) != 1) continue;
+        if (!s.mode) {
+            // 6777FE -> 678287 completes immediately; no subsequent queries.
+            reinterpret_cast<void(__thiscall*)(U,U)>(nodeDelta + 0x6669b0)(a, 0);
+            Byte(node + 8) = 1;
+            D(nodeDelta + 0x14525b0) = 0;
+            return;
+        }
+        if (flags & BlockLeft) { lane.left = 0; lane.closeLeft |= (flags & Close) != 0; }
+        if (flags & BlockRight) { lane.right = 0; lane.closeRight |= (flags & Close) != 0; }
+        if (flags & Beyond) lane.clear = 0;
+    }
+    FinishLane(node, &lane, target, 1);
 }
 
 // Only the provider and winner tests need replay when one neighbor has a
@@ -699,10 +881,12 @@ U ConsumeSearch(const Search& s, U node, int epoch, bool measure) {
     const auto selected = timed ? Qpc() : 0;
     const auto rosterStart = nodeTotals.parts[KNTWR_NODE_roster].ticks;
     samplingNode = measure;
-    ContinueSearch(s, node, best);
+    const auto priorTracker = commit[KNTWR_COMMIT_tracker_us];
+    ContinueSearch(s, node, best, split ? selected : 0);
     samplingNode = false;
     const auto finished = timed ? Qpc() : 0;
     if (split) {
+        commit[KNTWR_COMMIT_continuation_us] += finished - selected - (commit[KNTWR_COMMIT_tracker_us] - priorTracker);
         auto* p = afterSearch.parts;
         p[KNTWR_AFTER_validate].Add(start - entered, s.contacts);
         p[KNTWR_AFTER_path].Add(checked - start, s.best != 0);
@@ -901,7 +1085,7 @@ struct Job {
     Streams streams;
     bool cache, search, full;
 };
-enum : B { Refused, Conflict, Quiet, Native, Idle, StopWithReleases };
+enum : B { Refused, Conflict, Quiet, Native, Idle, StopWithReleases, Death, Follow };
 
 bool SoldierEntry(U entry) {
     return entry == 0x66ce00 || entry == 0x6f50f0 || entry == 0x602eb0 || entry == 0x5fceb0;
@@ -1149,21 +1333,76 @@ __declspec(naked) void __fastcall FinishBegin(U /*a*/, U /*delta*/) {
     }
 }
 
-// Enter with 7FC030's saved registers and its original two stack args.
-__declspec(naked) void __fastcall Reuse(U /*manager*/, U /*resume*/, U /*holder*/, const U* /*request*/) {
-    __asm {
-        push ebx
-        push ebp
-        push edi
-        mov edi, ecx
-        mov ebx, [esp+10h]
-        mov ebx, [ebx+8]
-        mov ebp, [esp+14h]
-        jmp edx
-    }
-}
+// One owner batch, streamed through Walk's live roster loop. A separate
+// pass would reorder releases across stock callbacks and miss rebased slots.
+// 7FC085 -> 7EBE50 -> 801FA0 -> 811930. The new wrapper references the
+// root, not its predecessor. Transfer that reference when the old wrapper
+// is the sole direct child being retired, avoiding two entire path walks.
+struct RequestBatch {
+    U delta;
 
-bool ConsumeBegin(U a, U delta, const Begin& b) {
+    bool Append(U paths, U old, U holder, const U* request) const {
+        const U fresh = D(paths + 0x170);
+        if (!fresh) return false; // 7FC096 grows the slab using the game heap.
+        const U model = D(D(paths) + 8);
+        if (D(model + 0xb4) != paths || D(old + 4) != D(paths)) return false;
+        const U tail = D(paths + 0x160), parent = D(old + 12);
+        U root = old;
+        while (D(root + 12)) root = D(root + 12);
+        ++D(paths + 0x6f8);
+        D(paths + 0x170) = D(fresh);
+        D(fresh + 4) = D(paths);
+        D(fresh + 8) = 1;
+        D(fresh + 12) = root;
+        D(fresh + 0x10) = tail;
+        D(fresh + 0x14) = D(fresh + 0x18) = D(fresh + 0x1c) = 0;
+        *reinterpret_cast<uint16_t*>(fresh + 0x20) = 0x101;
+        // Native copies only the low byte of the two bools; recycled
+        // wrapper padding and its stale free-list next word are observable.
+        std::memcpy(reinterpret_cast<void*>(fresh + 0x24), request, 0x34);
+        Byte(fresh + 0x58) = B(request[13]);
+        D(fresh + 0x5c) = request[14];
+        Byte(fresh + 0x60) = B(request[15]);
+        D(fresh + 0x64) = D(root + 0x64);
+        D(fresh + 0x68) = D(root + 0x68);
+        Byte(fresh + 0x6c) = Byte(root + 0x6c);
+        if (tail) D(tail + 0x14) = fresh;
+        if (!D(paths + 0x15c)) D(paths + 0x15c) = fresh;
+        D(paths + 0x160) = fresh;
+        if (parent == root && D(old + 8) == 1 && !Byte(model + 0x54)) {
+            // 7FE270 / 7ED150 / 811D20 unlink both intrusive lists.
+            // The released root stays live through the transfer. +708
+            // and root+8 each get one increment and one decrement.
+            D(old + 8) = 0;
+            const U prev = D(old + 0x10), next = D(old + 0x14);
+            if (D(paths + 0x15c) == old) D(paths + 0x15c) = next;
+            if (prev) D(prev + 0x14) = next;
+            if (next) D(next + 0x10) = prev;
+            const U before = D(old + 0x18), after = D(old + 0x1c);
+            if (D(paths + 0x164) == old) D(paths + 0x164) = after;
+            if (D(paths + 0x168) == old) D(paths + 0x168) = before;
+            if (D(paths + 0x16c) == old) D(paths + 0x16c) = before;
+            if (before) D(before + 0x1c) = after;
+            if (after) D(after + 0x18) = before;
+            D(old + 0x18) = D(old + 0x1c) = 0;
+            D(old) = D(paths + 0x170);
+            D(paths + 0x170) = old;
+        } else {
+            ++D(paths + 0x708);
+            if (parent || Byte(model + 0x54)) {
+                // Shared child, multi-hop chain or deferred destruction.
+                reinterpret_cast<Step>(delta + 0x7ee6f0)(root);
+                reinterpret_cast<Step>(delta + 0x811930)(old);
+            }
+            // old == root in the normal epoch: its refcount and every
+            // subject +4C increment are canceled by the matching release.
+        }
+        D(holder + 8) = fresh;
+        return true;
+    }
+};
+
+bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
     const bool sample = !(linkedSequence++ & 15);
     const auto start = sample ? Qpc() : 0;
     // 6533E0 gives each replacement descriptor a fresh ID. Earlier
@@ -1207,13 +1446,11 @@ bool ConsumeBegin(U a, U delta, const Begin& b) {
         !std::memcmp(reinterpret_cast<const void*>(old + 0x24), b.previous, sizeof(b.previous)) &&
         D(delta + 0x14d0a70) && !D(delta + 0x14d0a74) &&
         g::Load<int>(delta + 0x14d0a7c) <= g::Load<int>(D(__readfsdword(0x2c) + 4*D(delta + 0x1841bb8)), 8);
-    if (reuse) {
-        // Preserve scratch backing and the complete append-then-release transaction.
-        D(D(delta + 0x14d0a78)) = b.lastId;
-        Reuse(D(D(D(a + 0x28) + 8) + 0xb4), delta + 0x7fc085, a + 0x394, b.request);
-    }
-    ++commit[reuse ? KNTWR_COMMIT_reuse_uses : KNTWR_COMMIT_reuse_fallbacks];
-    Submit(a, b.request, labels, delta + (reuse ? 0x6597f8 : 0x6596d5));
+    const bool appended = reuse && batch.Append(D(D(D(a + 0x28) + 8) + 0xb4), old, a + 0x394, b.request);
+    if (appended) D(D(delta + 0x14d0a78)) = b.lastId;
+    ++commit[appended ? KNTWR_COMMIT_reuse_uses : KNTWR_COMMIT_reuse_fallbacks];
+    ++commit[appended ? KNTWR_COMMIT_batch_uses : KNTWR_COMMIT_batch_fallbacks];
+    Submit(a, b.request, labels, delta + (appended ? 0x6597f8 : 0x6596d5));
     D(a + 0x43c) = 0;
     FinishBegin(a, delta);
     if (sample) {
@@ -1246,10 +1483,12 @@ void __fastcall Compute(void* context, U chunk) {
     if constexpr (classify) {
         std::memset(output.counts, 0, sizeof(output.counts));
         output.releaseCount = 0;
-        output.candidates = output.newCount = output.leaves = output.refusedLeaves = 0;
+        output.candidates = output.newCount = output.leaves = 0;
+        std::memset(output.refused, 0, sizeof(output.refused));
         output.searches.clear();
         output.begins.clear();
         output.visits.clear();
+        output.facing.clear();
     }
     for (U i = first; i < end; ++i) {
         const U a = job.roster[i];
@@ -1262,19 +1501,37 @@ void __fastcall Compute(void* context, U chunk) {
             }
             item.serial = D(a + 0x2c);
             const auto result = guard::SplitCandidate(a, job.delta, cache);
-            const bool otherModel = (result.flags & guard::IdleDraw) && D(D(a + 0x28) + 8) != job.streams.model;
+            const bool otherModel = (result.flags & (guard::IdleDraw | guard::DeathDraw)) &&
+                                    D(D(a + 0x28) + 8) != job.streams.model;
             if (otherModel || result.reason != guard::Reason::LocalQuiet) {
                 item.rejection = otherModel ? KNTWR_TAIL_node_idle : Group(result, a, job.delta);
                 ++output.counts[item.rejection];
-                if (item.rejection == KNTWR_TAIL_inactive || item.rejection == KNTWR_TAIL_command ||
-                    item.rejection == KNTWR_TAIL_foreign_attachment || item.rejection == KNTWR_TAIL_node_other)
-                    ++output.refusedLeaves;
-                if (item.rejection == KNTWR_TAIL_node_1333e3c) {
+                U reason = 0;
+                switch (item.rejection) {
+                case KNTWR_TAIL_inactive:
+                    reason = D(a + 0x628) ? KNTWR_COMMIT_leaf_refused_control :
+                        !Byte(a + 0xec) ? KNTWR_COMMIT_leaf_refused_death : KNTWR_COMMIT_leaf_refused_stationary;
+                    break;
+                case KNTWR_TAIL_command:
+                    reason = result.reason == guard::Reason::UnresolvedQueue ?
+                        KNTWR_COMMIT_leaf_refused_queue : KNTWR_COMMIT_leaf_refused_command;
+                    break;
+                case KNTWR_TAIL_foreign_attachment:
+                    reason = D(a + 0x5b8) ? KNTWR_COMMIT_leaf_refused_follow : KNTWR_COMMIT_leaf_refused_attachment;
+                    break;
+                case KNTWR_TAIL_node_other:
+                    reason = !Byte(a + 0x23c) ? KNTWR_COMMIT_leaf_refused_begin : KNTWR_COMMIT_leaf_refused_node;
+                    break;
+                }
+                if (reason) ++output.refused[reason - KNTWR_COMMIT_leaf_refused_control];
+                const bool installing = item.rejection == KNTWR_TAIL_watcher_begin;
+                if (item.rejection == KNTWR_TAIL_node_1333e3c || installing) {
                     item.search = 0;
                     item.timerBytes = KNTWR_COMMIT_disabled;
-                    if (job.search) {
+                    if (job.search && (!installing || (!(soldierFlags & KNTWR_NO_SOLDIER_APPROACH) &&
+                        D(a + 0x2d4) == job.delta + 0x1348eec && D(D(a) + 0x110) == job.delta + 0x6502c0))) {
                         const auto firstVisit = output.visits.size();
-                        item.timerBytes = uint16_t(PrepareSearch(a, job.full, output));
+                        item.timerBytes = uint16_t(PrepareSearch(a, job.full, output, installing));
                         if (item.timerBytes == KNTWR_COMMIT_COUNT) item.search = uint16_t(output.searches.size());
                         else output.visits.resize(firstVisit);
                     }
@@ -1291,7 +1548,12 @@ void __fastcall Compute(void* context, U chunk) {
             ++output.candidates;
             if (job.cache && !certified[i].Covers(a, item))
                 output.newSlots[output.newCount++] = B(i - first);
-            job.admitted[i] = result.flags & (guard::DeferSubjects | guard::DeferRequest) ? StopWithReleases :
+            if (result.flags & guard::FollowPose) {
+                if (output.facing.empty()) output.facing.resize(end - first);
+                output.facing[i - first] = FollowSerial(a, job.delta);
+            }
+            job.admitted[i] = result.flags & guard::DeathDraw ? Death : result.flags & guard::FollowPose ? Follow :
+                              result.flags & (guard::DeferSubjects | guard::DeferRequest) ? StopWithReleases :
                               result.flags & guard::IdleDraw ? Idle : result.flags & guard::NativeStep ? Native : Quiet;
         } else if (job.admitted[i] == StopWithReleases) {
             // 8120F0 clears the request; 811970 trims counts, not the
@@ -1301,6 +1563,21 @@ void __fastcall Compute(void* context, U chunk) {
             reinterpret_cast<Step>(D(D(a) + 0xc))(a);
         } else if (job.admitted[i] == Idle) {
             StepIdle(a, item.serial, job.streams, reinterpret_cast<Step>(D(D(a) + 0xc)), dispatch, false);
+        } else if (job.admitted[i] == Death) {
+            // Only 80E020 reads the clip picker root during 67951A.
+            U model[0x54/4], local[3];
+            model[0x50/4] = guard::IdleSeed(job.streams.seed, job.streams.tick, item.serial);
+            local[2] = reinterpret_cast<U>(model);
+            const U root = D(a + 0x45c);
+            D(a + 0x45c) = reinterpret_cast<U>(local);
+            reinterpret_cast<Step>(D(D(a) + 0xc))(a);
+            D(a + 0x45c) = root;
+        } else if (job.admitted[i] == Follow) {
+            const U target = D(a + 0x5b8);
+            D(a + 0x5b8) = 0;
+            reinterpret_cast<Step>(D(D(a) + 0xc))(a);
+            D(a + 0x5b8) = target;
+            D(a + 0x3c) = output.facing[i - first];
         } else if (job.admitted[i] == Native) {
             reinterpret_cast<Step>(D(D(a) + 0xc))(a);
         } else if (job.admitted[i] == Quiet) {
@@ -1422,7 +1699,7 @@ U ExcludeOverlaps(const Job& job) {
             for (U j = 0; j < out.leaves; ++j)
                 conflicts += job.admitted[i * Chunk + out.leafSlots[j]] == Conflict;
             out.leaves -= conflicts;
-            out.refusedLeaves += conflicts;
+            out.refused[KNTWR_COMMIT_leaf_refused_overlap - KNTWR_COMMIT_leaf_refused_control] += conflicts;
         }
     } else if (!(nodeFlags & KNTWR_NO_SOLDIER_SPAN_CACHE)) {
         certified.resize(job.count);
@@ -1487,7 +1764,10 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     for (U chunk = 0; chunk < chunks; ++chunk) {
         const auto& output = byChunk[chunk];
         commit[KNTWR_COMMIT_leaf_uses] += output.leaves;
-        commit[KNTWR_COMMIT_leaf_fallbacks] += output.refusedLeaves;
+        for (U j = 0; j < std::size(output.refused); ++j) {
+            commit[KNTWR_COMMIT_leaf_refused_control + j] += output.refused[j];
+            commit[KNTWR_COMMIT_leaf_fallbacks] += output.refused[j];
+        }
         for (U j = 0; j < output.releaseCount; ++j) {
             const auto entry = output.releases[j];
             const U a = job.roster[chunk * Chunk + entry.slot];
@@ -1503,6 +1783,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     U serialSteps = 0;
     const auto savedSpans = actors.spans.size();
     phaseC = true;
+    const RequestBatch batch{delta};
     for (U i = 0; i < D(manager + 0x260); ++i) {
         const U a = D(D(manager + 0x264) + 4*i);
         if (Byte(a + 0x30) != 1) continue;
@@ -1519,8 +1800,11 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             job.roster[i] == a && job.items[i].rejection < KNTWR_TAIL_REASON_COUNT && job.items[i].serial == serial;
         const auto before = sample ? Qpc() : 0;
         pendingReason = KNTWR_COMMIT_unprepared;
-        if (i < count && job.admitted[i] == Refused && job.items[i].rejection == KNTWR_TAIL_node_1333e3c &&
-            job.roster[i] == a && job.items[i].serial == serial) {
+        const bool classifiedHere = i < count && job.admitted[i] == Refused &&
+            job.roster[i] == a && job.items[i].serial == serial;
+        const bool watcher = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin;
+        const bool melee = watcher && D(a + 0x2d4) == delta + 0x1348eec;
+        if (classifiedHere && (job.items[i].rejection == KNTWR_TAIL_node_1333e3c || melee)) {
             const auto& out = byChunk[i / Chunk];
             if (job.items[i].search) {
                 pending = &out.searches[job.items[i].search - 1];
@@ -1528,13 +1812,18 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
                 if (!(afterSequence & 15)) outerStart = Qpc();
             } else pendingReason = job.items[i].timerBytes;
         }
-        const bool linkedBegin = i < count && job.admitted[i] == Refused && job.roster[i] == a &&
-            job.items[i].rejection == KNTWR_TAIL_watcher_begin_13493b8_linked && job.items[i].serial == serial;
+        const bool linkedBegin = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
         const auto stock = [&] {
             if (privateIdle) StepIdle(a, serial, job.streams, step, dispatch, true);
             else step(a);
         };
-        if (!linkedBegin) stock();
+        if (watcher) {
+            const auto begin = Qpc(), uses = workerTotals.uses;
+            stock();
+            ++commit[melee ? KNTWR_COMMIT_watcher_melee : KNTWR_COMMIT_watcher_other];
+            commit[melee ? KNTWR_COMMIT_watcher_melee_us : KNTWR_COMMIT_watcher_other_us] += Qpc() - begin;
+            ++commit[uses != workerTotals.uses ? KNTWR_COMMIT_watcher_uses : KNTWR_COMMIT_watcher_fallbacks];
+        } else if (!linkedBegin) stock();
         else {
             ++stats[KNTWR_LINKED_steps];
             // 7E3A6A/70 assigns a new watcher identity even when 65340D
@@ -1554,7 +1843,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             const U reuse = D(paths + 0x6f8), attempts = D(paths + 0x6e4);
             const U nulls = D(paths + 0x6f4) + D(paths + 0x700);
             const U index = job.items[i].search;
-            if (index && ConsumeBegin(a, delta, byChunk[i / Chunk].begins[index - 1])) ++stats[KNTWR_LINKED_uses];
+            if (index && ConsumeBegin(a, delta, byChunk[i / Chunk].begins[index - 1], batch)) ++stats[KNTWR_LINKED_uses];
             else {
                 ++stats[KNTWR_LINKED_fallbacks];
                 stock();
@@ -1602,7 +1891,9 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
 }
 } // namespace
 
-void BindNode(U delta, U body, U flags, U brainFlags, U search, const volatile U* candidates, volatile LONG* depth) {
+void BindNode(U delta, U body, U flags, U brainFlags, U search, const volatile U* candidates, volatile LONG* depth,
+              bool rosterWorkers) {
+    rosterEnabled = rosterWorkers;
     queryDepth = depth;
     soldierFlags = brainFlags;
     trackedTick = body + 0x5f9 + g::Load<U>(body, 0x5f5);
@@ -1616,7 +1907,61 @@ void BindNode(U delta, U body, U flags, U brainFlags, U search, const volatile U
     cullCandidates = candidates;
 }
 
+// 675710 is the *other* arm of 66D750, never reached from 676FD0.
+// Separate sampling avoids charging a strike to an acquisition. Keep the
+// stock 5CB830 query, shared draw and event submission on the roster thread.
+static void SampleAction(U node) {
+    const auto start = Qpc();
+    const U a = D(node + 4), action = D(a + 0x444);
+    ++commit[KNTWR_COMMIT_action_samples];
+    if (!action) Byte(node + 0x71) = 0;
+    else if (!Byte(node + 0x72)) {
+        const U desc = D(action + 4);
+        const float now = g::Mul(g::UnsignedFloat(D(a + 0x1c0)), g::Load<float>(nodeDelta + 0x131a7b0));
+        if (_mm_comige_ss(_mm_set_ss(now), _mm_set_ss(g::Load<float>(desc, 0x6c)))) {
+            const float x = g::Load<float>(desc, 0x9c), z = g::Load<float>(desc, 0xa4);
+            const float len2 = g::Add(g::Mul(z,z), g::Mul(x,x));
+            float nx = 0, nz = 1;
+            if (g::Above(len2, 0.f)) {
+                const float inv = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(1.f), _mm_sqrt_ss(_mm_set_ss(len2))));
+                nx = g::Mul(x, inv);
+                nz = g::Mul(z, inv);
+            }
+            const auto heading = g::Load<int16_t>(a, 0x64);
+            const float angle = g::Mul(float(heading == INT16_MIN ? 32768 : heading), g::Load<float>(nodeDelta + 0x1325c60));
+            float sine, cosine;
+            __asm {
+                fld angle
+                fsincos
+                fstp cosine
+                fstp sine
+            }
+            const float reach = g::Load<float>(nodeDelta + 0x1325d20);
+            const float dx = g::Add(g::Mul(nx, cosine), g::Mul(nz, sine));
+            const float dz = g::Sub(g::Mul(nz, cosine), g::Mul(nx, sine));
+            const U receiver = reinterpret_cast<U(__thiscall*)(U)>(D(D(a) + 0x98))(a);
+            const float height = g::Mul(g::Add(g::Mul(dz,dz), g::Mul(dx,dx)), g::Load<float>(nodeDelta + 0x1325d48));
+            const float point[]{g::Mul(dx,reach), _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(height))), g::Mul(dz,reach)};
+            const auto query = Qpc();
+            reinterpret_cast<void(__thiscall*)(U,const float*,float,float,float)>(nodeDelta + 0x5cb830)(
+                receiver, point, 3.f, 1.5f, .2f);
+            const auto end = Qpc();
+            Byte(node + 0x72) = 1;
+            ++commit[KNTWR_COMMIT_strike_samples];
+            commit[KNTWR_COMMIT_action_prefix_us] += query - start;
+            commit[KNTWR_COMMIT_strike_us] += end - query;
+            commit[KNTWR_COMMIT_action_rest_us] += Qpc() - end;
+            return;
+        }
+    }
+    commit[KNTWR_COMMIT_action_prefix_us] += Qpc() - start;
+}
+
 void __fastcall CombatStep(U node) {
+    if (Byte(node + 0x71)) {
+        if (phaseC && !(actionSequence++ & 15)) return SampleAction(node);
+        return reinterpret_cast<Step>(nodeDelta + 0x675710)(node);
+    }
     const auto original = reinterpret_cast<Step>(nodeBody);
     if (!phaseC) return original(node);
     const Search* prepared = pending;
@@ -1658,15 +2003,55 @@ void __fastcall CombatStep(U node) {
     }
 }
 
+// The tracker still clears, assigns and updates all reference counts on
+// the owner. Only the 553590 roster walk uses the stage-entry geometry.
+static bool UseRoster(U list, U actor, U target) {
+    const auto& r = resolving->roster;
+    if (r.unit != target || resolving->actor != actor || D(target + 0x2cc) != r.count ||
+        D(target + 0x2d0) != r.members || D(r.members + 4*(r.count-1)) != r.last ||
+        (Byte(actor + 0xb4) == 1 ? D(actor + 0x504) : D(actor + 0x10) || D(actor + 0x18))) return false;
+    const U delta = nodeDelta, tls = D(__readfsdword(0x2c) + 4*D(delta + 0x1841bb8));
+    if (g::Load<int>(delta + 0x14a3e74) > g::Load<int>(tls, 8) ||
+        !D(delta + 0x1450ce8) || D(delta + 0x1450cec)) return false;
+    if (r.best && (D(r.members + 4*r.index) != r.best || D(r.best + 0x2c) != r.serial ||
+        reinterpret_cast<B(__thiscall*)(U)>(delta + 0x679750)(r.best) != 1 ||
+        reinterpret_cast<B(__thiscall*)(U,U)>(delta + 0x679700)(r.best, actor) != 1)) return false;
+    bool eligible = false;
+    for (U i = 0; i < D(list + 12); ++i) {
+        const U contact = D(list + 16) + 16*i, kind = D(contact + 4);
+        if (!kind || kind == 4) continue;
+        const U unit = D(contact);
+        if (D(D(unit + 16)) != delta + 0x57e910 || D(D(target + 16)) != delta + 0x57e910) return false;
+        eligible |= !r.best || D(unit + 4) == D(target + 4) ||
+            g::Above(reinterpret_cast<float(__cdecl*)(U)>(delta + 0x5359e0)(kind), r.distance);
+    }
+    if (!eligible) return false;
+    // 553449 observes attachment state before scanning. Preserve the
+    // terrain query here; rejected cases above haven't touched scratch.
+    U point[5];
+    reinterpret_cast<void(__thiscall*)(U,U*)>(delta + 0x659480)(actor, point);
+    D(D(delta + 0x1450cf0)) = r.last;
+    commit[KNTWR_COMMIT_roster_members] += r.count;
+    return true;
+}
+
 U __fastcall NodeSearch(U list, U, U actor, U target) {
     const auto search = reinterpret_cast<U(__thiscall*)(U,U,U)>(searchEntry);
-    if (!samplingNode) return search(list, actor, target);
-    const U before = cullCandidates ? *cullCandidates : 0;
-    const auto start = Qpc();
-    const U result = search(list, actor, target);
-    const auto elapsed = Qpc() - start;
+    if (!resolving && !samplingNode) return search(list, actor, target);
+    const U before = samplingNode && cullCandidates ? *cullCandidates : 0;
+    const auto start = samplingNode || timeRoster ? Qpc() : 0;
+    const bool use = resolving && UseRoster(list, actor, target);
+    const U result = use ? resolving->roster.best : search(list, actor, target);
+    const auto elapsed = start ? Qpc() - start : 0;
+    ++commit[use ? KNTWR_COMMIT_roster_uses : KNTWR_COMMIT_roster_fallbacks];
+    if (timeRoster) {
+        ++commit[KNTWR_COMMIT_roster_samples];
+        commit[KNTWR_COMMIT_roster_us] += elapsed;
+    }
+    if (!samplingNode) return result;
     uint64_t visits = 0;
-    if (cullCandidates) visits = *cullCandidates - before;
+    if (use) visits = resolving->roster.count;
+    else if (cullCandidates) visits = *cullCandidates - before;
     else {
         for (U i = 0; i < D(list + 12); ++i) {
             const U kind = D(D(list + 16) + 16*i + 4);
@@ -1753,7 +2138,7 @@ void Reset() {
     afterSearch = publishedAfter = {};
     std::memset(linked, 0, sizeof(linked));
     lastLinked.clear();
-    stageId = afterSequence = linkedSequence = 0;
+    stageId = afterSequence = linkedSequence = actionSequence = 0;
     std::memset(commit, 0, sizeof(commit));
     std::memset(publishedCommit, 0, sizeof(publishedCommit));
     certified.clear();

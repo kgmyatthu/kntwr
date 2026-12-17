@@ -25,7 +25,10 @@ using NativeCacheAssign = U (__fastcall*)(void* cache, void* edx, U slots, U fla
 using NativeFormation = void* (__fastcall*)(void* cache, void* edx);
 
 bool g_started;
-bool g_queuePack, g_pruneSearch;
+bool g_queuePack, g_pruneSearch, g_indexSearch;
+ntw_solver::Policy SearchPolicy() {
+    return g_indexSearch ? ntw_solver::kIndexed : g_pruneSearch ? ntw_solver::kPruned : ntw_solver::kSimd;
+}
 std::atomic<U> g_packCounts[KNTWR_QUEUE_PACK_WORDS];
 Mode g_mode;
 U g_delta, g_nativeSolve, g_nativeAssign, g_cloneAssign, g_cacheCloneAssign;
@@ -53,6 +56,13 @@ unsigned char g_pathPatch[8];
 volatile LONG g_pathCacheInstalled;
 U g_cacheReturn, g_cacheNative;
 unsigned char g_pathCachePatch[8];
+U g_targetNative, g_targetReturn[2];
+volatile LONG g_targetInstalled[2];
+unsigned char g_targetPatch[2][8];
+constexpr unsigned char kTargetCall[2][8] = {
+    {0xE8,0x7C,0x27,0,0,0x8B,0x4C,0x24}, // 5004CF -> 502C50
+    {0xE8,0x9C,0x2A,0,0,0x8B,0x4C,0x24}  // 5001AF -> 502C50
+};
 volatile U g_gateAddress;
 Entry12 g_shadowCopy[ntw_solver::kMaxM];
 U g_rank[kRankWords], g_rankSlots, g_rankEntries, g_rankFlag, g_rankSelected;
@@ -208,6 +218,8 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
     kntwr_unit_phases::solves.iterations += c.iterations;
     if (g_pruneSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
         kntwr_army_samples::Search : kntwr_army_samples::SearchFallback);
+    if (g_indexSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
+        kntwr_army_samples::Index : kntwr_army_samples::IndexFallback);
     g_total.evals += c.evals; g_total.distinct += c.distinct; g_total.iterations += c.iterations;
     g_total.swaps += c.swaps; g_total.removals += c.removals;
     if (m) ++g_total.hist[Bucket(m)];
@@ -380,7 +392,7 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     // memo: the kernel replaces the native solver; kFallback wrote nothing, so the native solver runs on pristine state
     U eax = 0;
     const LONGLONG t0 = Now();
-    const ntw_solver::Outcome out = ntw_solver::SolveWith(g_pruneSearch ? ntw_solver::kPruned : ntw_solver::kSimd,
+    const ntw_solver::Outcome out = ntw_solver::SolveWith(SearchPolicy(),
         true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
     if (out == ntw_solver::kSolved) {
@@ -576,6 +588,25 @@ __declspec(naked) void SolveShim() {
     }
 }
 
+// Both ranged-assignment callers pass the same unrestricted search. Unlike
+// 502770, 502C50 scores soldier targets and owns a separate static scratch list.
+U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
+    namespace sm = kntwr_army_samples;
+    const auto start = Now();
+    ntw_solver::Env env = g_env;
+    env.listGlobal = reinterpret_cast<U*>(V(0x14A4134));
+    env.listGuard = reinterpret_cast<const int32_t*>(V(0x14A4140));
+    ntw_solver::Counters c{};
+    U eax = 0;
+    const bool solved = !limit && thr == FLT_MAX &&
+        ntw_solver::SolveTargets(SearchPolicy(), *g_ws, env, ctx, begin, end, &eax, &c) == ntw_solver::kSolved;
+    if (!solved) eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
+    kntwr_unit_phases::solves.q += Now()-start;
+    kntwr_unit_phases::solves.iterations += c.iterations;
+    sm::Add(solved ? sm::Target : sm::TargetFallback);
+    return eax;
+}
+
 // 57B021/57AFF3 call 555CA0 (five arguments); 57AC3B calls 539C90 (three).
 // Tail-jump on the tick owner to the corresponding private solver entry.
 // Outside that epoch, including during disarm, keep the original call ABI.
@@ -594,6 +625,10 @@ __declspec(naked) void CommandAssignGate() {
         test eax, dword ptr [g_routedMask]
         jz foreign
         mov eax, [esp + 8]
+        cmp eax, dword ptr [g_targetReturn]
+        je ranged
+        cmp eax, dword ptr [g_targetReturn+4]
+        je ranged
         cmp eax, dword ptr [g_cacheReturn]
         je cache
         mov dword ptr [g_pendingCommand], 1
@@ -608,6 +643,10 @@ __declspec(naked) void CommandAssignGate() {
         pop edx
         pop eax
         jmp CacheAssignGate
+    ranged:
+        pop edx
+        pop eax
+        jmp TargetSolve
     foreign:
         pop edx
         pop eax
@@ -615,10 +654,17 @@ __declspec(naked) void CommandAssignGate() {
     native:
         push eax
         mov eax, [esp + 4]
+        cmp eax, dword ptr [g_targetReturn]
+        je rangedNative
+        cmp eax, dword ptr [g_targetReturn+4]
+        je rangedNative
         cmp eax, dword ptr [g_cacheReturn]
         pop eax
         jne commandNative
         jmp dword ptr [g_cacheNative]
+    rangedNative:
+        pop eax
+        jmp dword ptr [g_targetNative]
     commandNative:
         jmp dword ptr [g_commandNative]   // 6 bytes: FF 25 <g_commandNative>
         _emit 0x4B                        // tail marker (never executed)
@@ -671,7 +717,7 @@ bool CommandGateRange(U& begin, U& end) {
     if (!gate) return false;
     const auto p = reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(gate));
     const U native = FnAddress(const_cast<const U*>(&g_commandNative));
-    for (U offset = 6; offset + 8 <= 160; ++offset) {
+    for (U offset = 6; offset + 8 <= 256; ++offset) {
         if (memcmp(p + offset, kCmdTailMarker, 8) != 0) continue;
         U target; memcpy(&target, p + offset - 4, 4);
         if (p[offset - 6] != 0xFF || p[offset - 5] != 0x25 || target != native) continue;
@@ -703,6 +749,9 @@ bool InstallCommandRoute(const Binding& b) {
     g_cacheReturn = V(0x57AC40);
     g_cacheNative = V(0x539C90);
     g_commandNative = V(0x555CA0);
+    g_targetNative = V(0x502C50);
+    g_targetReturn[0] = V(0x5004D4);
+    g_targetReturn[1] = V(0x5001B4);
     g_tickOwnerPtr = static_cast<U>(reinterpret_cast<uintptr_t>(b.tickOwner));
     g_epochMaskPtr = static_cast<U>(reinterpret_cast<uintptr_t>(b.epochMask));
     g_routedMask = b.routedMask;
@@ -724,6 +773,15 @@ bool InstallCommandRoute(const Binding& b) {
         if (!kntwr_entry_patch::Swap8(V(0x57AC38), kCachePrefix + 0x28, g_pathCachePatch, 8, drain,
                                       [] { _InterlockedExchange(&g_pathCacheInstalled, 1); })) return false;
     }
+    if (b.targets && b.mode == ModeMemo) {
+        for (U i=0; i<2; ++i) {
+            memcpy(g_targetPatch[i], kTargetCall[i], 8);
+            const U targetRel = gateBegin - g_targetReturn[i];
+            memcpy(g_targetPatch[i]+1, &targetRel, 4);
+            if (!kntwr_entry_patch::Swap8(g_targetReturn[i]-5, kTargetCall[i], g_targetPatch[i], kCmdSpan, drain,
+                    [i] { _InterlockedExchange(&g_targetInstalled[i], 1); })) return false;
+        }
+    }
     g_commandClone = b.cloneCommandAssign;   // armed last: until now the patched call ran the native 555CA0
     return true;
 }
@@ -733,6 +791,10 @@ bool RemoveCommandRoute() {
     U gateBegin, gateEnd;
     if (!CommandGateRange(gateBegin, gateEnd)) return false;
     const kntwr_entry_patch::Guard drain(gateBegin, gateEnd, nullptr);
+    for (U i=0; i<2; ++i)
+        if (_InterlockedCompareExchange(&g_targetInstalled[i], 0, 0) &&
+            !kntwr_entry_patch::Swap8(g_targetReturn[i]-5, g_targetPatch[i], kTargetCall[i], kCmdSpan, drain,
+                [i] { _InterlockedExchange(&g_targetInstalled[i], 0); })) return false;
     if (_InterlockedCompareExchange(&g_pathCacheInstalled, 0, 0) &&
         !kntwr_entry_patch::Swap8(g_cacheReturn - 8, g_pathCachePatch, kCachePrefix + 0x28, 8, drain,
                                   [] { _InterlockedExchange(&g_pathCacheInstalled, 0); })) return false;
@@ -761,9 +823,15 @@ bool Start(const Binding& binding) {
     g_delta = binding.delta;
     g_mode = binding.mode;
     g_pruneSearch = binding.mode == ModeMemo && binding.pruneSearch && !binding.limitedSink;
+    g_indexSearch = g_pruneSearch && binding.indexSearch;
     // The native solver the gates replace/shadow is the original 0x502770 (prologue `mov eax, fs:[2C]`); refuse any other bytes there.
     static const uint8_t prologue[] = { 0x64, 0xA1, 0x2C, 0x00, 0x00, 0x00 };
     if (memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(0x502770))), prologue, sizeof(prologue)) != 0) return false;
+    if (binding.targets && binding.mode == ModeMemo) {
+        static const uint8_t targetCost[] = {0x51,0x8B,0x44,0x24,0x0C,0x8B,0x4C,0x24,0x08,0xF3,0x0F,0x10,0x50,0x48};
+        if (!BytesAre(V(0x502C50), prologue, sizeof prologue) ||
+            !BytesAre(V(0x5280D0), targetCost, sizeof targetCost)) return false;
+    }
     if (Bits(V(0x131a7a4)) != kZeroBits || Bits(V(0x1318048)) != kOneBits || Bits(V(0x1318038)) != kPairWeightBits) return false;
     // 539C90 has no relocations. Accept only the complete stock wrapper or its exact run-15 overlay.
     // This check is activation-only: filtered run 15 must not invalidate the always-built clone catalog.

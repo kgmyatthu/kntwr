@@ -127,7 +127,12 @@ bool CanBatch(const Stage&, const Plan&, void* r, void* s);
 // The plan is the per-contact payload. Workers compress consecutive tracker destinations
 // into runs; the owner walks rows within runs, never grouping a soldier across a fence.
 struct EffectRow { const Plan* plan; void *r,*s; };
-struct EffectRun { U trackerR,trackerS,end; };
+struct EffectRun {
+    U trackerR,trackerS,end;
+    U completed; // In-capacity same-host prefix published by its exclusive writer.
+    uint16_t flags;
+    bool fault;
+};
 struct EffectLog { U runs,writeR,writeS,avoid; };
 void PredictEnemyArm(const Stage&, Plan&, void* r, void* s);
 EffectLog LogEffects(const Stage&, const EffectRow*, U count, EffectRun*);
@@ -138,6 +143,8 @@ struct Tracker {
 };
 bool BindTracker(Tracker&, U address, bool full);
 bool TrackKey(const Tracker&, U serial, U& appends);
+// R and S both target this tracker. No native growth or shared tail on a worker.
+void TrackRun(const Tracker&, const EffectRow*, U count, EffectRun&, U& appends);
 bool ReplayRemainder(const Stage&, const Plan&, void* r, void* s);
 void CountBatch(U completed, U appends, U trackerFaults);
 void Sample(U out[WordCount]);

@@ -16,7 +16,18 @@ namespace kntwr_collide {
 namespace {
 using U = uint32_t;
 using B = unsigned char;
+Binding binding;
 constexpr U kChunks=32;
+// At most one unfinished packet tile per chunk. The logical contact limit
+// remains exact; unused tail slots are never included in measured demand.
+constexpr U kTile=32;
+U PacketTile(U contacts) {
+    // Cap padding at one eighth of even a small activation seed.
+    return binding.no_pipeline?1u:(std::min)(kTile,1+contacts/(8*kChunks));
+}
+U PacketSlots(U contacts) {
+    return contacts+kChunks*(PacketTile(contacts)-1);
+}
 constexpr U kSecondaryRegistrySlots=131072;
 // Minimum contacts per plan chunk (~10 us of Predict) so per-chunk dispatch cost stays small.
 constexpr U kPlanGrain=128;
@@ -30,7 +41,7 @@ struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes; };
 struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
 enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     NativeClassifyPhase, PacketPhase, IncomingFillPhase, ReducePhase,
-    CommitPhase, LabelCommitPhase, ContactPlanPhase, TrackerPhase, ValidationPhase };
+    CommitPhase, LabelCommitPhase, ContactPlanPhase, TrackerPhase, ValidationPhase, RunPhase };
 struct Arena {
     B** rec;
     // Raw registry order, including nulls and duplicates; not the merged destination list.
@@ -61,7 +72,6 @@ struct Arena {
     // reserved only when a contact mode is bound.
     kntwr_contact::Plan* plans;
 };
-Binding binding;
 Arena storage;
 B *allocation,*contactAllocation;
 U storageBytes,contactBytes;
@@ -105,7 +115,7 @@ ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
 }
 ULONGLONG ContactLayout(Arena& a,B* base,U contacts,bool plans) {
     ULONGLONG bytes=0;
-    Reserve(a.packets,contacts,base,bytes);
+    Reserve(a.packets,PacketSlots(contacts),base,bytes);
     Reserve(a.outgoing,contacts,base,bytes);
     Reserve(a.incoming,contacts,base,bytes);
     Reserve(a.plans,plans?contacts:0,base,bytes);
@@ -158,7 +168,9 @@ struct Job {
     ULONGLONG workerCpu,chunkCpu[kChunks+1];
     // PacketPhase candidate totals. Chunk n is the sole writer of chunkPairs[n] (one store at chunk end); the
     // owner folds them into totalPairs after the dispatch barrier.
-    U chunkPairs[kChunks];
+    U chunkPairs[kChunks],unused[kChunks],rankRejects[kChunks];
+    ULONGLONG chunkEnd[kChunks+1];
+    U tile,packetSlots;
     // Contact-plan dispatch: accepted contacts of the stage (dense plan rows), contact-range
     // chunk count, per-chunk QPC occupancy ticks (plan_thread_us; GetThreadTimes is 15.6 ms
     // quanta) and per-chunk Predict calls (oracle seam ContactPlans).
@@ -194,12 +206,14 @@ struct TrackerBatch {
     bool valid[kChunks];
     Host hosts[kHosts];
     U slots[kHosts*2];
-    Op ops[2*kBatchRows];
+    struct RunLink { U first,count,next; };
+    union { Op ops[2*kBatchRows]; RunLink links[kBatchRows]; };
     // Log validation and the opt-out bucket scatter never overlap.
     union { Op sorted[2*kBatchRows]; kntwr_contact::EffectRun runs[kBatchRows]; };
     Remainder remainder[kBatchRows];
     volatile LONG failed[kBatchRows],faults;
     U rows,hostCount,opCount,remainderCount,chunks,appends[kChunks];
+    U processed[kChunks];
     bool full;
 };
 TrackerBatch batch;
@@ -216,11 +230,28 @@ void TrackChunk(U chunk) {
     }
     batch.appends[chunk]=appends;
 }
+void TrackRuns(U chunk) {
+    U appends=0,completed=0;
+    for (U i=chunk;i<batch.hostCount;i+=batch.chunks) {
+        const auto& host=batch.hosts[i];
+        if (!host.count) continue;
+        for (U n=host.first;n!=kBatchRows;n=batch.links[n].next) {
+            auto& run=batch.runs[n];
+            const auto& link=batch.links[n];
+            kntwr_contact::TrackRun(host.tracker,batch.pending+link.first,link.count,run,appends);
+            completed+=run.completed;
+            if (run.completed<link.count) break;
+        }
+    }
+    batch.appends[chunk]=appends;
+    batch.processed[chunk]=completed;
+}
 // The descriptor is fixed small state; all pointed-to storage belongs to one activation.
 U words[WordCount];
 U sourceWords[SourceWordCount];
 U phaseWords[PhaseWordCount];
 U effectWords[EffectWordCount];
+U pipelineWords[PipelineWordCount];
 volatile LONG diagnosticClaim;
 // Most recent stage's plan rows and Predict calls (ContactPlans); reset at every stage entry.
 U planRows,planPredicted;
@@ -452,15 +483,16 @@ struct Input {
     COLLIDE_INPUT(inverse,float,inverse,0x6c)
 #undef COLLIDE_INPUT
 };
-__forceinline U MakePacket(Job& j,U i,U s,U cell,U querySerial) {
+struct PacketCursor { U next,end,rejected; };
+__forceinline U MakePacket(Job& j,PacketCursor& cursor,U i,U s,U cell,U querySerial) {
     Arena& a=*arena; Input r={i}, n={s};
     if ((n.active()!=1) | (r.exclusion()==a.serial[s]) | (n.exclusion()==querySerial)) return 0xffffffffu;
     U rt=r.team(),st=j.owned?n.team():a.cellTeam[cell];
     bool both=(rt!=0)&(st!=0),different=both&(rt!=st);
     U mask=both?(different?2u:1u):4u;
     if (!(r.flags()&(j.owned?n.flags():a.cellFlags[cell])&mask)) return 0xffffffffu;
-    float dy=Sub(r.y(),n.y());
-    if (!Greater(Greater(0,dy)?r.extent():n.extent(),Abs(dy))) return 0xffffffffu;
+    // Reject on the already cached cell plane before pulling height and
+    // extent from two other columns. Neither predicate publishes anything.
     float rr=r.radius(), rs=a.cellRadius[cell];
     if (different) { if (r.adjust()==1) rr=Add(rr,j.bump); if (n.adjust()==1) rs=Add(rs,j.bump); }
     float dx=Sub(a.cellX[cell],r.x()), dz=Sub(a.cellZ[cell],r.z());
@@ -471,6 +503,8 @@ __forceinline U MakePacket(Job& j,U i,U s,U cell,U querySerial) {
     if (Greater(dx2,threshold) || Greater(dz2,threshold)) return 0xffffffffu;
     float distance=Add(dz2,dx2);
     if (!Greater(threshold,distance)) return 0xffffffffu;
+    float dy=Sub(r.y(),n.y());
+    if (!Greater(Greater(0,dy)?r.extent():n.extent(),Abs(dy))) return 0xffffffffu;
     // With two null shapes the original leaf returns zero without touching the threshold.
     if (r.shape() | n.shape()) {
         ++a.shaped[i];
@@ -478,8 +512,12 @@ __forceinline U MakePacket(Job& j,U i,U s,U cell,U querySerial) {
         if (reinterpret_cast<Radius>(V(0x81a670))(&threshold,r.shape(),n.shape(),dx,dz,rr,rs,r.heading(),n.heading()) &&
             !Greater(threshold,distance)) return 0xffffffffu;
     }
-    U index=static_cast<U>(_InterlockedIncrement(&j.contactCount.value))-1;
-    if (index>=kNoPacket) {
+    if (cursor.next==cursor.end) {
+        cursor.next=static_cast<U>(_InterlockedExchangeAdd(&j.contactCount.value,static_cast<LONG>(j.tile)));
+        cursor.end=cursor.next+j.tile;
+    }
+    U index=cursor.next++;
+    if (index>=kNoPacket+kChunks*(kTile-1)) {
         _InterlockedExchange(&j.terminal,1);
         RefuseCapacity(j,CapacityContactLinks,static_cast<ULONGLONG>(index)+1,kNoPacket,i,s);
         return 0xffffffffu;
@@ -487,7 +525,7 @@ __forceinline U MakePacket(Job& j,U i,U s,U cell,U querySerial) {
     // Finish acceptance counting on overflow, but never touch a packet beyond the
     // admitted arena. The owner reports the exact demand after the dispatch barrier
     // and candidate-bound fold; no incoming/reduction/Apply phase can run on this pass.
-    if (index>=kContacts) return 0xffffffffu;
+    if (index>=j.packetSlots) return 0xffffffffu;
     Packet& p=a.packets[index]; p.other=s;
     float weight=Mul(r.inverse(),n.mass());
     if (n.fixed()==1) weight=j.one;
@@ -525,7 +563,7 @@ bool AccountCandidates(Job& j,U& total,U count,U reason,U record,U detail) {
 // streams each query once in parallel. Compile-time selection adds no per-pair indirect call.
 // `tally`: rebuild = BFS queue length; packet = candidate total of the calling chunk only (its sole writer),
 // bounded by kPairs; every owner addition is checked before it can wrap.
-template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally) {
+template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* cursor=nullptr) {
     Arena& a=*arena;
     if (!Rebuild) a.first[i]=kNoPacket;
     if (!a.rec[i] || !a.active[i] || !(a.flags[i]&3) || a.nativeRecord[i] ||
@@ -569,8 +607,8 @@ template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally) {
                 if (!Enqueue(j,j.fullIdentity?s:(a.serial[s]&0xffff),tally)) return false;
             } else {
                 // Count even ineligible/rejected candidates, but never allocate storage for them.
-                if (a.rank[i]==0xffffffffu || a.done[s] || a.rank[s]<a.rank[i]) continue;
-                U index=MakePacket(j,i,s,n,a.serial[i]);
+                if (a.rank[i]==0xffffffffu || a.done[s] || a.rank[s]<a.rank[i]) { ++cursor->rejected; continue; }
+                U index=MakePacket(j,*cursor,i,s,n,a.serial[i]);
                 if (j.failure) return false;
                 if (index==0xffffffffu) continue;
                 if (previous==kNoPacket) a.first[i]=index;
@@ -660,6 +698,7 @@ void Commit(Job& j,U i,bool labels) {
 void Body(Job& j,U chunk) {
     Arena& a=*arena;
     if (j.phase==TrackerPhase) { TrackChunk(chunk); return; }
+    if (j.phase==RunPhase) { TrackRuns(chunk); return; }
     if (j.phase==ValidationPhase) {
         const U first=chunk*batch.pendingCount/batch.chunks,last=(chunk+1)*batch.pendingCount/batch.chunks;
         if (j.effects) {
@@ -695,6 +734,7 @@ void Body(Job& j,U chunk) {
     if (j.phase==ContactPlanPhase) { PlanRange(j,chunk); return; }
     U start=chunk*j.chunkSize,end=(std::min)(start+j.chunkSize,j.count);
     U pairs=0; // PacketPhase only: this chunk's candidate tally
+    PacketCursor cursor{};
     for (U i=start;i<end && !j.failure;++i) {
         // Query metadata is primary-sized; secondary registry records are destinations only.
         if (i>=j.primaryCount && (j.phase==NativeClassifyPhase ||
@@ -706,13 +746,13 @@ void Body(Job& j,U chunk) {
         if (j.phase==GatherPhase) Gather(j,i);
         else if (j.phase==PacketPhase) {
             if (a.nativeRecord[i]) continue;
-            Enumerate<false>(j,chunk,i,pairs);
+            Enumerate<false>(j,chunk,i,pairs,&cursor);
         }
         else if (j.phase==IncomingFillPhase) {
             if (a.nativeRecord[i] || !a.accepted[i]) continue;
             U at=a.acceptedFirst[i],index=a.first[i];
             for (U n=0;n<a.accepted[i];++n) {
-                if (index>=kContacts) { Fail(j,LayoutFallbacks); return; }
+                if (index>=j.packetSlots) { Fail(j,LayoutFallbacks); return; }
                 const Packet& packet=a.packets[index];
                 a.outgoing[at++]=index;
                 _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&a.incomingCount[packet.other]));
@@ -727,7 +767,11 @@ void Body(Job& j,U chunk) {
         }
     }
     // One store per chunk, read by the owner only after the dispatch barrier.
-    if (j.phase==PacketPhase) j.chunkPairs[chunk]=pairs;
+    if (j.phase==PacketPhase) {
+        j.chunkPairs[chunk]=pairs;
+        j.unused[chunk]=cursor.end-cursor.next;
+        j.rankRejects[chunk]=cursor.rejected;
+    }
 }
 void __fastcall Chunk(void* context,U chunk) {
     Job& j=*static_cast<Job*>(context);
@@ -747,7 +791,7 @@ void __fastcall Chunk(void* context,U chunk) {
         if (redistribute) RedistributeAll(j);
         else {
             __try { Body(j,index); }
-            __except((j.phase==CommitPhase || j.phase==LabelCommitPhase || j.phase==TrackerPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
+            __except((j.phase==CommitPhase || j.phase==LabelCommitPhase || j.phase==TrackerPhase || j.phase==RunPhase)?EXCEPTION_CONTINUE_SEARCH:Fault(j,GetExceptionCode())) {}
         }
     } __finally {
         _mm_setcsr(previous);
@@ -760,13 +804,28 @@ void __fastcall Chunk(void* context,U chunk) {
     ULONGLONG end=worker?ThreadClock():0;
     j.chunkCpu[chunk]=end>=cpu?end-cpu:0;
     j.chunkWorker[chunk]=worker;
+    j.chunkEnd[chunk]=Clock();
 }
 void Dispatch(Job& j,U phase) {
     j.phase=phase;
-    U chunks=(phase==TrackerPhase || phase==ValidationPhase)?batch.chunks:phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
+    U chunks=(phase==TrackerPhase || phase==ValidationPhase || phase==RunPhase)?batch.chunks:phase==ContactPlanPhase?j.planChunks+j.overlap:j.chunks;
+    const auto begin=Clock();
     if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
     else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
-    for (U n=0;n<chunks;++n) { j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks]; }
+    const auto end=Clock();
+    auto lastOwner=begin;
+    for (U n=0;n<chunks;++n) {
+        j.workerCpu+=j.chunkCpu[n]; ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks];
+        if (!j.chunkWorker[n]) lastOwner=(std::max)(lastOwner,j.chunkEnd[n]);
+    }
+    ++pipelineWords[Dispatches];
+    const U elapsed=static_cast<U>((end-begin)*1000000/frequency.QuadPart);
+    pipelineWords[DispatchUs]+=elapsed;
+    // Owner tail includes the pool join/return. If no chunk ran inline the
+    // entire dispatch was spent waiting/launching from the owner's viewpoint.
+    pipelineWords[BarrierUs]+=static_cast<U>((end-lastOwner)*1000000/frequency.QuadPart);
+    if (phase==ValidationPhase) pipelineWords[ValidationUs]+=elapsed;
+    if (phase==TrackerPhase || phase==RunPhase) pipelineWords[TrackerDispatchUs]+=elapsed;
 }
 // Disjoint cells, read-only game accesses under the active epoch with AI parked.
 // Any chunk fault is handled before the first game write; ORIGINAL can still run once.
@@ -836,7 +895,14 @@ bool NativeNeighbors(Job& j,U i,U* queued) {
 bool BuildOrder(Job& j) {
     if (!j.rebuild) {
         for (U n=0;n<j.workCount;++n) {
-            U slot=Slot(reinterpret_cast<B*>(j.work[n]));
+            B* record=reinterpret_cast<B*>(j.work[n]);
+            // Slot indices are hints only: registry replacements, permutations,
+            // duplicate entries and nulls still go through the exact checks.
+            const U previous=arena->order[n];
+            if (!binding.no_pipeline && previous<j.primaryCount && record && arena->rec[previous]==record)
+                continue;
+            ++pipelineWords[OrderLookups];
+            U slot=Slot(record);
             if (slot>=j.primaryCount) return false; // The worklist contains primary queries only.
             arena->order[n]=slot;
         }
@@ -984,7 +1050,11 @@ bool Prepare(Job& j,void* manager) {
     unsigned short cw;
     __asm { fnstcw cw }
     j.cw=cw;
-    U target=kLanes;
+    // The pool claims chunks dynamically. Only the native packet path needs
+    // one activation-sized epoch table per chunk; never index past that slab.
+    U target=j.owned && !binding.no_pipeline ? (std::min)(kChunks,4*kLanes) : kLanes;
+    j.packetSlots=PacketSlots(kContacts);
+    j.tile=PacketTile(kContacts);
     j.chunkSize=(std::max)(64u,(j.count+target-1)/target);
     j.chunks=(std::max)(1u,(j.count+j.chunkSize-1)/j.chunkSize);
     if (!j.owned) {
@@ -1053,8 +1123,10 @@ bool Prepare(Job& j,void* manager) {
             j.terminal=1; Fail(j,LayoutFallbacks); return false;
         }
     }
+    const U lookups=pipelineWords[OrderLookups];
     start=Begin(j); bool valid=BuildOrder(j); End(j,start,RebuildUs,RebuildThreadUs);
     if (!valid) { Fail(j,LayoutFallbacks); return false; }
+    if (!j.rebuild) pipelineWords[OrderHits]+=j.workCount-(pipelineWords[OrderLookups]-lookups);
     memset(arena->seen,0,((kRecords+31)/32)*sizeof(U));
     for (U n=0;n<j.workCount;++n) {
         U slot=arena->order[n];
@@ -1074,9 +1146,18 @@ bool Prepare(Job& j,void* manager) {
     phaseWords[RankUs]+=Micros(rankStart)-(words[RebuildUs]-beforeOrder);
     start=Begin(j); Dispatch(j,PacketPhase); End(j,start,PairsUs,PairsThreadUs); if (j.failure) return false;
     // Fold the single-writer chunk totals before the dispatch-snapshot check and before any game write.
-    for (U n=0;n<j.chunks;++n)
-        if (!AccountCandidates(j,j.totalPairs,j.chunkPairs[n],CapacityGlobalPairFold,0xffffffffu,n)) return false;
     U measuredContacts=static_cast<U>(j.contactCount.value);
+    pipelineWords[PacketReservations]+=measuredContacts/j.tile;
+    if (j.chunks>kLanes) pipelineWords[ExtraChunks]+=j.chunks-kLanes;
+    for (U n=0;n<j.chunks;++n) {
+        if (!AccountCandidates(j,j.totalPairs,j.chunkPairs[n],CapacityGlobalPairFold,0xffffffffu,n)) return false;
+        measuredContacts-=j.unused[n];
+        pipelineWords[RankRejects]+=j.rankRejects[n];
+    }
+    if (measuredContacts>kNoPacket) {
+        j.terminal=1;
+        RefuseCapacity(j,CapacityContactLinks,measuredContacts,kNoPacket); return false;
+    }
     if (measuredContacts>kContacts) {
         RefuseCapacity(j,CapacityContactPackets,measuredContacts,kContacts); return false;
     }
@@ -1233,9 +1314,10 @@ U HostIndex(U address) {
         if (batch.hosts[index].tracker.address==address) return index;
         slot=(slot+1)%(kHosts*2);
     }
+    if (batch.hostCount==kHosts) return kHosts;
     auto& host=batch.hosts[batch.hostCount];
     if (!kntwr_contact::BindTracker(host.tracker,address,batch.full)) return kHosts;
-    host.count=0;
+    host.count=0; host.first=kBatchRows;
     batch.slots[slot]=batch.hostCount+1;
     return batch.hostCount++;
 }
@@ -1254,6 +1336,56 @@ bool QueueTrackers(Job& j,const kntwr_contact::Plan& p,B* r,B* s,bool& continued
     batch.failed[batch.rows++]=0;
     return true;
 }
+// Chain compressed runs, not individual contacts. Both sides must belong to
+// the same host. Any cross-host or enemy run fences *both* host histories for
+// the window, so R-before-S faults and first-visit unit effects remain ordered.
+U DispatchRuns(Job& j,bool full) {
+    batch.full=full;
+    const U chunks=batch.chunks;
+    U processed=0,appends=0;
+    bool admitted=true;
+    for (U c=chunks;c && admitted;--c) {
+        const U first=(c-1)*batch.pendingCount/chunks;
+        for (U k=batch.logs[c-1].runs;k;--k) {
+            const U index=first+k-1;
+            const auto& run=batch.runs[index];
+            const U a=run.trackerR,b=run.trackerS;
+            if (!a && !b) continue;
+            const U left=a?HostIndex(a):kHosts;
+            const U right=a==b?left:b?HostIndex(b):kHosts;
+            if ((a && left==kHosts) || (b && right==kHosts)) { admitted=false; break; }
+            if (a!=b || (run.flags&kntwr_contact::FlagEnemyArm)) {
+                if (a) batch.hosts[left].count=0xffffffffu;
+                if (b) batch.hosts[right].count=0xffffffffu;
+                continue;
+            }
+            auto& host=batch.hosts[left];
+            if (host.count==0xffffffffu) continue;
+            const U offset=k>1?batch.runs[index-1].end:0;
+            batch.links[index]={first+offset,run.end-offset,host.first};
+            host.first=index;
+            host.count+=run.end-offset;
+        }
+    }
+    U ready=0;
+    if (admitted) for (U i=0;i<batch.hostCount;++i) {
+        auto& host=batch.hosts[i];
+        if (host.count==0xffffffffu) host.count=0;
+        else ready+=host.count;
+    }
+    if (ready>=2*kPlanGrain && batch.hostCount>1) {
+        batch.chunks=(std::min)(kChunks,(std::min)(batch.hostCount,ready/kPlanGrain));
+        Dispatch(j,RunPhase);
+        for (U n=0;n<batch.chunks;++n) {
+            appends+=batch.appends[n]; processed+=batch.processed[n];
+        }
+        batch.chunks=chunks;
+        kntwr_contact::CountBatch(0,appends,0);
+    }
+    if (batch.hostCount) memset(batch.slots,0,sizeof(batch.slots));
+    batch.hostCount=0;
+    return processed;
+}
 // A window contains only pinned LAND plans. Validation is read-only and joins
 // before the first effect. A refusal or an opaque callback invalidates the suffix.
 void DrainPending(Job& j,bool& continued) {
@@ -1266,13 +1398,18 @@ void DrainPending(Job& j,bool& continued) {
         if (!validated) ++phaseWords[ValidationRefusals];
     }
     if (validated && j.effects) {
+        const auto start=Clock();
         const bool full=kntwr_query_identity::FullSerials();
+        const U processed=binding.no_pipeline?0:DispatchRuns(j,full);
+        pipelineWords[WorkerTrackerRows]+=processed;
+        pipelineWords[OwnerTrackerRows]+=batch.pendingCount-processed;
         for (U n=0;n<batch.chunks;++n) {
             const U first=n*batch.pendingCount/batch.chunks;
             effectWords[LogRuns]+=batch.logs[n].runs;
             if (!kntwr_contact::ApplyEffects(*j.contact,batch.pending+first,batch.runs+first,
                     batch.logs[n],full,phaseWords[TrackerOps],phaseWords[Remainders])) CallbackFailed(continued);
         }
+        pipelineWords[DrainUs]+=Micros(start);
         effectWords[LogUses]+=batch.pendingCount;
         batch.pendingCount=0;
         return;
@@ -1422,6 +1559,7 @@ void Apply(Job& j) {
     // Approved split-pass visibility: supported callbacks see final sums, velocities,
     // conditional labels and processed bytes. Callback order itself is unchanged.
     ++effectWords[j.fusedGather?FusedGathers:UnfusedGathers];
+    ++pipelineWords[binding.no_pipeline?PipelineFallbacks:PipelineUses];
     const U beforeLogs=effectWords[LogUses];
     bool continuedAfterFault=false; U contactIndex=0; Timing callbacks=Begin(j);
     for (U n=0;n<j.workCount;++n) ApplyRecord(j,a.order[n],continuedAfterFault,contactIndex);
@@ -1535,6 +1673,7 @@ bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
     memset(phaseWords,0,sizeof(phaseWords));
     memset(effectWords,0,sizeof(effectWords));
+    memset(pipelineWords,0,sizeof(pipelineWords));
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
@@ -1619,6 +1758,7 @@ void Sample(U out[WordCount]) { memcpy(out,words,sizeof(words)); }
 void SampleSource(U out[SourceWordCount]) { memcpy(out,sourceWords,sizeof(sourceWords)); }
 void SamplePhases(U out[PhaseWordCount]) { memcpy(out,phaseWords,sizeof(phaseWords)); }
 void SampleEffects(U out[EffectWordCount]) { memcpy(out,effectWords,sizeof(effectWords)); }
+void SamplePipeline(U out[PipelineWordCount]) { memcpy(out,pipelineWords,sizeof(pipelineWords)); }
 void RegistryMapOperations(U& builds,U& hits) { builds=registryMapBuilds; hits=registryMapHits; }
 const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
     rows=planRows; predicted=planPredicted;
@@ -1627,6 +1767,7 @@ const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
 namespace {
 U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
+    const U dispatchBefore=pipelineWords[DispatchUs];
     planRows=planPredicted=0; ResetDiagnostic(); bool auditRetried=false;
     job.fullIdentity=At<U>(manager,0x1f0)>65536; job.forceNative=nativeOnly;
     if (At<U>(manager,0x1f0)>kntwr_contact::kAvoidSerialCap) {
@@ -1671,6 +1812,7 @@ U StageImpl(void* manager,bool nativeOnly) {
         words[MaxRecords]=(std::max)(words[MaxRecords],job.workCount);
     }
     U elapsed=Micros(start); words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
+    pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
     return result;
 }
 } // namespace

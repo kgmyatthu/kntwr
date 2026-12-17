@@ -1189,10 +1189,32 @@ EffectLog LogEffects(const Stage& st,const EffectRow* rows,U count,EffectRun* ru
         log.avoid+=(p.flags&FlagAvoid)!=0;
         const U r=(p.flags&FlagSUnit)?p.trackerR:0,s=(p.flags&FlagRUnit)?p.trackerS:0;
         if (!log.runs || runs[log.runs-1].trackerR!=r || runs[log.runs-1].trackerS!=s)
-            runs[log.runs++]={r,s,n+1};
-        else runs[log.runs-1].end=n+1;
+            runs[log.runs++]={r,s,n+1,0,p.flags,false};
+        else {
+            runs[log.runs-1].end=n+1;
+            runs[log.runs-1].flags|=p.flags;
+        }
     }
     return log;
+}
+void TrackRun(const Tracker& tracker,const EffectRow* rows,U count,EffectRun& run,U& appends) {
+    const U address=tracker.address;
+    U calls=0;
+    __try {
+        const U capacity=L<U>(address,0x2028);
+        for (;run.completed<count;++run.completed) {
+            // At most two appends. Stop *before* setting a visited bit if either
+            // could grow: this row and all later runs for the host stay ordered.
+            const U used=L<U>(address,0x202c);
+            if (used>=capacity || capacity-used<2) break;
+            const Plan& p=*rows[run.completed].plan;
+            appends+=TrackBound<true>(address,p.keyS,tracker.bank,calls);
+            appends+=TrackBound<true>(address,p.keyR,tracker.bank,calls);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // A partial row cannot be retried, even if only the visited bit changed.
+        run.fault=true;
+    }
 }
 // 52EE68..52EF65. Only a first tracker visit passing the worker distance gate
 // reaches the flag and pair vector. Both the slot search and growth need the live prefix.
@@ -1222,6 +1244,17 @@ bool ApplyEffects(const Stage& st,const EffectRow* rows,const EffectRun* runs,co
         const EffectRun& run=runs[k];
         const U a=run.trackerR,b=run.trackerS;
         ops+=(run.end-next)*(U(a!=0)+U(b!=0));
+        const U published=next+run.completed;
+        if (run.flags&(FlagWriteR|FlagWriteS|FlagAvoid)) {
+            for (;next<published;++next) {
+                const auto& row=rows[next];
+                if (!(row.plan->flags&(FlagWriteR|FlagWriteS|FlagAvoid))) continue;
+                ++tails;
+                __try { PublishTail(st,*row.plan,row.r,row.s,calls); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { ++faults; }
+            }
+        } else next=published;
+        if (run.fault) { ++next; ++faults; }
         // Resolve TLS banks on the owner only. The bitmap, its touched list and any
         // allocation are consumed R then S, including when both sides share a host.
         while (next<run.end) {

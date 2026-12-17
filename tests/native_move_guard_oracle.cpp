@@ -442,6 +442,9 @@ void LiveGuard() {
     Put(world->group.data(), 0x398, 0u);
     Put(world->group.data(), 0x930, 0u); check(Reason::LocalQuiet);
     Start("live reference"); Put(a, 0x5b8, A(a)); check(Reason::ForeignAttachment);
+    a[0xb5] = 1; assert(check(Reason::LocalQuiet).flags & guard::FollowPose);
+    guard::Stage disabled{}; disabled.noLeaves = true;
+    assert(guard::SplitCandidate(A(a), delta, disabled).reason == Reason::ForeignAttachment);
     Start("attached target"); Put(a, 0, A(At(0x132ba04))); Put(a, 0x1ec, A(a)); check(Reason::ForeignAttachment);
     Start("wrapper members"); Put(a, 0, A(At(0x132b7d8))); Put(a, 0x66c, 1u); check(Reason::ForeignEntry);
     Start("wrapper effects"); Put(a, 0, A(At(0x132ba04))); Put(world->speed, 0x18, 1u);
@@ -452,6 +455,9 @@ void LiveGuard() {
     Put(a, 0x5f0, Get<float>(a, 0x48)); Put(a, 0x5f4, Get<float>(a, 0x50)); check(Reason::LocalQuiet);
     Put(world->clip.data(), 0x1c, 0u);
     Put(a, 0x1b8, 0x4bu); Put(a, 0x1d8, 0x3cu); check(Reason::Inactive);
+    Put(a, 0x45c, A(world->root.data())); Put(a, 0x3bc, 0u);
+    assert(check(Reason::LocalQuiet).flags & guard::DeathDraw);
+    Put(a, 0x39c, A(a)); check(Reason::Inactive);
     Start("type six queue"); Put(a, 0, A(At(0x1347b70))); Put(world->manager.data(), 0x14, 2u);
     Put(world->followerData.data(), 0x460, 1u); check(Reason::UnresolvedQueue);
     Put(world->manager.data(), 0x14, 0u); Put(world->followerData.data(), 0x460, 0u);

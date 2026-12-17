@@ -1213,9 +1213,12 @@ U __fastcall PhaseUnitGate(void* unit) {
     if (!(kntwr_unit_phases::timingEnabled ? Epoch(kManagerRouted) : ArmyBoundsEpoch()))
         return reinterpret_cast<kntwr_army_unit::Native>(V(0x581f30))(unit);
     SampleArmy();
+    using namespace kntwr_unit_phases;
+    const auto before=solves.q;
+    dominant={};
     const auto begin=kntwr_unit_phases::Clock();
     const U result=reinterpret_cast<kntwr_army_unit::Native>(armyUnitEntry)(unit);
-    kntwr_army_samples::UnitDuration(kntwr_unit_phases::Clock()-begin);
+    kntwr_army_samples::UnitDuration(kntwr_unit_phases::Clock()-begin,dominant.va,dominant.men,solves.q-before);
     return result;
 }
 // Workers opt into R2 only; keeping this separate prevents combined census+workers flags from rerouting R1.
@@ -3106,15 +3109,17 @@ __declspec(naked) void PsAltObserverGate() {
 // jmp 0x675710`). Integer-only (EAX and EFLAGS; ECX and the stack are the caller's untouched thiscall frame): on the tick thread inside site 6 the node runs the
 // pure-retarget clone of 0x676FD0 (its tracker tick call bound to kntwr_retarget_jitter::TrackerTick), everywhere else (other threads, outside the stage) the
 // original thunk. fs:[0x24] is TEB.ClientId.UniqueThread (GetCurrentThreadId); brainScopeTid is 0 outside site 6, so it never matches.
-U nodeStepClone, nodeStepOriginal;
+U nodeStepClone, nodeStepOriginal, nodeStepAction;
 __declspec(naked) void NodeStepGate() {
     __asm {
-        cmp byte ptr [ecx+0x71], 0
-        jne original
         mov eax, dword ptr fs:[0x24]
         cmp eax, dword ptr [brainScopeTid]
         jne original
+        cmp byte ptr [ecx+0x71], 0
+        jne action
         jmp dword ptr [nodeStepClone]
+    action:
+        jmp dword ptr [nodeStepAction]
     original:
         jmp dword ptr [nodeStepOriginal]
     }
@@ -5895,7 +5900,9 @@ bool StartModules() {
                                                  formationRank ? 0u : clones.entries[KNTWR_CLONE_SOLVER_555CA0],&tickOwner,&epochMask,kRouted,
                                                  (config.army_solver_flags&KNTWR_FORMATION_RANK_ADMISSION_CENSUS) ? 1u : 0u,
                                                  (config.army_solver_flags&KNTWR_ARMY_QUEUE_PACK)!=0,samples,
-                                                 !(config.army_solver_flags&KNTWR_NO_ARMY_SEARCH)};
+                                                 !(config.army_solver_flags&KNTWR_NO_ARMY_SEARCH),
+                                                 !(config.army_solver_flags&KNTWR_NO_ARMY_INDEX),
+                                                 samples && !(config.army_solver_flags&KNTWR_NO_ARMY_TARGETS)};
         if (!kntwr_army_solver::Start(binding)) {
             const U solverFlag = config.va_watch_flags & (KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW);
             RecordError(ModuleError,solverFlag ? solverFlag : config.army_solver_flags);
@@ -5925,6 +5932,7 @@ bool StartModules() {
         binding.no_contact_validation_workers=(config.collide_flags&KNTWR_COLLIDE_NO_VALIDATION_WORKERS)!=0;
         binding.no_effect_log=(config.collide_flags&KNTWR_COLLIDE_NO_EFFECT_LOG)!=0;
         binding.no_fused_gather=(config.collide_flags&KNTWR_COLLIDE_NO_FUSED_GATHER)!=0;
+        binding.no_pipeline=(config.collide_flags&KNTWR_COLLIDE_NO_PIPELINE)!=0;
         if (!kntwr_collide::Start(binding)) { RecordError(ModuleError,KNTWR_COLLIDE); return false; }
         collideSampleReady=true;
         const U reservation=kntwr_collide::EstimateActivationBytes(activationCapacity);
@@ -6317,6 +6325,10 @@ void SampleCounters() {
         static_assert(kntwr_collide::EffectWordCount==KNTWR_COLLIDE_EFFECT_WORDS, "collision effect status word contract");
         if ((config.enabled_mask&KNTWR_COLLIDE) && collideSampleReady) kntwr_collide::SampleEffects(effects);
         for (U i=0;i<KNTWR_COLLIDE_EFFECT_WORDS;++i) kntwr_state.collide_effect_words[i]=effects[i];
+        U pipeline[KNTWR_COLLIDE_PIPELINE_WORDS]={};
+        static_assert(kntwr_collide::PipelineWordCount==KNTWR_COLLIDE_PIPELINE_WORDS, "collision pipeline status");
+        if ((config.enabled_mask&KNTWR_COLLIDE) && collideSampleReady) kntwr_collide::SamplePipeline(pipeline);
+        for (U i=0;i<KNTWR_COLLIDE_PIPELINE_WORDS;++i) kntwr_state.collide_pipeline_words[i]=pipeline[i];
         U contactWords[KNTWR_COLLIDE_CONTACT_WORDS]={};
         static_assert(kntwr_contact::WordCount==KNTWR_COLLIDE_CONTACT_WORDS, "contact response status word contract");
         if ((config.collide_flags&(KNTWR_COLLIDE_CONTACT_SHADOW|KNTWR_COLLIDE_CONTACT_WORKERS)) && collideSampleReady)
@@ -6828,8 +6840,10 @@ bool Activate(const World& candidate) {
         // The mirror's search call: --brain-target-cull(-shadow) substitutes its 0x553420 replacement here (same ABI).
         const bool cull=(config.ai_ctrl_flags&(KNTWR_AI_TARGET_CULL_SHADOW|KNTWR_AI_TARGET_CULL))!=0;
         const U search=cull ? FnAddress(&kntwr_target_cull::Search) : V(kntwr_retarget_jitter::kSearch);
+        const bool roster=(config.enabled_mask&KNTWR_SOLDIER_TAIL) && !(config.brain_flags&KNTWR_NO_SOLDIER_APPROACH) &&
+                          !(config.ai_ctrl_flags&KNTWR_AI_TARGET_CULL_SHADOW);
         const kntwr_retarget_jitter::Targets targets={V(kntwr_retarget_jitter::kValid),V(kntwr_retarget_jitter::kClear),
-                                                     (config.scheduling_flags&KNTWR_SOLDIER_NODE_PHASES) ? FnAddress(&kntwr_soldier_tail::NodeSearch) : search,
+                                                     roster || (config.scheduling_flags&KNTWR_SOLDIER_NODE_PHASES) ? FnAddress(&kntwr_soldier_tail::NodeSearch) : search,
                                                      V(kntwr_retarget_jitter::kSecond),V(kntwr_retarget_jitter::kThird),V(kntwr_retarget_jitter::kAssign)};
         namespace tc=kntwr_target_cull;
         const tc::Targets cullTargets={V(tc::kSearch),V(tc::kLoop),V(tc::kFlagState),V(tc::kAlive),V(tc::kReach),V(tc::kScore),V(tc::kKindDist),V(tc::kSettings),
@@ -6838,10 +6852,11 @@ bool Activate(const World& candidate) {
         tc::Configure((config.ai_ctrl_flags&KNTWR_AI_TARGET_CULL) ? tc::ModeLive : (config.ai_ctrl_flags&KNTWR_AI_TARGET_CULL_SHADOW) ? tc::ModeShadow : tc::ModeOff,cullTargets);
         kntwr_retarget_jitter::Configure((config.ai_ctrl_flags&KNTWR_AI_RETARGET_JITTER)!=0,targets);
         nodeStepClone=clones.entries[KNTWR_CLONE_STEP_676FD0]; nodeStepOriginal=V(kntwr_retarget_jitter::kThunk);
+        nodeStepAction=nodeStepOriginal;
         if (config.enabled_mask&KNTWR_SOLDIER_TAIL) {
             kntwr_soldier_tail::BindNode(delta,nodeStepClone,config.scheduling_flags,config.brain_flags,search,
-                                        cull ? tc::words+tc::WCandidates : nullptr,&capacityQueryDepth);
-            nodeStepClone=FnAddress(&kntwr_soldier_tail::CombatStep);
+                                        cull ? tc::words+tc::WCandidates : nullptr,&capacityQueryDepth,roster);
+            nodeStepAction=nodeStepClone=FnAddress(&kntwr_soldier_tail::CombatStep);
         }
     }
     if (config.enabled_mask & KNTWR_CAVALRY_ORBIT) kntwr_cavalry::Bind(imageBase);
@@ -6915,6 +6930,7 @@ bool Activate(const World& candidate) {
     for (U i=0;i<KNTWR_COLLIDE_CONTACT_WORDS;++i) kntwr_state.collide_contact_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_PHASE_WORDS;++i) kntwr_state.collide_phase_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_EFFECT_WORDS;++i) kntwr_state.collide_effect_words[i]=0;
+    for (U i=0;i<KNTWR_COLLIDE_PIPELINE_WORDS;++i) kntwr_state.collide_pipeline_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_LOD_WORDS;++i) kntwr_state.collide_lod_words[i]=0;
     for (U i=0;i<KNTWR_ALLOC_CENSUS_WORDS;++i) kntwr_state.alloc_census_words[i]=0;
     if (config.va_watch_flags&(KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX)) {
@@ -7874,6 +7890,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_COLLIDE_CONTACT_WORDS;++i) kntwr_state.collide_contact_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_PHASE_WORDS;++i) kntwr_state.collide_phase_words[i]=0;
     for (U i=0;i<KNTWR_COLLIDE_EFFECT_WORDS;++i) kntwr_state.collide_effect_words[i]=0;
+    for (U i=0;i<KNTWR_COLLIDE_PIPELINE_WORDS;++i) kntwr_state.collide_pipeline_words[i]=0;
     for (U i=0;i<KNTWR_GRID_PROBATION_WORDS;++i) kntwr_state.grid_probation_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_UNIT_WORDS;++i) kntwr_state.army_unit_words[i]=0;
     for (U i=0;i<KNTWR_ARMY_B0_WORDS;++i) kntwr_state.army_b0_words[i]=0;

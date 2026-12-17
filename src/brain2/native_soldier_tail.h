@@ -7,7 +7,7 @@ void Run(uint32_t manager, uint32_t imageDelta, uint32_t pool, bool probe);
 void Reset();
 void Snapshot(volatile uint32_t* words, volatile uint32_t* heavy, volatile uint32_t* watcher);
 void BindNode(uint32_t delta, uint32_t body, uint32_t flags, uint32_t brainFlags, uint32_t search,
-              const volatile uint32_t* candidates, volatile long* queryDepth);
+              const volatile uint32_t* candidates, volatile long* queryDepth, bool rosterWorkers);
 void __fastcall CombatStep(uint32_t node);
 uint32_t __fastcall NodeSearch(uint32_t list, uint32_t, uint32_t actor, uint32_t target);
 void NodeSnapshot(volatile uint32_t* words);

@@ -135,6 +135,13 @@ def main():
                      'opaque unsupported unplanned runs fused_gathers unfused_gathers').split()
             assert [effects[name] for name in names] == receipt['last_status']['collide_effect_words'] == list(range(91, 104))
             assert effects['per_solver_tick'] == {name: None if flags else effects[name] / 4 for name in names}
+            pipeline = receipt['collide']['pipeline']
+            assert pipeline['enabled'] is (not flags)
+            names = ('uses fallbacks order_hits order_lookups packet_reservations rank_rejects dispatches dispatch_us '
+                     'barrier_us between_us validation_us drain_us tracker_dispatch_us worker_tracker_rows '
+                     'owner_tracker_rows extra_chunks').split()
+            assert [pipeline[name] for name in names] == receipt['last_status']['collide_pipeline_words'] == list(range(111, 127))
+            assert pipeline['per_solver_tick'] == {name: None if flags else pipeline[name] / 4 for name in names}
             loco = receipt['loco']
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
@@ -194,6 +201,7 @@ def main():
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
                 assert commit['linked_transaction_us'] == 3000000
+                assert commit['roster_us'] == 3000000 and commit['roster_members'] == 1 << 32
                 fields = ('steps repeated same_watcher reissued adjusted installed not_installed reused allocated '
                           'released succeeded pending failed no_submission uses fallbacks').split()
                 def linked(row):
@@ -224,16 +232,22 @@ def main():
                 for j, part in enumerate(('bounds', 'fatigue', 'aggregate', 'r2_distance', 'path_assignment')):
                     assert summaries[part] == dict(uses=2*j+1, fallbacks=2*j+2)
                 assert summaries['peak_other'] == dict(vtable=11, men=12, slot=13, solve_us=18, iterations=19,
-                    tick=24, command_type_va=25, total_us=26, outside_solver_us=27)
+                    tick=24, command_type_va=25, total_us=26, outside_solver_us=27, child_va=62, child_us=63)
                 assert summaries['peak_fsm'] == dict(vtable=14, men=15, solve_us=20, iterations=21,
                     tick=28, command_type_va=29, total_us=30, outside_solver_us=31)
                 assert summaries['peak_relayout'] == dict(vtable=16, men=17, solve_us=22, iterations=23,
-                    tick=32, command_type_va=33, total_us=34, outside_solver_us=35)
+                    tick=32, command_type_va=33, total_us=34, outside_solver_us=35, child_va=64, child_us=65)
                 for j, name in enumerate(('under_100us', '100us_to_1ms', '1_to_10ms', '10_to_50ms', '50ms_plus')):
                     assert summaries['unit_update'][name] == dict(calls=36+3*j, sum_us=((38+3*j)<<32)+(37+3*j))
                 assert summaries['search'] == dict(enabled=True, uses=51, fallbacks=52)
                 assert summaries['r2_limited'] == dict(enabled=True, uses=53, fallbacks=54)
                 assert summaries['r2_distance_misses'] == dict(no_vector=55, order=56, environment=57)
+                assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
+                assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
+                for j, name in enumerate(('1_to_10ms', '10ms_plus')):
+                    assert summaries['dominant'][name] == [
+                        dict(command_type_va=k, calls=k+1, sum_us=((k+3)<<32)+(k+2), solve_us=((k+5)<<32)+(k+4), men=k+6)
+                        for k in range(66+j*112, 66+(j+1)*112, 7)]
             regroup = receipt['army_regroup']
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup

@@ -1225,6 +1225,20 @@ static void HighTrackerIdentity(World& w) {
     C::EffectRun runs[3];
     const auto log=C::LogEffects(st,rows,3,runs);
     U ops=0,tails=0,before[C::WordCount],after[C::WordCount];
+    // The run must leave a complete row for the owner if either append
+    // could grow. Resume from the next untouched row with both aliases intact.
+    C::EffectRun prefix=runs[0];
+    U fastAppends=0;
+    const U capacity=Get<U>(tracker,0x2028);
+    Put<U>(tracker,0x2028,2);
+    std::thread([&] { C::TrackRun(bound,rows,3,prefix,fastAppends); }).join();
+    Require(prefix.completed==1 && fastAppends==2 && !prefix.fault &&
+        Get<U>(tracker,0x202c)==2,"in-capacity prefix stops before touching the next row");
+    Put<U>(tracker,0x2028,capacity);
+    Require(C::ApplyEffects(st,rows,&prefix,log,true,ops,tails) && Get<U>(tracker,0x202c)==2 && tails==3,
+        "owner finishes the untouched suffix and publishes every tail exactly once");
+    reinterpret_cast<Clear>(Va(0x542aa0))(tracker + 0x20);
+    ops=tails=0;
     C::Sample(before); Put<U>(tracker,0x2030,0);
     Require(log.runs==1 && !C::ApplyEffects(st,rows,runs,log,true,ops,tails),"ordered log reports append faults");
     C::Sample(after);

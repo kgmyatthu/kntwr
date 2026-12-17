@@ -239,16 +239,16 @@ void Summaries(ntw_pool& pool, U n, bool changed) {
 }
 std::vector<U> swaps;
 void Observe(U worst, U other) { swaps.push_back((worst << 16) | other); }
-void Search(U workers, U n) {
+void Search(U workers, U n, U width=40) {
     namespace ns = ntw_solver;
     using Entry = ns::Entry12;
     const auto native = reinterpret_cast<U (__fastcall*)(const float*, void*, Entry*, Entry*, U, float)>(NativeAddress(0x502770));
     auto c = HandCase("turn", std::vector<uint8_t>(n, kNormal), 0, 1, -1, 1);
     for (U i = 0; i < n; ++i) {
-        c.x[i] = static_cast<float>(i%40);
-        c.z[i] = static_cast<float>(i/40);
-        c.sx[i] = static_cast<float>((n-i-1)%40);
-        c.sz[i] = static_cast<float>((n-i-1)/40);
+        c.x[i] = static_cast<float>(i%width);
+        c.z[i] = static_cast<float>(i/width);
+        c.sx[i] = static_cast<float>((n-i-1)%width + (width==n ? n : 0));
+        c.sz[i] = static_cast<float>((n-i-1)/width);
     }
     Mock m;
     Build(c, m);
@@ -273,7 +273,7 @@ void Search(U workers, U n) {
         const auto stockUs = sm::Micros(phases::Clock()-begin);
         std::vector<U> sequence;
         U iterations = 0;
-        for (auto policy : {ns::kSimd,ns::kPruned}) {
+        for (auto policy : {ns::kSimd,ns::kPruned,ns::kIndexed}) {
             auto actual = rows;
             ns::Counters cost{};
             U eax = 0;
@@ -298,10 +298,10 @@ void Search(U workers, U n) {
                 ns::SolveWith(policy, false, *workspace, env, ctx, actual.data(), actual.data()+n, limit, threshold, &eax, &cost);
                 best = (std::min)(best, phases::Clock()-start);
             }
-            printf("workers=%u n=%u limit=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
-                workers,n,limit,static_cast<U>(policy),stockUs,n>ns::kMaxM ? stockUs : sm::Micros(best),iterations,cost.swaps);
+            printf("workers=%u n=%u width=%u limit=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
+                workers,n,width,limit,static_cast<U>(policy),stockUs,n>ns::kMaxM ? stockUs : sm::Micros(best),iterations,cost.swaps);
         }
-        if (limit && n <= ns::kMaxM) {
+        if (limit && n <= ns::kMaxM && width!=n) {
             std::vector<ns::StepRow> step(n);
             std::vector<float> xz(2*n);
             for (U i=0; i<n; ++i) {
@@ -320,6 +320,84 @@ void Search(U workers, U n) {
     }
     ns::DestroyWorkspace(workspace);
     ResetList();
+}
+// Both target routes use the 502C50 list, independently of 502770. Include
+// arc penalties, identical positions, null padding, and repeated targets.
+void Targets(U workers, U n) {
+    namespace ns = ntw_solver;
+    using Entry = ns::Entry12;
+    using Solve = U (__fastcall*)(const float*,void*,Entry*,Entry*,U,float);
+    const auto native = reinterpret_cast<Solve>(NativeAddress(0x502C50));
+    Mock m;
+    Build(HandCase("targets",std::vector<uint8_t>(n,kNormal),0,1,-1,1),m);
+    auto* w = ns::CreateWorkspace();
+    Check(w != nullptr,"target workspace");
+    ns::Env env{};
+    env.angleTable = reinterpret_cast<float*>(NativeAddress(0x176CFF8));
+    env.pose = reinterpret_cast<decltype(env.pose)>(NativeAddress(0x80E9D0));
+    env.one = 1; env.pairWeight = 0.5f;
+    env.listGlobal = reinterpret_cast<U*>(NativeAddress(0x14A4134));
+    env.listGuard = reinterpret_cast<int32_t*>(NativeAddress(0x14A4140));
+    env.tlsIndex = reinterpret_cast<U*>(NativeAddress(0x1841BB8));
+    env.alloc = reinterpret_cast<decltype(env.alloc)>(NativeAddress(0x444B40));
+    env.release = reinterpret_cast<decltype(env.release)>(NativeAddress(0xFF7EF0));
+    std::vector<U> list(n);
+    env.listGlobal[0]=n; env.listGlobal[1]=0; env.listGlobal[2]=Addr(list.data());
+    *const_cast<int32_t*>(env.listGuard)=INT_MIN;
+    const float ctx[]={0,FLT_MAX};
+    std::vector<Entry> rows(n);
+    uint8_t weapon[0x68]{};
+    Put<U>(m.unit,0xE30,Addr(weapon));
+    Put<float>(weapon,0x64,0.4f);
+    for (U i=0; i<n; ++i) {
+        auto* p=m.men[i];
+        Put<U>(p,0x388,Addr(p));
+        Put<U>(p,0x1F0,Addr(m.unit));
+        Put<float>(p,0x668,i%2 ? 1.f : 0.f);
+        Put<float>(p,0x66C,i%2 ? 0.f : 1.f);
+        Put<float>(p,0x48,static_cast<float>(i%40)*1.37f);
+        Put<float>(p,0x50,static_cast<float>(i/40)*2.13f);
+    }
+    for (U variant : {0u,1u}) {
+        Put<U>(m.unit,0xDC0,variant ? 14u : 0u);
+        for (U i=0; i<n; ++i)
+            rows[i]={variant && i>=n-11 ? 0 : Addr(m.men[i]),Addr(m.men[(n-1-i)%(variant ? n : n-5)]),-1};
+        auto reference=rows;
+        const auto t=phases::Clock();
+        const U expected=native(ctx,nullptr,reference.data(),reference.data()+n,0,FLT_MAX);
+        const auto stock=sm::Micros(phases::Clock()-t);
+        std::vector<U> sequence;
+        U iterations=0;
+        for (auto policy : {ns::kPruned,ns::kIndexed}) {
+            auto actual=rows;
+            U eax=0;
+            ns::Counters cost{};
+            swaps.clear();
+            env.observeSwap=&Observe;
+            const auto out=ns::SolveTargets(policy,*w,env,ctx,actual.data(),actual.data()+n,&eax,&cost);
+            if (n>ns::kMaxM) {
+                Check(out==ns::kFallback && cost.fallback==ns::kReasonTooLarge &&
+                      !memcmp(actual.data(),rows.data(),n*sizeof(Entry)),"oversized targets refuse cleanly");
+                eax=native(ctx,nullptr,actual.data(),actual.data()+n,0,FLT_MAX);
+            } else Check(out==ns::kSolved,"ranged assignment admitted");
+            Check(eax==expected && !memcmp(reference.data(),actual.data(),n*sizeof(Entry)) && !env.listGlobal[1],
+                  "mapped 502C50 target rows, costs, EAX and list count");
+            if (policy==ns::kPruned) { sequence=swaps; iterations=cost.iterations; }
+            else Check(sequence==swaps && iterations==cost.iterations && cost.swaps==swaps.size(),"target ordered swaps");
+            env.observeSwap=nullptr;
+            uint64_t best=UINT64_MAX;
+            if (n<=ns::kMaxM) for (U rep=0; rep<3; ++rep) {
+                actual=rows;
+                const auto start=phases::Clock();
+                ns::SolveTargets(policy,*w,env,ctx,actual.data(),actual.data()+n,&eax,&cost);
+                best=(std::min)(best, phases::Clock()-start);
+            }
+            printf("targets workers=%u n=%u variant=%u policy=%u native_us=%llu solve_us=%llu iterations=%u swaps=%u\n",
+                   workers,n,variant,U(policy),stock,n>ns::kMaxM ? stock : sm::Micros(best),iterations,cost.swaps);
+        }
+    }
+    env.listGlobal[0]=env.listGlobal[2]=0;
+    ns::DestroyWorkspace(w);
 }
 void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     Fixture stock, live;
@@ -437,6 +515,10 @@ void Stage(U workers, bool timed) {
     if (!timed) {
         for (U n : {200u,790u,801u}) {
             Search(workers,n);
+            // A displaced rank makes every adjacent exchange profitable,
+            // stressing the same ~88k iterations as the peak formation solve.
+            if (n==790) Search(workers,420,420);
+            Targets(workers,n);
             Limited(pool,n,false);
         }
         Limited(pool,200,true);
@@ -458,6 +540,7 @@ int main(int argc, char** argv) {
     PatchJump(0x53C3D0, reinterpret_cast<const void*>(&Navigation));
     auto binding = CommandBinding(as::ModeMemo, true);
     binding.pathAssignments = true;
+    binding.targets = binding.indexSearch = true;
     binding.queuePack = true;
     Check(as::Start(binding), "solver start");
     for (U workers : {1u, 3u}) for (bool timed : {false, true}) Stage(workers, timed);
@@ -485,6 +568,7 @@ int main(int argc, char** argv) {
     as::Snapshot(words);
     Check(Diff(native, cached).empty() && words[as::CacheSolvedKernel] == 1 && sm::counts[sm::Assignment] == 2,
           "path-ready cache owner matches native");
-    Check(as::Stop() && CheckCall(0x57AFF3, 0x555CA0) && CheckCall(0x57AC3B, 0x539C90), "solver stop restores path calls");
+    Check(as::Stop() && CheckCall(0x57AFF3, 0x555CA0) && CheckCall(0x57AC3B, 0x539C90) &&
+          CheckCall(0x5004CF,0x502C50) && CheckCall(0x5001AF,0x502C50),"solver stop restores path and ranged calls");
     return 0;
 }

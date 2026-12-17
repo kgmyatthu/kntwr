@@ -158,7 +158,7 @@ bool Stopped(U a, U delta) noexcept {
 
 // Begun +08 methods. Admit only the part before a target access, order
 // change, event emission or controller dispatch. The prefix never changes +444.
-bool LocalNode(U a, U node, U delta) noexcept {
+bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
     const auto b = [a](U o) { return Load<B>(a, o); };
     const auto f = [a](U o) { return Load<float>(a, o); };
@@ -182,6 +182,10 @@ bool LocalNode(U a, U node, U delta) noexcept {
     case 0x1333e70: case 0x13488b8: // 66D770/818D30 skip foreign +24 stores.
     case 0x1348738: case 0x13487b8: case 0x1348838: // 818CCD skips 10FBBD0.
         return playing;
+    case 0x1333ea4: // 66D7EC -> 66D92C: no target, below the turn threshold.
+        if (stage.noLeaves || d(0x248) || !Above(Load<float>(delta + 0x1318038), f(0x148))) return false;
+        stage.leaf = true;
+        return true;
     case 0x1333ed8: // 66D9B3/DB/DA22: no begin, target query or contact.
         if (b(0x264) && !b(0x26a)) return playing;
         return b(0x268) || (!b(0x26b) && (b(0x269) ? b(0x117) != 1 : d(0x390) - 6 > 1));
@@ -351,8 +355,17 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             // avoids both order changes and the weighted draw at 67952C.
             const U action = d(0x444);
             if (action && d(0x1c0) <= Load<U>(Load<U>(action, 4), 0x50)) return Reason::LocalQuiet;
-            if (d(0x1d8) - 0x3c <= 1 || d(0x1bc) - 0x32a <= 4 || !d(0x218) || d(0x1bc) >= 0x360)
-                return Reason::Inactive;
+            if (d(0x1d8) - 0x3c <= 1) {
+                // 67951A skips the order change. 6595A0 clears only local
+                // fields when there is no route ownership or controller exit.
+                if (stage.noLeaves || Load<U>(d(0), 0xc) != delta + 0x66ce00 || !d(0x218) ||
+                    !d(0x28) || d(0x45c) != d(0x28) || d(0x39c) || d(0x3bc) || d(0x3c8) ||
+                    (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117)))) return Reason::Inactive;
+                stage.leaf = true;
+                out.flags |= DeathDraw;
+                return Reason::LocalQuiet;
+            }
+            if (d(0x1bc) - 0x32a <= 4 || !d(0x218) || d(0x1bc) >= 0x360) return Reason::Inactive;
             const U row = clip();
             if (!row || (Load<B>(row, 0x60) && (Load<U>(row, 0x5c) || Load<U>(row, 0x54))))
                 return Reason::Inactive;
@@ -398,7 +411,7 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
                                 return Reason::Inactive;
                             stage.leaf = true;
                         }
-                    } else if (node == 0x1347270 || node == 0x1348704 || !LocalNode(a, node, delta)) return Reason::Inactive;
+                    } else if (node == 0x1347270 || node == 0x1348704 || !LocalNode(a, node, delta, stage)) return Reason::Inactive;
                 }
                 if (d(0x224) == 0x12 ? d(0x1d8) > 0x48 : d(0x1b8) == 0xd) return Reason::Inactive;
             } else if (!specialTable && d(0x50c) == 0xd) return Reason::Inactive;
@@ -411,7 +424,14 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             stage.leaf = true;
         }
     }
-    if (d(0x5b8)) return Reason::ForeignAttachment;
+    if (d(0x5b8)) {
+        // Only 66D443 observes the followed actor in these two stationary
+        // arms. Use the phase-A pose, never another worker's live position.
+        if (stage.noLeaves || b(0xec) != 1 || !Load<uint16_t>(a, 0xb4) ||
+            Load<U>(d(0), 0xc) != delta + 0x66ce00) return Reason::ForeignAttachment;
+        out.flags |= FollowPose;
+        stage.leaf = true;
+    }
     if (!LocalTailSlot(d(0x22c), delta)) return Reason::WrongNode;
     const U root = d(0x28), unit = d(0x1f0);
     if (b(0xec) == 1 && b(0xa1) == 1 && unit && !d(0x1ec)) {
@@ -419,8 +439,15 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
         // and the short 55C440 state test precede the private +F0 store.
         const U slot = Load<U>(d(0x22c), 0x18) - delta;
         if (slot != 0x447880) {
-            if (slot != 0x462cb0 || (b(0x35b) == 1 && !b(0x2e4) &&
-                (!d(0x2d4) || Load<U>(d(0x2d4), 0x14) != delta + 0x462cb0))) return Reason::Inactive;
+            if (slot != 0x462cb0) return Reason::Inactive;
+            if (b(0x35b) == 1 && !b(0x2e4)) {
+                if (!d(0x2d4)) return Reason::Inactive;
+                const U getter = Load<U>(d(0x2d4), 0x14) - delta;
+                if (getter != 0x462cb0) {
+                    if (stage.noLeaves || (getter != 0x447880 && getter != 0x55c3e0)) return Reason::Inactive;
+                    stage.leaf = true;
+                }
+            }
             const U count = Load<U>(unit, 0x930), state = Load<U>(unit, 0xaa0);
             if (count && !kntwr_command::ActiveReturnsFalse(unit, count, delta, resident)) {
                 if (stage.noLeaves || !TrueCommand(unit, count, delta)) return Reason::UnresolvedCommand;
@@ -540,7 +567,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 stage->leaf = true;
             }
             if (node != 0x1348b44 && node != 0x133405c &&
-                (running ? !LocalNode(a, node, delta) : !LocalTailSlot(d(0x22c), delta))) return Reason::WrongNode;
+                (running ? !LocalNode(a, node, delta, *stage) : !LocalTailSlot(d(0x22c), delta))) return Reason::WrongNode;
             if (b(0xa1) == 1 && Load<U>(d(0x22c), 0x18) != delta + 0x462cb0 &&
                 Load<U>(d(0x22c), 0x18) != delta + 0x447880) return Reason::WrongNode;
             if (!running || node != 0x1348b44) out.flags = NativeStep;

@@ -1022,14 +1022,16 @@ static void TrackerCases() {
     const auto records=f.records;
     const auto initialHosts=hosts;
     std::vector<B> reference;
-    struct Run { U workers; bool noDense=false,noValidation=false,noLog=false; };
-    for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true},Run{3,false,false,true}}) {
+    struct Run { U workers; bool noDense=false,noValidation=false,noLog=false,noPipeline=false; };
+    for (Run run : {Run{0},Run{1},Run{3},Run{3,true},Run{3,false,true},Run{3,false,false,true},
+                    Run{3,false,false,false,true}}) {
         const U workers=run.workers;
         if (workers) StartPool(workers);
         auto bind=Binding(workers); bind.contact_mode=C::ModeWorkers;
         bind.no_dense_redistribution=run.noDense;
         bind.no_contact_validation_workers=run.noValidation;
         bind.no_effect_log=run.noLog;
+        bind.no_pipeline=run.noPipeline;
         Require(S::Start(bind),"tracker stage starts");
         std::copy(records.begin(),records.end(),f.records.begin());
         std::copy(initialHosts.begin(),initialHosts.end(),hosts.begin());
@@ -1051,6 +1053,13 @@ static void TrackerCases() {
              !phases[S::ValidationRows]),"dense velocity chains and post-fence rejection exercised on selected lanes");
         U effects[S::EffectWordCount]; S::SampleEffects(effects);
         const bool logged=workers && !run.noValidation && !run.noLog;
+        U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
+        Require(pipeline[S::DispatchUs]+pipeline[S::BetweenUs]==metrics[S::StageUs] &&
+            pipeline[S::BarrierUs]<=pipeline[S::DispatchUs] &&
+            pipeline[S::WorkerTrackerRows]==(logged && !run.noPipeline?640u:0u) &&
+            pipeline[S::OwnerTrackerRows]==(logged && run.noPipeline?640u:0u) &&
+            (run.noPipeline ? pipeline[S::PacketReservations]==1280 : pipeline[S::PacketReservations]<1280),
+            "pipeline groups same-host rows across log chunks and preserves exact demand");
         Require(effects[S::LogUses]==(logged?640u:0u) && effects[S::LogFallbacks]==1280-effects[S::LogUses] &&
             effects[S::SerialContacts]==(logged?640u:workers?4+stale:1280u) && effects[S::OpaqueContacts]==4 &&
             effects[S::TrackerOnly]+effects[S::WriteContacts]+effects[S::AvoidContacts]==1276 &&

@@ -102,6 +102,8 @@ struct Binding {
     bool queuePack = false;
     bool pathAssignments = false;
     bool pruneSearch = true;
+    bool indexSearch = false;
+    bool targets = false;
 };
 // Fills KNTWR_BIND_SOLVER_ASSIGN / _SOLVE / _SHIM / _CACHE_ASSIGN with host gate addresses and records the native targets; the
 // gates run the native originals until Start. Called before kntwr_build_clones.

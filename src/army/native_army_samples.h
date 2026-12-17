@@ -21,7 +21,9 @@ enum Word : U { Bounds, BoundsFallback, Fatigue, FatigueFallback, Aggregate, Agg
     OtherTick, OtherType, OtherUs, OtherOutside, FsmTick, FsmType, FsmUs, FsmOutside,
     RelayoutTick, RelayoutType, RelayoutUs, RelayoutOutside, Histogram,
     Search = Histogram + 15, SearchFallback, Limited, LimitedFallback,
-    DistanceNoVector, DistanceOrder, DistanceEnvironment, Words };
+    DistanceNoVector, DistanceOrder, DistanceEnvironment, Target, TargetFallback, Index, IndexFallback,
+    OtherChild, OtherChildUs, RelayoutChild, RelayoutChildUs, Dominant,
+    Words = Dominant + 2*KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE };
 static_assert(Words == KNTWR_ARMY_SAMPLE_WORDS);
 inline std::atomic<U> counts[Words];
 inline void Add(Word w) {
@@ -35,11 +37,24 @@ inline U tick;
 inline uint64_t frequency, duration[5];
 inline U calls[5];
 inline uint64_t Micros(uint64_t q) { return q / frequency * 1000000 + q % frequency * 1000000 / frequency; }
-inline void UnitDuration(uint64_t q) {
+struct SlowRow { U va, n, men; uint64_t q, solver; };
+inline SlowRow slow[2][KNTWR_ARMY_DOMINANT_ROWS];
+inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
     const auto scaled = q * 10000;
     const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
     ++calls[i];
     duration[i] += q;
+    if (i < 2) return;
+    auto& rows = slow[i >= 3];
+    U k = 0;
+    while (k < _countof(rows)-1 && rows[k].n && rows[k].va != va) ++k;
+    auto& row = rows[k];
+    // 0 means no nested callback. Reserve the last slot for all excess VAs.
+    row.va = k == _countof(rows)-1 ? UINT32_MAX : va;
+    ++row.n;
+    row.q += q;
+    row.solver += solver;
+    row.men += men;
 }
 inline void PublishDurations() {
     for (U i = 0; i < 5; ++i) {
@@ -47,6 +62,16 @@ inline void PublishDurations() {
         counts[Histogram+3*i].store(calls[i], std::memory_order_relaxed);
         counts[Histogram+3*i+1].store(static_cast<U>(us), std::memory_order_relaxed);
         counts[Histogram+3*i+2].store(static_cast<U>(us >> 32), std::memory_order_relaxed);
+    }
+    for (U bucket = 0; bucket < 2; ++bucket) {
+        for (U k = 0; k < KNTWR_ARMY_DOMINANT_ROWS; ++k) {
+            const auto& row = slow[bucket][k];
+            if (!row.n) break;
+            const U base = Dominant + (bucket*KNTWR_ARMY_DOMINANT_ROWS+k)*KNTWR_ARMY_DOMINANT_STRIDE;
+            const uint64_t us = Micros(row.q), nested = Micros(row.solver);
+            const U data[] = {row.va,row.n,U(us),U(us>>32),U(nested),U(nested>>32),row.men};
+            for (U j=0; j<_countof(data); ++j) counts[base+j].store(data[j],std::memory_order_relaxed);
+        }
     }
 }
 inline U D(U p) { return *reinterpret_cast<const U*>(p); }
@@ -96,6 +121,7 @@ inline bool Start(U imageDelta, bool enabled) {
     frequency = hz.QuadPart;
     memset(calls, 0, sizeof calls);
     memset(duration, 0, sizeof duration);
+    memset(slow, 0, sizeof slow);
     tick = 0;
     if (enabled) storage = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     return !enabled || storage;
