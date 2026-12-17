@@ -168,6 +168,32 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
         return !_mm_comige_ss(_mm_set_ss(g::Add(f(elapsed), Load<float>(delta + 0x131a7b0))), _mm_set_ss(f(duration)));
     };
     switch (node) {
+    case 0x1348d2c: { // 818330: parent's stance, unit command and controller select 17..19.
+        const U parent = d(0x1ec), unit = d(0x1f0);
+        if (stage.noCompact || !parent) return false;
+        const U stance = Load<U>(parent, 0x220);
+        U requested = stance == 2 ? 0x19 : 0x18;
+        if (stance != 2 && stance != 3) {
+            if (!unit) return false;
+            bool command = false;
+            if (Load<U>(unit, 0x930)) {
+                const U head = Load<U>(unit, 0x934);
+                if (head >= 10) return false;
+                const U table = Load<U>(unit, 0x398 + 0x90*head);
+                if (table - delta - 0x1307000 > 0x144d400 - 0x1307000 - 0x30) return false;
+                const U slot = Load<U>(table, 0x2c) - delta;
+                if (slot != 0x447880 && slot != 0x462cb0 && slot != 0x461180) return false;
+                command = slot == 0x447880;
+            }
+            if (!command) {
+                const U controller = Load<U>(parent, 0x628);
+                const U slot = controller ? Load<U>(Load<U>(controller)) - delta : 0x461180;
+                if (slot != 0x461180 && slot != 0x4470b0) return false;
+                requested = slot == 0x461180 ? 0x17 : 0x18;
+            }
+        }
+        return d(0x1d8) == requested;
+    }
     case 0x1347270: // 818550/81865E: no retarget with null frame, +10 and +18.
         return d(0x390) - 6 > 1 && (b(0x280) == 1 || b(0x117) != 1) &&
                (!d(0x278) || (!d(0x254) && d(0x240) == d(0x28)));
@@ -180,9 +206,25 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
         return b(0x29d) && (!playing || b(0x29e) ||
             !_mm_comige_ss(_mm_set_ss(Mul(g::UnsignedFloat(d(0x1c0)), Load<float>(delta + 0x131a7b0))),
                            _mm_set_ss(Load<float>(Load<U>(d(0x444), 4), 0x6c))));
-    case 0x1333e70: case 0x13488b8: // 66D770/818D30 skip foreign +24 stores.
-    case 0x1348738: case 0x13487b8: case 0x1348838: // 818CCD skips 10FBBD0.
-        return playing;
+    case 0x1333e70: case 0x13488b8: return playing; // 66D770/818D30 skip foreign +24 stores.
+    case 0x1348738: case 0x13487b8: case 0x1348838: {
+        if (playing) return true; // 818CCD skips 10FBBD0.
+        if (stage.noCompact || !b(0x23c) || d(0x240) != d(0x28) || !d(0x240)) return false;
+        // Only admit stable states: neither exit nor enter may run. In
+        // 14542FC, 806970 may latch the receiver's own start time.
+        const U base = d(0x248);
+        if (!base || Load<U>(base, 8) != delta + 0x807e40) return false;
+        switch (d(0x24c) - delta) {
+        case 0x14542e8: return !reinterpret_cast<B(__thiscall*)(U)>(delta + 0x8062e0)(a + 0x22c);
+        case 0x14542f0: return !b(0x117);
+        case 0x14542fc: return !reinterpret_cast<B(__thiscall*)(U)>(delta + 0x805920)(a + 0x22c);
+        case 0x1454308: // 7DEE50 false: 49DE60 only decrements +368.
+            return Load<U>(d(0), 0xdc) == delta + 0x5f1320 && Load<U>(d(0), 0xcc) == delta + 0x660020 &&
+                   Above(f(0x368), Load<float>(delta + 0x131a7a4));
+        case 0x1454310: return true;
+        default: return false;
+        }
+    }
     case 0x1333ea4: { // 66D7EC -> 66D92C: no target; stop only on timeout.
         if (stage.noLeaves || d(0x248)) return false;
         const float limit = Load<float>(delta + 0x1318038);
@@ -412,6 +454,18 @@ bool TrueCommand(U unit, U count, U delta) noexcept {
     return !(va & 3) && va >= 0x1307000 && va <= 0x144d400 - 0x38 && Load<U>(vt, 0x34) == delta + 0x447880;
 }
 
+// 55C2E0 dispatches through the top entry; these slots are constant or
+// compare the entry's own state (+1C) to three immutable singleton addresses.
+bool LocalQueue(U entries, U count, U delta) noexcept {
+    if (count > 8) return false;
+    const U top = Load<U>(entries, 0x418 + count*8);
+    if (!top || !Load<U>(top)) return false;
+    switch (Load<U>(Load<U>(top), 0xc) - delta) {
+    case 0x462cb0: case 0x461180: case 0x447880: case 0x55c300: return true;
+    default: return false;
+    }
+}
+
 bool LocalBegin(U node, U order) noexcept {
     // 815FC0/D0/E0 -> 662E70: unchanged orders return at 66342E.
     return node == 0x13336b0 || node == 0x13488ec || (node == 0x1348c28 && order == 0x18) ||
@@ -580,8 +634,10 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
             }
         }
     }
-    if (unit && queueKind && Load<U>(Load<U>(model, 0xb0), 0x14) - 2 <= 3 &&
-        Load<U>(Load<U>(unit, 0xadc), 0x460)) return Reason::UnresolvedQueue;
+    if (unit && queueKind && Load<U>(Load<U>(model, 0xb0), 0x14) - 2 <= 3) {
+        const U entries = Load<U>(unit, 0xadc), count = Load<U>(entries, 0x460);
+        if (count && (stage.noCompact || !LocalQueue(entries, count, delta))) return Reason::UnresolvedQueue;
+    }
     out.timer = d(0x518);
     const auto timed = Timer<true>(out.timer, root, now, delta, resident);
     if (timed != Reason::LocalQuiet) return timed;
@@ -591,7 +647,7 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
 
 // Read-only 66DD10 preflight. 5FC070 scales the high half by 1/65535;
 // these integer cutoffs are exact even with directed single-precision rounding.
-Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out) noexcept {
+Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out, bool compact) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
     const auto b = [a](U o) { return Load<B>(a, o); };
     if (d(0x240) != root) return Reason::WrongNode;
@@ -612,24 +668,39 @@ Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& o
         return state >> 16;
     };
     const auto refuse = [&] { return out.flags & IdleDraw ? Reason::WrongNode : Reason::ChangedOrder; };
+    const auto change = [&](U requested) {
+        // 663300 adds at most one weight per row. 7EE7AB grows the array
+        // only when the existing capacity cannot fit the whole range.
+        constexpr U ranges[]{0x14520b0,0x14520c0,0x14520c8,0x14520d0,0x14520b8,0x14520e8,0x14520d8,0x14520e0};
+        if (!compact || requested > 7 || !(out.flags & IdleDraw) || !d(0x21c) ||
+            d(0x45c) != root || Load<U>(d(0), 0xa8) != delta + 0x461180 ||
+            Load<U>(d(0), 0xcc) != delta + 0x660020) return refuse();
+        const U limit = Load<U>(delta + ranges[requested], 4);
+        if (!d(0x46c) || limit > d(0x464) || limit > 11) return refuse();
+        out.flags |= RebuildIdle;
+        return Reason::LocalQuiet;
+    };
     if (!first && d(0x24c) == 0x49 && (!latched || draw() <= 65)) { // 66DE62
         if (b(0x378))
-            return order - 0x14 <= 2 || order == 6 || order == 7 ? Reason::LocalQuiet : refuse();
+            return order - 0x14 <= 2 || order == 6 || order == 7 ? Reason::LocalQuiet : change(7);
         if (unit && Load<int32_t>(unit, 0x194) >= 3 && Load<U>(Load<U>(Load<U>(d(0x218)), 0x2c), 0x59c))
-            return order == 4 ? Reason::LocalQuiet : refuse();
-        if (order) return refuse();
+            return order == 4 ? Reason::LocalQuiet : change(4);
+        if (order) return change(0);
         const U roll = draw(); // 66DF04 precedes even the +F0 override.
         if (!unchanged(0)) return refuse();
         if (Load<U>(d(0), 0xf0) == delta + 0x462cb0) {
             const auto available = reinterpret_cast<B(__thiscall*)(U, U)>(delta + 0x664b40);
             for (U k = 1; k <= 3; ++k)
-                if (roll < k * 16384 && available(a, k)) return refuse();
+                if (roll < k * 16384 && available(a, k)) return change(k);
         }
         return Reason::LocalQuiet;
     }
-    // 66E002 -> 80E028 consumes one more draw even on an empty table.
-    // Any nonempty selection can start an action (66E03F); leave it intact.
-    return draw() > 655 || !d(0x468) ? Reason::LocalQuiet : refuse();
+    // PrivateIdle redirects both draws. 66E03F can start a clip, so the
+    // 6595A0 reset must own no request, subjects or controller exit.
+    if (draw() > 655 || !d(0x468)) return Reason::LocalQuiet;
+    return compact && d(0x45c) == root && !d(0x39c) && !d(0x3bc) && !d(0x3c8) &&
+           !(b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117))) &&
+           Load<U>(d(0), 0xcc) == delta + 0x660020 ? Reason::LocalQuiet : refuse();
 }
 
 template<bool live, class Readable>
@@ -677,7 +748,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         if (!stationary) {
             if (running && d(0x230) != a) { stage->refusal = KNTWR_COMMIT_node_receiver; return Reason::WrongNode; }
             if (running && !b(0x23c) && !beginIdle) {
-                if (stage->noLeaves || !LocalBegin(node, d(0x1d8))) return Reason::WrongNode;
+                if (stage->noLeaves || (!LocalBegin(node, d(0x1d8)) && (stage->noCompact || node != 0x1348d2c)))
+                    return Reason::WrongNode;
                 stage->leaf = true;
             }
             if (node != 0x1348b44 && node != 0x133405c &&
@@ -854,9 +926,17 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                     replaceNode = true;
                     beginIdle = false;
                     out.flags = NativeStep;
-                } else if (wt == delta + 0x13486bc && !b(0x619)) {
+                } else if ((wt == delta + 0x13486bc || (!stage->noCompact && wt == delta + 0x1348640)) && !b(0x619)) {
                     // +0C = 47AF90: 658CA8 takes the direct driver instead.
                     if (!b(0x618) || !running) return Reason::Driver;
+                    out.flags = NativeStep;
+                } else if (!stage->noCompact && wt == delta + 0x1348640 && b(0x35c) && b(0x619)) {
+                    // 7FF330 must return this actor's own node. 8196F7
+                    // starts a new shared transaction only on completion.
+                    if (b(0x35e) || !d(0x2dc) || Load<U>(d(0x2dc)) != a || !running ||
+                        (Load<U>(table, 0xf0) != delta + 0x462cb0 && !(extended && !d(0x67c))) ||
+                        (b(0x33c) && !b(0x33e) && Load<U>(d(0x22c), 0x1c) != delta + 0x808bb0 &&
+                         Load<U>(d(0x22c), 0x1c) != delta + 0x462cb0)) return Reason::Watcher;
                     out.flags = NativeStep;
                 } else {
                     if (!wt || (!b(0x619) && Load<U>(wt, 0xc) != delta + 0x461180) ||
@@ -901,7 +981,11 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         out.flags |= NonzeroPhase;
     }
     const U order = d(0x1d8);
-    if (order > (live ? 0x48u : 5u) || (reissue ? d(0x310) : d(0x220)) > 1) return Reason::Order;
+    const U stance = reissue ? d(0x310) : d(0x220);
+    // 6545C1/ED/644: only stance 2 on orders 0..5 can select D and
+    // write the shared path label. Reissue installs its own descriptor.
+    if (order > (live ? 0x48u : 5u) || (stance > 1 && (!live || stage->noCompact || reissue ||
+        stance > 3 || (stance == 2 && order <= 5)))) return Reason::Order;
     if constexpr (live) if (order > 5) out.flags = NativeStep;
     if constexpr (live) {
         out.timer = d(0x518);
@@ -1006,14 +1090,19 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     if (same) mode = stage->mode;
     else if (!modeOf(model, mode)) return Reason::Unreadable;
     const bool queue = unit && mode - 2 <= 3 && queueKind;
+    bool queueNative = same && stage->queueNative;
     if (queue && (!same || !stage->queueChecked)) {
         if constexpr (!live) out.flags |= QueueReached;
         if (!can(unit, 0xadc, 4)) return Reason::Unreadable;
         const U entries = Load<U>(unit, 0xadc);
         if (!can(entries, 0x460, 4)) return Reason::Unreadable;
-        if (Load<U>(entries, 0x460)) return Reason::UnresolvedQueue;
+        if (const U count = Load<U>(entries, 0x460)) {
+            if (!live || stage->noCompact || !LocalQueue(entries, count, delta)) return Reason::UnresolvedQueue;
+            queueNative = true;
+        }
     }
     if constexpr (live) {
+        if (queue && queueNative) out.flags |= NativeStep;
         if (running && node == 0x1348704) {
             // 818C27/8D/A6 submit 5, 9 or 8. All must hit 663217 unchanged.
             if (special ? order != 5 : (Stopped(a, delta) || mode <= 1) && d(0x248) <= 1 &&
@@ -1036,17 +1125,18 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             // Unless the mode gate definitely skips, preflight the draw arm.
             if (mode <= 1 || (!b(0x18c) && (b(0x118) != 1 || b(0x117)))) {
                 if (replaceNode) { out.flags = DriverSecondary; return Reason::Driver; }
-                const auto reason = Idle(a, root, unit, 0, order, special, delta, out);
+                const auto reason = Idle(a, root, unit, 0, order, special, delta, out, !stage->noCompact);
                 if (reason != Reason::LocalQuiet) return reason;
             }
         } else if (idle && !replaceNode) {
-            const auto reason = Idle(a, root, unit, mode, order, special, delta, out);
+            const auto reason = Idle(a, root, unit, mode, order, special, delta, out, !stage->noCompact);
             if (reason != Reason::LocalQuiet) return reason;
         }
         if (replaceNode && beginIdle) out.flags |= IdleInstall;
         if (running && node == 0x13488ec) out.flags |= PoseInstall;
         out.flags |= deferred;
         stage->commandLeaf = commandLeaf;
+        stage->queueNative = queueNative;
         stage->leaf |= command && commandLeaf;
         if (!same) {
             stage->unit = unit;

@@ -269,6 +269,13 @@ enum GridReasonWord : uint32_t {
     GridWorldCandidates, GridLateChild, GridLateInactive, GridLateUncommitted, GridLateInvalid, GridReasonWordCount
 };
 enum GridMapWord : uint32_t { GridMapUses, GridMapFallbacks, GridMapWordCount };
+// Stage tail words: max us, count >20 ms, and total us on >20 ms stages for each phase.
+constexpr uint32_t TailPhases = 25;
+enum TailWord : uint32_t {
+    TailIdentity, TailSlowClamps, TailSlowOpaque, TailSlowFullGrids, TailSlowCpuUs,
+    TailHeadUses, TailHeadFallbacks, TailHeadChanges,
+    TailPhaseBase, TailWordCount = TailPhaseBase + 3 * TailPhases
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -380,6 +387,7 @@ struct Binding {
     bool no_narrow_stores;
     bool use_grid_fusion;
     bool no_ordinal_map;
+    bool no_batch_heads;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -411,6 +419,7 @@ void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[Store
                       uint32_t repeat[RepeatWordCount] = nullptr, uint32_t gridReasons[GridReasonWordCount] = nullptr,
                       uint32_t gridMap[GridMapWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
+void SampleTail(uint32_t words[TailWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

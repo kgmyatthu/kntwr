@@ -990,6 +990,15 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (env.spatialSeed && !owned && !snapshot && m>=128 && def==0 && thr==FLT_MAX) {
             const bool seeded=Seed(w,m);
             if (counters) counters->seeded=seeded;
+            // The command just materialized these slots. No other unit
+            // can observe a partial permutation during this synchronous pass.
+            // A null target is a native no-slot penalty, not a geometric
+            // candidate. Keep the original sequence on sparse slot sets.
+            if (env.searchGroups && m>=384 && !std::memchr(w.hasSlot,0,m)) {
+                const uint32_t groups=(m+95)/96;
+                env.searchGroups(env.rowContext,w,groups);
+                if (counters) counters->grouped=true;
+            }
         }
     }
     if (simd) {
@@ -1031,6 +1040,36 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
 }
 
 }  // namespace
+
+// Each job owns every slot with one fixed residue, independent of pool
+// size. Best positive gain wins; equal gains retain the first candidate.
+// RunSimd subsequently resolves exchanges between groups, using the same
+// cost table and strict acceptance rule. No cross-group writes or merges.
+void SearchGroup(Workspace& w,uint32_t group,uint32_t groups) {
+    const uint32_t n=w.rowM, stride=w.rowStride;
+    for (uint32_t i=group;i<n;i+=groups) {
+        const auto a=w.curMan[i];
+        if (a<0 || !w.hasSlot[i]) continue;
+        const auto* row=w.table+a*stride;
+        const auto* column=w.tableT+i*stride;
+        const float cost=row[i];
+        if (!(cost>0 && cost<FLT_MAX)) continue;
+        float gain=0;
+        uint32_t winner=i;
+        for (uint32_t j=group;j<n;j+=groups) {
+            const auto b=w.curMan[j];
+            if (b<0 || j==i || !w.hasSlot[j]) continue;
+            const float other=w.table[b*stride+j];
+            if (!(other<FLT_MAX)) continue;
+            const float improvement=(cost+other)-(row[j]+column[b]);
+            if (improvement>gain) { gain=improvement; winner=j; }
+        }
+        if (winner!=i) {
+            w.curMan[i]=w.curMan[winner];
+            w.curMan[winner]=a;
+        }
+    }
+}
 
 Outcome SolveTargets(Policy policy, Workspace& w, const Env& env, const float* ctx, Entry12* begin, Entry12* end,
                      uint32_t* eax, Counters* counters) {

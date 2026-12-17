@@ -106,6 +106,7 @@ def main():
         assert not probe['soldier_linked_begin']['enabled']
         assert not any(probe['soldier_commit'][key] for key in ('approach', 'reuse', 'leaves'))
         assert not probe['soldier_batch']['enabled']
+        assert not probe['soldier_compact']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -170,6 +171,12 @@ def main():
                 part: dict(calls=(1 << 32) + j, sum_us=(5000+j)*1000000, max_us=(1+j)*1000000)
                 for j, part in enumerate(parts)}
             assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
+            avoidance = receipt['avoidance']
+            assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
+            for j, part in enumerate(('pair_sort pair_match pair_publish secondary_queue active_plan '
+                                      'active_check active_move active_commit active_serial').split()):
+                assert avoidance[part] == dict(calls=5+j, sum_us=(7+j)*1000000, max_us=(1+j)*1000000,
+                                               items=(1 << 32)+j, max_items=500+j, items_at_peak=400+j)
             loco = receipt['loco']
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
@@ -193,7 +200,14 @@ def main():
                 enabled=not flags and loco['grid_build']['incremental'], uses=311, fallbacks=312, worker_records=313, late_records=314,
                 world_candidates=321, late_by_reason=dict(child=322, inactive=323, uncommitted=324, invalid=325))
             assert loco['owned']['ordinal_map'] == dict(
-                enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327)
+                enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327, identity=328)
+            assert loco['owned']['batch_heads'] == dict(enabled=not flags, uses=333, fallbacks=334, changed=335)
+            tail = loco['owned']['tail']
+            phases = ('stage capture kernel pool barrier join fold owner owner_idle stores replay walk relinks '
+                      'worker_relinks owner_relinks closed opaque mixed grid registry grid_capture plan build verify other').split()
+            assert tail == dict(slow_clamps=329, slow_opaque=330, slow_full_grids=331, slow_participant_cpu_us=332,
+                                phases={name: dict(max_us=336+3*j, over_20ms=337+3*j, slow_stage_us=338+3*j)
+                                        for j, name in enumerate(phases)})
             assert loco['owned']['lanes'] == dict(
                 owner_us=315, idle_us=316, owner_idle_us=317, min_chunks_sum=318, max_chunks_sum=319, capacity_us=320)
             for j, name in enumerate('walk relinks closed opaque stage other worker_relinks owner_relinks mixed'.split()):
@@ -239,6 +253,8 @@ def main():
                 batch = receipt['soldier_batch']
                 assert batch['enabled'] and batch['light']['folded'] == 7 << 32 and batch['heavy']['fallbacks'] == 33
                 assert batch['light']['a_cpu_us'] == 5432 and batch['heavy']['prioritized'] == 654
+                compact = receipt['soldier_compact']
+                assert compact['enabled'] and compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
                 commit = receipt['soldier_commit']
                 assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
@@ -302,6 +318,9 @@ def main():
                 for i, name in enumerate(('stage_rows','bid_scores','steep_search','bid_resolver')):
                     assert summaries[name] == dict(enabled=True, uses=1+2*i, fallbacks=2+2*i)
                 assert summaries['under_1ms_detail'][0] == dict(va=9, units=10, sum_us=(12<<32)+11)
+                assert summaries['planner']==dict(calls=27,sum_us=(29<<32)+28,max_us=30,reset_us=21,generate_us=22,locked_us=23,resolve_us=24,validate_us=25,orders_us=26)
+                assert summaries['flank_misses']['changed']==4 and summaries['stage_row_misses']['role']==7
+                assert summaries['bid_batch']['uses']==19 and summaries['group_search']['fallbacks']==32
                 for j, name in enumerate(('1_to_10ms', '10ms_plus')):
                     assert summaries['dominant'][name] == [
                         dict(command_type_va=k, calls=k+1, sum_us=((k+3)<<32)+(k+2), solve_us=((k+5)<<32)+(k+4), men=k+6)

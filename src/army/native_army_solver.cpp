@@ -395,6 +395,8 @@ static U RunSolve(const float* ctx, void* edx, Entry12* begin, Entry12* end, U l
     const ntw_solver::Outcome out = ntw_solver::SolveWith(SearchPolicy(),
         true, *g_ws, g_env, ctx, begin, end, limit, thr, &eax, &c);
     const LONGLONG t1 = Now();
+    if (g_env.searchGroups && m>=384) kntwr_army_samples::Note(c.grouped ?
+        kntwr_army_samples::LocalSearch : kntwr_army_samples::LocalMiss);
     if (g_env.steep && m>=128) kntwr_army_samples::Count(c.steep ?
         kntwr_army_samples::Steep : kntwr_army_samples::SteepMiss);
     if (g_env.spatialSeed && m>=128) kntwr_army_samples::Add(c.seeded ?
@@ -442,8 +444,9 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     namespace sm = kntwr_army_samples;
     if (sm::batch && qs::limited && qs::command) {
         const auto begin=Now();
-        if (!tail && !g_env.listGlobal[1] && g_env.listGlobal[0]>=n && ntw_solver::ListInitialized(g_env) &&
-            qs::CommitPacked(f,slots,rows,selected,n,overlay)) {
+        if (tail && !sm::projected) sm::Note(sm::RowTail);
+        else if (g_env.listGlobal[1] || g_env.listGlobal[0]<n || !ntw_solver::ListInitialized(g_env)) sm::Note(sm::RowList);
+        else if (qs::CommitPacked(f,slots,rows,selected,n,overlay,tail)) {
             *reinterpret_cast<U*>(entries+8)=n;
             sm::Add(sm::Packed);
             sm::Add(sm::Limited);
@@ -629,6 +632,7 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
         sm::Add(static_cast<sm::Word>(sm::TargetReason+c.fallback));
         eax = reinterpret_cast<NativeSolve>(g_targetNative)(ctx, edx, begin, end, limit, thr);
     }
+    if (env.searchGroups && n>=384) sm::Note(c.grouped ? sm::LocalSearch : sm::LocalMiss);
     if (env.spatialSeed && n>=128) sm::Add(c.seeded ? sm::TargetSeed : sm::TargetSeedFallback);
     if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
     kntwr_unit_phases::solves.q += Now()-start;
@@ -911,6 +915,7 @@ bool Start(const Binding& binding) {
     g_env.steep = g_env.spatialSeed && kntwr_army_samples::steep;
     if (qs::solverRows.dispatch && binding.mode == ModeMemo) {
         g_env.rows = &qs::RowDispatch::Run;
+        if (kntwr_army_samples::projected && g_env.steep) g_env.searchGroups=&qs::RowDispatch::Search;
         g_env.rowContext = &qs::solverRows;
     }
     g_ws = RankMode() ? nullptr : g_wide ? ntw_solver::CreateTargetWorkspace() : ntw_solver::CreateWorkspace();

@@ -22,7 +22,8 @@ enum Flag : uint32_t {
     BeginReceiver = 1u << 20, BeginNode = 1u << 21, BeginOrder = 1u << 22,
     BeginSubjects = 1u << 23, BeginController = 1u << 24,
     DeathDraw = 1u << 25, FollowPose = 1u << 26,
-    IdleInstall = 1u << 27, PoseInstall = 1u << 28, RouteMotion = 1u << 29
+    IdleInstall = 1u << 27, PoseInstall = 1u << 28, RouteMotion = 1u << 29,
+    RebuildIdle = 1u << 30
 };
 struct Result { Reason reason; uint32_t flags, timer; };
 // Same SplitMix64 finalizer as brain workers, keyed by identity, not position.
@@ -41,7 +42,7 @@ struct Stage {
     uint32_t table, unit, root, model, mode;
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
-    bool noLeaves, leaf, commandLeaf;
+    bool noLeaves, leaf, commandLeaf, noCompact, queueNative;
     uint32_t refusal;
 };
 // Live 585D10 occurrence only, before any mutation. NativeStep selects the

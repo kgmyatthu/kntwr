@@ -31,6 +31,18 @@ struct RowDispatch {
         ntw_solver::FillCostRowBlocks(*job.workspace,4*i,4*i+4 < job.blocks ? 4*i+4 : job.blocks);
         _mm_setcsr(saved);
     }
+    static void __fastcall Group(void* context,U i) {
+        const auto& job=*static_cast<Fill*>(context);
+        const U saved=_mm_getcsr();
+        _mm_setcsr(job.csr);
+        ntw_solver::SearchGroup(*job.workspace,i,job.blocks);
+        _mm_setcsr(saved);
+    }
+    static void Search(void* context,ntw_solver::Workspace& workspace,U groups) {
+        const auto& route=*static_cast<RowDispatch*>(context);
+        Fill job{&workspace,groups,_mm_getcsr()&~63u};
+        route.dispatch(route.pool,reinterpret_cast<U>(&Group),groups,&job);
+    }
     static bool Run(void* context, ntw_solver::Workspace& workspace, U blocks) {
         const auto& route = *static_cast<RowDispatch*>(context);
         Fill job{&workspace,blocks,_mm_getcsr() & ~63u};
@@ -51,6 +63,7 @@ struct Job {
     ntw_solver::StepRow rows[ntw_solver::kMaxM];
     ntw_solver::StepResult swap;
     U included, vector, prefix, active, requested;
+    bool tail, mounted;
     U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
@@ -209,25 +222,53 @@ inline void Gather(U f) {
         j.formation = f; j.command = cmd;
     } else if (Project(jobs[count], f, cmd)) ++count;
 }
-// Predict the common 5373F0 anchored prefix followed by the selected man.
-// Unknown roles or tail anchoring need the native partition. The legacy
-// path also compares every pose; stage rows use this dispatch's poses.
+// 64FA80 tests the result of vtable+A8. For 6A7DD0 it is the
+// first rider with a non-null role; don't dispatch unknown getters.
+inline bool Role(U m,U vt,bool& anchor,bool& mounted) {
+    if (vt==delta+0x1333714) { anchor=false; return true; }
+    if (D(vt+0xF4)!=delta+0x64FA80) return false;
+    const U getter=D(vt+0xA8)-delta;
+    if (getter==0x4470B0) { anchor=true; return true; }
+    if (!kntwr_army_samples::projected || !kntwr_army_samples::stageRows) return false;
+    if (getter==0x461180) { anchor=false; return true; }
+    if (getter!=0x6A7DD0) return false;
+    mounted=true;
+    anchor=false;
+    for (U k=0;k<D(m+0x66C);++k) {
+        const U rider=D(D(m+0x670)+4*k);
+        const U role=D(D(rider)+0xA8)-delta;
+        if (role==0x4470B0) { anchor=true; break; }
+        if (role!=0x461180) return false;
+    }
+    return true;
+}
 inline void Predict(Job& j) {
     const U n = j.roster.n;
     const U selected = *reinterpret_cast<const uint8_t*>(j.command + 0x7C) ? j.selected : UINT32_MAX;
     U anchors[ntw_solver::kMaxM], fixed = 0, free = 0, chosen = 0;
     j.requested = selected;
+    j.mounted=false;
+    j.tail=kntwr_army_samples::projected && j.owner &&
+        reinterpret_cast<U (__thiscall*)(U)>(delta+0x54C8B0)(j.owner);
     for (U i = 0; i < n; ++i) {
         const U m = j.roster.men[i], vt = D(m);
         if (kntwr_army_samples::batch) { j.original[i]=m; j.roles[i]=vt; }
-        if (vt == delta + 0x1333714) {
+        bool anchor;
+        if (!Role(m,vt,anchor,j.mounted)) return;
+        if (!anchor) {
             if (i == selected) chosen = m;
             else j.rows[free++] = {m, kntwr_army_samples::F(m+0x48), kntwr_army_samples::F(m+0x50),
                 *reinterpret_cast<const uint16_t*>(m+0x64), 0};
-        } else if (D(vt+0xF4) == delta + 0x64FA80 && D(vt+0xA8) == delta + 0x4470B0) anchors[fixed++] = m;
-        else return;
+        } else {
+            if (j.tail && i==selected) return; // 537687 omits this row
+            anchors[fixed++]=m;
+        }
     }
     if (!free) return;
+    if (j.tail) {
+        memcpy(j.roster.men+n-fixed,anchors,4*fixed);
+        fixed=0;
+    }
     if (chosen) anchors[fixed++] = chosen;
     float xz[2*ntw_solver::kMaxM];
     for (U i = 0; i < free; ++i) {
@@ -257,13 +298,16 @@ inline void Invalidate(U f) {
 // The same role partition and best exchange that produced the distance
 // prediction also supply the final rows. Validate against the original order,
 // never the predicted (post-exchange) member array.
-inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U n, bool overlay) {
+inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U n, bool overlay, bool tail=false) {
+    namespace sm=kntwr_army_samples;
     for (U i=0; i<count; ++i) {
         auto& j = jobs[i];
         if (j.command!=command || j.formation!=f || j.vector!=vector) continue;
-        if (!j.active || j.requested!=selected || j.roster.n!=n || (_mm_getcsr()&~63u)!=j.mxcsr ||
+        if (!j.active || j.tail!=tail || j.requested!=selected || j.roster.n!=n || (_mm_getcsr()&~63u)!=j.mxcsr ||
             j.owner!=D(f+0x510) || j.roster.data!=D(f+0x1C) ||
             memcmp(j.original,reinterpret_cast<void*>(j.roster.data),4*n)) {
+            sm::Note(!j.active ? sm::RowRole : j.tail!=tail ? sm::RowTail :
+                j.requested!=selected ? sm::RowSelected : sm::RowChanged);
             j.vector=0;
             return false;
         }
@@ -273,9 +317,14 @@ inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U
         // On an overlay-capable side only an anchored officer can trigger
         // the geometry overlay; retain its live tag check if any exist.
         const bool stage=kntwr_army_samples::stageRows;
-        if (stage && overlay) for (U k=0;k<j.prefix;++k) {
+        if (stage && overlay) for (U k=0;k<n;++k) {
+            if (k==j.prefix) {
+                k+=j.active;
+                if (k==n) break;
+            }
             const U m=j.roster.men[k];
             if (D(m)==delta+0x134841C && D(m+0x66C)-0x57460001u<2) {
+                sm::Note(sm::RowOverlay);
                 j.vector=0;
                 return false;
             }
@@ -294,12 +343,17 @@ inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U
             }
         }
         if (stage) kntwr_army_samples::Count(kntwr_army_samples::SnapshotRows);
+        if (j.mounted) sm::Note(sm::Mounted);
+        if (tail) sm::Note(sm::TailPacked);
         const U data=D(vector+12);
         for (U k=0; k<j.prefix; ++k) rows[k]={j.roster.men[k],data+36*k,0};
-        for (U k=j.prefix; k<n; ++k) rows[k]={j.roster.men[k],data+36*k,j.rows[k-j.prefix].cost};
+        const U end=j.prefix+j.active;
+        for (U k=j.prefix; k<end; ++k) rows[k]={j.roster.men[k],data+36*k,j.rows[k-j.prefix].cost};
+        for (U k=end;k<n;++k) rows[k]={j.roster.men[k],data+36*k,0};
         j.active=0;
         return true;
     }
+    sm::Note(sm::RowMissing);
     return false;
 }
 inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U end) {

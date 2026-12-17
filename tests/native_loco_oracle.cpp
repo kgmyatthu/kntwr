@@ -4617,18 +4617,19 @@ static void WorldMixBench() {
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {5u, 13u, 9u, 13u, 12u, 13u, 7u, 13u, 13u, 7u, 13u, 12u, 13u, 9u, 13u, 5u}) {
+    for (U mode : {45u, 13u, 13u, 45u, 45u, 13u, 13u, 45u, 45u, 13u, 13u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
-        // The live registry and movement list have different orders.
+        // Live publication uses identity ordinals. Also exercise stable permutations.
         auto primary = world.list;
-        std::reverse(primary.begin(), primary.end());
+        if (mode & 16) std::reverse(primary.begin(), primary.end());
         Put(world.mgr.p(), 0x24c, count); Put(world.mgr.p(), 0x250, A(primary.data()));
         auto binding = MakeBinding();
         binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
         binding.use_grid = binding.grid_incremental = true;
         binding.no_narrow_stores = !(mode & 1); binding.use_grid_fusion = (mode & 2) != 0;
         binding.use_repeat = !(mode & 4);
+        binding.no_batch_heads = (mode & 32) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4648,6 +4649,10 @@ static void WorldMixBench() {
         const auto rows = [&](U index) { return (reason[1][index] - reason[0][index]) / stages; };
         const auto grid = GridStatus();
         Require(grid[loco::GridCaptures] == stages + 4, "every measured stage publishes");
+        U tail[loco::TailWordCount]{};
+        loco::SampleTail(tail);
+        if (mode == 13 || mode == 45)
+            EqU("live identity ordinal map serves every stage", tail[loco::TailIdentity], stages + 4);
         const U changed = (end[loco::GridBuildChanged] - start[loco::GridBuildChanged]) / stages;
         Require(changed > count / 6 && changed < count / 4, "mapped stage changes the live share of footprints");
         if (mode & 2) {
@@ -4757,6 +4762,43 @@ static void WorkerStoreCases() {
                 disabled ? 0 : 240);
             EqU("exactly six active children per stage require a final read", reasons[loco::GridLateChild], disabled ? 0 : 12);
             EqU("only the six inactive and six submitted receivers per stage need late capture", repeat[loco::GridLateRecords], disabled ? 0 : 24);
+            CallStop(); ++cases;
+        }
+    }
+    currentCase = "identity ordinal grid checks batched old heads including same-size moves";
+    {
+        const Scenario sc = WorldMix(128, false);
+        std::vector<U> reference[3];
+        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+            Pool pool(false, workers);
+            World world(sc);
+            GridRegistry registry(world);
+            Register(registry, world);
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_quiet = binding.use_cw_workers = true;
+            binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
+            binding.no_batch_heads = disabled;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+            Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "aligned grid starts");
+            for (U stage = 0; stage < 3; ++stage) {
+                // A pose correction can leave the old node count intact while changing every cell.
+                if (stage == 1) Put(world.agents[16]->b.p(), 0x48, 4.25f);
+                StepWorldMix(world, stage);
+                CheckGrid(registry);
+                auto bytes = Canon(world);
+                const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+                bytes.insert(bytes.end(), grid.begin(), grid.end());
+                if (reference[stage].empty()) reference[stage] = bytes;
+                else Require(reference[stage] == bytes, "batched head checks preserve native nodes, order and CSR");
+            }
+            U phase[loco::OwnedPhaseWordCount]{}, map[loco::GridMapWordCount]{}, tail[loco::TailWordCount]{};
+            loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, nullptr, nullptr, map);
+            loco::SampleTail(tail);
+            EqU("identity publication uses no reverse lookups", tail[loco::TailIdentity], 3);
+            EqU("identity is a successful ordinal map", map[loco::GridMapUses], 3);
+            EqU("identity never rebuilds a reverse map", map[loco::GridMapFallbacks], 0);
+            Require(disabled ? !tail[loco::TailHeadUses] : tail[loco::TailHeadUses] && tail[loco::TailHeadChanges],
+                    "batch finds a changed head despite an equal node count");
             CallStop(); ++cases;
         }
     }

@@ -71,6 +71,7 @@ struct Env {                   // every address already relocated
     void* rowContext = nullptr;
     bool spatialSeed = false;   // unrestricted owner solves only; opt-out retains native swap order
     bool steep = false;
+    void (*searchGroups)(void* context,Workspace&,uint32_t groups) = nullptr;
 };
 
 struct Counters {              // all per call; evals = native-equivalent 0x5281D0 calls
@@ -94,6 +95,7 @@ struct Counters {              // all per call; evals = native-equivalent 0x5281
     uint64_t totalTicks;       // rdtsc: whole call (checks, gather, loop, list growth, commit)
     bool seeded;
     bool steep;
+    bool grouped;
 };
 
 enum FallbackReason : uint32_t {
@@ -124,6 +126,7 @@ Workspace* BindWorkspace(void* memory, uint64_t bytes);
 // finish every block exactly once before returning true; false fails the owned solve without replay or entry publication.
 // A null dispatcher executes the identical row computation serially. Fill is valid only during the dispatch callback.
 bool FillCostRowBlocks(Workspace&, uint32_t beginBlock, uint32_t endBlock);
+void SearchGroup(Workspace&,uint32_t group,uint32_t groups);
 
 enum Outcome : int { kSolved = 0, kFallback = 1 };   // kFallback: nothing written, caller runs native 0x502770
 

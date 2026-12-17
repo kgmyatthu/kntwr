@@ -5,6 +5,7 @@
 #include "army/native_army_queue_slots.h"
 #include "army/native_unit_update_phases.h"
 #include "worker/native_worker_dispatch.h"
+#include <map>
 
 extern "C" {
 U __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
@@ -194,14 +195,44 @@ void Candidates(ntw_pool& pool) {
         Put<float>(reinterpret_cast<uint8_t*>(forms[i]),0x6DC,(i&1) ? 100000.f : 1.f);
         entries[i][0]=members[i]=Addr(others[i]);
     }
+    U ally=Addr(army), id=NativeAddress(0x4470B0);
+    side[0x20/4]=1; side[0x24/4]=Addr(&ally);
+    Put<U>(m.unit,0x10,Addr(&id));
+    Put<U>(m.cmdObj,0,NativeAddress(0x1324B54));
     sm::stageRows=true;
+    sm::projected=false;
     sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+    Check(!sm::FindUnit(unit)->flankSide,"legacy ID whitelist rejects native this getter on a populated side");
+    sm::projected=true;
+    sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+    Check(sm::classifier && phases::controller,"pinned owner flank and controller scans");
+    const auto& c=sm::FindUnit(unit)->candidates;
+    Check(c.order==Addr(m.cmdObj) && c.chosen==members[0],"first nearest enemy survives an equal-distance tie");
+    for (bool allied:{false,true}) for (float radius:{100.f,160.f}) {
+        U stock[101]{}, cached[101]{};
+        const auto fn=allied ? &phases::ControllerList<true> : &phases::ControllerList<false>;
+        reinterpret_cast<decltype(&phases::ControllerList<true>)>(NativeAddress(allied ? 0x6C9E40 : 0x701310))(0,0,stock,unit,radius);
+        fn(0,0,cached,unit,radius);
+        Check(!memcmp(stock,cached,sizeof stock),"projected controller preserves both scans in native order");
+    }
+    Check(sm::projection[sm::Decay]==4,"both periodic controller neighborhoods consumed");
+    U dense[101];
+    std::fill_n(dense,101,members[1]);
+    dense[0]=members[0];
+    side[0x44/4]=101; side[0x48/4]=Addr(dense);
+    sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+    U distant[101]{};
+    phases::ControllerList<false>(0,0,distant,unit,160.f);
+    Check(sm::projection[sm::Decay]==5 && distant[100]==1 && distant[0]==members[0],
+          "controller capacity bounds results, not the side roster");
     U expected[3];
     reinterpret_cast<void (__thiscall*)(U)>(NativeAddress(0x5557E0))(unit);
     memcpy(expected,m.unit+0xD5C,sizeof expected);
     memset(m.unit+0xD5C,0xFF,sizeof expected);
     sm::PublishFlanks(unit);
     Check(sm::tail[sm::Flanks]==1 && !memcmp(expected,m.unit+0xD5C,sizeof expected),"worker produces native flank classes");
+    side[0x44/4]=4; side[0x48/4]=Addr(members);
+    sm::Begin(Addr(army),&ntw_pool_dispatch,Addr(&pool));
     sm::stageRows=false;
     const U before=sm::counts[sm::Nearby];
     using Scan=void (__thiscall*)(U*);
@@ -365,6 +396,8 @@ void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_sol
     auto actual=rows;
     env.spatialSeed=true;
     env.steep=true;
+    env.searchGroups=&qs::RowDispatch::Search;
+    env.rowContext=&qs::solverRows;
     env.observeSwap=nullptr;
     ns::Counters c{};
     U eax=0;
@@ -377,6 +410,25 @@ void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_sol
             ns::SolveWith(ns::kIndexed,false,ws,env,ctx,actual.data(),actual.data()+n,0,FLT_MAX,&eax,&c);
         best=(std::min)(best,phases::Clock()-start);
         Check(outcome==ns::kSolved && (eax&255)==1,"seeded search reaches terminal iteration");
+        const bool complete=std::all_of(rows.begin(),rows.end(),[](const auto& e){return e.slot!=0;});
+        Check(c.grouped==(n>=384 && complete),"only dense assignments evaluate disjoint worker exchange groups");
+    }
+    if (c.grouped) {
+        auto prior=rows;
+        uint64_t serial=UINT64_MAX;
+        ns::Counters before{};
+        env.searchGroups=nullptr;
+        for (U i=0;i<3;++i) {
+            prior=rows;
+            const auto start=phases::Clock();
+            const auto outcome=targets ?
+                ns::SolveTargets(ns::kIndexed,ws,env,ctx,prior.data(),prior.data()+n,&eax,&before) :
+                ns::SolveWith(ns::kIndexed,false,ws,env,ctx,prior.data(),prior.data()+n,0,FLT_MAX,&eax,&before);
+            serial=(std::min)(serial,phases::Clock()-start);
+            Check(outcome==ns::kSolved && (eax&255)==1,"ungrouped opt-out completes");
+        }
+        printf("groups workers=%u target=%u n=%u shape=%u iter=%u/%u us=%llu/%llu\n",workers,U(targets),n,shape,
+            before.iterations,c.iterations,sm::Micros(serial),sm::Micros(best));
     }
     auto score=[](const auto& a) {
         double total=0;
@@ -519,8 +571,18 @@ void Targets(U workers, U n) {
     using Entry = ns::Entry12;
     using Solve = U (__fastcall*)(const float*,void*,Entry*,Entry*,U,float);
     const auto native = reinterpret_cast<Solve>(NativeAddress(0x502C50));
-    Mock m;
-    Build(HandCase("targets",std::vector<uint8_t>(n,kNormal),0,1,-1,1),m);
+    // 502C50 is serial and touches no worker state. Reuse its result
+    // (and the pointed-to soldiers) for both worker-count comparisons.
+    struct Twin {
+        Mock fixture;
+        std::vector<Entry> result[3];
+        U eax[3]{};
+        uint64_t us[3]{};
+    };
+    static std::map<U,Twin> twins;
+    auto& twin=twins[n];
+    auto& m=twin.fixture;
+    if (!m.n) Build(HandCase("targets",std::vector<uint8_t>(n,kNormal),0,1,-1,1),m);
     auto* w = ns::CreateTargetWorkspace();
     Check(w != nullptr,"target workspace");
     ns::Env env{};
@@ -560,10 +622,15 @@ void Targets(U workers, U n) {
         for (U i=0; i<n; ++i)
             rows[i]={i>=(variant==2 ? 790u : variant ? n-11 : n) ? 0 : Addr(m.men[i]),Addr(m.men[(n-1-i)%(variant ? n : n-5)]),-1};
         if (variant==1) rows[3].slot=0;
-        auto reference=rows;
-        const auto t=phases::Clock();
-        const U expected=native(ctx,nullptr,reference.data(),reference.data()+n,0,FLT_MAX);
-        const auto stock=sm::Micros(phases::Clock()-t);
+        auto& reference=twin.result[variant];
+        if (reference.empty()) {
+            reference=rows;
+            const auto t=phases::Clock();
+            twin.eax[variant]=native(ctx,nullptr,reference.data(),reference.data()+n,0,FLT_MAX);
+            twin.us[variant]=sm::Micros(phases::Clock()-t);
+        }
+        const U expected=twin.eax[variant];
+        const auto stock=twin.us[variant];
         std::vector<U> sequence;
         U iterations=0;
         for (auto policy : {ns::kPruned,ns::kIndexed}) {
@@ -600,6 +667,7 @@ void Targets(U workers, U n) {
     }
     env.listGlobal[0]=env.listGlobal[2]=0;
     ns::DestroyWorkspace(w);
+    if (workers==3) twins.erase(n);
 }
 // Enter the mapped and relocated order loops after slot generation. Mirror the
 // 584E10 frame, including its saved registers, slot vector and current cursor.
@@ -710,7 +778,14 @@ void Bids(U workers) {
     };
     const auto stock=run(reinterpret_cast<b::ResolveFn>(NativeAddress(0x7496E0)));
     const auto fast=run(reinterpret_cast<b::ResolveFn>(&b::Resolve));
-    Check(b::hits && b::misses && sm::tail[sm::ResolveCalls]==1,"repeated bids reused within one resolver call");
+    Check(b::hits && sm::tail[sm::ResolveCalls]==1 && sm::projection[sm::BidBatch]==1,
+          "worker-scored offers consumed by ordered resolver");
+    const U objective=Addr(tasks[0]), method=NativeAddress(0x7D0D10);
+    b::Score(objective,method,offers[0][0],Addr(unit.data()));
+    const U misses=b::misses;
+    tasks[0][0x38/4]=0x3F800000;
+    b::Score(objective,method,offers[0][0],Addr(unit.data()));
+    Check(b::misses==misses+1,"pressure changed by another commit invalidates an entry score");
     printf("bids workers=%u rows=%u stock_us=%llu memo_us=%llu hits=%u misses=%u\n",workers,count,stock,fast,b::hits,b::misses);
 }
 void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
@@ -856,11 +931,12 @@ void Stage(U workers, bool timed) {
     sm::batch = !timed;
     sm::reads = !timed;
     sm::bidCache = !timed;
-    sm::stageRows = false;
+    sm::stageRows = sm::projected = !timed;
     qs::solverRows={&ntw_pool_dispatch,Addr(&pool)};
     Check(qs::Start(g_delta, true, g_clones.entries[KNTWR_CLONE_SOLVER_57AFC0]), "queue workspace");
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
                         timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance)) != 0, "private routes");
+    sm::stageRows=false;
     U army[0x1B0/4]{}, units[6]{};
     Fixture live[6];
     constexpr U sizes[] = {760, 96, 77, 92, 16, 80};
@@ -925,6 +1001,7 @@ void Stage(U workers, bool timed) {
         }
         Search(workers,394,394);
         Search(workers,200,1);
+        Search(workers,790,1);
         Search(workers,787,393);
         Targets(workers,1600);
         Targets(workers,2361);
@@ -934,6 +1011,32 @@ void Stage(U workers, bool timed) {
         Limited(pool,200,false);
         Limited(pool,790,false,true);
         Check(sm::tail[sm::SnapshotRows]==2,"ordered roster uses current-stage poses and roles");
+        for (U n:{200u,790u}) {
+            Fixture f;
+            f.Init(n,false);
+            auto& m=f.m;
+            U rider=Addr(m.men[4]);
+            SetUnitPredicate(1); // The chain oracle redirects 54C8B0.
+            Put<U>(m.men[3],0,NativeAddress(0x132B7D8));
+            Put<U>(m.men[3],0x66C,1);
+            Put<U>(m.men[3],0x670,Addr(&rider));
+            Put<U>(m.men[4],0,NativeAddress(0x13477F8));
+            U roster=Addr(m.unit), a[0x1B0/4]{};
+            a[0xF0/4]=1; a[0xF4/4]=Addr(&roster);
+            qs::limited=true;
+            qs::BeginBatch(Addr(a),&ntw_pool_dispatch,Addr(&pool));
+            auto& j=qs::jobs[0];
+            Check(j.mounted && j.tail && j.active==n-2 && !j.prefix,"mounted and infantry officers form a tail");
+            Check(reinterpret_cast<bool (__thiscall*)(void*)>(NativeAddress(0x64FA80))(m.men[3]),
+                  "mapped rider getter classifies the mount as anchored");
+            ntw_solver::Entry12 out[ntw_solver::kMaxM]{};
+            j.vector=Addr(m.slotVec); qs::command=j.command;
+            Check(qs::CommitPacked(j.formation,j.vector,out,j.requested,n,false,true) &&
+                out[n-2].man==Addr(m.men[3]) && out[n-1].man==rider && out[n-1].slot==Addr(m.slotRecs+36*(n-1)),
+                "same-stage tail preserves native anchor order and slot identity");
+            qs::End(); qs::limited=false;
+            SetUnitPredicate(0);
+        }
         for (bool batch : {true,false}) {
             if (!batch) {
                 phases::Stop();

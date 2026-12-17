@@ -476,6 +476,11 @@ void LiveGuard() {
     Put(a, 0x39c, A(a)); check(Reason::Inactive);
     Start("type six queue"); Put(a, 0, A(At(0x1347b70))); Put(world->manager.data(), 0x14, 2u);
     Put(world->followerData.data(), 0x460, 1u); check(Reason::UnresolvedQueue);
+    U top[8]{A(At(0x1325048))};
+    Put(world->followerData.data(), 0x420, A(top)); check(Reason::LocalQuiet);
+    guard::Stage noCompact{}; noCompact.noCompact = true;
+    assert(guard::SplitCandidate(A(a), delta, noCompact).reason == Reason::UnresolvedQueue);
+    Put(world->followerData.data(), 0x420, 0u);
     Put(world->manager.data(), 0x14, 0u); Put(world->followerData.data(), 0x460, 0u);
     Start("stop writes label"); a[0xb4] = 1; Put(a, 0x50c, 0xdu); check(Reason::Inactive);
     Start("uncommitted frame"); Put(a, 0x390, 0u); Put(a, 0x170, 1u); check(Reason::Driver);

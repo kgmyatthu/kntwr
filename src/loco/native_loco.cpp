@@ -393,7 +393,16 @@ static_assert(sizeof(StoredCells) <= PackedOffset(kGuardSpans, 0x28));
 struct StoreTotals {
     U records, active, wrapper, battle, f0, initialA3, services, skipped;
     U parkedDirect, parkedWrap;
+    U headUses, headFallbacks, headChanges;
     U gates[GateWordCount];
+};
+// The soft-grid node pool is disjoint from the movement receiver. Confirm
+// every native +18 head in a dense pass over independent addresses before
+// leaving this chunk; links cannot run until all chunks have joined.
+struct HeadBatch {
+    struct Item { U node, expected, ordinal; } items[kOwnedChunkMax * 4];
+    unsigned char changed[kOwnedChunkMax * 4];
+    U size = 0;
 };
 struct OwnedParticipant {
     kntwr_clone_set clones{};
@@ -412,6 +421,7 @@ struct OwnedParticipant {
     bool isOwner = false;
     volatile LONG storeHead = 0; // 1-based stack of this participant's kernel chunks
     StoreTotals stores{};
+    HeadBatch heads;
     // Class-wrapper phase 2: first pooled event of the current occurrence, selector inputs for OwnedSelect, proxy children
     // ({private child vtable, child index}) and the private child array installed at work+0x670.
     U cwBase = 0;
@@ -483,6 +493,7 @@ U g_fusion[FusionWordCount];
 U g_repeat[RepeatWordCount];
 U g_gridReasons[GridReasonWordCount];
 U g_gridMap[GridMapWordCount];
+U g_tail[TailWordCount];
 U g_ownedLoad[OwnedLoadWordCount];
 LONGLONG g_replayCommitTicks, g_replayFallbackTicks;
 U g_ownedReplaySeq, g_ownedFallbackSeq;
@@ -1540,8 +1551,11 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
     if (job.failure) return false;
     s.regValid = true;
     s.mapped = job.map;
-    if (!shadow && !g_binding.no_ordinal_map && s.incremental && job.committedCount && !job.alignedList && !job.fused)
-        ++g_gridMap[job.mapped ? GridMapUses : GridMapFallbacks];
+    if (!shadow && !g_binding.no_ordinal_map && s.incremental && job.committedCount && !job.fused) {
+        // Identity is the cheapest successful ordinal map: slot i needs no reverse lookup.
+        ++g_gridMap[job.alignedList || job.mapped ? GridMapUses : GridMapFallbacks];
+        g_tail[TailIdentity] += job.alignedList;
+    }
     s.denseDirty = false; s.liveStripHeight = job.stripHeight; s.liveShift = job.shift;
     for (U k = 0; k < kGridStrips; ++k) s.stripLive[k] = k < job.strips && job.stripRows[k] != 0;
     if (s.incremental) { // the next build may patch: counts, rectangles, totals and geometry all describe this publication
@@ -2567,6 +2581,7 @@ __declspec(noinline) void OwnedRaiseFault(OwnedCurrent& current) {
 }
 bool CwStillMatches(const OwnedArena& arena, U a, U info);
 void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned char* work = nullptr);
+void CheckStoredHeads(OwnedArena& arena, OwnedParticipant& p);
 // Only cache the path that bypassed 7F0FCE (sweep/resolve). With no owner, B4=0 and
 // empty scratch, 81AE40 returns before consulting geometry or any live predicate.
 // 7F114C still samples mutable heights; compare the actual native result, not a
@@ -2778,6 +2793,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
                 if (g_nextGrid.store && arena.states[i] < OwnedStored && arena.states[i] != OwnedCommitted)
                     GridStageRecord(i, participant->lane, nullptr, false);
             }
+            if (participant->heads.size) CheckStoredHeads(arena, *participant);
         }
     } __finally {
         g_ownedOccurrence = nullptr;
@@ -2936,7 +2952,7 @@ void WarmOwnedClones(U model) {
 }
 // 811ED0 unsplices the +A8 nodes; 7EFA80 prepends them row-major. Compare the *actual*
 // +18 head pointers, not a rectangle inferred from the input pose (which can be stale).
-U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& cells, CoverRect& r) {
+U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& cells, CoverRect& r, HeadBatch* batch, U ordinal) {
     constexpr U serial = OwnedStoredRelink + kTileTasks;
     const U grid = D(D(GuardWord<0x28>(slot) + 8) + 0xA4);
     const U heads = D(grid), shift = D(grid + 8);
@@ -2950,6 +2966,13 @@ U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& c
     if (r.top > r.bottom || r.left > r.right) return cells.oldCount ? serial : OwnedStored;
     const uint64_t count = uint64_t(r.right - r.left + 1) * (r.bottom - r.top + 1);
     if (count == cells.oldCount) {
+        if (batch && count <= 4) {
+            U node = nodes;
+            for (U z = r.top; z <= r.bottom; ++z)
+                for (U x = r.left; x <= r.right; ++x, node += 0x1C)
+                    batch->items[batch->size++] = {node, heads + 4 * ((z << shift) + x), ordinal};
+            return OwnedStored;
+        }
         U node = nodes;
         for (U z = r.top; z <= r.bottom; ++z)
             for (U x = r.left; x <= r.right; ++x, node += 0x1C)
@@ -2968,6 +2991,25 @@ changed:
         if ((((cell & xMask) ^ r.left) | ((cell >> shift) ^ r.top)) >> kTileShift) return serial;
     }
     return OwnedStoredRelink + (((r.left >> kTileShift) + 7 * (r.top >> kTileShift)) % kTileTasks);
+}
+void CheckStoredHeads(OwnedArena& arena, OwnedParticipant& p) {
+    HeadBatch& batch = p.heads;
+    for (U j = 0; j < batch.size; ++j)
+        batch.changed[j] = D(batch.items[j].node + 0x18) != batch.items[j].expected;
+    U last = ~0u;
+    for (U j = 0; j < batch.size; ++j) {
+        if (!batch.changed[j]) continue;
+        const U i = batch.items[j].ordinal;
+        if (last == i) continue;
+        last = i;
+        StoredCells cells{};
+        CoverRect rect{};
+        const U state = StoredGridState(arena, arena.slots[i], cells, rect, nullptr, i);
+        arena.states[i] = static_cast<unsigned char>(state | (arena.states[i] & (kParent | kWorld)));
+        --p.stores.skipped;
+        ++p.stores.headChanges;
+    }
+    batch.size = 0;
 }
 // No movement output is read by another kernel. Sweep queries the obstacle grid (+A8),
 // not the soft grid (+A4); type 8 tests +30. Owner predicates, child vptrs and links
@@ -3042,7 +3084,10 @@ void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned c
         if (n < 4 || (slot.services & 0xFF) != (UnlinkGrid | (UnlinkOwner << 4))) return;
         const U last = n - ((slot.services >> (4 * (n - 1))) == WrapperQuery);
         if (((slot.services >> (4 * (last - 2))) & 0xFF) != (InsertOwner | (InsertGrid << 4))) return;
-        state = StoredGridState(arena, slot, cells, rect);
+        HeadBatch* batch = arena.fused && !g_binding.no_batch_heads ? &g_ownedParticipant->heads : nullptr;
+        const U before = batch ? batch->size : 0;
+        state = StoredGridState(arena, slot, cells, rect, batch, i);
+        if (batch) ++(before == batch->size ? totals.headFallbacks : totals.headUses);
     } else if (slot.serviceCount && (slot.serviceCount != 1 || slot.services != WrapperQuery)) return;
 
     CountStore<false>(slot, state, totals);
@@ -3129,6 +3174,9 @@ void FoldStores(OwnedArena& arena, U used) {
         if (!t.records) continue;
         g_storeWords[StoreWorkerRecords] += t.records;
         if (arena.fused) g_fusion[FusionStored] += t.records;
+        g_tail[TailHeadUses] += t.headUses;
+        g_tail[TailHeadFallbacks] += t.headFallbacks;
+        g_tail[TailHeadChanges] += t.headChanges;
         g_storeWords[StoreGridSkipped] += t.skipped;
         g_tickPass[TickParkedDirect] += t.parkedDirect;
         g_tickPass[TickParkedWrap] += t.parkedWrap;
@@ -4074,6 +4122,7 @@ bool Start(const Binding& binding) {
     memset(g_repeat, 0, sizeof(g_repeat));
     memset(g_gridReasons, 0, sizeof(g_gridReasons));
     memset(g_gridMap, 0, sizeof(g_gridMap));
+    memset(g_tail, 0, sizeof(g_tail));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -4300,6 +4349,41 @@ static U NamedStageUs() {
     return g_ownedWords[OwnedCaptureUs] + g_ownedWords[OwnedKernelUs] + g_storeWords[StoreDispatchUs] +
         g_storeWords[StoreTickUs] + g_gridV2Words[GridV2BuildUs] + g_gridV2Words[GridV2VerifyUs];
 }
+// Sample cumulative owner counters, not clocks in worker hot paths. Subtraction
+// is modulo 2^32. The slow-stage cohort also captures smaller contributing phases.
+struct StageTimes {
+    U phase[TailPhases];
+    U clamps, opaque, full, cpu;
+};
+static StageTimes StageSnapshot() {
+    return {{
+        g_tickPass[TickStageUs], g_ownedWords[OwnedCaptureUs], g_ownedWords[OwnedKernelUs],
+        g_repeat[RepeatPoolUs], g_repeat[RepeatBarrierUs], g_repeat[RepeatJoinUs],
+        g_repeat[RepeatFoldUs], g_repeat[PumpOwnerUs], g_repeat[PumpOwnerIdleUs],
+        g_storeWords[StoreDispatchUs], g_storeWords[StoreTickUs], g_tickPass[TickWalkUs],
+        g_tickPass[TickRelinksUs], g_tickPass[TickWorkerRelinksUs], g_tickPass[TickOwnerRelinksUs],
+        g_tickPass[TickClosedUs], g_tickPass[TickOpaqueUs], g_tickPass[TickMixedUs],
+        g_gridV2Words[GridV2BuildUs], Microseconds(g_gridBuildTicks[0]), Microseconds(g_gridBuildTicks[1]),
+        Microseconds(g_gridBuildTicks[2]), Microseconds(g_gridBuildTicks[3]), g_gridV2Words[GridV2VerifyUs],
+        g_tickPass[TickOtherUs]
+    }, g_ownedDetails[OwnedDetailClampCallback], g_tickPass[TickOpaque], g_gridBuildWords[GridBuildFull], g_repeat[RepeatCpuUs]};
+}
+static void RecordTail(const StageTimes& before, U us) {
+    const StageTimes after = StageSnapshot();
+    for (U i = 0; i < TailPhases; ++i) {
+        U* row = g_tail + TailPhaseBase + 3 * i;
+        const U elapsed = after.phase[i] - before.phase[i];
+        row[0] = (std::max)(row[0], elapsed);
+        row[1] += elapsed > 20000;
+        if (us > 20000) row[2] += elapsed;
+    }
+    if (us > 20000) {
+        g_tail[TailSlowClamps] += after.clamps - before.clamps;
+        g_tail[TailSlowOpaque] += after.opaque - before.opaque;
+        g_tail[TailSlowFullGrids] += after.full - before.full;
+        g_tail[TailSlowCpuUs] += after.cpu - before.cpu;
+    }
+}
 U __fastcall Stage(void* manager) {
     const U m = Address(manager);
     if (!g_started || g_stage || g_runDepth) {
@@ -4315,6 +4399,7 @@ U __fastcall Stage(void* manager) {
     ++g_words[Calls];
     const LONGLONG dispatchStart = Now();
     const U namedBefore = NamedStageUs();
+    const StageTimes tailBefore = g_binding.use_owned_services ? StageSnapshot() : StageTimes{};
     g_gridValid = false; g_gridCommittedReady = false; // publication occurs only after replay
     g_nextGrid.store = nullptr;
     if (g_shadowEnabled) {
@@ -4513,6 +4598,7 @@ U __fastcall Stage(void* manager) {
             g_tickPass[TickStageUs] += us;
             ++g_tickPass[TickOther];
             if (us > named) g_tickPass[TickOtherUs] += us - named;
+            RecordTail(tailBefore, us);
         }
         g_words[DispatchUs] += us;
         Max(DispatchMaxUs, us);
@@ -4566,6 +4652,7 @@ void SampleOwnedPhase(U words[OwnedPhaseWordCount], U stores[StoreWordCount], U 
     if (gridMap) memcpy(gridMap, g_gridMap, sizeof(g_gridMap));
 }
 void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, sizeof(g_ownedLoad)); }
+void SampleTail(U words[TailWordCount]) { memcpy(words, g_tail, sizeof(g_tail)); }
 U StorageBytes() { return g_storageBytes; }
 void SampleStorage(U words[StorageWordCount]) { memcpy(words, g_storageWords, sizeof(g_storageWords)); }
 void SampleCatalogStorage(U words[CatalogStorageWordCount]) { memcpy(words, g_catalogStorage, sizeof(g_catalogStorage)); }

@@ -15,9 +15,9 @@ alignas(64) ntw_pool pool{};
 struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U heavy[KNTWR_SOLDIER_HEAVY_WORDS];
     U watcher[KNTWR_SOLDIER_WATCHER_WORDS];
-    U batch[KNTWR_SOLDIER_BATCH_WORDS];
+    U batch[KNTWR_SOLDIER_BATCH_WORDS], compact[KNTWR_SOLDIER_COMPACT_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -76,6 +76,11 @@ void StartPool(U workers) {
 
 void Run(U count) {
     std::vector<Actor> actors(count);
+    auto fatigue = world->warmStats;
+    Put(fatigue.data(), 0x10 + 0x5c, -7);
+    Put(fatigue.data(), 0x3d0 + 0x5c, 5u);
+    Put(fatigue.data(), 0x4f0 + 0x5c, 17u);
+    for (U i = 0; i < 7; ++i) Put(fatigue.data(), 0x850 + 0x5c + 0x60*i, 10*i);
     std::vector<U> entries(count);
     for (U i = 0; i < count; ++i) {
         Init(actors[i], i);
@@ -85,6 +90,8 @@ void Run(U count) {
         a[0xa1] = i & 1;
         Put(a, 0x19c, 24u);
         Put(a, 0x1d8, i % 6); Put(a, 0x260, i % 6); Put(a, 0x220, i & 1);
+        Put(a, 0x514, A(fatigue.data()));
+        Put(a, 0x370, i % 65); Put(a, 0x374, i % 6);
         if (i % 3) {
             a[0x35b] = a[0x35c] = 1;
             Put(a, 0x2d4, A(At(i % 3 == 1 ? 0x13493b8 : 0x1349054)));
@@ -232,7 +239,13 @@ void ClosedArms() {
         0x1334118, 0x133414c, 0x1334180, 0x1347358, 0x134738c, 0x13489bc, 0x1348a14, 0x1348a6c,
         0x134860c, 0x1348954, 0x1348988, 0x1348920, 0x1348bc0, 0x1348bf4, 0x1347320,
         0x1348c90, 0x1348cc4, 0x13336b0, 0x1348c28, 0x1348c5c, 0x13341b4, 0x1333ea4};
-    constexpr U arms = 115 + std::size(nodes), count = 13 * arms;
+    constexpr U arms = 125 + std::size(nodes), count = 13 * arms;
+    U command[8]{A(At(0x1325048))};
+    command[7] = A(At(0x1450c24));
+    auto queue = world->followerData;
+    Put(queue.data(), 0x460, 1u); Put(queue.data(), 0x420, A(command));
+    auto queued = world->group;
+    Put(queued.data(), 0xadc, A(queue.data()));
     struct { U clip; float weight; } draw{2, 1.f};
     Actor followed{};
     Init(followed, 0x3141);
@@ -409,8 +422,23 @@ void ClosedArms() {
             Put(a, 0x254, arm == 113 ? 0.f : 10000.f); Put(a, 0x258, 1.f);
             if (arm == 114) a[0x23c] = 0;
             break;
+        case 115: case 116:
+            Put(a, 0x1ec, A(actors[10].base.a)); Put(a, 0x22c, A(At(0x1348d2c)));
+            Put(a, 0x1d8, 0x17u); Put(a, 0x220, 2u);
+            if (arm == 116) a[0x23c] = 0;
+            break;
+        case 117: case 118: case 119: case 124:
+            Put(a, 0x22c, A(At(0x13487b8))); Put(a, 0x248, A(At(0x134882c)));
+            Put(a, 0x24c, A(At(arm == 117 ? 0x14542e8 : arm == 118 ? 0x14542fc : arm == 119 ? 0x1454310 : 0x1454308)));
+            if (arm == 124) Put(a, 0x368, 2.f);
+            Put(a, 0x240, A(world->root.data())); break;
+        case 120: case 121:
+            watch(0x1348640); Put(a, 0x2dc, A(a + 0x228)); a[0x619] = arm == 120;
+            break;
+        case 122: Put(a, 0, A(At(0x1347b70))); Put(a, 0x1f0, A(queued.data())); break;
+        case 123: Put(a, 0x220, 3u); break;
         default: {
-            const U node = nodes[arm - 115];
+            const U node = nodes[arm - 125];
             Put(a, 0x22c, A(At(node)));
             if (node == 0x1333e3c) a[0x29d] = 1;
             if (node == 0x1333e70 || node == 0x13488b8 || node == 0x1348738 || node == 0x13487b8 ||
@@ -468,6 +496,10 @@ void ClosedArms() {
     assert(Get<U>(expected[100].base.a, 0x444) == A(world->slot));
     assert(Get<U>(expected[112].base.a, 0x110) == 0x41 && expected[113].base.a[0x234]);
     assert(expected[114].base.a[0x23c] && Get<U>(expected[114].base.a, 0x110) == 0x41);
+    assert(Get<U>(expected[115].base.a, 0x238) == 1 && expected[116].base.a[0x23c]);
+    assert(expected[118].base.a[0x2a4] && Get<U>(expected[120].base.a, 0x2e8) == 1);
+    assert(!expected[121].base.a[0x35c] && expected[122].base.a[0x61c] == 1);
+    assert(Get<float>(expected[124].base.a, 0x368) < 2.f);
     std::vector<LargeActor> one;
     for (U workers : {1u, 3u}) {
         phase = "closed worker arms";
@@ -1081,7 +1113,11 @@ void __fastcall BeforeDrawFallback(void*, void*) {
     assert(GetCurrentThreadId() == owner && seedWrites == 1);
     assert(Get<U>(world->model.data(), 0x50) == 0xe23473c0);
     // Includes the timer, latch and distribution backing, not just the elapsed word.
-    assert(!std::memcmp(drawing, pristine, 2 * sizeof(DrawingActor)));
+    if (appendDraws) assert(!std::memcmp(drawing, pristine, 2 * sizeof(DrawingActor)));
+    else {
+        assert(Get<U>(drawing[0].actor.a, 0x1d8) == 1 && drawing[0].weights[0] == 0xd2);
+        assert(Get<U>(drawing[1].actor.a, 0x444) == world->slots[2]);
+    }
     assert(Get<U>(drawing[2].actor.a, 0x238) == 1);
     if (appendDraws) Put(manager, 0x260, DrawCount + 1);
     else assert(Get<U>(drawing[DrawCount-1].actor.a, 0x238) == 1);
@@ -1158,8 +1194,8 @@ void Draws() {
         assert(seedWrites == 1 && Get<U>(world->model.data(), 0x50) == 0xe23473c0);
         Stats words{};
         words.Read();
-        assert(words[Two+4] == (appendDraws ? 1u : DrawCount-2));
-        assert(words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng] == (appendDraws ? 0u : 2u));
+        assert(words[Two+4] == (appendDraws ? 1u : DrawCount));
+        assert(!words[KNTWR_SOLDIER_TAIL_REJECT_BASE + 2*KNTWR_TAIL_idle_rng]);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         for (U i = 0; i < DrawCount; ++i)
             CompareBytes(&expected[i], &drawing[i], sizeof(DrawingActor), phase);
@@ -1390,6 +1426,24 @@ void Combat() {
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
     }
     links[0][3] = member;
+    // The unmounted 132BA04 neighbor expands to itself. With no living
+    // members it fails 679750 without forcing every neighbor into replay.
+    Put(targets[2].a, 0, A(At(0x132ba04)));
+    Put(targets[2].a, 0x48, 10.25f);
+    for (U workers : {1u, 3u}) for (U flags : {0u, KNTWR_NO_SOLDIER_COMPACT}) {
+        reset(); StartPool(workers);
+        Put(At(0x14525c4), 0, 0u);
+        kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, flags, A(At(0x553420)), nullptr, &depth, false);
+        kntwr_soldier_tail::Run(A(combatManager), delta, A(&pool), false);
+        Stats stats{}; stats.Read();
+        assert(stats.compact[2*KNTWR_COMPACT_batch_provider] == (flags ? n : 0));
+        assert(!stats.compact[2*KNTWR_COMPACT_batch_predicate]);
+        assert(Get<U>(targets[1].a, 0x474) == n && !Get<U>(targets[2].a, 0x474));
+        for (U i = 0; i < n; ++i) CompareBytes(&expected[i], &actors[i], sizeof(Actor), phase);
+        assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    }
+    Put(targets[2].a, 0, A(At(0x1333714)));
+    Put(targets[2].a, 0x48, 11.f);
     U kill[]{0,0,0,reinterpret_cast<U>(&KillTarget)};
     Actor mutator{};
     Put(mutator.a, 0, A(kill)); mutator.a[0x30] = 1;

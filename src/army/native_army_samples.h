@@ -47,6 +47,19 @@ inline SlowRow slow[2][KNTWR_ARMY_DOMINANT_ROWS];
 enum Part : U { CheckBounds, CheckFatigue, Geometry, Slots, R2, Fsm, Command, Reissue, Other, Parts };
 inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
 inline bool batch, reads, stageRows, bidCache, steep;
+inline bool projected;
+enum Projection : U {
+    FlankSide, FlankCapacity, FlankStructure, FlankChanged, FlankLegacy,
+    RowMissing, RowRole, RowSelected, RowChanged, RowOverlay, RowList, RowTail,
+    Mounted, TailPacked, Orders, OrdersMiss, Decay, DecayMiss, BidBatch, BidSerial,
+    PlannerReset, PlannerGenerate, PlannerLocked, PlannerResolve, PlannerValidate, PlannerOrders,
+    PlannerCalls, PlannerSumLo, PlannerSumHi, PlannerMax, LocalSearch, LocalMiss, ProjectionWords
+};
+inline std::atomic<U> projection[ProjectionWords];
+inline void Note(Projection at,U n=1) {
+    const U old=projection[at].load(std::memory_order_relaxed);
+    projection[at].store(n>UINT32_MAX-old ? UINT32_MAX : old+n,std::memory_order_relaxed);
+}
 enum Tail : U { SnapshotRows, SnapshotMiss, BidHits, BidMiss, Steep, SteepMiss,
     ResolveCalls, ResolveFallback, Detail, Flanks=Detail+11*4, FlankMiss, Threshold, ThresholdMiss, TailWords };
 static_assert(TailWords==KNTWR_ARMY_TAIL_WORDS);
@@ -168,6 +181,10 @@ struct Candidates {
     U side, formation, radius, x, z;
     U original[maxJobs];
     U header[0x44/4], count, data, nearby[maxJobs];
+    U enemies[100], allies[100], enemyCount, allyCount, allyRoster[maxJobs], allySize;
+    float enemyD2[maxJobs], enemyRadius[maxJobs], allyD2[maxJobs], allyRadius[maxJobs];
+    U order, prior, chosen, box[9];
+    Projection reason;
 };
 struct Unit {
     Roster roster;
@@ -198,6 +215,7 @@ struct Storage { Unit units[maxJobs]; Formation formations[maxJobs]; };
 inline Storage* storage;
 inline Method geometry, nearest;
 inline bool filter;
+inline U classifier;
 inline U delta, pending, unitCount, formCount, unitKeys[maxJobs], formKeys[maxJobs], mxcsr;
 inline uint16_t control;
 inline bool Start(U imageDelta, bool enabled) {
@@ -213,6 +231,9 @@ inline bool Start(U imageDelta, bool enabled) {
     reissueTicks = 0;
     batch = reads = filter = false;
     stageRows = bidCache = steep = false;
+    projected=false;
+    classifier=0;
+    for (auto& c:projection) c.store(0,std::memory_order_relaxed);
     for (auto& c : tail) c.store(0,std::memory_order_relaxed);
     memset(details,0,sizeof details);
     constexpr U sites[]={0x57F08E,0x57F099,0x57F138,0x580B85,0x582002,0x58202E,0x58214A};
@@ -274,6 +295,20 @@ inline void Filter(Candidates& c, U unit) {
     memcpy(&c.x,p,4); memcpy(&c.z,p+2,4);
     const float radius=F(f+0x670)+F(delta+0x1318064);
     c.count=0;
+    c.enemyCount=c.allyCount=c.allySize=0;
+    c.order=0;
+    float best=0;
+    const U depth=projected && D(f)==delta+0x13211D8 ? D(f+0x460) : 0;
+    if (depth && depth<=8) {
+        const U cmd=D(f+0x418+8*depth);
+        if (cmd && D(cmd)==delta+0x1324B54 && D(cmd+4)==f && D(f+0x510)==unit) {
+            c.order=cmd;
+            c.prior=D(cmd+0x30);
+            c.chosen=0;
+            best=c.prior ? 1225.f : 625.f;
+            memcpy(c.box,reinterpret_cast<void*>(f+0x644),sizeof c.box);
+        }
+    }
     c.data=reinterpret_cast<U>(c.nearby);
     for (U i=0;i<n;++i) {
         const U other=D(c.original[i]+0xADC);
@@ -281,7 +316,23 @@ inline void Filter(Candidates& c, U unit) {
         float temp[3];
         const auto* q=Center(other,temp);
         const float dx=p[0]-q[0], dz=p[2]-q[2], r=F(other+0x670)+radius;
-        if (r*r>dx*dx+dz*dz) c.nearby[c.count++]=c.original[i];
+        const float d=dx*dx+dz*dz;
+        if (r*r>d) c.nearby[c.count++]=c.original[i];
+        if (!projected) continue;
+        c.enemyD2[i]=d;
+        c.enemyRadius[i]=F(other+0x670);
+        if (d<10000.f) {
+            if (c.enemyCount<100) c.enemies[c.enemyCount]=c.original[i];
+            ++c.enemyCount;
+        }
+        // 5819D0 uses 701310's circle test before its exact box distance.
+        if (c.order && best>0) {
+            const float reach=F(f+0x670)+(c.prior ? 35.f : 25.f)+c.enemyRadius[i];
+            if (reach*reach>d) {
+                const float sep=reinterpret_cast<float (__thiscall*)(U,U)>(delta+0x5774A0)(other+0x644,f+0x644);
+                if (best>sep) { best=sep; c.chosen=c.original[i]; }
+            }
+        }
     }
     c.header[0]=n;
     c.side=side;
@@ -297,8 +348,39 @@ inline bool PlainId(U unit) {
            (fn[0]==0x8B && fn[1]==0x81 && fn[6]==0xC3);
 }
 inline void SampleFlanks(Unit& j,U unit) {
-    const auto& c=j.candidates;
+    auto& c=j.candidates;
     const U side=c.side;
+    c.reason=FlankSide;
+    if (projected && classifier && side) {
+        // The 100-entry limit applies to nearby results, not source rows.
+        // Only sample geometry here. Leave both virtual ID reads on owner.
+        c.reason=FlankCapacity;
+        if (c.enemyCount>100) return;
+        for (U i=0;i<D(side+0x20);++i) {
+            const U ally=D(D(side+0x24)+4*i);
+            const U n=D(ally+0xF0);
+            if (n>maxJobs-c.allySize) return;
+            for (U k=0;k<n;++k) {
+                const U other=D(D(ally+0xF4)+4*k), f=D(other+0xADC);
+                if (!f) { c.reason=FlankStructure; return; }
+                const U index=c.allySize++;
+                c.allyRoster[index]=other;
+                float temp[3];
+                const auto* q=Center(f,temp);
+                const float dx=F(reinterpret_cast<U>(&c.x))-q[0], dz=F(reinterpret_cast<U>(&c.z))-q[2];
+                const float d=dx*dx+dz*dz;
+                c.allyD2[index]=d;
+                c.allyRadius[index]=F(f+0x670);
+                if (d<10000.f) {
+                    if (c.allyCount==100) return;
+                    c.allies[c.allyCount++]=other;
+                }
+            }
+        }
+        j.flankSide=side;
+        return;
+    }
+    c.reason=side ? FlankLegacy : FlankSide;
     // 6C9D50 and 701260 each use a 100-entry stack vector.
     if (!side || c.header[0]>100 || !D(unit+0x14) || !D(D(unit+0x14)+8)) return;
     U total=0;
@@ -323,6 +405,8 @@ inline void SampleFlanks(Unit& j,U unit) {
 }
 inline void SampleUnit(Unit& j, U unit) {
     j.flankSide=0;
+    j.candidates.reason=FlankSide;
+    j.candidates.side=0;
     if (filter) {
         Filter(j.candidates,unit);
         if (stageRows) SampleFlanks(j,unit);
@@ -471,9 +555,50 @@ inline Unit* FindUnit(U u) {
     for (U i = 0; i < unitCount; ++i) if (unitKeys[i] == u) return &storage->units[i];
     return nullptr;
 }
+inline bool CurrentEnemies(const Candidates& c,U unit) {
+    return c.side && D(unit+0x1EC) && D(D(unit+0x1EC)+0xD8)==c.side && D(unit+0xADC)==c.formation &&
+        D(c.side+0x44)==c.header[0] && !memcmp(c.original,reinterpret_cast<void*>(D(c.side+0x48)),4*c.header[0]) &&
+        Environment();
+}
+inline bool CurrentAllies(const Candidates& c) {
+    U seen=0;
+    for (U i=0;i<D(c.side+0x20);++i) {
+        const U army=D(D(c.side+0x24)+4*i), n=D(army+0xF0);
+        if (n>c.allySize-seen || (n && memcmp(c.allyRoster+seen,reinterpret_cast<void*>(D(army+0xF4)),4*n))) return false;
+        seen+=n;
+    }
+    return seen==c.allySize;
+}
+// 554E40 is called synchronously; the classifier's two scans take no
+// ownership of these pointers. All ID comparisons remain native.
+inline const Candidates* flankInput;
+template<bool Allies> U __fastcall FlankList(U,U,U* out,U,U,U) {
+    const auto& c=*flankInput;
+    out[100]=Allies ? c.allyCount : c.enemyCount;
+    memcpy(out,Allies ? c.allies : c.enemies,4*out[100]);
+    return reinterpret_cast<U>(out);
+}
 inline void __fastcall PublishFlanks(U unit) {
     auto* j=FindUnit(unit);
-    if (j && j->flankSide && D(unit+0x1EC) && D(D(unit+0x1EC)+0xD8)==j->flankSide &&
+    if (projected && classifier) {
+        if (j && j->flankSide && CurrentEnemies(j->candidates,unit) && CurrentAllies(j->candidates)) {
+            auto* out=reinterpret_cast<U*>(unit+0xD5C);
+            const U f=j->candidates.formation;
+            float temp[3];
+            const auto* p=Center(f,temp);
+            if (!memcmp(p,&j->candidates.x,4) && !memcmp(p+2,&j->candidates.z,4)) {
+                const float center[]={p[0],p[2]};
+                U scratch;
+                using Classify=void (__thiscall*)(U,U*,U*,U*,U*,U*,U*,const float*,U,U,U);
+                flankInput=&j->candidates;
+                reinterpret_cast<Classify>(classifier)(unit,&scratch,&scratch,&scratch,out,out+1,out+2,
+                    center,*reinterpret_cast<const uint16_t*>(f+0x64C),0,0);
+                flankInput=nullptr;
+                Count(Flanks);
+                return;
+            }
+        }
+    } else if (j && j->flankSide && D(unit+0x1EC) && D(D(unit+0x1EC)+0xD8)==j->flankSide &&
         D(unit+0xADC)==j->candidates.formation && Environment()) {
         const U f=j->candidates.formation;
         float temp[3];
@@ -485,6 +610,7 @@ inline void __fastcall PublishFlanks(U unit) {
             return;
         }
     }
+    Note(!j ? FlankSide : j->flankSide ? FlankChanged : j->candidates.reason);
     Count(FlankMiss);
     reinterpret_cast<void (__thiscall*)(U)>(delta+0x5557E0)(unit);
 }

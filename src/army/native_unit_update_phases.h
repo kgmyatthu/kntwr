@@ -102,7 +102,7 @@ inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
     samples::current[phase == KNTWR_FORM_PHASE_queue_r2 ? samples::R2 : samples::Command] +=
         elapsed >= nested ? elapsed-nested : 0;
     if (phase!=KNTWR_FORM_PHASE_queue_r2 && elapsed>=nested)
-        samples::detailTime[samples::DetailIndex(queueType)]+=elapsed-nested;
+        samples::detailTime[samples::DetailIndex(phase==KNTWR_FORM_PHASE_queue_relayout ? 0x581200 : queueType)]+=elapsed-nested;
     if (phase == KNTWR_FORM_PHASE_queue_relayout) Peak(2, vt, 0x581200, queueMen, slot, elapsed, queueStart);
     else Peak(0, vt, phase == KNTWR_FORM_PHASE_queue_r2 ? 0x581AE0 : queueType, queueMen, slot, elapsed, queueStart);
     if (timingEnabled) Record(phase, elapsed);
@@ -186,6 +186,66 @@ struct Entry { U generation; Inputs key; float score; };
 inline Entry entries[16384];
 inline U generation, entry, resolve, hits, misses;
 inline volatile LONG active;
+inline Inputs Key(U objective,U method,U bid,U unit) {
+    using samples::D;
+    const bool melee=method==imageDelta+0x7D0D10;
+    const U target=melee ? D(objective+0x5C) : 0;
+    return {bid,unit,objective,method,D(bid+4),D(bid+0x38),D(objective+0x34),D(objective+0x38),
+        D(objective+0x3C),D(objective+8),target ? D(target+0xB60) : 0,
+        melee ? U(*reinterpret_cast<const uint8_t*>(objective+0x74)) : 0};
+}
+inline Entry& Cache(U bid) { return entries[(bid*2654435761u)>>18]; }
+// No worker touches the resolver hash, logger or commit callbacks. Evaluate
+// into unique rows, then merge on the owner in offer order. A newly added
+// bid or changed pressure/mask must go through Score again.
+struct Batch {
+    Entry rows[4096];
+    U csr;
+    uint16_t control;
+};
+inline Batch batch;
+inline void __fastcall Evaluate(void* context,U i) {
+    auto& work=*static_cast<Batch*>(context);
+    auto& row=work.rows[i];
+    const auto& k=row.key;
+    const U csr=_mm_getcsr();
+    const uint16_t old=samples::Control(), desired=work.control;
+    _mm_setcsr(work.csr);
+    __asm fldcw desired
+    row.score=reinterpret_cast<ScoreFn>(k.method)(k.objective,k.bid,k.unit);
+    __asm fldcw old
+    _mm_setcsr(csr);
+}
+inline bool Prime(U manager) {
+    using samples::D;
+    const auto& route=kntwr_army_queue_slots::solverRows;
+    if (!route.dispatch || D(manager+0x6C)>samples::maxJobs) return false;
+    U n=0;
+    for (U i=0;i<D(manager+0x6C);++i) {
+        const U row=D(D(manager+0x70)+4*i);
+        if (*reinterpret_cast<const uint8_t*>(row+0x69)) continue;
+        const U unit=D(row+0x60);
+        for (U k=0;k<D(row+0x10);++k) {
+            const U bid=D(D(row+0x14)+4*k), obj=D(bid), vt=D(obj), method=D(vt+0x14);
+            switch (vt-imageDelta) {
+            case 0x1343FE4: if (method!=imageDelta+0x7D0D10) return false; break;
+            case 0x1344058: if (method!=imageDelta+0x7D1510) return false; break;
+            case 0x13440CC: if (method!=imageDelta+0x7D1D80) return false; break;
+            case 0x1344140: case 0x13441B4: case 0x1344228: continue;
+            default: return false;
+            }
+            if (n==_countof(batch.rows)) return false;
+            batch.rows[n++]={generation,Key(obj,method,bid,unit),0};
+        }
+    }
+    if (n<16) return false;
+    batch.control=samples::Control();
+    batch.csr=_mm_getcsr()&~63u;
+    if ((batch.control&63)!=63 || (batch.csr&0x1F80)!=0x1F80) return false;
+    route.dispatch(route.pool,reinterpret_cast<U>(&Evaluate),n,&batch);
+    for (U i=0;i<n;++i) Cache(batch.rows[i].key.bid)=batch.rows[i];
+    return true;
+}
 inline float Score(U objective,U method,U bid,U unit) {
     const auto fn=reinterpret_cast<ScoreFn>(method);
     const U vt=samples::D(objective)-imageDelta;
@@ -201,12 +261,8 @@ inline float Score(U objective,U method,U bid,U unit) {
     }
     // 7CF5A0 may change *other* objectives via 78B250 and add new bids.
     // Check the actual pressure and engagement mask, not just the winner.
-    const U target=melee ? samples::D(objective+0x5C) : 0;
-    const Inputs key{bid,unit,objective,method,samples::D(bid+4),samples::D(bid+0x38),
-        samples::D(objective+0x34),samples::D(objective+0x38),samples::D(objective+0x3C),
-        samples::D(objective+8),target ? samples::D(target+0xB60) : 0,
-        melee ? U(*reinterpret_cast<const uint8_t*>(objective+0x74)) : 0};
-    auto& e=entries[(bid*2654435761u)>>18];
+    const Inputs key=Key(objective,method,bid,unit);
+    auto& e=Cache(bid);
     if (e.generation==generation && !memcmp(&e.key,&key,sizeof key)) {
         ++hits;
         return e.score;
@@ -282,11 +338,38 @@ inline void __fastcall Resolve(U manager) {
     __try {
         if (!++generation) { memset(entries,0,sizeof entries); ++generation; }
         hits=misses=0;
+        const auto start=samples::Clock();
+        if (samples::projected) samples::Note(Prime(manager) ? samples::BidBatch : samples::BidSerial);
         reinterpret_cast<ResolveFn>(resolve)(manager);
+        samples::Note(samples::PlannerResolve,U(samples::Micros(samples::Clock()-start)));
         samples::Count(samples::ResolveCalls);
         samples::Count(samples::BidHits,hits);
         samples::Count(samples::BidMiss,misses);
     } __finally { _InterlockedExchange(&active,0); }
+}
+inline U planner;
+inline uint64_t started, sum;
+inline U __fastcall Plan(U manager) {
+    const auto start=samples::Clock();
+    const U result=reinterpret_cast<U (__thiscall*)(U)>(planner)(manager);
+    const auto elapsed=samples::Clock()-start;
+    sum+=elapsed;
+    const auto us=samples::Micros(sum);
+    samples::Note(samples::PlannerCalls);
+    samples::projection[samples::PlannerSumLo]=U(us);
+    samples::projection[samples::PlannerSumHi]=U(us>>32);
+    const U duration=U(samples::Micros(elapsed));
+    if (duration>samples::projection[samples::PlannerMax]) samples::projection[samples::PlannerMax]=duration;
+    return result;
+}
+template<U Va,samples::Projection Metric> U __fastcall Phase(U self) {
+    const auto begin=samples::Clock();
+    if constexpr (Va==0x7492A0) samples::Note(samples::PlannerGenerate,U(samples::Micros(begin-started)));
+    const U result=reinterpret_cast<U (__thiscall*)(U)>(imageDelta+Va)(self);
+    const auto end=samples::Clock();
+    if constexpr (Va==0x7C53F0) started=end;
+    samples::Note(Metric,U(samples::Micros(end-begin)));
+    return result;
 }
 constexpr U bytes=0x220+0x6A8;
 inline void Bind(uint8_t* base) {
@@ -312,7 +395,14 @@ inline void Bind(uint8_t* base) {
     inner.Redirect(0x749705,reinterpret_cast<U>(inner.copy)+0x608);
     outer.Redirect(0x7DB444,reinterpret_cast<U>(&Resolve));
     resolve=reinterpret_cast<U>(inner.copy);
-    entry=reinterpret_cast<U>(outer.copy);
+    outer.Redirect(0x7DB415,reinterpret_cast<U>(&Phase<0x7C53F0,samples::PlannerReset>));
+    outer.Redirect(0x7DB43D,reinterpret_cast<U>(&Phase<0x7492A0,samples::PlannerLocked>));
+    outer.Redirect(0x7DB44B,reinterpret_cast<U>(&Phase<0x76D9E0,samples::PlannerValidate>));
+    outer.Redirect(0x7DB456,reinterpret_cast<U>(&Phase<0x75CBB0,samples::PlannerOrders>));
+    outer.Redirect(0x7DB45D,reinterpret_cast<U>(&Phase<0x752190,samples::PlannerOrders>));
+    sum=0;
+    planner=reinterpret_cast<U>(outer.copy);
+    entry=reinterpret_cast<U>(&Plan);
 }
 } // namespace bids
 
@@ -428,6 +518,22 @@ inline U __fastcall CommandTick(void* command) {
     *reinterpret_cast<uint8_t*>(p + 0xC) = done;
     return (result & ~255u) | done;
 }
+inline U __fastcall FindOrder(void* command) {
+    using samples::D;
+    const U cmd=reinterpret_cast<U>(command), f=D(cmd+4), unit=D(f+0x510);
+    const auto* j=samples::FindUnit(unit);
+    if (j) {
+        const auto& c=j->candidates;
+        if (c.order==cmd && c.formation==f && D(cmd+0x30)==c.prior && samples::CurrentEnemies(c,unit) &&
+            D(f+0x670)==c.radius && !memcmp(c.box,reinterpret_cast<void*>(f+0x644),sizeof c.box)) {
+            *reinterpret_cast<U*>(cmd+0x30)=c.chosen;
+            samples::Note(samples::Orders);
+            return CommandTick(command);
+        }
+    }
+    samples::Note(samples::OrdersMiss);
+    return reinterpret_cast<Native>(imageDelta+0x5819D0)(command);
+}
 inline U TimedEntry(U callback) {
     queueStart = solves;
     queueChildren = samples::current[samples::Slots]+samples::current[samples::Reissue];
@@ -436,6 +542,7 @@ inline U TimedEntry(U callback) {
     queueMen = samples::D(queueFormation + 0x18);
     queueType = callback - imageDelta;
     if (queueType == 0x564870) return reinterpret_cast<U>(&CommandTick);
+    if (queueType == 0x5819D0 && samples::projected) return reinterpret_cast<U>(&FindOrder);
     if (queueType == 0x581200) {
         kntwr_army_queue_slots::Invalidate(queueFormation);
         return reinterpret_cast<U>(code + relayoutOffset);
@@ -831,11 +938,100 @@ inline bool BindReads(const Body& prep, const Body& agg, uint8_t* extra) {
     }
     return samples::filter && samples::nearest;
 }
+// 584020 calls both scans at 160 and again at 100. Workers already
+// projected the two distances for 5821B0 and 554E40. Keep the exact
+// live ID exclusion and native order; never call an ID getter on a worker.
+template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,float radius) {
+    using samples::D;
+    const auto* j=samples::FindUnit(unit);
+    if (j && j->flankSide && samples::CurrentEnemies(j->candidates,unit) &&
+        (!Ally || samples::CurrentAllies(j->candidates))) {
+        const auto& c=j->candidates;
+        const U n=Ally ? c.allySize : c.header[0];
+        const U* units=Ally ? c.allyRoster : c.original;
+        const float* dist=Ally ? c.allyD2 : c.enemyD2;
+        const float* radii=Ally ? c.allyRadius : c.enemyRadius;
+        float temp[3];
+        const auto* p=samples::Center(c.formation,temp);
+        const float reach=samples::F(c.formation+0x670)+radius;
+        // Bound the result before calling either virtual ID getter. A
+        // refusal must not replay a partially evaluated allied scan.
+        bool fits=true;
+        if (n>100) {
+            U possible=0;
+            for (U i=0;i<n;++i) {
+                const float r=reach+radii[i];
+                if (r*r>dist[i] && ++possible>100) { fits=false; break; }
+            }
+        }
+        if (fits && !memcmp(p,&c.x,4) && !memcmp(p+2,&c.z,4)) {
+            auto id=[](U u) { return reinterpret_cast<U (__thiscall*)(U)>(samples::D(samples::D(u+0x10)))(u+0x10); };
+            U count=0;
+            for (U i=0;i<n;++i) {
+                if constexpr (Ally) {
+                    const U mine=id(unit);
+                    if (mine==id(units[i])) continue;
+                }
+                const float r=reach+radii[i];
+                if (r*r>dist[i]) out[count++]=units[i];
+            }
+            out[100]=count;
+            samples::Note(samples::Decay);
+            return reinterpret_cast<U>(out);
+        }
+    }
+    samples::Note(samples::DecayMiss);
+    return reinterpret_cast<decltype(&ControllerList<Ally>)>(imageDelta+(Ally ? 0x6C9E40 : 0x701310))(self,unused,out,unit,radius);
+}
+inline U controller;
+inline U __fastcall ControllerTick(void* self,void* edx,U force,U update) {
+    if (!(force&255) && (update&255)==1)
+        return reinterpret_cast<Native>(controller)(self);
+    return reinterpret_cast<decltype(&ControllerTick)>(imageDelta+0x582540)(self,edx,force,update);
+}
+inline void BindProjections(uint8_t* base) {
+    const Body flanks{0x554E40,imageDelta+0x554E40,base};
+    constexpr uint16_t rel[]={0x65,0xC8,0xD9,0x2B6,0x2CD,0x305,0x32F,0x383,0x39A,0x3D2,
+        0x3F7,0x431,0x446,0x638,0x651,0x678,0x6ED,0x706,0x72D,0x78A};
+    if (!flanks.Pin(0x99E,0x1843BA2FE5CB8E22ull,rel,_countof(rel))) return;
+    for (U site:{0x554F69u,0x55507Du,0x55531Eu,0x555402u}) flanks.Redirect(site,flanks.Target(site));
+    flanks.Redirect(0x554F98,reinterpret_cast<U>(&samples::FlankList<true>));
+    flanks.Redirect(0x55534A,reinterpret_cast<U>(&samples::FlankList<false>));
+    samples::classifier=reinterpret_cast<U>(base);
+    // Don't replace a controller entry redirected by another binding.
+    const Body wrapper{0x582540,imageDelta+0x582540,base+0x10D0};
+    if (!wrapper.Pin(0x3F,0xBE234302BECA8CC7ull)) return;
+    const Body prefix{0x584020,imageDelta+0x584020,base+0x9A0};
+    const Body farScan{0x53CBD0,imageDelta+0x53CBD0,base+0xA40};
+    const Body nearScan{0x53B970,imageDelta+0x53B970,base+0xF00};
+    const uint16_t farRel=0x20A;
+    if (!prefix.Pin(0x93,0xFB6F056EF132CB56ull) || !farScan.Pin(0x4BB,0xD405B40A5A40D914ull,&farRel,1) ||
+        !nearScan.Pin(0x1C8,0x96509F801BD0E1B6ull)) return;
+    for (U s:{0x58402Du,0x584068u,0x584073u,0x58408Bu,0x584099u,0x5840A0u,0x5840A7u}) prefix.Redirect(s,prefix.Target(s));
+    for (U s:{0x58403Cu,0x584046u,0x584050u,0x58405Au}) prefix.Redirect(s+1,imageDelta+0x58486B);
+    prefix.Redirect(0x584092,reinterpret_cast<U>(farScan.copy));
+    prefix.Redirect(0x5840AE,reinterpret_cast<U>(nearScan.copy));
+    prefix.copy[0x93]=0xE9;
+    prefix.Redirect(0x5840B3,imageDelta+0x5840B3);
+    for (U s:{0x53CC10u,0x53CC17u,0x53CC74u,0x53CC87u,0x53CC93u,0x53CCCFu,0x53CCD8u,
+            0x53CD05u,0x53CD11u,0x53CDA4u,0x53CDC2u,0x53CDC9u,0x53CDF7u,0x53CE18u,0x53CE21u,0x53CE57u,
+            0x53CE60u,0x53CE77u,0x53CE84u,0x53CE91u,0x53CECBu,0x53CED7u,0x53CF07u,0x53CF13u,0x53CF97u,
+            0x53CFBAu,0x53CFC6u,0x53D048u,0x53D05Du,0x53D069u,0x53D07Bu}) farScan.Redirect(s,farScan.Target(s));
+    for (U s:{0x53B9E5u,0x53BA0Fu,0x53BAA4u,0x53BADDu,0x53BAE9u,0x53BAFEu,0x53BB0Au,0x53BB1Cu,0x53BB28u})
+        nearScan.Redirect(s,nearScan.Target(s));
+    farScan.Redirect(0x53CC48,reinterpret_cast<U>(&ControllerList<true>));
+    farScan.Redirect(0x53CD73,reinterpret_cast<U>(&ControllerList<false>));
+    nearScan.Redirect(0x53BA62,reinterpret_cast<U>(&ControllerList<true>));
+    nearScan.Redirect(0x53B9AB,reinterpret_cast<U>(&ControllerList<false>));
+    controller=reinterpret_cast<U>(prefix.copy);
+}
 inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0) {
     constexpr U geometryOffset = ordersOffset + 0x930;
     const U extra=geometryOffset+samples::geometrySize;
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
-    const U size = planner+(samples::bidCache ? bids::bytes : 0);
+    const U projection=planner+(samples::bidCache ? bids::bytes : 0);
+    const U size=projection+(samples::projected ? 0x1110 : 0);
+    controller=samples::classifier=0;
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!code) return 0;
     imageDelta = delta;
@@ -968,10 +1164,11 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     }
     if (flanks) Call<0x582002,KNTWR_UNIT_PHASE_post_preparation>::Bind(unit,reinterpret_cast<U>(&samples::PublishFlanks));
     if (samples::bidCache) bids::Bind(code+planner);
+    if (samples::projected && flanks) BindProjections(code+projection);
     if (!timed) {
         Call<0x57F08E,KNTWR_PREP_PHASE_candidates>::Bind(prep);
         Call<0x57F099,KNTWR_PREP_PHASE_controller_c78>::Bind(prep);
-        Call<0x57F138,KNTWR_PREP_PHASE_controller_c00,U,U>::Bind(prep);
+        Call<0x57F138,KNTWR_PREP_PHASE_controller_c00,U,U>::Bind(prep,controller ? reinterpret_cast<U>(&ControllerTick) : 0);
         Call<0x580B85,KNTWR_FORM_PHASE_tail>::Bind(form);
     }
     if (samples::reads) BindReads(prep,agg,code+extra);

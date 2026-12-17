@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "kntwr_runtime.h"
+#include "kntwr_avoidance.h"
 
 namespace kntwr_tick_remainder {
 using U = uint32_t;
@@ -70,7 +71,9 @@ template<Part part> void __fastcall Gate(void* self) {
     const LONGLONG begin=Now();
     // Original instructions at DFA8/DFB3 load the current receiver's vtable,
     // not a target learned at installation. All receiver return values are dead.
-    if constexpr(part==model_c8 || part==model_cc) (*static_cast<Receiver**>(self))[1](self);
+    if constexpr(part==model_cc) {
+        if(!frame || !kntwr_avoidance::Run(reinterpret_cast<U>(self))) (*static_cast<Receiver**>(self))[1](self);
+    } else if constexpr(part==model_c8) (*static_cast<Receiver**>(self))[1](self);
     else reinterpret_cast<Receiver>(targets[part])(self);
     const LONGLONG end=Now();
     if(!frame) return;

@@ -80,7 +80,7 @@ static_assert(KNTWR_COLLIDE_LOD==0x400u && !(KNTWR_ALL&KNTWR_COLLIDE_LOD) &&
 static_assert(KNTWR_ALL==(KNTWR_AI_ASYNC|KNTWR_BATCH64|KNTWR_VISUAL|KNTWR_LOCO|KNTWR_COLLIDE), "KNTWR_ALL is exactly the optimization set batch64,ai,visual,loco,collide");
 static_assert(!(KNTWR_ALL&KNTWR_PROFILE) && (KNTWR_VALID_MASK&KNTWR_PROFILE), "profiling stays available only by explicit selection");
 static_assert(KNTWR_BRAIN_SLOTS==23u && KNTWR_BRAIN_FAMILIES==5u && KNTWR_BRAIN_SITE_FIRST==46u && KNTWR_BRAIN_SITES==49u && KNTWR_BRAIN_WORDS==512u, "brain profiling geometry");
-static_assert(sizeof(kntwr_status)==4*(29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS+KNTWR_LOCO_SPATIAL_WORDS+KNTWR_AI_CTRL_GEOMETRY_WORDS+KNTWR_RENDER_DIAGNOSTIC_WORDS+KNTWR_BRAIN_STAGE_WORDS+KNTWR_ARMY_REGROUP_WORDS+KNTWR_SOLDIER_TAIL_WORDS+KNTWR_UNIT_PHASE_WORDS+KNTWR_LOCO_REPLAY_PHASE_WORDS+KNTWR_QUEUE_PHASE_WORDS+KNTWR_QUEUE_PACK_WORDS+KNTWR_LOCO_STORE_WORDS+KNTWR_SOLDIER_HEAVY_WORDS+KNTWR_ARMY_QUEUE_WORDS+KNTWR_SOLDIER_NODE_WORDS+KNTWR_SOLDIER_WATCHER_WORDS+KNTWR_LOCO_TICK_PASS_WORDS+KNTWR_COLLIDE_PHASE_WORDS+KNTWR_ARMY_SAMPLE_WORDS+KNTWR_AI_CTRL_SCORE_WORDS+KNTWR_COLLIDE_EFFECT_WORDS+KNTWR_LOCO_FUSION_WORDS+KNTWR_COLLIDE_PIPELINE_WORDS+KNTWR_LOCO_REPEAT_WORDS+KNTWR_COLLIDE_TAIL_WORDS+KNTWR_LOCO_GRID_REASON_WORDS+KNTWR_COLLIDE_ORDER_WORDS+KNTWR_SOLDIER_BATCH_WORDS+KNTWR_ARMY_TAIL_WORDS+KNTWR_TICK_REMAINDER_WORDS+KNTWR_LOCO_GRID_MAP_WORDS)+sizeof(kntwr_grid_census_status), "status ABI preserves all existing words");
+static_assert(sizeof(kntwr_status)==4*(KNTWR_AVOIDANCE_WORDS+KNTWR_ARMY_PROJECTION_WORDS+29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS+KNTWR_LOCO_SPATIAL_WORDS+KNTWR_AI_CTRL_GEOMETRY_WORDS+KNTWR_RENDER_DIAGNOSTIC_WORDS+KNTWR_BRAIN_STAGE_WORDS+KNTWR_ARMY_REGROUP_WORDS+KNTWR_SOLDIER_TAIL_WORDS+KNTWR_UNIT_PHASE_WORDS+KNTWR_LOCO_REPLAY_PHASE_WORDS+KNTWR_QUEUE_PHASE_WORDS+KNTWR_QUEUE_PACK_WORDS+KNTWR_LOCO_STORE_WORDS+KNTWR_SOLDIER_HEAVY_WORDS+KNTWR_ARMY_QUEUE_WORDS+KNTWR_SOLDIER_NODE_WORDS+KNTWR_SOLDIER_WATCHER_WORDS+KNTWR_LOCO_TICK_PASS_WORDS+KNTWR_COLLIDE_PHASE_WORDS+KNTWR_ARMY_SAMPLE_WORDS+KNTWR_AI_CTRL_SCORE_WORDS+KNTWR_COLLIDE_EFFECT_WORDS+KNTWR_LOCO_FUSION_WORDS+KNTWR_COLLIDE_PIPELINE_WORDS+KNTWR_LOCO_REPEAT_WORDS+KNTWR_COLLIDE_TAIL_WORDS+KNTWR_LOCO_GRID_REASON_WORDS+KNTWR_COLLIDE_ORDER_WORDS+KNTWR_SOLDIER_BATCH_WORDS+KNTWR_ARMY_TAIL_WORDS+KNTWR_TICK_REMAINDER_WORDS+KNTWR_LOCO_GRID_MAP_WORDS+KNTWR_SOLDIER_COMPACT_WORDS+KNTWR_LOCO_TAIL_WORDS)+sizeof(kntwr_grid_census_status), "status ABI preserves all existing words");
 static_assert(KNTWR_AI_SLICE_BUDGET_WORDS==8u && offsetof(kntwr_status,ai_slice_budget_words)==offsetof(kntwr_status,ai_ctrl_words)+16*sizeof(uint32_t), "slice budget words retain their shipped offset");
 static_assert(offsetof(kntwr_status,ai_park_words)==offsetof(kntwr_status,ai_slice_budget_words)+KNTWR_AI_SLICE_BUDGET_WORDS*sizeof(uint32_t) &&
               offsetof(kntwr_status,ai_park_words)+8*sizeof(uint32_t)==offsetof(kntwr_status,loco_words), "parking refusal histogram keeps its shipped offset");
@@ -205,7 +205,11 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,soldier_batch_words)+KNTWR_SOLDIER_BATCH_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_tail_words) &&
               offsetof(kntwr_status,army_tail_words)+KNTWR_ARMY_TAIL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,tick_remainder_words) &&
               offsetof(kntwr_status,tick_remainder_words)+KNTWR_TICK_REMAINDER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,loco_grid_map_words) &&
-              offsetof(kntwr_status,loco_grid_map_words)+KNTWR_LOCO_GRID_MAP_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,loco_grid_map_words)+KNTWR_LOCO_GRID_MAP_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,soldier_compact_words) &&
+              offsetof(kntwr_status,soldier_compact_words)+KNTWR_SOLDIER_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_projection_words) &&
+              offsetof(kntwr_status,army_projection_words)+KNTWR_ARMY_PROJECTION_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,avoidance_words) &&
+              offsetof(kntwr_status,avoidance_words)+KNTWR_AVOIDANCE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,loco_tail_words) &&
+              offsetof(kntwr_status,loco_tail_words)+KNTWR_LOCO_TAIL_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
               KNTWR_BRAIN_STAGE_WORDS==71u &&
               sizeof(((kntwr_status*)nullptr)->loco_spatial_words)==24u*sizeof(uint32_t) &&
               sizeof(((kntwr_status*)nullptr)->ai_ctrl_geometry_words)==11u*sizeof(uint32_t) &&
@@ -279,8 +283,8 @@ static_assert(KNTWR_ABI==3u && sizeof(kntwr_config)==76 && offsetof(kntwr_config
               offsetof(kntwr_config,gameplay_flags)==64 && offsetof(kntwr_config,army_solver_flags)==68 && KNTWR_ARMY_SOLVER_WORKERS==0x1u && KNTWR_EXPERIMENTAL_FORMATION_RANK==0x2u && KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED==0x4u && KNTWR_FORMATION_RANK_ADMISSION_CENSUS==0x8u && KNTWR_FORMATION_RANK_FLAGS==0x6u && KNTWR_ARMY_QUEUE_PACK==0x10u && KNTWR_ARMY_QUEUE_SLOTS==0x20u &&
               KNTWR_NO_ARMY_SEARCH==0x40u && KNTWR_NO_ARMY_LIMITED==0x80u && KNTWR_NO_ARMY_TARGETS==0x100u &&
               KNTWR_NO_ARMY_INDEX==0x200u && KNTWR_NO_ARMY_BATCH==0x400u && KNTWR_NO_ARMY_ROWS==0x800u &&
-              KNTWR_NO_ARMY_SEED==0x1000u && KNTWR_NO_ARMY_READS==0x2000u && KNTWR_ARMY_SOLVER_FLAGS_VALID==0x1FFFFu &&
-              KNTWR_DRAG_LADDER==0x1u && KNTWR_WOUNDED==0x2u && KNTWR_LARGE_BATTLE==0x4u && KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u && KNTWR_DEFERRED_TICK_JOIN==0x8u && KNTWR_GAMEPLAY_FLAGS_VALID==(KNTWR_DRAG_LADDER|KNTWR_WOUNDED|KNTWR_LARGE_BATTLE|KNTWR_DEFERRED_TICK_JOIN|KNTWR_WOUNDED_PCT_MASK) && offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 && offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 && KNTWR_VA_WATCH==1u && KNTWR_VA_WATCH_FLAGS_VALID==(KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK|KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE|KNTWR_ALLOC_FIX|KNTWR_MOUNTED_OFFICER|KNTWR_MOUNTED_OFFICER_WIDEN|KNTWR_ENGAGE_CENSUS|KNTWR_FORMATION_CENSUS|KNTWR_VA_FLOOR_MASK|KNTWR_VA_HOLE_MASK) && KNTWR_FORMATION_CENSUS==0x100000u && KNTWR_ARMY_STORM_CENSUS==2u && KNTWR_ARMY_STORM_SAMPLE_MASK==0xFF00u && KNTWR_TICK_PCORE==4u && KNTWR_TICK_CORE_AB==8u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARMY_SOLVER_SHADOW==0x20u && KNTWR_ALLOC_CENSUS==0x40u && KNTWR_ARENA_RELEASE==0x80u && KNTWR_HEAP_OPTIMIZE==0x10000u && KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u && offsetof(kntwr_config,collide_lod_m)==32 && offsetof(kntwr_config,loco_flags)==36 &&
+              KNTWR_NO_ARMY_SEED==0x1000u && KNTWR_NO_ARMY_READS==0x2000u && KNTWR_ARMY_SOLVER_FLAGS_VALID==0x3FFFFu &&
+              KNTWR_DRAG_LADDER==0x1u && KNTWR_WOUNDED==0x2u && KNTWR_LARGE_BATTLE==0x4u && KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u && KNTWR_DEFERRED_TICK_JOIN==0x8u && KNTWR_GAMEPLAY_FLAGS_VALID==(KNTWR_DRAG_LADDER|KNTWR_WOUNDED|KNTWR_LARGE_BATTLE|KNTWR_DEFERRED_TICK_JOIN|KNTWR_NO_AVOIDANCE|KNTWR_WOUNDED_PCT_MASK) && offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 && offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 && KNTWR_VA_WATCH==1u && KNTWR_VA_WATCH_FLAGS_VALID==(KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK|KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE|KNTWR_ALLOC_FIX|KNTWR_MOUNTED_OFFICER|KNTWR_MOUNTED_OFFICER_WIDEN|KNTWR_ENGAGE_CENSUS|KNTWR_FORMATION_CENSUS|KNTWR_VA_FLOOR_MASK|KNTWR_VA_HOLE_MASK) && KNTWR_FORMATION_CENSUS==0x100000u && KNTWR_ARMY_STORM_CENSUS==2u && KNTWR_ARMY_STORM_SAMPLE_MASK==0xFF00u && KNTWR_TICK_PCORE==4u && KNTWR_TICK_CORE_AB==8u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARMY_SOLVER_SHADOW==0x20u && KNTWR_ALLOC_CENSUS==0x40u && KNTWR_ARENA_RELEASE==0x80u && KNTWR_HEAP_OPTIMIZE==0x10000u && KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u && offsetof(kntwr_config,collide_lod_m)==32 && offsetof(kntwr_config,loco_flags)==36 &&
               offsetof(kntwr_config,collide_flags)==44 && KNTWR_COLLIDE_CONTACT_SHADOW==1u && KNTWR_COLLIDE_CONTACT_WORKERS==2u &&
               KNTWR_COLLIDE_NO_DENSE_REDISTRIBUTION==4u && KNTWR_COLLIDE_NO_VALIDATION_WORKERS==8u &&
               KNTWR_COLLIDE_NO_EFFECT_LOG==16u && KNTWR_COLLIDE_NO_FUSED_GATHER==32u &&
@@ -298,7 +302,7 @@ static_assert(KNTWR_ABI==3u && sizeof(kntwr_config)==76 && offsetof(kntwr_config
               KNTWR_BRAIN_HOT_DISPATCH==0x00200000u && KNTWR_BRAIN_HOT_STEP==0x00400000u &&
               KNTWR_BRAIN_HOT_MODIFIER==0x00800000u && KNTWR_BRAIN_HOT_HELPER==0x01000000u &&
               KNTWR_BRAIN_HOT_TERRAIN==0x02000000u && KNTWR_BRAIN_HOT_MASK==0x03f00000u &&
-              KNTWR_BRAIN_KERNEL_SHADOW==0x04000000u && KNTWR_BRAIN_FLAGS_VALID==0x7fffffffu,
+              KNTWR_BRAIN_KERNEL_SHADOW==0x04000000u && KNTWR_BRAIN_FLAGS_VALID==0xffffffffu,
               "brain flags append without moving existing configuration fields");
 static_assert((KNTWR_COLLIDE_CENSUS&KNTWR_COLLIDE_LOD_METRES_MASK)==0 &&
               (KNTWR_COLLIDE_CENSUS|KNTWR_COLLIDE_LOD_METRES_MASK)==UINT32_MAX, "census flag keeps collide_lod_m self-contained");
@@ -1134,6 +1138,7 @@ static bool AllLocoWordsZero(const kntwr_status& s) {
     for(U word:s.loco_repeat_words) if(word) return false;
     for(U word:s.loco_grid_reason_words) if(word) return false;
     for(U word:s.loco_grid_map_words) if(word) return false;
+    for(U word:s.loco_tail_words) if(word) return false;
     for(unsigned i=0;i<KNTWR_LOCO_OWNED_LOAD_WORDS;++i) if(s.loco_owned_load_words[i]) return false;
     for(unsigned i=0;i<KNTWR_LOCO_GRID_V2_WORDS;++i) if(s.loco_grid_v2_words[i]) return false;
     return true;
@@ -7051,6 +7056,8 @@ static int UnitPhaseFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
                 namespace sm=kntwr_army_samples;
                 const auto* q=state->army_sample_words;
                 Check(state->army_tail_words[sm::SteepMiss]==1,"ordinary solve finishes before steep scan");
+                Check(state->army_projection_words[sm::PlannerCalls]==1 && state->army_projection_words[sm::LocalSearch]==1,
+                      "clean installed planner measured and ranged candidates dispatched");
                 Check(q[sm::Bounds]==1 && q[sm::Fatigue]==1 && q[sm::AggregateFallback]==1,
                     "samples consume bounds/fatigue and fall back for singleton geometry with diagnostics off");
                 Check(q[sm::OtherTable] && q[sm::OtherSlot]==8 && q[sm::FsmTable] && q[sm::RelayoutTable]==0x13239F0 &&
@@ -7788,6 +7795,8 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     }
     Check(stop(nullptr)==0,"installed quiet movement drains");
     Check(!cells[725] && cells[726]==A(nodes) && nodes[0][6]==A(cells+726),"tile relink moves the actual cell head");
+    Check(state->loco_tail_words[5]==4 && !state->loco_tail_words[6] && state->loco_tail_words[7]==1,
+          "installed quiet head batch finds a same-count move and skips three unchanged pairs");
     Check(state->loco_store_words[0]==4 && state->loco_tick_pass_words[12]==1 && state->loco_tick_pass_words[18]==4 &&
           state->loco_tick_pass_words[6]==0,"parked MOVE stored and relinked without a stock fallback");
     Check(state->loco_repeat_words[0] && state->loco_repeat_words[0]+state->loco_repeat_words[1]==4,
@@ -7817,9 +7826,11 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     if(!locoTickStage || !InRuntime(site(13))) return 1;
     BitmapJump(mapBase+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&LocoTick)));
     for(U n=0;n<3;++n) Check(SyncTaskCall(model,output)==0,"installed reversed movement tick runs");
+    movement[0]=receiver; movement[1]=A(second);
+    Check(SyncTaskCall(model,output)==0,"installed aligned movement tick runs");
     Check(stop(nullptr)==0,"installed mapped movement drains");
-    Check(state->loco_grid_map_words[0]==2 && state->loco_grid_map_words[1]==1 && !state->loco_repeat_words[0],
-          "quiet installed grid hashes once and reuses both reverse ordinals");
+    Check(state->loco_grid_map_words[0]==3 && state->loco_tail_words[0]==1 && state->loco_grid_map_words[1]==1 && !state->loco_repeat_words[0],
+          "quiet installed grid hashes once then reuses reverse and direct ordinals");
     return failures ? 1 : 0;
 }
 
@@ -7842,7 +7853,7 @@ static int LocoSpatialConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     config.enabled_mask=KNTWR_LOCO; config.loco_flags=owned|census|0x80000000u;
     Check(start(&config)==1,"spatial census does not accept unknown loco bits");
     for(U flag:{KNTWR_LOCO_NO_TILE_RELINKS,KNTWR_LOCO_NO_PARKED_WORKERS,KNTWR_LOCO_NO_FUSED_STORES,KNTWR_LOCO_REPEAT,
-                KNTWR_LOCO_NO_NARROW_STORES,KNTWR_LOCO_GRID_FUSION,KNTWR_LOCO_NO_ORDINAL_MAP}) {
+                KNTWR_LOCO_NO_NARROW_STORES,KNTWR_LOCO_GRID_FUSION,KNTWR_LOCO_NO_ORDINAL_MAP,KNTWR_LOCO_NO_BATCH_HEADS}) {
         config.loco_flags=flag;
         Check(start(&config)==1,"tile and parked controls require owned services");
     }
@@ -7865,7 +7876,7 @@ static int LocoSpatialConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
                         shipping|KNTWR_LOCO_REPLAY_PHASES,shipping|census|KNTWR_LOCO_REPLAY_PHASES,
                         shipping|KNTWR_LOCO_NO_TILE_RELINKS,shipping|KNTWR_LOCO_NO_PARKED_WORKERS,
                         shipping|KNTWR_LOCO_NO_FUSED_STORES,shipping|KNTWR_LOCO_REPEAT,
-                        shipping|KNTWR_LOCO_NO_NARROW_STORES,shipping|KNTWR_LOCO_GRID_FUSION,shipping|KNTWR_LOCO_NO_ORDINAL_MAP,
+                        shipping|KNTWR_LOCO_NO_NARROW_STORES,shipping|KNTWR_LOCO_GRID_FUSION,shipping|KNTWR_LOCO_NO_ORDINAL_MAP,shipping|KNTWR_LOCO_NO_BATCH_HEADS,
                         shipping|KNTWR_LOCO_SINGLE_PASS|KNTWR_LOCO_REPLAY_PHASES,shipping|KNTWR_LOCO_NO_WORKER_STORES};
     for(U flags:accepted) {
         config.loco_flags=flags;
@@ -7883,6 +7894,7 @@ static int LocoSpatialConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     for(U word:snapshot.loco_repeat_words) cleared=cleared && word==0;
     for(U word:snapshot.loco_grid_reason_words) cleared=cleared && word==0;
     for(U word:snapshot.loco_grid_map_words) cleared=cleared && word==0;
+    for(U word:snapshot.loco_tail_words) cleared=cleared && word==0;
     Check(cleared && snapshot.abi==KNTWR_ABI && snapshot.size==sizeof(snapshot),
           "configuration refusal leaves the exact-sized spatial status tail disabled and zero");
     Check(stop(nullptr)==0,"spatial configuration-only fixture stops without activation");
@@ -8351,6 +8363,11 @@ static int BrainStageFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kn
     const auto batches=[&](U field) {
         return snapshot.soldier_batch_words[2*field]+snapshot.soldier_batch_words[2*(KNTWR_BATCH_COUNT+field)];
     };
+    Check(snapshot.soldier_compact_words[2*KNTWR_COMPACT_uses] &&
+          snapshot.soldier_compact_words[2*KNTWR_COMPACT_melee_workers]==2 &&
+          snapshot.soldier_compact_words[2*KNTWR_COMPACT_melee_publish]==2 &&
+          snapshot.soldier_compact_words[2*KNTWR_COMPACT_skipped]>=3,
+          "installed soldier workers omit stepped identities from the ordered cursor without diagnostics");
     Check(batches(KNTWR_BATCH_uses)==2 && batches(KNTWR_BATCH_folded)==1 &&
           batches(KNTWR_BATCH_stages)==2 && !batches(KNTWR_BATCH_releases),
           "worker contact plan publishes the shared identity once, without node diagnostics");
@@ -8555,9 +8572,84 @@ static U __fastcall RemainderCurve(void* self,void*,U out,U timeBits) {
     memcpy(reinterpret_cast<void*>(out),values,sizeof values);
     return out;
 }
+// Keep pointers identical between runs: compare the entire live arena including
+// free-list links, sorted queues, ordered tracker entries and every soldier byte.
+static int AvoidanceOracle(kntwr_stop_fn stop,volatile kntwr_status* state,bool off) {
+    constexpr U count=192, members=2*count+2;
+    struct World {
+        uint8_t manager[0x100],soldier[members][0x680],host[0x74C+0x2034],groups[count+2][0x50];
+        U bitmap[0x2004/4],active[count+2],pending[count+2],queue[count*2],pairs[count*2][3],secondary,side[3];
+        U vtable[64],actions[8],actionTable[16],actionRows[1500];
+        uint16_t keys[members];
+    };
+    static World live,seed,expected;
+    auto& w=live;
+    Put(model,0xCC,A(w.manager)); Put(model,0x100,0);
+    Put(w.manager,0,A(At(0x1334234))); Put(w.manager,4,A(root)); Put(w.manager,0x90,A(w.bitmap));
+    Put(w.manager,0x10,2*count); Put(w.manager,0x14,2*count); Put(w.manager,0x18,A(w.queue));
+    Put(w.manager,0x70,count+2); Put(w.manager,0x78,A(w.active));
+    Put(w.manager,0x84,count+2); Put(w.manager,0x8C,A(w.pending)); Put(w.manager,0xF4,A(w.groups));
+    Put(w.manager,0x9C,1); Put(w.manager,0xA0,1); Put(w.manager,0xA4,A(&w.secondary));
+    Put(w.host,0x74C+0x2028,members); Put(w.host,0x74C+0x2030,A(w.keys));
+    w.vtable[6]=A(At(0x4470B0)); w.vtable[0xE8/4]=w.vtable[0xEC/4]=w.vtable[0xF0/4]=A(At(0x462CB0));
+    w.actions[0]=A(w.actionTable); w.actionTable[0x2C/4]=A(w.actionRows);
+    for(U i=0;i<members;++i) {
+        auto s=w.soldier[i];
+        Put(s,0,A(w.vtable)); Put(s,0x2C,i+1); Put(s,0x388,A(w.host)); Put(s,0x1F0,A(w.host));
+        Put(s,0x50,i&1 ? 0x3F800000 : 0); Put(s,0x58,0x3F800000); Put(s,0x64,i&1 ? 0x8000 : 0);
+        Put(s,0x1E8,A(w.actionRows)); Put(s,0x218,A(w.actions)); Put(s,0x10C,0x3F800000); Put(s,0x190,0x3F800000);
+        s[0xEC]=s[0x110]=s[0x117]=s[0x118]=1;
+    }
+    for(U i=0;i<count;++i) {
+        Put(w.groups[i],0,A(w.groups[i+1]));
+        for(U j=0;j<2;++j) {
+            auto pair=w.pairs[2*i+j];
+            pair[0]=A(w.soldier[2*i]); pair[1]=A(w.soldier[j ? 2*count : 2*i+1]);
+            pair[2]=(j ? 0x40000000 : 0x3F800000)+i;
+            w.queue[2*count-1-2*i-j]=A(pair);
+        }
+    }
+    // The one-member queue references a soldier also seen by an ordinary pair.
+    w.side[0]=A(w.soldier[2*count]); w.side[1]=A(w.soldier[1]); w.secondary=A(w.side);
+    const auto native=reinterpret_cast<void (__thiscall*)(void*)>(At(0x66E770));
+    // Static angle initialization is normally performed by the game's CRT.
+    *reinterpret_cast<uint16_t*>(At(0x150FBC4))=0x8000;
+    U foreign[5]; memcpy(foreign,At(0x1334234),sizeof foreign);
+    for(U stage=0;stage<5;++stage) {
+        if(stage==1) for(U i=0;i<count;i+=3) Put(w.groups[i],0x30,0);
+        if(stage==2) Put(w.soldier[2],0x224,0x14); // retire after the first tracker visit
+        if(stage==3) w.vtable[0xE8/4]=A(At(0x444B60)); // unrecognized virtual: serial active pass
+        if(stage==4) Put(w.manager,0,A(foreign)); // same entry, unrecognized table: full original
+        seed=w;
+        native(w.manager);
+        expected=w;
+        w=seed;
+        uint8_t out[3]={}; model[0x140]=1;
+        Check(!SyncTaskCall(model,out),"installed avoidance tick returned");
+        Check(!memcmp(&w,&expected,sizeof w),"model+CC matches native sort, groups, forces, trackers and reverse retirements");
+        if(!stage) Check(w.active[count-1] && w.keys[0] && *reinterpret_cast<U*>(w.soldier[0]+0x628),
+                         "native avoidance fixture publishes active member moves and a shared tracker");
+    }
+    kntwr_status snapshot{};
+    Check(!stop(nullptr) && ReadState(state,snapshot),"avoidance counters retained at shutdown");
+    const U* stats=snapshot.avoidance_words;
+    if(off) Check(!stats[0] && !stats[4] && !stats[8],"opt-out routes to the original virtual call");
+    else {
+        Check(stats[0]==4 && stats[2]==1 && stats[4]==3 && stats[6]==1,
+              "installed avoidance runs both worker passes and preserves both native fallback boundaries");
+        Check(stats[8]==count && stats[10]==count*(count-1) && !stats[12] && stats[14] && stats[16]>count/3,
+              "full pending groups bypass the quadratic scan without suppressing trackers or retirements");
+        const U* rows=stats+2*KNTWR_AVOIDANCE_COUNTER_COUNT;
+        Check(rows[6]==2*count && rows[12*2+6]==count && rows[12*3+6]==1 && rows[12*6+6]>=count,
+              "avoidance phase items distinguish input, creation, secondary and surviving moves");
+        if(failures) fprintf(stderr,"avoidance uses=%u fallback=%u active=%u serial=%u scans=%u probes=%u trackers=%u retired=%u moves=%u\n",
+            stats[0],stats[2],stats[4],stats[6],stats[8],stats[10],stats[14],stats[16],rows[12*6+6]);
+    }
+    return failures ? 1 : 0;
+}
 static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,
                                 kntwr_config config,bool mismatch) {
-    config.enabled_mask=KNTWR_CAVALRY_ORBIT;
+    config.enabled_mask=config.workers ? KNTWR_COLLIDE : KNTWR_CAVALRY_ORBIT;
     config.main_thread_id=GetCurrentThreadId();
     root[0x2829C]=1; Put(armyManager,8,A(model)); Put(model,0x58,1);
     kntwr_status snapshot{};
@@ -8587,6 +8679,7 @@ static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
     Put(model,0xD8,A(model+0x408)); Put(model,0xD0,A(model+0x40C));
     Put(model,0xE8,A(model+0x410)); Put(model,0xEC,A(model+0x414));
     Put(model,0x100,A(model+0x500)); Put(model,0x58C,0x1111); Put(model,0x590,0x2222);
+    if(config.workers) return AvoidanceOracle(stop,state,config.gameplay_flags&KNTWR_NO_AVOIDANCE);
     const U expected[]={A(model+0x408),A(model+0x400),A(model+0x404),A(model+0x40C),A(armyManager),
                         *reinterpret_cast<U*>(model+0xC0),*reinterpret_cast<U*>(model+0xB4),
                         *reinterpret_cast<U*>(model+0xE4),A(model+0x410),A(model+0x414)};
@@ -8641,6 +8734,7 @@ int main(int argc,char** argv) {
     }
     if(child && !strcmp(argv[3],"--capacity-tick-shutdown")) {
         for(const char* mode:{"--tick-remainder","--tick-remainder-mismatch"}) Check(RunChild(argv[1],argv[2],mode),mode);
+        for(const char* mode:{"--avoidance-1","--avoidance-3","--avoidance-off"}) Check(RunChild(argv[1],argv[2],mode),mode);
         for(const char* mode:{"--collision-owner","--collision-fused","--collision-order","--capacity-join-warm","--capacity-join-cold"}) Check(RunChild(argv[1],argv[2],mode),mode);
         for(const char* mode:{"--capacity-join-owner","--capacity-join-manager","--capacity-join-model",
                               "--capacity-join-serial","--capacity-join-retired"})
@@ -8672,6 +8766,12 @@ int main(int argc,char** argv) {
     U* import=ModuleImport(dll,"GetModuleHandleW");
     if(!import) { fprintf(stderr,"main-module identity import not found\n"); return 2; }
     const U originalImport=*import;
+    if(child && (!strcmp(argv[3],"--avoidance-1") || !strcmp(argv[3],"--avoidance-3") || !strcmp(argv[3],"--avoidance-off"))) {
+        BindOwnedImage(import);
+        config.workers=!strcmp(argv[3],"--avoidance-1") ? 1 : 3;
+        if(!strcmp(argv[3],"--avoidance-off")) config.gameplay_flags=KNTWR_NO_AVOIDANCE;
+        return failures ? 1 : TickRemainderFixture(start,stop,state,config,false);
+    }
     if(child && (!strcmp(argv[3],"--tick-remainder") || !strcmp(argv[3],"--tick-remainder-mismatch"))) {
         BindOwnedImage(import);
         return failures ? 1 : TickRemainderFixture(start,stop,state,config,strcmp(argv[3],"--tick-remainder")!=0);
