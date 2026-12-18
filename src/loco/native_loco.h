@@ -432,6 +432,8 @@ struct Binding {
     bool no_empty_geometry;
     bool no_compact_walk;
     bool no_ground_step;
+    bool no_steady_move;
+    bool no_stream_move;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -470,6 +472,14 @@ void SampleWorst(uint32_t words[WorstWordCount]);
 void SampleSteady(uint32_t words[SteadyWordCount]);
 enum GroundWord { GroundMoving, GroundStill, GroundFallbacks, GroundRects, GroundRectMisses, GroundWordCount };
 void SampleGround(uint32_t words[GroundWordCount]);
+enum MotionWord { MotionPacked, MotionFallback, MotionRetained, MotionChecked, MotionWordCount };
+void SampleMotion(uint32_t words[MotionWordCount]);
+enum StreamWord {
+    StreamUses, StreamFallbacks, StreamCancelled, StreamRecovered,
+    GroupUses, GroupRelinksDone, GroupChildren, GroupNotPacked, GroupCapacity,
+    GroupParent, GroupOwner, GroupGrid, GroupNodes, GroupBounds, StreamWordCount
+};
+void SampleStream(uint32_t words[StreamWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

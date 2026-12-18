@@ -1054,18 +1054,30 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
         ++b->count;
     }
     if (b->approachCount) {
+        namespace qs=kntwr_army_queue_slots;
+        if (sm::regeneration && sm::batch) {
+            // Ordinary slots grow up; terminal and first-issue slots grow
+            // down. A full arena leaves the remaining callbacks native.
+            const U stop=qs::maxJobs-b->destinationCount-b->approachCount;
+            for (U i=0;i<b->approachCount && qs::count<stop;++i) {
+                auto& next=qs::jobs[qs::count++];
+                next.initial=true; next.ready=false; next.command=0;
+                next.active=next.vector=0;
+                b->approaches[i].follow=&next;
+            }
+        }
         sm::DispatchMeasured(dispatch,pool,&staged::ProjectApproach,b->approachCount,b->approaches,sm::SamplesTeam);
         for (U i=0;i<b->approachCount;++i) {
             auto& a=b->approaches[i];
             if (a.slots->ready) sm::CountBurst(sm::ApproachBuilt);
-            if (!a.slots->lazy || b->count==staged::maxBatch) continue;
+            if (a.follow && a.follow->ready) sm::RecordRegen(sm::R2Prepared);
+            if ((!a.slots->lazy && !(a.follow && a.follow->ready && a.dirty)) || b->count==staged::maxBatch) continue;
             if (staged::Select(b->jobs[b->count],a.slots->formation,&a)) ++b->count;
         }
     }
     if (b->destinationCount) {
-        auto* jobs=staged::qs::jobs+staged::qs::count;
-        sm::DispatchMeasured(dispatch,pool,&staged::GenerateTerminal,b->destinationCount,jobs,sm::SamplesTeam);
-        for (U i=0;i<b->destinationCount;++i) if (jobs[i].ready) sm::Far(sm::FarBuilt);
+        sm::DispatchMeasured(dispatch,pool,&staged::GenerateTerminal,b->destinationCount,b->destinations,sm::SamplesTeam);
+        for (U i=0;i<b->destinationCount;++i) if (b->destinations[i]->ready) sm::Far(sm::FarBuilt);
     }
     if (!b->count) return;
     const auto start=Now();
@@ -1101,6 +1113,7 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
             if (j.oriented && !j.lazy) sm::Destination(sm::DestPrepared);
             if (j.farForced) sm::Far(sm::FarPrepared);
             if (j.implicit) sm::CountBurst(sm::ImplicitPrepared);
+            if (j.r2 && j.r2->issued) sm::RecordRegen(sm::R2Forced);
             if (j.approach) sm::CountBurst(sm::CrossingPrepared);
             else if (j.lazy) sm::LazyCount(sm::LazyPrepared);
         } else {
@@ -1112,6 +1125,10 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
 void EndSettled() {
     auto* b=staged::batch;
     if (!b) return;
+    for (U i=0;i<b->approachCount;++i) {
+        auto* next=b->approaches[i].follow;
+        if (next && next->ready) kntwr_army_samples::RecordRegen(kntwr_army_samples::R2Unused);
+    }
     for (U k=0;k<b->count;++k) {
         auto& j=b->jobs[k];
         if (!j.ready || j.consumed) continue;

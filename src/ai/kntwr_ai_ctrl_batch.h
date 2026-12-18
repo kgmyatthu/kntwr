@@ -21,6 +21,7 @@ struct AiCtrlBatch {
     int open;
     uint32_t listRevision; // descriptor changes at scorer entry, including empty lists that skip the geometry loop
     uint32_t pass; // invalidates cross-round ranks even if exit follows an already closed batch
+    uint32_t roster; // continuous native refreshes only, never crosses 7CF3F0
 };
 enum AiCtrlEnd { AI_CTRL_END_ASSIGN = 1, AI_CTRL_END_REFRESH = 2, AI_CTRL_END_CALLBACK = 3, AI_CTRL_END_EXIT = 4 };
 // Modes are kntwr_config::ai_ctrl_flags (KNTWR_AI_CTRL_*): CENSUS is shadow-only, HISTOGRAM serves the seven counters from a private
@@ -46,6 +47,9 @@ enum Word : U {
 // (2,13), other(0), (0,4), (0,8). `eligible` (optional) counts the list units that pass the filter (all when filter == 0).
 void Histogram(U C, U filter, U out[7], U* eligible);
 const U* CurrentHistogram(U c); // already served by HistogramGate for this batch and descriptor
+void CountScoreRange(U count); // additional logical scorer calls served by the assignment loop
+void ShareRoster(bool enabled);
+void RosterCounts(volatile U* row);
 // Per-batch operation. `delta` is the image relocation; `scorerClone` the AI_CTRL_SCORER clone entry. Clears counters, the cache and
 // the retire callbacks: runtime order is Reset -> geometry Configure (registers its retire) -> geometry Bind.
 void Reset(U flags, U delta, U scorerClone);

@@ -778,7 +778,7 @@ extern "C" uint32_t kntwr_build_army_projection(const kntwr_clone_set* primary, 
         !routes->controller_enemies || !routes->intersects) return KNTWR_CLONE_ERR_BAD_ARGUMENT;
     constexpr uint32_t members[] = {KNTWR_CLONE_NEIGHBOR_554E40, KNTWR_CLONE_NEIGHBOR_53CBD0,
         KNTWR_CLONE_NEIGHBOR_53B970, KNTWR_CLONE_NEIGHBOR_7CFA50, KNTWR_CLONE_NEIGHBOR_701140,
-        KNTWR_CLONE_NEIGHBOR_6C9C60};
+        KNTWR_CLONE_NEIGHBOR_6C9C60, KNTWR_CLONE_NEIGHBOR_790C70};
     Emit source = {};
     source.bindings = bindings;
     source.image.base = image_base;
@@ -823,12 +823,30 @@ extern "C" uint32_t kntwr_build_army_projection(const kntwr_clone_set* primary, 
                 case KNTWR_CLONE_NEIGHBOR_701260: target = routes->flank_enemies; break;
                 case KNTWR_CLONE_NEIGHBOR_6C9E40: target = routes->controller_allies; break;
                 case KNTWR_CLONE_NEIGHBOR_701310: target = routes->controller_enemies; break;
+                case KNTWR_CLONE_NEIGHBOR_790C70:
+                    // Rebase both the private jump table and its four local
+                    // case labels. All five primary targets were verified above.
+                    if (op.offset != id || op.kind != KNTWR_ABSOLUTE ||
+                        static_cast<uint32_t>(op.addend) >= spec.size) {
+                        rc = KNTWR_CLONE_ERR_FIXUP_TARGET;
+                    }
+                    target = copy.entries[id] + op.addend;
+                    break;
+                case KNTWR_CLONE_NEIGHBOR_701140:
+                    target = routes->corridor_enemies ? routes->corridor_enemies : copy.entries[op.offset]; break;
+                case KNTWR_CLONE_NEIGHBOR_6C9C60:
+                    target = routes->corridor_allies ? routes->corridor_allies : copy.entries[op.offset]; break;
                 default: target = copy.entries[op.offset]; break;
                 }
-                if (op.addend || !target) { rc = KNTWR_CLONE_ERR_FIXUP_TARGET; break; }
+                if (rc || (op.addend && op.offset != KNTWR_CLONE_NEIGHBOR_790C70) || !target) {
+                    rc = KNTWR_CLONE_ERR_FIXUP_TARGET; break;
+                }
             } else if (op.source == KNTWR_TARGET_IMAGE && op.offset == 0x55A1B0 &&
                        (id == KNTWR_CLONE_NEIGHBOR_701140 || id == KNTWR_CLONE_NEIGHBOR_6C9C60)) {
                 target = routes->intersects;
+            } else if (id == KNTWR_CLONE_NEIGHBOR_7CFA50 && op.source == KNTWR_TARGET_IMAGE) {
+                if (op.offset == 0x7FCA40 && routes->endpoint) target = routes->endpoint;
+                if (op.offset == 0x7F6E80 && routes->reachable) target = routes->reachable;
             }
             Put32(dst + op.destination, op.kind == KNTWR_RELATIVE ?
                 target - (copy.entries[id] + op.destination + 4) : target);

@@ -1036,6 +1036,49 @@ static void test_spin_scheduling_policy() {
     std::puts("ok: zero-knob exact syscall/state/output parity; barrier hit/fallback; worker poll hit/exhaust/error/dead/stop");
 }
 
+struct EdgeTrace {
+    struct Lane { uint32_t enters, leaves, begins, ends, chunks, last; } lanes[3]{};
+    uint32_t started, joined;
+};
+static void __stdcall observe_edges(void* ctx, ntw_u32 lane, ntw_u32 edge, ntw_u32 value) {
+    auto& t = *static_cast<EdgeTrace*>(ctx);
+    require(lane < 3, "only team lanes publish clocks");
+    auto& l = t.lanes[lane];
+    if (edge == NTW_POOL_BEGIN) t.started = value;
+    else if (edge == NTW_POOL_ENTER) { require(t.started == 3, "dispatch precedes every lane"); ++l.enters; }
+    else if (edge == NTW_POOL_CHUNK_BEGIN) { ++l.begins; l.last = value; }
+    else if (edge == NTW_POOL_CHUNK_END) { require(value == l.last, "same chunk closes on its own lane"); ++l.ends; }
+    else if (edge == NTW_POOL_LEAVE) { ++l.leaves; l.chunks = value; }
+    else if (edge == NTW_POOL_JOIN) {
+        for (const auto& row : t.lanes)
+            require(row.enters == 1 && row.leaves == 1 && row.chunks == 1, "join sees every final claim");
+        t.joined = value;
+    }
+}
+static void test_dispatch_edges() {
+    for (uint32_t mode : {0u, 1u, 2u, 3u}) {
+        const uint32_t census = mode & 1;
+        reset_counters();
+        ntw_pool_config cfg = make_cfg(2);
+        cfg.census_enabled = census;
+        require(g.init(P, &cfg) == NTW_POOL_OK, "observed pool init");
+        EdgeTrace trace{};
+        P->observation = &trace;
+        P->observe = observe_edges;
+        P->observe_owner = mode >> 1;
+        Rdv job(3);
+        run(&job, body_rdv, 3);
+        require(trace.joined == reinterpret_cast<uint32_t>(&body_rdv), "joined callback identity");
+        uint32_t mask = 0;
+        for (const auto& row : trace.lanes) {
+            const uint32_t sampled = census || (P->observe_owner && &row == trace.lanes);
+            require(row.begins == sampled && row.ends == sampled, "uncensused probes observe the owner chunk only");
+            mask |= 1u << row.last;
+        }
+        require(!census || mask == 7, "each last chunk has its own lane");
+        require(g.shutdown(P) == NTW_POOL_OK, "observed pool shutdown");
+    }
+}
 static void test_pool_census() {
     // Disabled measurement must leave every census byte zero even after both serial and team work.
     reset_counters();
@@ -1431,6 +1474,7 @@ int wmain(int argc, wchar_t** argv) {
     test_static_contract();
     test_spin_scheduling_policy();
     test_pool_census();
+    test_dispatch_edges();
     test_partial_init();
     test_lifecycle_and_idle();
     test_exact_once_and_reuse();

@@ -46,12 +46,13 @@ typedef ntw_u32(__stdcall* ntw_fn_thread_init)(ntw_u32 context, ntw_u32 worker_i
 #define ACAS(x, nv, cmp) ((ntw_u32)_InterlockedCompareExchange(LONGP(x), (long)(nv), (long)(cmp)))
 
 /* Exactly one optional measurement branch per chunk, with no timestamps on the disabled path. */
-static __forceinline void ntw_body(ntw_fn_body fn, void* ctx, ntw_u32 i, ntw_u32 enabled,
+static __forceinline void ntw_body(ntw_fn_body fn, void* ctx, ntw_u32 i, ntw_pool* p, ntw_u32 lane,
                                   ntw_u32* count, ntw_u64* sum, ntw_u64* maximum)
 {
-    if (enabled != 0u) {
+    if (p->census_enabled != 0u) {
         ntw_u64 start;
         ntw_u64 elapsed;
+        if (p->observe) p->observe(p->observation, lane, NTW_POOL_CHUNK_BEGIN, i);
         _ReadWriteBarrier();
         start = __rdtsc();
         _ReadWriteBarrier();
@@ -59,6 +60,7 @@ static __forceinline void ntw_body(ntw_fn_body fn, void* ctx, ntw_u32 i, ntw_u32
         _ReadWriteBarrier();
         elapsed = __rdtsc() - start;
         _ReadWriteBarrier();
+        if (p->observe) p->observe(p->observation, lane, NTW_POOL_CHUNK_END, i);
         ++*count;
         *sum += elapsed;
         if (elapsed > *maximum) {
@@ -70,7 +72,7 @@ static __forceinline void ntw_body(ntw_fn_body fn, void* ctx, ntw_u32 i, ntw_u32
 }
 
 /* Claim and run chunks until none is left; returns how many this thread ran. */
-static ntw_u32 ntw_run(ntw_pool* p, ntw_u32* count, ntw_u64* sum, ntw_u64* maximum)
+static ntw_u32 ntw_run(ntw_pool* p, ntw_u32 lane, ntw_u32* count, ntw_u64* sum, ntw_u64* maximum)
 {
     ntw_fn_body fn = (ntw_fn_body)RD(p->body);
     void* ctx = (void*)RD(p->ctx);
@@ -78,14 +80,23 @@ static ntw_u32 ntw_run(ntw_pool* p, ntw_u32* count, ntw_u64* sum, ntw_u64* maxim
     ntw_u32 n = 0;
     ntw_u32 i;
 
-    for (;;) {
+    if (p->observe) p->observe(p->observation, lane, NTW_POOL_ENTER, 0u);
+    if (lane == 0u && p->observe_owner && !p->census_enabled && p->observe) {
+        while ((i = AINC(p->next) - 1u) < chunks) {
+            p->observe(p->observation, lane, NTW_POOL_CHUNK_BEGIN, i);
+            fn(ctx, i);
+            p->observe(p->observation, lane, NTW_POOL_CHUNK_END, i);
+            ++n;
+        }
+    } else for (;;) {
         i = AINC(p->next) - 1u;
         if (i >= chunks) {
             break;
         }
-        ntw_body(fn, ctx, i, p->census_enabled, count, sum, maximum);
+        ntw_body(fn, ctx, i, p, lane, count, sum, maximum);
         ++n;
     }
+    if (p->observe) p->observe(p->observation, lane, NTW_POOL_LEAVE, n);
     return n;
 }
 
@@ -141,7 +152,7 @@ ntw_u32 __stdcall ntw_pool_worker_start(void* param)
         if (RD(p->stop) != 0) {
             return 0u;
         }
-        s->chunks += ntw_run(p, &s->dispatch_chunk_count, &s->dispatch_chunk_sum, &s->dispatch_chunk_max);
+        s->chunks += ntw_run(p, s->index + 1u, &s->dispatch_chunk_count, &s->dispatch_chunk_sum, &s->dispatch_chunk_max);
         s->wakes++;
         if (ADEC(p->outstanding) == 0u) {
             ((ntw_fn_handle)p->api.set_event)(p->done); /* last token: release the dispatching thread */
@@ -378,9 +389,11 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_
     }
     if (k == 0u) {
         pool->st_serial++;
+        if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_ENTER, 0u);
         for (i = first; i < chunks; ++i) {
-            ntw_body(fn, ctx, i, pool->census_enabled, &main_count, main_sum, main_max);
+            ntw_body(fn, ctx, i, pool, 0u, &main_count, main_sum, main_max);
         }
+        if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_LEAVE, chunks - first);
         pool->st_main_chunks += chunks - first;
     } else {
         pool->ctx = (ntw_u32)ctx;
@@ -403,7 +416,7 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_
         }
         pool->st_woken += woken;
         pool->st_team++;
-        pool->st_main_chunks += ntw_run(pool, &main_count, main_sum, main_max);
+        pool->st_main_chunks += ntw_run(pool, 0u, &main_count, main_sum, main_max);
         if (ADEC(pool->outstanding) != 0u) {
             /* Barrier.  Re-test after every wake: a late SetEvent of an earlier dispatch may leave the
              * event signalled, the counter is the truth. */
@@ -432,6 +445,7 @@ static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 first, ntw_u32 body, n
     pool->body = body;
     _ReadWriteBarrier();
     RD(pool->holder_thread) = __readfsdword(0x24); /* Win32 TEB.ClientId.UniqueThread */
+    if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_BEGIN, chunks - first);
     /* One census branch per owning dispatch. Disabled dispatches initialize no timing totals and
      * touch neither timestamps nor census storage; the chunk path has its own single opt-in branch. */
     if (pool->census_enabled != 0u) {
@@ -461,6 +475,7 @@ static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 first, ntw_u32 body, n
     } else {
         ntw_dispatch_owned(pool, first, body, chunks, ctx, 0, 0);
     }
+    if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_JOIN, body);
     RD(pool->holder_thread) = 0u;
     AXCHG(pool->state, NTW_POOL_S_READY);
 }

@@ -11,6 +11,8 @@ using namespace kntwr_ai_ctrl;
 namespace {
 AiCtrlBatch g_batch;
 U g_flags, g_latched, g_histNative, g_scorerNative, g_scorerClone;
+U g_refreshNative, g_shared, g_cold;
+bool g_share;
 U g_words[kWords];
 U g_batchScorer; // scorer calls inside the open batch (incremented by ScorerGate)
 struct Cache { U epoch, count, list; bool valid; U out[7]; } g_cache;
@@ -134,24 +136,28 @@ __declspec(naked) void ScorerGate() {
         jmp eax
     }
 }
-// ECX = N, EBX = P (callee-saved by the native refresh). Ends the previous batch, runs the native refresh, begins the next.
+// 7B5D80 reads the roster and writes only its node's aggregates and member
+// vectors (+58). 7CF3F0, foreign calls and exits close the batch before any
+// unit or list mutation. Never carry a node's demand or its private top-two.
+void __fastcall RefreshNode(U node,U planner) {
+    const U target=Load32(Bytes(Load32(Bytes(node)))+0x30);
+    const U roster=g_batch.roster;
+    const bool share=g_share && target==g_refreshNative && g_batch.open && Addr(g_batch.P)==planner &&
+        g_cache.valid && g_cache.epoch==g_batch.epoch;
+    ai_ctrl_batch_end(AI_CTRL_END_REFRESH);
+    reinterpret_cast<void(__thiscall*)(U)>(target)(node);
+    ai_ctrl_batch_begin(reinterpret_cast<void*>(planner),reinterpret_cast<void*>(node),reinterpret_cast<void*>(planner+0x68));
+    if (share && g_cache.count==Load32(Bytes(planner)+0x74) && g_cache.list==Load32(Bytes(planner)+0x78)) {
+        g_batch.roster=roster;
+        g_cache.valid=true;
+        g_cache.epoch=g_batch.epoch;
+        ++g_shared;
+    } else ++g_cold;
+}
 __declspec(naked) void RefreshGate() {
     __asm {
-        push ecx
-        push 2                        // AI_CTRL_END_REFRESH
-        call ai_ctrl_batch_end
-        add esp, 4
-        mov ecx, [esp]
-        mov eax, [ecx]
-        call dword ptr [eax + 0x30]
-        lea eax, [ebx + 0x68]
-        push eax                      // C
-        push dword ptr [esp + 4]      // N
-        push ebx                      // P
-        call ai_ctrl_batch_begin
-        add esp, 12
-        add esp, 4
-        ret
+        mov edx, ebx
+        jmp RefreshNode
     }
 }
 // Inserted before `push ecx; mov ecx,eax; call 0x7CF3F0`: EAX/ECX/EDX/EFLAGS preserved.
@@ -183,6 +189,7 @@ void ai_ctrl_batch_begin(void* P, void* N, void* C) {
     ++g_batch.epoch;
     g_batch.P = P; g_batch.N = N; g_batch.C = C; g_batch.R = nullptr;
     g_batch.open = 1;
+    g_batch.roster = g_batch.epoch;
     g_cache.valid = false; g_haveFirst = false; g_batchScorer = 0;
     ++g_words[WBatches];
 }
@@ -238,8 +245,21 @@ const U* CurrentHistogram(U c) {
     return g_cache.out;
 }
 
+void CountScoreRange(U count) {
+    g_batchScorer += count;
+    g_words[WScorerCalls] += count;
+    g_words[WHistCalls] += count;
+    g_words[WHistServed] += count;
+}
+
+void ShareRoster(bool enabled) { g_share=enabled; }
+void RosterCounts(volatile U* row) { row[0]=g_shared; row[1]=g_cold; }
+
 void Reset(U flags, U delta, U scorerClone) {
     g_batch = AiCtrlBatch();
+    g_shared=g_cold=0;
+    g_refreshNative=0x7B5D80u+delta;
+    g_share=false;
     memset(g_words, 0, sizeof(g_words));
     memset(&g_cache, 0, sizeof(g_cache));
     g_retireCount = 0;

@@ -1592,7 +1592,7 @@ static const kntwr_loco::GridView* ReadView(void*) { return gView; }
 static B* P(U address) { return reinterpret_cast<B*>(static_cast<uintptr_t>(address)); }
 struct OwnedView {
     std::vector<U> record, serial, incarnation, team, flags, active, left, right, top, bottom, inserted,
-        nodeType, cellIds, offsets, occupants, cellDense;
+        nodeType, cellIds, offsets, occupants, cellDense, sigNodes, sigCap, sigBump;
     std::vector<float> x, z, y, extent, radius;
     kntwr_loco::GridView view{};
 };
@@ -1675,6 +1675,128 @@ static void BuildView(const Fixture& f, U tick, OwnedView& v, bool dense = false
     g.row_shift = 5; g.origin = 16; g.maximum = 31; g.inverse_scale = 0.25f;
     g.cell_dense = v.cellDense.data(); g.node_type = v.nodeType.data();
 }
+static void SignView(OwnedView& v) {
+    auto& g=v.view;
+    for (auto* column:{&v.sigNodes,&v.sigCap,&v.sigBump}) Size(*column,g.count);
+    for (U i=0;i<g.count;++i) if (v.inserted[i]) {
+        const B* r=P(v.record[i]);
+        v.sigNodes[i]=Get<U>(r,0xa8); v.sigCap[i]=Get<U>(r,0xb0);
+        v.sigBump[i]=Get<B>(r,0x5c)==1;
+    }
+    g.sig_nodes=v.sigNodes.data(); g.sig_cap=v.sigCap.data(); g.sig_bump=v.sigBump.data();
+    g.bump_bits=Get<U>(At(0x1318038),0);
+    g.cw=0x27f; g.mxcsr=0x1f80;
+}
+static void ProjectionCases(bool benchmark=false) {
+    namespace S=kntwr_collide;
+    namespace C=kntwr_contact;
+    currentCase="verified footprint and direct tracker rows with interleaved enemy fences";
+    Spec spec=ClusterWorld(12);
+    spec.nodeCapacity=4; spec.reverseInsertion=true;
+    // The dense case stresses ordered reductions. For timing, use the live
+    // ratio of one contact per two records and roughly two memberships each.
+    if (benchmark) spec.input.resize(8192);
+    const U contacts=benchmark?4096:8448;
+    std::array<float,256> scales{};
+    for (U i=0;i<scales.size();++i) scales[i]=1.f+float(i%5)*.0625f;
+    std::array<U,7> shape{};
+    shape[6]=A(scales.data());
+    for (U i=0;i<spec.input.size();++i) {
+        auto& in=spec.input[i];
+        if (benchmark) {
+            // Keep the complete footprint inside the native insertion bounds.
+            in.x=-59.85f+3.8f*float(i/8%32)+2.f*float(i/2%2)+.7f*float(i%2);
+            in.z=-60.f+3.8f*float(i/256)+2.f*float(i/4%2);
+            in.radius=.4f;
+        } else {
+            // Distinguish weight==1 in packet generation from weight!=0 in
+            // redistribution, and cover a shaped side against an unshaped one.
+            in.weight=B(i%3);
+            in.mass=2.f+float(i%3); in.inverse=1.f/in.mass;
+            if (i%4==0) in.shape=A(shape.data());
+            in.heading=uint16_t(997*i);
+        }
+        in.flags=0x23;
+        in.team=i%192==191 ? 2 : 1;
+        in.vx=float(int(i%11)-5); in.label=i+4;
+    }
+    Fixture f(spec); MakeLand(f);
+    U table[61]{};
+    table[16]=A(At(0x64cad0)); table[17]=A(At(0x64cc70)); table[0xec/4]=Fn(&EnemyPredicate);
+    B combat[0x100]{};
+    Put(combat,4,A(f.root.data())); Put(combat,0x90,A(f.avoidBits.data()));
+    Put(f.model.data(),0xc8,A(combat)); Put(f.manager.data(),0x1f0,U(65538));
+    struct Host { B data[0x74c+0x2034]; uint16_t keys[512]; };
+    std::vector<Host> hosts(benchmark?32:4);
+    for (U i=0;i<hosts.size();++i) {
+        Put(hosts[i].data,0x74c+0x2028,U(512));
+        Put(hosts[i].data,0x74c+0x2030,A(hosts[i].keys));
+    }
+    for (U i=0;i<f.records.size();++i) {
+        B* r=f.records[i].bytes; Put(r,0,A(table));
+        if (i%192>=180) continue;
+        Put(r,0x388,A(hosts[(i/12)%hosts.size()].data)); Put(r,0x1f0,A(r));
+    }
+    OwnedView view; BuildView(f,spec.tick,view,true); SignView(view); gView=&view.view;
+    // One signature mismatches. Never accept a stale footprint or skip the
+    // live node audit just because all of the other inputs were reusable.
+    view.sigBump[7]^=1;
+    const auto initial=f.records;
+    const auto clean=hosts;
+    std::vector<Record> expected;
+    std::vector<Host> trackers;
+    std::vector<C::Plan> plans;
+    const U repeats=benchmark?24:1;
+    for (U workers:{0u,1u,3u,8u}) for (bool optOut:{true,false}) {
+        if (!workers && !optOut) continue;
+        if (workers) StartPool(workers);
+        auto binding=Binding(workers); binding.read_grid=&ReadView;
+        binding.contact_mode=C::ModeWorkers; binding.no_projection=optOut;
+        Require(S::Start(binding),"signed projection starts");
+        if (benchmark) {
+            const kntwr_workload::Capacity capacity{8192,8192,1024,32768,524288};
+            Require(S::Activate(f.manager.data(),capacity),"sparse projection activates");
+        } else {
+            ActivateFixture(f);
+            Require(S::GrowContactStorage(f.manager.data(),contacts),"projected plans grow before the first stage");
+        }
+        for (U n=0;n<repeats;++n) {
+            std::copy(initial.begin(),initial.end(),f.records.begin());
+            std::copy(clean.begin(),clean.end(),hosts.begin());
+            Execute(f,false);
+            U count=0,predicted=0;
+            const auto* rows=S::ContactPlans(count,predicted);
+            if (count!=contacts || count!=predicted) {
+                U w[S::WordCount]; S::Sample(w);
+                fprintf(stderr,"projection %u/%u tick %u: %u/%u expected %u, pairs %u, layout %u, faults %u, reason %u\n",
+                    workers,optOut,n,count,predicted,contacts,w[S::Pairs],w[S::LayoutFallbacks],w[S::Faults],w[S::DiagnosticReason]);
+            }
+            Require(count==contacts && count==predicted,"each projected packet owns exactly one prediction");
+            if (!workers) { expected=f.records; trackers=hosts; plans.assign(rows,rows+count); }
+            else Require(!memcmp(expected.data(),f.records.data(),initial.size()*sizeof(Record)) &&
+                         !memcmp(trackers.data(),hosts.data(),hosts.size()*sizeof(Host)) &&
+                         !memcmp(plans.data(),rows,plans.size()*sizeof(C::Plan)),
+                         "projected effects preserve serial soldier bytes, tracker order, and every plan");
+        }
+        U counters[S::ProjectionWordCount]; S::SampleProjection(counters);
+        Require(counters[optOut?S::ProjectionFallbacks:S::ProjectionUses]==repeats &&
+                counters[S::ProjectedRecords]==(optOut?0:(view.view.count-1)*repeats) &&
+                counters[S::RecomputedRecords]==(optOut?0:repeats) &&
+                counters[S::ProjectedPlans]==(optOut?0:contacts*repeats),
+                "one stale signature recomputes while all validated records skip footprint arithmetic");
+        if (benchmark) {
+            U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
+            auto wall=[&](U phase){return double(pipeline[S::DispatchDetail+3*phase+1])/repeats;};
+            printf("projection workers=%u enabled=%u repeats=%u gather=%.1f packet=%.1f plan=%.1f labels=%.1f total=%.1f us\n",
+                workers,!optOut,repeats,wall(0),wall(4),wall(9),wall(8),
+                double(pipeline[S::DispatchUs]+pipeline[S::BetweenUs])/repeats);
+        }
+        S::Stop();
+        if (workers) Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"projected pool drains");
+        ++cases;
+    }
+    gView=nullptr;
+}
 static void RepairViewCases(bool benchmark=false) {
     namespace S=kntwr_collide;
     currentCase="stale owned radius and new memberships, weighted packet partitions";
@@ -1702,6 +1824,7 @@ static void RepairViewCases(bool benchmark=false) {
         const U count=Get<U>(added,0xac);
         if (stale) Put(added,0xac,U(0));
         BuildView(actual,spec.tick,view,true);
+        SignView(view);
         if (stale) { Put(added,0xac,count); view.radius[2]=0.025f; }
         gView=&view.view;
         auto binding=Binding(workers); binding.read_grid=&ReadView; binding.no_tail=mode==4 || mode==6;
@@ -1753,7 +1876,7 @@ static void PacketRowCases(bool benchmark=false) {
         const U k=i%12;
         in.x=-60.f+float(i/12%16)*8.f+float(k%4)*0.75f;
         in.z+=float(k/4)*1.5f;
-        in.flags=0x27;
+        in.flags=i%29==0?4:0x27; // a lower unranked slot can still be a destination
         in.team=(i%23==0)?0:1+(i/7)%2;
         in.processed=i%19==0;
         in.exclusion=i%13==0?i+1:0xffffffffu;
@@ -1770,11 +1893,13 @@ static void PacketRowCases(bool benchmark=false) {
     Require(referenceState[S::SolverTicks]==1,"serial sparse solver admits reference");
     S::Stop();
     Require(!reference.calls.empty(),"sparse fixture reaches real contact callbacks");
-    for (U workers:{1u,3u}) for (bool compact:{false,true}) {
+    for (U workers:{1u,3u}) for (U route:{0u,1u,2u}) {
+        const bool compact=route!=0;
         StartPool(workers);
         Fixture actual(spec);
         Put(actual.manager.data(),0x1f0,U(65538));
         auto binding=Binding(workers); binding.no_packet_rows=!compact; binding.read_grid=&ReadView;
+        binding.no_reciprocal=route==1;
         OwnedView view; BuildView(actual,spec.tick,view,true); gView=&view.view;
         Require(S::Start(binding),"sparse packet solver starts");
         ActivateFixture(actual);
@@ -1790,6 +1915,10 @@ static void PacketRowCases(bool benchmark=false) {
         }
         U packets[S::PacketWordCount]; S::SamplePacket(packets);
         Require(packets[compact?S::RowUses:S::RowFallbacks]==runs,"sparse packet route selected");
+        U reciprocal[S::ReciprocalWordCount]; S::SampleReciprocal(reciprocal);
+        Require(reciprocal[route==2?S::ReciprocalUses:S::ReciprocalFallbacks]==runs &&
+                (reciprocal[S::ReverseOmitted]!=0)==(route==2),
+                "registered ranks omit only mirrored visits, with lower unranked destinations retained");
         if (benchmark) {
             U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
             U words[S::WordCount]; S::Sample(words);
@@ -1859,6 +1988,12 @@ static void SlotOrderCases(bool benchmark=false) {
         U folds[S::FoldWordCount]; S::SampleFold(folds);
         Require(folds[S::FoldUses]==(folded?runs:0) && folds[S::FoldFallbacks]==(folded?0:runs) &&
                 folds[S::FoldContacts]==(folded?1280u*runs:0),"only compact dense workers fold reduction into committed stores");
+        if (folded && !legacy) {
+            U chain[S::ReciprocalWordCount], pipeline[S::PipelineWordCount];
+            S::SampleReciprocal(chain); S::SamplePipeline(pipeline);
+            Require(chain[S::LinkedUses]==runs && !chain[S::LinkedFallbacks] &&
+                    !pipeline[S::DispatchDetail+5*3],"owned ranks use ordered packet links without an incoming barrier");
+        }
         U order[S::OrderWordCount],source[S::SourceWordCount];
         S::SampleOrder(order); S::SampleSource(source);
         const U rebuilds=benchmark?runs:2;
@@ -3234,7 +3369,7 @@ int main(int argc, char** argv) {
     if (argc != 2 && !benchmark && !tail && !order) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
     if (benchmark || tail || order) {
-        if (order) { SlotOrderCases(true); PacketRowCases(true); }
+        if (order) { SlotOrderCases(true); PacketRowCases(true); ProjectionCases(true); }
         else if (tail) RepairViewCases(true);
         else NativeAuditBenchmark();
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
@@ -3294,6 +3429,7 @@ int main(int argc, char** argv) {
     MultiWindowCases();
     EnemyTrackerCases();
     EnemyWindowCases();
+    ProjectionCases();
     for (U workers : {1u, 4u, 8u}) {
         StartPool(workers);
         OwnedCases(workers);

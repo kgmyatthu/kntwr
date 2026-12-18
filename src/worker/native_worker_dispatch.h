@@ -84,6 +84,15 @@ typedef struct ntw_pool_busy {
 } ntw_pool_busy;
 typedef void (__stdcall* ntw_pool_busy_fn)(ntw_pool_busy* event, ntw_u32 finished);
 
+/* Installed on a quiescent pool. A dispatch owns its observation context
+ * from BEGIN through JOIN. Lanes write disjoint rows until the barrier.
+ * Census observes individual chunks; the optional stall probe requests
+ * just the owner's chunk boundaries, without enabling the census. */
+enum ntw_pool_edge {
+    NTW_POOL_BEGIN, NTW_POOL_ENTER, NTW_POOL_CHUNK_BEGIN, NTW_POOL_CHUNK_END, NTW_POOL_LEAVE, NTW_POOL_JOIN
+};
+typedef void (__stdcall* ntw_pool_edge_fn)(void* context, ntw_u32 lane, ntw_u32 edge, ntw_u32 value);
+
 /* ntw_pool_init / ntw_pool_shutdown results */
 #define NTW_POOL_OK 0u
 #define NTW_POOL_E_ARG 1u     /* null pointer, wrong cfg->abi, workers > max, missing api entry          */
@@ -187,7 +196,10 @@ typedef struct ntw_pool {
     ntw_u32 holder_thread; /* 0x58 zero outside an acquired dispatch                                    */
     ntw_u32 busy_observer; /* 0x5C optional ntw_pool_busy_fn                                             */
     ntw_u32 no_rejoin;     /* 0x60 retain legacy fully serial fallback on contention                    */
-    ntw_u32 pad1[7];
+    ntw_pool_edge_fn observe; /* 0x64 optional dispatch and lane clocks; lane 0 is the caller             */
+    void* observation;        /* 0x68 observer-owned storage                                             */
+    ntw_u32 observe_owner;    /* 0x6C optional owner boundaries for an idle lane's stall probe            */
+    ntw_u32 pad1[4];
     /* line 2: atomic chunk claim counter */
     ntw_u32 next;          /* 0x80 next unclaimed chunk (may exceed chunks by < participants)           */
     ntw_u32 pad2[15];

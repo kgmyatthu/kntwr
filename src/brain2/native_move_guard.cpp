@@ -210,13 +210,20 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
     case 0x1348738: case 0x13487b8: case 0x1348838: {
         if (playing) return true; // 818CCD skips 10FBBD0.
         if (stage.noCompact || !b(0x23c) || d(0x240) != d(0x28) || !d(0x240)) return false;
-        // Only admit stable states: neither exit nor enter may run. In
-        // 14542FC, 806970 may latch the receiver's own start time.
+        // In 14542FC, 806970 may latch the receiver's own start time.
         const U base = d(0x248);
         if (!base || Load<U>(base, 8) != delta + 0x807e40) return false;
         switch (d(0x24c) - delta) {
         case 0x14542e8: return !reinterpret_cast<B(__thiscall*)(U)>(delta + 0x8062e0)(a + 0x22c);
         case 0x14542f0: return !b(0x117);
+        case 0x14542f8:
+            // 7DEC90 -> 1454310. 805AC0 clears stance and selects 8/9.
+            // Neither builds weights; only an empty 817BB0 row is local.
+            // Exclude completion (818D11 -> 8196F7).
+            if (node != 0x13487b8 || d(0x274)==6 || d(0x1b8)-0xe<=1 || d(0x18)) return false;
+            if (d(0x1d8)==8u+(d(0x278)==1)) return true;
+            return !stage.noLeaves && d(0x1d8)<0x49 && d(0x21c) && Load<U>(delta+0x1454398)==0x360 &&
+                !Load<U>(d(0x21c), (d(0x1d8)*0x49+8+(d(0x278)==1))*28+24);
         case 0x14542fc: return !reinterpret_cast<B(__thiscall*)(U)>(delta + 0x805920)(a + 0x22c);
         case 0x1454308: // 7DEE50 false: 49DE60 only decrements +368.
             return Load<U>(d(0), 0xdc) == delta + 0x5f1320 && Load<U>(d(0), 0xcc) == delta + 0x660020 &&
@@ -225,16 +232,10 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
         default: return false;
         }
     }
-    case 0x1333ea4: { // 66D7EC -> 66D92C: no target; stop only on timeout.
-        if (stage.noLeaves || d(0x248)) return false;
-        const float limit = Load<float>(delta + 0x1318038);
-        const float difference = g::Sub(f(0x148), limit);
-        const float bound = Above(difference, limit) ? Load<float>(delta + 0x1331f68) : difference;
-        if (!Above(limit, f(0x148)) && Above(bound, f(0x14c)) &&
-            !Above(limit, g::Add(f(0x258), Load<float>(delta + 0x131a7b0)))) return false;
+    case 0x1333ea4: // 66D7EC -> 66D92C: no target; stop only on timeout.
+        if (stage.noLeaves || d(0x248) || FollowTimeout(a, delta)) return false;
         stage.leaf = true;
         return true;
-    }
     case 0x1333ed8: // 66D9B3/DB/DA22: no begin, target query or contact.
         if (b(0x264) && !b(0x26a)) return playing;
         return b(0x268) || (!b(0x26b) && (b(0x269) ? b(0x117) != 1 : d(0x390) - 6 > 1));
@@ -744,7 +745,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                       (b(0xb4) == 1 && d(0x508)) || (b(0x37a) && d(0x628)))) return Reason::ForeignEntry;
         if (wrapper && d(0x66c) && !Members(a, delta, queueKind)) return Reason::ForeignEntry;
         // 602EC7 cannot see activity D. Dead or attached actors also bypass 5B7B20.
-        if (extended && (!d(0x1e8) || (b(0xec) && !d(0x1ec) && (d(0x698) & 0x7fffffff) &&
+        if (extended && (!d(0x1e8) || (!stage->deferRider && b(0xec) && !d(0x1ec) && (d(0x698) & 0x7fffffff) &&
             Load<U>(d(0x1e8), 0x18) == 1))) return Reason::ForeignEntry;
         // 5FCEB0: no pending command, pose copy, chain or constraints. The
         // suffix only clears +69C and copies +58 to +620 (610752/60754C).
@@ -1003,7 +1004,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     // table cannot be a label subject: 69FBB0 requires it on every attach.
     // A mounted D reaches 5CB830 at 602F2E, or the group scan
     // at 5B7B9B. Never transfer that shared event to a private lane.
-    if constexpr (live) if (extended && stage->acquired && stance == 2 && order <= 5)
+    if constexpr (live) if (extended && stage->acquired && !stage->deferRider && stance == 2 && order <= 5)
         return Reason::Order;
     if (order > (live ? 0x48u : 5u) || (stance > 1 && (!live || stage->noCompact ||
         stance > 3 || (stance == 2 && order <= 5 && (!stage->acquired || d(0x98) || d(0x9c)))))) return Reason::Order;
@@ -1209,6 +1210,15 @@ Result Classify(U actor, U imageDelta) noexcept {
     result.reason = Observe<false>(actor, imageDelta, result, nullptr, readable);
     _fxrstor(state);
     return result;
+}
+bool FollowTimeout(U a, U delta) noexcept {
+    const float limit = Load<float>(delta + 0x1318038);
+    const float elapsed = g::Add(Load<float>(a, 0x258), Load<float>(delta + 0x131a7b0));
+    if (!(elapsed >= limit)) return false;
+    const float distance = Load<float>(a, 0x148);
+    const float difference = g::Sub(distance, limit);
+    const float bound = Above(difference, limit) ? Load<float>(delta + 0x1331f68) : difference;
+    return distance >= limit && Above(bound, Load<float>(a, 0x14c));
 }
 Result ReissueTail(U actor, U imageDelta, Stage& stage) noexcept {
     Result result{};

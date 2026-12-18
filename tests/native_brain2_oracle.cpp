@@ -2343,7 +2343,7 @@ static void S0Fixtures(World& world) {
     ++cases;
 }
 // ---- --brain-locality census (native_brain_locality.h) -----------------------------------------------------------
-// The runner calls the original step exactly once per occurrence and only reads/prefetches: every case compares the
+// The runner calls the original step exactly once per occurrence and only reads: every case compares the
 // complete soldier, nested objects, shared world, FP state and callbacks bit-for-bit against the native step.
 namespace loc = kntwr_brain_locality;
 using LocWords = std::array<U, loc::kWords>;
@@ -2351,7 +2351,6 @@ static LocWords LocNow() { LocWords w{}; loc::Snapshot(w.data()); return w; }
 static const brain::OccurrenceRunner kLocRunner = {&loc::BeginStage, &loc::EndStage, &loc::RunOccurrence};
 static uint64_t LocPair(const U* p) { return (static_cast<uint64_t>(p[1]) << 32) | p[0]; }
 static const U* LocType(const LocWords& w, U row) { return w.data() + KNTWR_BRAIN_LOC_TYPE_BASE + row * KNTWR_BRAIN_LOC_TYPE_WORDS; }
-static const U* LocArm(const LocWords& w, U arm) { return w.data() + KNTWR_BRAIN_LOC_ARM_BASE + arm * KNTWR_BRAIN_LOC_ARM_WORDS; }
 static const U* LocScalars(const LocWords& w) { return w.data() + KNTWR_BRAIN_LOC_SCALAR_BASE; }
 static void LocalityInversions() {
     currentCase = "locality merge-sort inversion count against brute force";
@@ -2374,10 +2373,9 @@ static void LocalityStart(U mode) {
 }
 static void LocalityStop() { brain::SetOccurrenceRunner(nullptr); loc::Stop(); loc::Reset(); }
 static void LocalityFixtures(World& world) {
-    const char* names[] = {"census", "warm-touch", "prefetch1", "prefetch2"};
-    for (U mode = loc::ModeCensus; mode <= loc::ModePrefetch2; ++mode) {
-        currentCase = names[mode];
-        LocalityStart(mode);
+    currentCase = "census";
+    LocalityStart(loc::ModeCensus);
+    {
         brain::BeginDispatch();
         loc::BeginStage(0);
         std::vector<World> worldBefore(1), worldExpected(1);
@@ -2409,11 +2407,7 @@ static void LocalityFixtures(World& world) {
         Require(LocType(w, 0)[loc::DeepValid] == count && LocType(w, 0)[loc::TimedValid] == count && LocType(w, 16)[loc::TimedValid] == count &&
                 LocType(w, 0)[loc::TimedLinesSum] >= count * 16 && LocType(w, 0)[loc::StageLinesSum] >= 16,
                 "entity hot set covers at least 16 distinct lines per soldier");
-        const U* c0 = LocArm(w, 0); const U* c1 = LocArm(w, 1);
-        if (mode == loc::ModeCensus) Require(c0[0] == count && c1[0] == 0, "census times every occurrence on the single arm");
-        else if (mode == loc::ModeWarm) Require(c0[0] + c1[0] == count && c0[0] > 0 && c1[0] > 0, "A/B arms partition the timed occurrences");
-        if (mode == loc::ModeWarm) Require(LocPair(c1 + 5) > 0 && LocPair(c0 + 5) == 0, "touch cycles recorded on the warm arm only");
-        Require(w[loc::PrefetchIssued] == 0, "no worklist window outside RunWorklist: nothing prefetched");
+        Require(w[KNTWR_BRAIN_LOC_ARM_BASE] == count, "census times every occurrence");
         LocalityStop();
         ++cases;
     }
@@ -2427,13 +2421,12 @@ static void OwnerWorklist(U manager, U stage) {
     __except (ReportFault(GetExceptionInformation(), "locality worklist", stage)) { std::exit(3); }
 }
 static void LocalityWorklist(World& world) {
-    const char* names[] = {"census", "warm-touch", "prefetch1", "prefetch2"};
     static std::array<B, 0x268> manager;
     static World worldBefore, worldExpected;
     constexpr U kN = 6, kStages = 6;
-    for (U mode = loc::ModeCensus; mode <= loc::ModePrefetch2; ++mode) {
-        currentCase = names[mode];
-        LocalityStart(mode);
+    currentCase = "census";
+    LocalityStart(loc::ModeCensus);
+    {
         for (U stage = 0; stage < kStages; ++stage) {
             std::array<Fixture, kN> fx;
             for (U i = 0; i < kN; ++i) fx[i].Init(world, kRunSpecs[i % 5], 700 + stage * 8 + i);
@@ -2468,10 +2461,6 @@ static void LocalityWorklist(World& world) {
                 LocPair(sc + loc::InversionPairsLo) == kStages * (kN * (kN - 1) / 2),
                 "inversions: descending stages invert every pair, ascending stages none");
         Require(LocType(w, 0)[loc::DeepValid] == kN * kStages, "every deep-stage member has an entity row");
-        if (mode >= loc::ModePrefetch1) {
-            Require(w[loc::BlocksA] + w[loc::BlocksB] == kStages, "one 64-occurrence block per stage");
-            Require(w[loc::BlocksA] == 0 || w[loc::PrefetchIssued] > 0, "armed blocks prefetch the next worklist entries");
-        } else Require(w[loc::PrefetchIssued] == 0 && w[loc::BlocksA] == 0 && w[loc::BlocksB] == 0, "no prefetch outside the prefetch modes");
         LocalityStop();
         ++cases;
     }
@@ -2515,20 +2504,17 @@ static void LocalityMark(World& world) {
 // the proof, decommit the pages, then every diagnostic operation must fault, be contained and be counted (no step runs here).
 static void LocalityFaults() {
     currentCase = "locality diagnostic reads are fault-contained";
-    LocalityStart(loc::ModeWarm);
+    LocalityStart(loc::ModeCensus);
     loc::BeginStage(0);   // clears the region table
     B* region = static_cast<B*>(VirtualAlloc(nullptr, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(region != nullptr, "oracle region");
     const U entity = A(region);
     Require(loc::GuardedForTest(0, entity, 0x3000), "region proof primed while committed");
-    Require(loc::GuardedForTest(1, entity, 0) && loc::GuardedForTest(2, entity, 0) && loc::GuardedForTest(3, entity, 0),
-            "diagnostics run clean on live memory");
+    Require(loc::GuardedForTest(1, entity, 0), "diagnostics run clean on live memory");
     Require(LocNow()[loc::Faults] == 0, "no fault on live memory");
     Require(VirtualFree(region, 0x3000, MEM_DECOMMIT) != 0, "decommit the proven region");
-    Require(!loc::GuardedForTest(1, entity, 0), "touch of a stale proof faults and is contained");
-    Require(!loc::GuardedForTest(2, entity, 0), "post-step census of a stale proof faults and is contained");
-    Require(!loc::GuardedForTest(3, entity, 0), "chain prefetch of a stale proof faults and is contained");
-    Require(LocNow()[loc::Faults] == 3, "each contained fault is counted once");
+    Require(!loc::GuardedForTest(1, entity, 0), "post-step census of a stale proof faults and is contained");
+    Require(LocNow()[loc::Faults] == 1, "the contained fault is counted once");
     VirtualFree(region, 0, MEM_RELEASE);
     loc::EndStage();
     LocalityStop();

@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <float.h>
+#include <intrin.h>
 #include <atomic>
 #include <initializer_list>
 #include <stdint.h>
@@ -175,6 +177,433 @@ struct Body {
         memcpy(p + 1, &rel, sizeof rel);
     }
 };
+
+inline const kntwr_clone_set* widened;
+// Optional site-38 diagnostics. The +10 generators run on the owner in
+// the same live manager loop, including objectives added during that loop.
+// The clean route uses the same authenticated row loops without any clocks.
+namespace generation {
+inline bool enabled, objectives;
+constexpr U traceBytes=0x19B0, bytes=traceBytes+0x2E0;
+inline U CodeSize() { return objectives ? bytes : enabled ? traceBytes : 0; }
+enum Metric : U { Melee, Missile, Flank, Support, Fifth, Sixth, Native,
+    MeleeRows, MissileRows, FlankRows, Primary, MeleeEligible, MissileEligible,
+    FlankEligible, Engagement, ExactPolygon, Metrics };
+inline uint64_t elapsed[Metrics];
+inline U calls[Metrics], targets[9];
+inline std::atomic<U> words[4+Metrics*2];
+inline void Record(Metric which,uint64_t start) {
+    elapsed[which]+=samples::Clock()-start;
+    ++calls[which];
+}
+inline void Publish() {
+    for (U i=0;i<Metrics;++i) {
+        words[4+2*i]=calls[i];
+        words[5+2*i]=U(samples::Micros(elapsed[i]));
+    }
+}
+// 74A8B0 emits up to three objectives for each enemy. The prefix of
+// 798800 is shared, but 790C70 reads the objective's own XZ (+58,+5C),
+// not the enemy centre. Keep the order-sensitive tail (including the
+// alternative route and its writes to the bid) on every invocation.
+enum Stat : U { PrefixHit, PrefixMiss, GeometryHit, GeometryMiss, EnemyScan, NativeScan,
+    MeleeReject, MeleeNative, MissileReject, MissileNative, GroupLookup, GroupReuse,
+    FlankCalls, FlankNative, ObjectiveWords };
+inline std::atomic<U> totals[ObjectiveWords];
+inline U counts[ObjectiveWords], flank, epoch;
+struct Centre { float x,z; };
+struct Candidate {
+    U stamp,unit,formation;
+    Centre pose;
+    U group,enemy,pairGroup;
+    float distance;
+    bool located,knownGroup,blocked,hasRange,canShoot;
+    float range;
+    U endX,endZ;
+    bool queried,clear;
+};
+inline Candidate allies[512], opponents[512];
+inline void NextObjective() {
+    if (++epoch) return;
+    memset(allies,0,sizeof allies);
+    memset(opponents,0,sizeof opponents);
+    ++epoch;
+}
+inline Candidate& Lookup(Candidate* table,U unit) {
+    U slot=(unit*0x9e3779b9u)>>23;
+    for (U i=0;i<8;++i) {
+        if (table[slot].stamp!=epoch) break;
+        if (table[slot].unit==unit) return table[slot];
+        if (i!=7) slot=(slot+1)&511;
+    }
+    auto& row=table[slot];
+    row={};
+    row.stamp=epoch;
+    row.unit=unit;
+    row.formation=samples::D(unit+0xADC);
+    return row;
+}
+inline Centre Pose(Candidate& row) {
+    if (!row.located) {
+        reinterpret_cast<Centre* (__thiscall*)(U,Centre*)>(imageDelta+0x654A80)(row.unit,&row.pose);
+        row.located=true;
+    }
+    return row.pose;
+}
+inline bool Live(U unit) {
+    const U state=samples::D(unit+0xAA0);
+    return state && state!=2 && samples::D(unit+0x2CC);
+}
+inline bool Common(U unit,U enemy) {
+    return Live(unit) && !*reinterpret_cast<const uint8_t*>(samples::D(unit+0xADC)+0x278D) &&
+           Live(enemy) && samples::D(unit+0xB34)!=5;
+}
+inline bool Standard(U self) {
+    const U vt=samples::D(self);
+    return samples::D(vt)==imageDelta+0x7CF570 && samples::D(vt+4)==imageDelta+0x7CD6E0;
+}
+inline U __fastcall FlankPrefix(U self,float* distance,U unit,U enemy) {
+    using samples::D;
+    auto& a=Lookup(allies,unit);
+    if (a.enemy==enemy) {
+        ++counts[PrefixHit];
+        *distance=a.distance;
+        return a.pairGroup;
+    }
+    ++counts[PrefixMiss];
+    a.enemy=enemy;
+    a.pairGroup=UINT32_MAX;
+    if (!Common(unit,enemy)) return UINT32_MAX;
+    auto& b=Lookup(opponents,enemy);
+    if (!a.located) {
+        a.blocked=reinterpret_cast<bool (__thiscall*)(U)>(imageDelta+0x54EE90)(unit) ||
+                  D(D(unit+0x2C)+0x1C)==1;
+        if (a.blocked) return UINT32_MAX;
+    }
+    if (a.blocked || *reinterpret_cast<const uint8_t*>(b.formation+0x278D)) return UINT32_MAX;
+    const auto src=Pose(a),dst=Pose(b);
+    const float dx=dst.x-src.x,dz=dst.z-src.z;
+    a.distance=dx*dx+dz*dz;
+    if (a.distance>64800.f) return UINT32_MAX;
+    const U map=D(D(D(self+4)+8)+0xB4);
+    const auto region=reinterpret_cast<U (__thiscall*)(U,U)>(imageDelta+0x7F1CF0);
+    // 7F1CF0 may enter 81C080's mutable navigation scratch. If either
+    // endpoint needs that lookup, execute it on every native invocation.
+    const auto resident=[](U f) {
+        const U link=D(f+0x62C+0x11C),cell=link ? D(link+0x14) : 0;
+        return cell && !*reinterpret_cast<const uint8_t*>(cell+0x232);
+    };
+    if (!resident(a.formation) || !resident(b.formation)) a.enemy=0;
+    const U left=region(map,unit),right=region(map,enemy);
+    if (D(left+8)!=D(right+8)) return UINT32_MAX;
+    if (!a.knownGroup) {
+        const U groups=D(D(self+0x18)+0xC);
+        const U id=reinterpret_cast<U (__thiscall*)(U,U)>(imageDelta+0x7914B0)(groups,unit);
+        a.group=reinterpret_cast<U (__thiscall*)(U,U)>(imageDelta+0x754690)(groups,id);
+        a.knownGroup=true;
+        ++counts[GroupLookup];
+    } else ++counts[GroupReuse];
+    *distance=a.distance;
+    return a.pairGroup=a.group;
+}
+inline bool __fastcall Direct(U self,U,U unit,const U* end) {
+    auto& a=Lookup(allies,unit);
+    if (a.queried && a.endX==end[0] && a.endZ==end[1]) {
+        ++counts[GeometryHit];
+        return a.clear;
+    }
+    ++counts[GeometryMiss];
+    a.endX=end[0]; a.endZ=end[1]; a.queried=true;
+    return a.clear=reinterpret_cast<bool (__thiscall*)(U,U,const U*)>(
+        widened->entries[KNTWR_CLONE_NEIGHBOR_790C70])(self,unit,end);
+}
+// Far-away melee/missile pairs used to walk the same ability lists and
+// transform the same poses for every opponent. Reject only on a stock
+// negative test. Keep the virtual policy, navigation, logging and mask
+// operations intact for all surviving pairs and unusual formations.
+inline bool RejectMelee(U self,U unit,U enemy) {
+    using samples::D;
+    if (!Common(unit,enemy)) return true;
+    if (D(enemy+0xAE8)) return false; // 55B140 can call the formation.
+    auto& a=Lookup(allies,unit);
+    if (!a.hasRange) {
+        const U front=a.formation+0x62C+0x9C;
+        float v[3];
+        reinterpret_cast<void (__thiscall*)(U,float*)>(imageDelta+0x80E9D0)(front,v);
+        a.pose={v[0],v[2]};
+        a.range=reinterpret_cast<float (__thiscall*)(U,U)>(imageDelta+0x79BEE0)(self,unit);
+        a.hasRange=true;
+    }
+    const auto dst=Pose(Lookup(opponents,enemy));
+    const float dx=a.pose.x-dst.x,dz=a.pose.z-dst.z;
+    return dx*dx+dz*dz>a.range;
+}
+inline bool RejectMissile(U unit,U enemy) {
+    using samples::D;
+    if (!Common(unit,enemy)) return true;
+    if (D(unit+0xAE8)) return false;
+    auto& a=Lookup(allies,unit);
+    if (!a.hasRange) {
+        using Test=bool (__thiscall*)(U);
+        a.canShoot=reinterpret_cast<Test>(imageDelta+0x53EFE0)(unit) &&
+                   !reinterpret_cast<Test>(imageDelta+0x55C230)(unit);
+        if (a.canShoot) {
+            if (reinterpret_cast<Test>(imageDelta+0x56AE70)(a.formation+0x62C)) return false;
+            // 798294 multiplies the unrounded x87 result before fstp.
+            const U get=imageDelta+0x5646A0,multiplier=imageDelta+0x1325CF8;
+            float range;
+            __asm {
+                mov ecx,unit
+                call get
+                mov edx,multiplier
+                fmul dword ptr [edx]
+                fstp range
+            }
+            a.range=range;
+        }
+        a.hasRange=true;
+    }
+    if (!a.canShoot) return true;
+    // 55B220: centre distance beyond the sum of both rectangular spans.
+    const U src=a.formation+0x644,dst=D(enemy+0xADC)+0x644;
+    using samples::F;
+    const float dx=F(src)-F(dst),dz=F(src+4)-F(dst+4);
+    const float span=(F(dst+12)+F(dst+16))+(F(src+16)+F(src+12))+a.range;
+    return dz*dz+dx*dx>span*span && a.range>=0 && F(src+12)>=0 && F(src+16)>=0 &&
+           F(dst+12)>=0 && F(dst+16)>=0 && !*reinterpret_cast<const uint8_t*>(imageDelta+0x150CEAC);
+}
+inline U __cdecl PrimaryTest(U a,U b) {
+    using samples::D;
+    const auto start=enabled ? samples::Clock() : 0;
+    // 7D061E checks all the target's contact lists, then 7D0673 the
+    // source's current order. In the common empty case both are false.
+    const bool empty=objectives && D(a+0xAF4+0x20)!=b && !D(b+0xACC) && D(b+0xAB0)==1 &&
+                     !D(D(D(b+0xAB4))+0x74C+0x18);
+    const U value=empty ? 0 : reinterpret_cast<decltype(&PrimaryTest)>(imageDelta+0x7D05F0)(a,b);
+    if (enabled) Record(Primary,start);
+    return value;
+}
+inline U __cdecl Engage(U out,U unit,U target,U mode) {
+    const auto start=samples::Clock();
+    const U value=reinterpret_cast<decltype(&Engage)>(imageDelta+0x7C7600)(out,unit,target,mode);
+    Record(Engagement,start);
+    return value;
+}
+inline U __fastcall MeleeTest(U self,U,U a,U b) {
+    const auto start=enabled ? samples::Clock() : 0;
+    const U method=samples::D(samples::D(self)+8);
+    const bool skip=objectives && method==imageDelta+0x7980E0 && Standard(self) && RejectMelee(self,a,b);
+    if (objectives) ++counts[skip ? MeleeReject : MeleeNative];
+    const U value=skip ? 0 : reinterpret_cast<U (__thiscall*)(U,U,U)>(method)(self,a,b);
+    if (enabled) Record(MeleeEligible,start);
+    return value;
+}
+inline U __fastcall MissileTest(U self,U method,U a,U b) {
+    const auto start=enabled ? samples::Clock() : 0;
+    const bool skip=objectives && method==imageDelta+0x798230 && Standard(self) && RejectMissile(a,b);
+    if (objectives) ++counts[skip ? MissileReject : MissileNative];
+    const U value=skip ? 0 : reinterpret_cast<U (__thiscall*)(U,U,U)>(method)(self,a,b);
+    if (enabled) Record(MissileEligible,start);
+    return value;
+}
+// 79248E: EAX = target, [esp+14h] = unit, EBX = policy, ESI = +8.
+__declspec(naked) inline void MissileGate() {
+    __asm {
+        push eax
+        push dword ptr [esp+1Ch]
+        mov ecx,ebx
+        mov edx,esi
+        call MissileTest
+        ret
+    }
+}
+inline U __fastcall FlankTest(U self,U,U a,U b,U c) {
+    const auto start=enabled ? samples::Clock() : 0;
+    const bool fast=objectives && flank && widened && Standard(self);
+    if (objectives) ++counts[fast ? FlankCalls : FlankNative];
+    const U value=reinterpret_cast<U (__thiscall*)(U,U,U,U)>(fast ? flank : imageDelta+0x798800)(self,a,b,c);
+    if (enabled) Record(FlankEligible,start);
+    return value;
+}
+template<Metric M,class... Args> U __fastcall Rows(U self,U,Args... args) {
+    const auto start=samples::Clock();
+    const U value=reinterpret_cast<U (__thiscall*)(U,Args...)>(targets[6+M-MeleeRows])(self,args...);
+    Record(M,start);
+    return value;
+}
+inline void __fastcall Generate(U manager) {
+    using samples::D;
+    constexpr U va[]={0x749E90,0x74A090,0x74A8B0,0x74AE10,0x74A260,0x74A4A0};
+    for (U i=0;i<D(manager+0x80);++i) {
+        const U self=D(D(manager+0x84)+4*i),method=D(D(self)+0x10);
+        U slot=0;
+        while (slot<_countof(va) && method!=imageDelta+va[slot]) ++slot;
+        if (slot==Native || !targets[slot]) {
+            slot=Native;
+            if (objectives) samples::policyCounters[samples::GeneratorFallback].fetch_add(1,std::memory_order_relaxed);
+        }
+        if (objectives) NextObjective();
+        const auto start=enabled ? samples::Clock() : 0;
+        reinterpret_cast<void (__thiscall*)(U)>(slot==Native ? method : targets[slot])(self);
+        if (enabled) Record(Metric(slot),start);
+    }
+    if (enabled) Publish();
+}
+inline void Bind(const Body& outer,uint8_t* dst) {
+    U offset=0,index=0;
+    memset(elapsed,0,sizeof elapsed);
+    memset(calls,0,sizeof calls);
+    const auto Pin=[&](U va,U size,uint64_t hash,std::initializer_list<uint16_t> rel,std::initializer_list<uint16_t> callsAt) {
+        const Body b{va,imageDelta+va,dst+offset};
+        offset+=(size+15)&~15u;
+        const U id=index++;
+        targets[id]=0;
+        if (offset>traceBytes || !b.Pin(size,hash,rel.begin(),U(rel.size()))) return;
+        for (U at:callsAt) b.Redirect(va+at,b.Target(va+at));
+        targets[id]=reinterpret_cast<U>(b.copy);
+    };
+    Pin(0x749E90,0x1FF,0xFF8C611CFD58DDEDull,
+        {0x2A, 0x88, 0xCA, 0xDC, 0xED, 0x139},
+        {0x21, 0x63, 0x91, 0xA2, 0xBD, 0xC4, 0xCE, 0xF2, 0x13E, 0x14C, 0x155, 0x171, 0x192, 0x1C4, 0x1DD});
+    Pin(0x74A090,0x1C3,0x9538C7CBA1F3988Eull,
+        {0x51, 0x96, 0xA8, 0xB9, 0x105},
+        {0x30, 0x5A, 0x6B, 0x86, 0x90, 0x9A, 0xBE, 0x10A, 0x118, 0x121, 0x13D, 0x15E, 0x18A, 0x1A1});
+    Pin(0x74A8B0,0x559,0xCD582FE91DB33720ull,
+        {0x8C, 0x9B, 0xD9, 0xE9, 0xFA, 0x15C, 0x1AB, 0x260, 0x270, 0x28D, 0x2E3, 0x332, 0x411, 0x41F, 0x477, 0x4C5},
+        {0x3B, 0x54, 0x60, 0xC0, 0x18A, 0x1B4, 0x1C5, 0x1DF, 0x1E9, 0x214, 0x21E, 0x23E, 0x311, 0x33B, 0x34C, 0x366, 0x370, 0x39B, 0x3A5, 0x3C5, 0x3DA, 0x4A4, 0x4CE, 0x4DF, 0x4F9, 0x503, 0x52E, 0x538});
+    Pin(0x74AE10,0x1D7,0x194BE974DE09C0C0ull,
+        {0x9F},
+        {0x5D, 0xA8, 0xB9, 0xD7, 0xE0, 0xF6, 0x10F, 0x11A, 0x125, 0x163, 0x173});
+    Pin(0x74A260,0x23A,0x7034D91740E9E630ull,
+        {0x28, 0x57, 0x87, 0xC0, 0x1B5},
+        {0x2F, 0x46, 0x4E, 0x79, 0x8B, 0xA3, 0xC9, 0xDA, 0xF1, 0xF8, 0x104, 0x10D, 0x144, 0x155, 0x164, 0x16F, 0x198, 0x1BE, 0x1CF, 0x1E6, 0x1F6, 0x1FF});
+    Pin(0x74A4A0,0x40B,0xCA058ADFF9488054ull,
+        {0x6F, 0x8D, 0x9C, 0x145, 0x183, 0x1F9, 0x21F, 0x229, 0x24E, 0x258, 0x29C, 0x2CB, 0x2F7, 0x300, 0x318, 0x380},
+        {0x38, 0x48, 0xF8, 0x347, 0x35F, 0x389, 0x39A, 0x3B1, 0x3C1, 0x3CD});
+    Pin(0x791FD0,0x46E,0xDBA09F7228DA5F07ull,
+        {0x204, 0x22C, 0x23E, 0x255, 0x2B3, 0x312, 0x324, 0x33B, 0x38A},
+        {0x49, 0x6D, 0x92, 0xDE, 0xF8, 0x10F, 0x129, 0x15E, 0x183, 0x192, 0x1C5, 0x1D4, 0x230, 0x25A, 0x2B8, 0x2C9, 0x2D5, 0x2EB, 0x316, 0x340, 0x38F, 0x3A0, 0x3AC, 0x3C0, 0x3D2, 0x3E0, 0x401, 0x436});
+    Pin(0x792440,0x1DD,0x01B9882CFF215024ull,
+        {0x60, 0x72, 0x83, 0xCD},
+        {0x29, 0x64, 0x88, 0xD2, 0xE0, 0xE9, 0xFD, 0x117, 0x138, 0x166, 0x18A, 0x19D});
+    Pin(0x792620,0x1FA,0x653DAD451C05C692ull,
+        {0xE2},
+        {0x2C, 0x7A, 0x9A, 0xA6, 0x100, 0x118, 0x139, 0x167, 0x182, 0x19C});
+    // A changed inner body rejects its entire parent; no partial copy.
+    for (U i=0;i<3;++i) if (!targets[6+i]) targets[i]=0;
+    const auto redirect=[](U id,U original,U site,U method,U span=5) {
+        if (!targets[id]) return;
+        Body b{original,0,reinterpret_cast<uint8_t*>(targets[id])};
+        auto* p=b.copy+(site-original);
+        *p=0xE8;
+        if (span>5) memset(p+5,0x90,span-5);
+        b.Redirect(site,method);
+    };
+    redirect(0,0x749E90,0x74A06D,enabled ? reinterpret_cast<U>(&Rows<MeleeRows,U,U>) : targets[6]);
+    redirect(1,0x74A090,0x74A231,enabled ? reinterpret_cast<U>(&Rows<MissileRows,U>) : targets[7]);
+    for (U site:{0x74AACEu,0x74AC55u,0x74ADE8u})
+        redirect(2,0x74A8B0,site,enabled ? reinterpret_cast<U>(&Rows<FlankRows,U,U>) : targets[8]);
+    redirect(6,0x791FD0,0x7920AE,reinterpret_cast<U>(&PrimaryTest));
+    if (enabled) for (U site:{0x79212Eu,0x792406u}) redirect(6,0x791FD0,site,reinterpret_cast<U>(&Engage));
+    redirect(6,0x791FD0,0x7922D4,reinterpret_cast<U>(&MeleeTest));
+    redirect(7,0x792440,0x79248E,reinterpret_cast<U>(&MissileGate),9);
+    redirect(8,0x792620,0x79269A,reinterpret_cast<U>(&FlankTest));
+    U mask=0;
+    for(U i=0;i<_countof(targets);++i) if(targets[i]) mask|=1u<<i;
+    flank=0;
+    if (objectives) {
+        const Body policy{0x798800,imageDelta+0x798800,dst+traceBytes};
+        constexpr uint16_t rel[]={0x9D,0x11B,0x17B};
+        if (policy.Pin(0x2E0,0x3B2F8B3ECA5A5AC5ull,rel,_countof(rel))) {
+            for (U at:{0x132u,0x140u,0x1DFu,0x22Eu,0x23Cu,0x250u,0x26Bu})
+                policy.Redirect(policy.va+at,policy.Target(policy.va+at));
+            // Two arguments already pushed. EDX points to the distance
+            // at [esp+18h] after ret 8. Missing group (0) is NOT rejection.
+            memcpy(policy.copy+0x18,"\x8D\x54\x24\x20\xE8\0\0\0\0\x83\xF8\xFF"
+                "\x0F\x84\xAC\x02\0\0\xE9\xD0\0\0\0",23);
+            policy.Redirect(0x79881C,reinterpret_cast<U>(&FlankPrefix));
+            policy.Redirect(0x798A13,reinterpret_cast<U>(&Direct));
+            flank=reinterpret_cast<U>(policy.copy);
+        }
+    }
+    if (enabled) { words[0]=CodeSize(); words[1]=mask; }
+    // The validated 7DB41A..43B only iterates +80/+84, then reloads ECX.
+    memcpy(outer.copy+0xBA,"\x8B\xCE\xE8\0\0\0\0\xEB\x18",9);
+    outer.Redirect(0x7DB41C,reinterpret_cast<U>(&Generate));
+}
+} // namespace generation
+namespace corridor {
+// Only the generation loop (7DB41A..43B), before commitments and orders.
+// Neither map occupancy nor terrain changes here. No planner code is run
+// on a helper; no cached pointer or result crosses a generation.
+struct Position { U stamp,map,mode,args[15],result[5]; };
+inline Position positions[1024];
+inline void ResetTrace() {
+    for(auto& word:generation::words) word=0;
+    memset(generation::counts,0,sizeof generation::counts);
+    for(auto& word:generation::totals) word=0;
+    generation::words[2]=sizeof positions;
+    generation::words[3]=sizeof generation::words+sizeof generation::targets+
+                         sizeof generation::elapsed+sizeof generation::calls;
+}
+inline U stamp;
+inline std::atomic<U> owner;
+inline uint64_t endpointQ,routeQ,collectQ;
+inline bool Generating() {
+    return owner.load(std::memory_order_relaxed)==GetCurrentThreadId();
+}
+inline void Begin() {
+    if (!samples::regeneration || !widened) return;
+    if (!++stamp) { memset(positions,0,sizeof positions); ++stamp; }
+    endpointQ=routeQ=collectQ=0;
+    owner.store(GetCurrentThreadId(),std::memory_order_relaxed);
+}
+inline void End() {
+    if (!Generating()) return;
+    owner.store(0,std::memory_order_relaxed);
+    if (generation::objectives)
+        for (U i=0;i<generation::ObjectiveWords;++i)
+            generation::totals[i].store(generation::counts[i],std::memory_order_relaxed);
+    if (!generation::enabled) return;
+    samples::RecordRegen(samples::EndpointsUs,U(samples::Micros(endpointQ)));
+    samples::RecordRegen(samples::RoutesUs,U(samples::Micros(routeQ)));
+    samples::RecordRegen(samples::CollectUs,U(samples::Micros(collectQ)));
+}
+inline U __fastcall PositionAt(U map,U edx,U out,const U* args,U mode) {
+    const auto native=reinterpret_cast<decltype(&PositionAt)>(imageDelta+0x7FCA40);
+    if (!Generating() || args[4] || args[6]) return native(map,edx,out,args,mode);
+    const auto start=generation::enabled ? samples::Clock() : 0;
+    const U hash=(args[0]*0x9e3779b9u+args[1]*0x85ebca6bu)>>22;
+    auto& e=positions[hash];
+    // The two 7CFA50 call sites initialize 39h bytes, with byte and word
+    // fields at +14, +20, +30, +38. Never key on stack padding.
+    U key[15];
+    memcpy(key,args,0x38);
+    key[5]&=255; key[8]&=65535; key[12]&=255;
+    key[14]=reinterpret_cast<const uint8_t*>(args)[0x38];
+    if (e.stamp==stamp && e.map==map && e.mode==mode && !memcmp(key,e.args,sizeof key)) {
+        memcpy(reinterpret_cast<void*>(out),e.result,sizeof e.result);
+        samples::RecordRegen(samples::PositionHit);
+    } else {
+        native(map,edx,out,args,mode);
+        e.stamp=stamp; e.map=map; e.mode=mode;
+        memcpy(e.args,key,sizeof key);
+        memcpy(e.result,reinterpret_cast<void*>(out),sizeof e.result);
+        samples::RecordRegen(samples::PositionMiss);
+    }
+    if (generation::enabled) endpointQ+=samples::Clock()-start;
+    return out;
+}
+inline U __fastcall Reachable(U state,U edx,U from,U to,U context) {
+    const auto native=reinterpret_cast<decltype(&Reachable)>(imageDelta+0x7F6E80);
+    if (!Generating()) return native(state,edx,from,to,context);
+    const auto start=generation::enabled ? samples::Clock() : 0;
+    const U result=native(state,edx,from,to,context);
+    if (generation::enabled) routeQ+=samples::Clock()-start;
+    samples::RecordRegen(from==to ? samples::SameCell : samples::FindRoute);
+    return result;
+}
+} // namespace corridor
 
 // 7496E0 commits one bid at a time, then revisits every unassigned unit.
 // Preserve its native top-two scan, ties, eligibility, commits and retries.
@@ -368,10 +797,13 @@ inline U __fastcall Plan(U manager) {
 }
 template<U Va,samples::Projection Metric> U __fastcall Phase(U self) {
     const auto begin=samples::Clock();
-    if constexpr (Va==0x7492A0) samples::Note(samples::PlannerGenerate,U(samples::Micros(begin-started)));
+    if constexpr (Va==0x7492A0) {
+        corridor::End();
+        samples::Note(samples::PlannerGenerate,U(samples::Micros(begin-started)));
+    }
     const U result=reinterpret_cast<U (__thiscall*)(U)>(imageDelta+Va)(self);
     const auto end=samples::Clock();
-    if constexpr (Va==0x7C53F0) started=end;
+    if constexpr (Va==0x7C53F0) { started=end; corridor::Begin(); }
     samples::Note(Metric,U(samples::Micros(end-begin)));
     return result;
 }
@@ -398,6 +830,7 @@ inline void Bind(uint8_t* base) {
     inner.copy[0x25]=0xE9;
     inner.Redirect(0x749705,reinterpret_cast<U>(inner.copy)+0x608);
     outer.Redirect(0x7DB444,reinterpret_cast<U>(&Resolve));
+    if (generation::CodeSize()) generation::Bind(outer,base+bytes);
     resolve=reinterpret_cast<U>(inner.copy);
     outer.Redirect(0x7DB415,reinterpret_cast<U>(&Phase<0x7C53F0,samples::PlannerReset>));
     outer.Redirect(0x7DB43D,reinterpret_cast<U>(&Phase<0x7492A0,samples::PlannerLocked>));
@@ -1144,12 +1577,172 @@ inline __m128 Next(__m128 v) { return _mm_shuffle_ps(v,v,_MM_SHUFFLE(0,3,2,1)); 
 inline __m128 UnitInterval(__m128 v) {
     return _mm_and_ps(_mm_cmpnlt_ps(v,_mm_setzero_ps()),_mm_cmpngt_ps(v,_mm_set1_ps(1.f)));
 }
+// Cheap separating-axis certificate, not a replacement overlap test.
+// Restrict to the native orthogonal sin/cos basis. Under round-to-nearest
+// each constructed vertex differs by <.002 per coordinate in this domain.
+// Nonzero edges >=.5 then have direction errors <.012. Excluding ideal
+// cross/dot below 1/16 keeps |det| > .03 * |a| * |b| for each nonzero
+// edge pair. At |point delta| < 35000, the four rounded products,
+// subtraction and reciprocal in 559C10 can displace either intersection
+// by < 2 world units. Leave 8 for both edges, corners and projection.
+// Zero edges have det=0; anything near a boundary still runs 55A1B0.
+inline bool Regular(const Box& b) {
+    const float norm=b.ux*b.ux+b.uz*b.uz;
+    return b.ux==b.vz && b.uz==-b.vx && norm>=.99999f && norm<=1.00001f &&
+           fabsf(b.x)<=8192 && fabsf(b.z)<=8192 &&
+           (b.width==0 || (b.width>=.5f && b.width<=4096)) &&
+           (b.depth==0 || (b.depth>=.5f && b.depth<=4096));
+}
+inline bool Separated(const Box& b,const Box& q) {
+    const float x=b.x-q.x,z=b.z-q.z;
+    const float span=(b.width+b.depth)*.5f+8.f;
+    if (!(fabsf(x*q.ux+z*q.uz)>span+q.width*.5f ||
+          fabsf(x*q.vx+z*q.vz)>span+q.depth*.5f)) return false;
+    return fabsf(b.ux*q.ux+b.uz*q.uz)>.0625f && fabsf(b.ux*q.vx+b.uz*q.vz)>.0625f && Regular(b);
+}
+inline const Box* fastQuery;
+inline bool regularQuery;
+inline U tested, rejected;
+// 701140 and 6C9C60 read the same boxes throughout each generator.
+// Four independent applications of Separated use the same rounding and
+// strict inequalities. Survivors still run ExactOverlap in native order.
+inline bool ExactOverlap(const Box*,const Box*);
+struct BoxSet {
+    static constexpr U limit=KNTWR_NEIGHBOR_CAPACITY;
+    U epoch,side,vector,n;
+    U units[limit];
+    Box boxes[limit];
+    float x[limit],z[limit],ux[limit],uz[limit],span[limit];
+};
+inline BoxSet enemies,allied;
+inline U alliedIds[BoxSet::limit];
+constexpr U objectiveStorage=sizeof(enemies)+sizeof(allied)+sizeof(alliedIds)+
+    sizeof(generation::allies)+sizeof(generation::opponents)+sizeof(generation::totals)+
+    sizeof(generation::counts)+sizeof(samples::policyCounters);
+inline void Append(BoxSet& e,U unit) {
+    const U i=e.n++;
+    e.units[i]=unit;
+    auto& b=e.boxes[i];
+    memcpy(&b,reinterpret_cast<const void*>(samples::D(unit+0xADC)+0x644),sizeof b);
+    e.x[i]=b.x; e.z[i]=b.z; e.ux[i]=b.ux; e.uz[i]=b.uz;
+    e.span[i]=Regular(b) ? (b.width+b.depth)*.5f+8.f : FLT_MAX;
+}
+inline bool Gather(U side) {
+    auto& e=enemies;
+    const U n=samples::D(side+0x44),vec=samples::D(side+0x48);
+    if (n>e.limit) return false;
+    if (e.epoch==generation::epoch && e.side==side && e.vector==vec && e.n==n) return true;
+    e.epoch=generation::epoch; e.side=side; e.vector=vec; e.n=0;
+    for (U i=0;i<n;++i) Append(e,samples::D(vec+4*i));
+    return true;
+}
+// The two 6C9C60 virtual getters are 57E910: mov eax,[ecx-0Ch]; ret.
+// Validate the method and bytes, and compare IDs (not unit addresses).
+// Other implementations and oversized rosters keep both native calls.
+inline bool NativeId(U unit) {
+    const U get=imageDelta+0x57E910,vt=samples::D(unit+0x10);
+    return vt && samples::D(vt)==get && samples::D(get)==0xC3F4418B;
+}
+inline bool GatherAllies(U unit) {
+    using samples::D;
+    if (!NativeId(unit)) return false;
+    const U side=D(D(unit+0x1EC)+0xD8);
+    auto& e=allied;
+    if (e.epoch==generation::epoch && e.side==side) return true;
+    e.side=e.n=0;
+    for (U i=0;i<D(side+0x20);++i) {
+        const U army=D(D(side+0x24)+4*i),n=D(army+0xF0);
+        if (n>e.limit-e.n) return false;
+        for (U j=0;j<n;++j) {
+            const U other=D(D(army+0xF4)+4*j);
+            if (!NativeId(other)) return false;
+            alliedIds[e.n]=D(other+4);
+            Append(e,other);
+        }
+    }
+    e.epoch=generation::epoch; e.side=side;
+    return true;
+}
+template<bool Ally> inline U Scan(U* list,const Box& q,U source) {
+    const auto& e=Ally ? allied : enemies;
+    const U id=Ally ? samples::D(source+4) : 0;
+    U count=0;
+    const auto magnitude=[](__m128 v) { return _mm_andnot_ps(_mm_set1_ps(-0.f),v); };
+    const auto dot=[](__m128 x,__m128 z,float ux,float uz) {
+        return _mm_add_ps(_mm_mul_ps(x,_mm_set1_ps(ux)),_mm_mul_ps(z,_mm_set1_ps(uz)));
+    };
+    tested=rejected=e.n;
+    for (U i=0;i<e.n;i+=4) {
+        const auto x=_mm_sub_ps(_mm_loadu_ps(e.x+i),_mm_set1_ps(q.x));
+        const auto z=_mm_sub_ps(_mm_loadu_ps(e.z+i),_mm_set1_ps(q.z));
+        const auto span=_mm_loadu_ps(e.span+i);
+        const auto outside=_mm_or_ps(
+            _mm_cmpgt_ps(magnitude(dot(x,z,q.ux,q.uz)),_mm_add_ps(span,_mm_set1_ps(q.width*.5f))),
+            _mm_cmpgt_ps(magnitude(dot(x,z,q.vx,q.vz)),_mm_add_ps(span,_mm_set1_ps(q.depth*.5f))));
+        const auto a=_mm_loadu_ps(e.ux+i),b=_mm_loadu_ps(e.uz+i),limit=_mm_set1_ps(.0625f);
+        const auto stable=_mm_and_ps(_mm_cmpgt_ps(magnitude(dot(a,b,q.ux,q.uz)),limit),
+                                     _mm_cmpgt_ps(magnitude(dot(a,b,q.vx,q.vz)),limit));
+        U mask=U(_mm_movemask_ps(_mm_and_ps(outside,stable)))^15;
+        const U lanes=i+4>e.n ? (1u<<(e.n-i))-1 : 15;
+        mask&=lanes;
+        if constexpr (Ally) {
+            const auto ids=_mm_loadu_si128(reinterpret_cast<const __m128i*>(alliedIds+i));
+            U same=lanes & U(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(ids,_mm_set1_epi32(id)))));
+            mask&=~same;
+            for (;same;same&=same-1) { --tested; --rejected; }
+        }
+        while (mask) {
+            unsigned long lane;
+            _BitScanForward(&lane,mask);
+            mask&=mask-1;
+            const U k=i+lane;
+            const auto start=generation::enabled ? samples::Clock() : 0;
+            const bool hit=ExactOverlap(e.boxes+k,&q);
+            if (generation::enabled) generation::Record(generation::ExactPolygon,start);
+            if (hit) list[count++]=e.units[k];
+            --rejected;
+        }
+    }
+    list[KNTWR_NEIGHBOR_CAPACITY]=count;
+    return reinterpret_cast<U>(list);
+}
+template<bool Ally> U __fastcall Collect(U self,U edx,U* list,U source,const Box* query) {
+    const U id=Ally ? KNTWR_CLONE_NEIGHBOR_6C9C60 : KNTWR_CLONE_NEIGHBOR_701140;
+    const auto native=reinterpret_cast<U (__fastcall*)(U,U,U*,U,const Box*)>(widened->entries[id]);
+    if (!Generating()) return native(self,edx,list,source,query);
+    const auto start=generation::enabled ? samples::Clock() : 0;
+    tested=rejected=0;
+    fastQuery=query;
+    regularQuery=(_mm_getcsr()&0x7F80)==0x1F80 && Regular(*query);
+    const bool scan=generation::objectives && regularQuery && (Ally ? GatherAllies(source) : Gather(source));
+    if (!Ally && generation::objectives) ++generation::counts[scan ? generation::EnemyScan : generation::NativeScan];
+    const U result=scan ? Scan<Ally>(list,*query,source) : native(self,edx,list,source,query);
+    fastQuery=nullptr;
+    uses.fetch_add(tested,std::memory_order_relaxed);
+    samples::RecordRegen(samples::Culled,rejected);
+    samples::RecordRegen(samples::Exact,tested-rejected);
+    samples::RecordRegen(samples::Queries);
+    if (generation::enabled) collectQ+=samples::Clock()-start;
+    return result;
+}
 inline bool __fastcall Intersects(const Box* self,U unused,const Box* other,float epsilon) {
     if (epsilon!=0 || (_mm_getcsr()&0x1F80)!=0x1F80) {
         ++fallbacks;
         return reinterpret_cast<decltype(&Intersects)>(imageDelta+0x55A1B0)(self,unused,other,epsilon);
     }
-    ++uses;
+    if (other==fastQuery) {
+        ++tested;
+        if (regularQuery && Separated(*self,*other)) { ++rejected; return false; }
+        if (generation::enabled) {
+            const auto start=samples::Clock();
+            const bool result=ExactOverlap(self,other);
+            generation::Record(generation::ExactPolygon,start);
+            return result;
+        }
+    } else ++uses;
+    return ExactOverlap(self,other);
+}
+inline bool ExactOverlap(const Box* self,const Box* other) {
     const Quad a=Vertices(*self), b=Vertices(*other);
     if (Contains(*self,b) || Contains(*other,a)) return true;
     const auto bx=_mm_sub_ps(Next(b.x),b.x), bz=_mm_sub_ps(Next(b.z),b.z);
@@ -1180,7 +1773,6 @@ inline bool __fastcall Intersects(const Box* self,U unused,const Box* other,floa
 
 // Only the ordered owner enters a widened body. Workers build plain
 // per-unit geometry, never a native collector or a depth-bearing frame.
-inline const kntwr_clone_set* widened;
 inline const kntwr_clone_set* nativeLists;
 // 584020 calls both scans at 160 and again at 100. Workers already
 // projected the two distances for 5821B0 and 554E40. Keep the exact
@@ -1258,7 +1850,9 @@ native:
 inline kntwr_army_projection_routes ProjectionRoutes() {
     return {reinterpret_cast<U>(&samples::FlankList<true>),reinterpret_cast<U>(&samples::FlankList<false>),
             reinterpret_cast<U>(&ControllerList<true>),reinterpret_cast<U>(&ControllerList<false>),
-            reinterpret_cast<U>(&corridor::Intersects)};
+            reinterpret_cast<U>(&corridor::Intersects),reinterpret_cast<U>(&corridor::Collect<false>),
+            reinterpret_cast<U>(&corridor::Collect<true>),reinterpret_cast<U>(&corridor::PositionAt),
+            reinterpret_cast<U>(&corridor::Reachable)};
 }
 inline U controller;
 inline U __fastcall ControllerTick(void* self,void* edx,U force,U update) {
@@ -1408,7 +2002,8 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     const U geometryOffset = enterOffset+(enter ? 0x490 : 0);
     const U extra=geometryOffset+samples::geometrySize;
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
-    const U projection=planner+(samples::bidCache ? bids::bytes : 0);
+    corridor::ResetTrace();
+    const U projection=planner+(samples::bidCache ? bids::bytes+generation::CodeSize() : 0);
     const U moveOffset=projection+(samples::projected ? 0x1110 : 0);
     const U ringOffset=moveOffset+(samples::destinations ? 0x190 : 0);
     const U size=ringOffset+(samples::ringMoves ? ringBytes : 0);

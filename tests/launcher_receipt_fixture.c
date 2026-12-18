@@ -9,11 +9,12 @@ int wmain(int argc, wchar_t **argv)
     wchar_t log_path[MAXP];
     wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore", L"--tick-log", log_path, L"--loco-grid-fusion",
                        L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
+                       L"--pool-stall-probe", L"--no-loco-stream-move",
                        L"--no-loco-empty-geometry", L"--no-loco-compact-walk", L"--no-loco-ground-step",
                        L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases", L"--loco-replay-phases",
                        L"--no-collide-dense-redistribution", L"--no-collide-validation-workers", L"--no-loco-split-replay",
                        L"--no-collide-effect-log", L"--no-collide-fused-gather", L"--no-collide-pipeline", L"--no-collide-stream",
-                       L"--no-collide-tail", L"--no-collide-slot-order", L"--no-collide-packet-rows", L"--no-collide-fold", L"--no-group-batch", L"--no-avoidance", L"--no-avoidance-trackers", L"--no-tick-clocks", L"--no-pool-rejoin"};
+                       L"--no-combat-visits", L"--no-collide-reciprocal", L"--no-collide-projection", L"--no-collide-tail", L"--no-collide-slot-order", L"--no-collide-packet-rows", L"--no-collide-fold", L"--no-group-batch", L"--no-avoidance", L"--no-avoidance-trackers", L"--no-tick-clocks", L"--no-pool-rejoin"};
     if (argc != 4 && argc != 6) return 1;
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
@@ -25,18 +26,18 @@ int wmain(int argc, wchar_t **argv)
                           L"--no-loco-tile-relinks", L"--no-loco-parked-workers", L"--no-loco-fused-stores", L"--loco-repeat", L"--no-loco-ordinal-map", L"--no-army-samples",
                           L"--no-loco-narrow-stores", L"--no-loco-batch-heads",
                           L"--no-loco-batch-tiles", L"--no-loco-stall-sampling",
-                          L"--no-loco-empty-geometry", L"--no-loco-compact-walk", L"--no-loco-ground-step",
+                          L"--no-loco-empty-geometry", L"--no-loco-compact-walk", L"--no-loco-ground-step", L"--no-loco-steady-move",
                           L"--no-army-search", L"--no-army-limited", L"--no-army-targets", L"--no-army-index",
                           L"--no-army-batch", L"--no-army-rows", L"--no-army-seed", L"--no-army-reads",
                           L"--no-army-stage-rows", L"--no-army-bids", L"--no-army-steep", L"--no-army-projection",
-                          L"--no-army-joint-seed", L"--no-army-settled", L"--no-army-issue", L"--no-army-destinations", L"--no-army-ring-moves", L"--no-army-far-moves", L"--no-army-lazy-moves", L"--no-army-bursts"};
+                          L"--no-army-joint-seed", L"--no-army-settled", L"--no-army-issue", L"--no-army-destinations", L"--no-army-ring-moves", L"--no-army-far-moves", L"--no-army-lazy-moves", L"--no-army-bursts", L"--no-army-generation", L"--army-generation-trace", L"--no-army-objectives"};
     if (parse_args((int)_countof(control), control, &g_run.opt) || (g_run.opt.mask & KNTWR_SOLDIER_TAIL) ||
         g_run.opt.army_queue_pack || g_run.opt.army_queue_slots || g_run.opt.army_samples || !g_run.opt.army_solver_memo ||
         !g_run.opt.no_army_search || !g_run.opt.no_army_limited || !g_run.opt.no_army_targets || !g_run.opt.no_army_index ||
         !g_run.opt.no_army_batch || !g_run.opt.no_army_rows ||
         !g_run.opt.no_army_seed || !g_run.opt.no_army_reads ||
         !g_run.opt.no_army_stage_rows || !g_run.opt.no_army_bids || !g_run.opt.no_army_steep || !g_run.opt.no_army_projection ||
-        !g_run.opt.no_army_joint_seed || !g_run.opt.no_army_settled || !g_run.opt.no_army_issue || !g_run.opt.no_army_destinations || !g_run.opt.no_army_ring_moves || !g_run.opt.no_army_far_moves || !g_run.opt.no_army_lazy_moves || !g_run.opt.no_army_bursts ||
+        !g_run.opt.no_army_joint_seed || !g_run.opt.no_army_settled || !g_run.opt.no_army_issue || !g_run.opt.no_army_destinations || !g_run.opt.no_army_ring_moves || !g_run.opt.no_army_far_moves || !g_run.opt.no_army_lazy_moves || !g_run.opt.no_army_bursts || !g_run.opt.no_army_generation || !g_run.opt.army_generation_trace || !g_run.opt.no_army_objectives ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_TILE_RELINKS) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_PARKED_WORKERS) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_FUSED_STORES) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_REPEAT) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_ORDINAL_MAP) ||
@@ -44,6 +45,7 @@ int wmain(int argc, wchar_t **argv)
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_BATCH_TILES) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_STALL_SAMPLING) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_EMPTY_GEOMETRY) || !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_COMPACT_WALK) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_GROUND_STEP) ||
+        !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_STEADY_MOVE) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_NARROW_STORES) || (loco_flags_from(&g_run.opt) & KNTWR_LOCO_GRID_FUSION) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
@@ -52,12 +54,13 @@ int wmain(int argc, wchar_t **argv)
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args((int)_countof(fixed_inline), fixed_inline, &g_run.opt) ||
         (g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE)) return 1;
-    wchar_t *diagnostics[] = {L"kntwr", L"--features", L"all", L"--no-ai-ctrl-memo", L"--ai-ctrl-phases", L"--no-ai-planner-inline", L"--no-ai-score-run", L"--no-ai-score-terms"};
+    wchar_t *diagnostics[] = {L"kntwr", L"--features", L"all", L"--no-ai-ctrl-memo", L"--ai-ctrl-phases", L"--no-ai-planner-inline", L"--no-ai-score-run", L"--no-ai-score-range", L"--no-ai-score-terms"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args((int)_countof(diagnostics), diagnostics, &g_run.opt) ||
         !(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE) ||
         !(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_SCORE_RUN) ||
         !(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_SCORE_TERMS) ||
+        !(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_SCORE_RANGE) ||
         !g_run.opt.no_ai_ctrl_memo || !(g_run.opt.ai_ctrl_flags & KNTWR_AI_CTRL_PHASES)) return 1;
     wchar_t *trace[] = {L"kntwr",L"--features",L"profile",L"--large-battle",L"--workers",L"8",
                         L"--unit-order-trace",L"--receipt",argv[2]};
@@ -82,7 +85,10 @@ int wmain(int argc, wchar_t **argv)
             !!g_run.opt.no_avoidance_trackers != (i == 2) ||
             !!g_run.opt.no_tick_clocks != (i == 2) ||
             !!g_run.opt.no_pool_rejoin != (i == 2) ||
+            !!g_run.opt.pool_stall_probe != (i == 2) || !!(loco_flags_from(&g_run.opt)&KNTWR_LOCO_NO_STREAM_MOVE) != (i == 2) ||
             !!g_run.opt.no_collide_fold != (i == 2) || !!g_run.opt.no_group_batch != (i == 2) ||
+            !!g_run.opt.no_collide_reciprocal != (i == 2) || !!g_run.opt.no_combat_visits != (i == 2) ||
+            !!g_run.opt.no_collide_projection != (i == 2) ||
             !!g_run.opt.no_avoidance != (i == 2) ||
             !!g_run.opt.no_collide_slot_order != (i == 2) ||
             !!g_run.opt.no_collide_tail != (i == 2) ||
@@ -193,6 +199,10 @@ int wmain(int argc, wchar_t **argv)
         const uint32_t lazy[]={5,4,3,7,4,2,1,1,200,1,2,3,4,5,6};
         memcpy(g_run.last.army_lazy_words,lazy,sizeof lazy);
         for (uint32_t j=0;j<KNTWR_ARMY_BURST_WORDS;++j) g_run.last.army_burst_words[j]=20-j;
+        for (uint32_t j=0;j<KNTWR_ARMY_GENERATION_WORDS;++j) g_run.last.army_generation_words[j]=22-j;
+        for (uint32_t j=0;j<KNTWR_ARMY_GENERATOR_TRACE_WORDS;++j) g_run.last.army_generator_trace[j]=20+j;
+        for (uint32_t j=0;j<KNTWR_ARMY_OBJECTIVE_WORDS;++j) g_run.last.army_objective_words[j]=12+j;
+        for (uint32_t j=0;j<KNTWR_ARMY_POLICY_WORDS;++j) g_run.last.army_policy_words[j]=100+j;
         const uint32_t claims[]={200,9,7,408,3,45,1,70,3,4,0x00C38200};
         memcpy(g_run.last.army_settled_words+KNTWR_ARMY_SETTLED_BASE,claims,sizeof claims);
         if (!write_tick_log(&g_run)) return 1;
@@ -251,6 +261,14 @@ int wmain(int argc, wchar_t **argv)
         g_run.last.soldier_recovery_words[15]=12;
         g_run.last.soldier_gate_words[8*KNTWR_GATE_COUNT+4*KNTWR_GATE_attack_order+1]=3;
         g_run.last.soldier_gate_words[8*KNTWR_GATE_COUNT+4*KNTWR_GATE_attack_order+2]=73;
+        for (unsigned i=0;i<KNTWR_SOLDIER_ROW_WORDS;++i) g_run.last.soldier_row_words[i]=101+i;
+        uint32_t *detail=g_run.last.soldier_detail_words;
+        detail[12*KNTWR_DETAIL_COUNT+4*KNTWR_DETAIL_active_wait]=73;
+        detail+=16*KNTWR_DETAIL_COUNT;
+        detail[KNTWR_WORST_tick]=5069;
+        detail[KNTWR_WORST_ordinal]=4320;
+        detail[KNTWR_SOLDIER_WORST_STRIDE+2*KNTWR_GATE_begin_attack]=3789;
+        detail[KNTWR_SOLDIER_WORST_STRIDE+2*(KNTWR_GATE_COUNT+KNTWR_ORDERED_COUNT+KNTWR_DETAIL_active_wait)+1]=129;
         uint32_t *worst = g_run.last.soldier_burst_words + 4*KNTWR_BURST_COUNT;
         worst[KNTWR_WORST_tick] = 2721;
         worst[KNTWR_WORST_ordinal] = 1991;
@@ -278,6 +296,15 @@ int wmain(int argc, wchar_t **argv)
         for (unsigned j = 0; j < KNTWR_LOCO_STALL_WORDS; ++j) g_run.last.loco_stall_words[j] = 411 + j;
         for (unsigned j = 0; j < KNTWR_LOCO_STEADY_WORDS; ++j) g_run.last.loco_steady_words[j] = 501 + j;
         for (unsigned j = 0; j < KNTWR_LOCO_GROUND_WORDS; ++j) g_run.last.loco_ground_words[j] = 521 + j;
+        for (unsigned j = 0; j < KNTWR_LOCO_MOTION_WORDS; ++j) g_run.last.loco_motion_words[j] = 531 + j;
+        for (unsigned j=0;j<KNTWR_LOCO_STREAM_WORDS;++j) g_run.last.loco_stream_words[j]=550+j;
+        if (i==2) {
+            uint32_t *stall=g_run.last.pool_stall_words+2;
+            g_run.last.pool_stall_words[0]=1;
+            stall[0]=4873; memcpy(stall+2,"locoown",7); stall[6]=387; stall[7]=7300; stall[8]=2;
+            stall[9]=12310; stall[10]=5; stall[11]=9; stall[12]=525; stall[14]=15360; stall[15]=1; stall[17]=527;
+            stall[25]=3; stall[26]=124; stall[31]=1000; stall[32]=1;
+        }
         uint32_t *locoWorst = g_run.last.loco_worst_words;
         locoWorst[0] = 5029; locoWorst[1] = 67400; locoWorst[2] = 123; locoWorst[3] = 2;
         locoWorst[7] = 499; locoWorst[8] = 127713; locoWorst[10] = 6075; locoWorst[18] = 59300;
@@ -287,6 +314,11 @@ int wmain(int argc, wchar_t **argv)
         memcpy(g_run.last.pool_busy_words, busy, sizeof busy);
         memcpy(g_run.last.pool_busy_words + 9, "locoown", 7);
         memcpy(g_run.last.pool_busy_words + 12, "visual", 6);
+        uint32_t *dispatchTail = g_run.last.pool_tail_words;
+        dispatchTail[0] = 2; dispatchTail[1] = 78000; dispatchTail[5] = 1886; dispatchTail[12] = 71; dispatchTail[13] = 1;
+        memcpy(dispatchTail+3,"locoown",7);
+        dispatchTail[16] = 8; dispatchTail[19] = 77930; dispatchTail[21] = 90; dispatchTail[22] = 2;
+        dispatchTail[23] = 83; dispatchTail[24] = 400; dispatchTail[25] = 77929; dispatchTail[26] = 73; dispatchTail[27] = 3;
         uint32_t *clock = g_run.last.loco_clock_words;
         clock[0] = 19; clock[5] = 17; clock[6] = 2; clock[11] = 1;
         clock[29] = 1; clock[30] = 2; clock[31] = 58; clock[32] = 60000;
@@ -310,8 +342,13 @@ int wmain(int argc, wchar_t **argv)
         g_run.last.ai_score_run_words[0]=27; g_run.last.ai_score_run_words[1]=11;
         g_run.last.ai_score_terms_words[0]=22; g_run.last.ai_score_terms_words[1]=16;
         for (unsigned j=0;j<KNTWR_COLLIDE_FOLD_WORDS;++j) g_run.last.collide_fold_words[j]=19+j;
+        for (unsigned j=0;j<KNTWR_CONTACT_BATCH_WORDS;++j) g_run.last.contact_batch_words[j]=31+j;
+        for (unsigned j=0;j<KNTWR_COLLIDE_PROJECTION_WORDS;++j) g_run.last.collide_projection_words[j]=46+j;
         for (unsigned j=0;j<KNTWR_GROUP_WORDS/2;++j) g_run.last.group_words[j*2]=j+8;
         memcpy(g_run.last.group_words+66,&phase_frequency.QuadPart,8);
+        uint32_t *combat=g_run.last.combat_strata_words+3*KNTWR_COMBAT_STRATA_WORDS/4;
+        combat[4*15+1]=2; memcpy(combat+4*15+2,&phase_frequency.QuadPart,8);
+        combat[4*65+2*5]=91;
         const uint32_t collisionWorst[]={2825,21000,400,50,1,1,4,0,16000,32};
         memcpy(g_run.last.collide_worst_words+26,collisionWorst,sizeof collisionWorst);
         const uint32_t planner[]={10,3,2700,800,2825,74360,85000,4200,80430,1220,4552,74360,1518,2,2,2,2,0,2,770,74226,30,18};

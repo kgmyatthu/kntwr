@@ -55,6 +55,14 @@ inline bool ringMoves;
 inline bool farMoves;
 inline bool lazyMoves;
 inline bool bursts;
+inline bool regeneration;
+enum Regen : U { Culled, Exact, PositionHit, PositionMiss, SameCell, FindRoute, Queries,
+    EndpointsUs, RoutesUs, CollectUs, R2Prepared, R2Published, R2Miss, R2Unused,
+    R2Forced, R2ForcedUsed, R2Late, R2Other, RegenWords };
+inline std::atomic<U> regenWords[RegenWords];
+enum PolicyWord : U { R2Outside, R2Issued, R2Existing, R2Unprojected, GeneratorFallback, PolicyCounters };
+inline std::atomic<U> policyCounters[PolicyCounters];
+inline void RecordRegen(Regen k,U n=1) { regenWords[k].fetch_add(n,std::memory_order_relaxed); }
 enum Burst : U { Multi, Single, PeakLanes, ImplicitPrepared, ImplicitUsed, ImplicitMiss,
     ApproachBuilt, ApproachUsed, ApproachMiss, CrossingPrepared, CrossingUsed, CrossingMiss, CrossingUnused,
     CrossingStale, NativePath, NativeR2, NativeLayout, NativeOther, BurstWords };
@@ -429,6 +437,9 @@ inline bool Start(U imageDelta, bool enabled) {
     insideUnit=jointSeed=settled=false;
     destinations=issue=ringMoves=farMoves=lazyMoves=bursts=false;
     for (auto& w:burstWords) w.store(0,std::memory_order_relaxed);
+    regeneration=false;
+    for (auto& w:regenWords) w.store(0,std::memory_order_relaxed);
+    for (auto& w:policyCounters) w.store(0,std::memory_order_relaxed);
     for (auto& w:farWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:lazyWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:ringWords) w.store(0,std::memory_order_relaxed);

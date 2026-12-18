@@ -42,6 +42,9 @@ struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
 // Geometry, duplicate elimination, rank and mask in one record. First shared
 // cell needs only 10 bits per axis (Prepare checks maximum <= 1023).
 constexpr U kAdjusted=1u<<23,kDone=1u<<24;
+// Projected queries retain only the flags used after Gather. The packet
+// weight tests fixed==1; redistribution separately tests fixed!=0.
+constexpr U kFixedOne=0x100,kFixedAny=0x200,kHasShape=0x400;
 struct PacketRow {
     float x,z,radius;
     U cell,rank,team;
@@ -59,7 +62,8 @@ struct Arena {
     B** secondarySnapshot;
     U *pointerHash,*order,*seen,*rank;
     B *done,*labelDirty;
-    U *serial,*exclusion,*team,*shape,*flags,*heading,*active,*adjust,*fixed;
+    U *auditSerial,*exclusion,*team,*shape,*flags,*heading,*active,*adjust,*fixed;
+    const U* serial;
     // Read-only aliases: borrowed publication in owned mode, private audit snapshot otherwise.
     const float *x,*y,*z,*extent,*radius;
     const U *left,*right,*top,*bottom; // Inclusive bounds in both modes.
@@ -100,7 +104,7 @@ ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
     RECORD(rec); BUFFER(pointerHash,limits.hash); BUFFER(order,limits.primary);
     BUFFER(secondarySnapshot,kSecondaryRegistrySlots);
     BUFFER(seen,(limits.records+31)/32); RECORD(rank); RECORD(done); RECORD(labelDirty);
-    RECORD(serial); RECORD(exclusion); RECORD(team); RECORD(shape); RECORD(flags);
+    RECORD(auditSerial); RECORD(exclusion); RECORD(team); RECORD(shape); RECORD(flags);
     RECORD(heading); RECORD(active); RECORD(adjust); RECORD(fixed);
     RECORD(mass); RECORD(inverse);
     BUFFER(first,limits.primary); BUFFER(span,limits.primary); BUFFER(accepted,limits.primary);
@@ -165,16 +169,10 @@ U ReservationBytes(const Limits& limits) {
     Arena descriptor{};
     return RoundedReservation(Layout(descriptor,nullptr,limits));
 }
-// The contact cursor is the one Job word every chunk increments concurrently. Both sides are padded by a
-// cache line's worth of bytes: a 4-byte aligned word shares its 64-byte line with at most 60 bytes on either
-// side, so no read-mostly Job field (counts, shift, phase, failure, ...) shares its line wherever the stack
-// places the Job.
-struct ContactCounter { B lead[60]; volatile LONG value; B tail[60]; };
-static_assert(sizeof(ContactCounter)==2*60+sizeof(LONG),"contact cursor owns its cache line");
 struct Job {
     U count, primaryCount, workCount, cells, shift, origin, maximum, chunkSize, chunks;
     U owner, mxcsr, phase, totalPairs;
-    ContactCounter contactCount;
+    volatile LONG contactCount;
     U auditCount,nativeQueries;
     volatile LONG auditVisits,changes;
     const U* inserted;
@@ -196,11 +194,17 @@ struct Job {
         U first,eligible,pairs,fences,tracker,writes,avoid,enemy,opaque,unsupported;
     } streamChunk[kChunks];
     U orderMiss[kChunks],rankHits[kChunks];
+    U mirrors[kChunks];
+    ULONGLONG membership[kChunks];
+    bool reciprocal,linked,permuted[kChunks];
+    bool project,direct;
+    U reused[kChunks],recomputed[kChunks],eligible[kChunks];
     bool stream,clean,prepareStream,nonPort[kChunks],enemyFence[kChunks],opaque[kChunks];
     // Contact-plan dispatch: accepted contacts of the stage (dense plan rows), contact-range
     // chunk count, per-chunk QPC occupancy ticks (plan_thread_us; GetThreadTimes is 15.6 ms
     // quanta) and per-chunk Predict calls (oracle seam ContactPlans).
     U acceptedTotal,planChunks,chunkPlanned[kChunks],chunkDeferred[kChunks];
+    U planRecord[kChunks+1],planOffset[kChunks+1];
     ULONGLONG chunkBusy[kChunks],chunkPlanEnd[kChunks];
     bool chunkWorker[kChunks+2],overlap,dense,validate,effects,fusedGather;
     unsigned short cw, headingBias;
@@ -301,10 +305,12 @@ U stallWords[StallWordCount],stageStalls[StallWordCount/2];
 U worstWords[WorstWordCount],stageRecord[WorstStride],stageInline[13],stageTick;
 U packetWords[PacketWordCount];
 U foldWords[FoldWordCount];
+U reciprocalWords[ReciprocalWordCount];
+U projectionWords[ProjectionWordCount];
 // Cost hints only. Packet lengths and stable outgoing prefixes are always
 // measured afresh. No remembered count can admit, skip or duplicate a row.
 constexpr U kBlock=64;
-U blockCost[131072/kBlock],previousPrimary;
+U blockCost[131072/kBlock],blockContacts[131072/kBlock],previousPrimary;
 volatile LONG diagnosticClaim;
 // Most recent stage's plan rows and Predict calls (ContactPlans); reset at every stage entry.
 U planRows,planPredicted;
@@ -445,49 +451,88 @@ void MarkCell(Job& j,U cell) {
         arena->badList[at]=cell;
     }
 }
-void Gather(Job& j,U i) {
+void CheckNodes(Job& j,U i,B* r,B* nodes,U l,U rgt,U t,U b) {
+    Arena& a=*arena;
+    U n=0;
+    for (U y=t;y<=b;++y) for (U x=l;x<=rgt;++x,++n) {
+        U cell=(y<<j.shift)+x; B* node=nodes+n*0x1c; U reason=0;
+        if (At<U>(node,0)!=8) reason=OwnType;
+        else if (At<U>(node,4)!=a.serial[i]) reason=OwnId;
+        else if (At<B*>(node,8)!=r+0x30) reason=OwnPayload;
+        else if (At<B*>(node,12)!=r) reason=OwnOwner;
+        else if (At<U*>(node,24)!=j.nativeCells+cell) reason=OwnCell;
+        if (reason) {
+            if (j.owned) { Diagnose(reason,i,node,cell); Fail(j,LayoutFallbacks); return; }
+            a.nativeRecord[i]=1; Diagnose(reason,i,node,cell);
+            MarkCell(j,cell); MarkCell(j,NodeCell(j,node));
+        }
+    }
+}
+void Gather(Job& j,U i,U& reused,U& recomputed) {
     Arena& a=*arena; B* r=a.rec[i];
     if (!j.owned) {
         a.auditLeft[i]=a.auditTop[i]=1; a.auditRight[i]=a.auditBottom[i]=0; // Empty inclusive rectangle.
         a.nativeRecord[i]=0;
     }
-    if (i<j.primaryCount) {
-        a.first[i]=a.span[i]=a.nativeRecord[i]=a.accepted[i]=a.shaped[i]=0;
+    if (!j.project) {
+        if (i<j.primaryCount)
+            a.first[i]=a.span[i]=a.nativeRecord[i]=a.accepted[i]=a.shaped[i]=0;
+        a.incomingCount[i]=0;
+        a.labelDirty[i]=0;
     }
-    a.incomingCount[i]=0; a.rank[i]=0xffffffffu;
+    a.rank[i]=0xffffffffu;
     // Owned CSR slots are positional: the merged registry slot must still hold the published record.
     if (j.owned && j.view->record[i]!=Address(r)) { Diagnose(OwnOwner,i,nullptr,0xffffffffu); Fail(j,LayoutFallbacks); return; }
     if (!r) {
-        a.active[i]=0;
+        a.active[i]=a.flags[i]=0;
         if (j.rows) j.rows[i]={};
         return;
     }
-    a.serial[i]=At<U>(r,0x2c); a.exclusion[i]=At<U>(r,0x3c);
-    if (a.serial[i]>=kntwr_contact::kAvoidSerialCap) {
+    const U serial=At<U>(r,0x2c);
+    a.exclusion[i]=At<U>(r,0x3c);
+    if (serial>=kntwr_contact::kAvoidSerialCap) {
         _InterlockedExchange(&j.terminal,1);
-        RefuseCapacity(j,CapacityRecordSerial,a.serial[i],kntwr_contact::kAvoidSerialCap-1,i); return;
+        RefuseCapacity(j,CapacityRecordSerial,serial,kntwr_contact::kAvoidSerialCap-1,i); return;
     }
-    a.flags[i]=At<U>(r,0x38); a.active[i]=At<B>(r,0x30);
+    const B active=At<B>(r,0x30);
+    const U flags=At<U>(r,0x38);
+    // Inactive records are never queries. The legacy target path also
+    // checks active==1 before consuming flags; projected targets use cell.
+    if (!j.project) {
+        a.auditSerial[i]=serial; a.active[i]=active;
+        a.flags[i]=active?flags:0;
+    }
     const B done=At<B>(r,0x40);
     if (!j.rows) a.done[i]=done;
-    a.labels[i]=At<U>(r,0x88); a.labelDirty[i]=0;
+    a.labels[i]=At<U>(r,0x88);
     U count=At<U>(r,0xac);
     // Identity/membership are validated; eligibility and numerics below are captured live.
     bool changed=j.owned && j.view->inserted[i]!=count;
-    if (j.owned && (j.view->serial[i]!=a.serial[i] || (changed && !j.repair))) {
-        Diagnose(j.view->serial[i]!=a.serial[i]?OwnId:OwnCoverage,i,nullptr,0xffffffffu);
+    if (j.owned && (j.view->serial[i]!=serial || (changed && !j.repair))) {
+        Diagnose(j.view->serial[i]!=serial?OwnId:OwnCoverage,i,nullptr,0xffffffffu);
         Fail(j,LayoutFallbacks); return;
     }
     if (j.rows && !count) j.rows[i]={};
     if (!count) {
+        if (j.project) a.flags[i]=active ? flags&0x27 : 0;
         if (changed) a.incomingFirst[_InterlockedIncrement(&j.changes)-1]=i;
         return;
     }
     const U team=At<U>(r,0x44);
     const B adjust=At<B>(r,0x5c);
     if (!j.rows) { a.team[i]=team; a.adjust[i]=adjust; }
-    a.shape[i]=At<U>(r,0x60);
-    a.fixed[i]=At<B>(r,0x66); a.heading[i]=At<uint16_t>(r,0x64);
+    const U shape=At<U>(r,0x60);
+    const B fixed=At<B>(r,0x66);
+    if (j.project) {
+        // No independent active, fixed, or unshaped metadata columns. A
+        // nonzero active byte admits a query, but only 1 admits a target.
+        a.flags[i]=(active ? flags&0x27 : 0) | (fixed ? kFixedAny : 0) |
+                   (fixed==1 ? kFixedOne : 0) | (shape ? kHasShape : 0);
+    } else a.fixed[i]=fixed;
+    if (!j.project || shape) {
+        a.shape[i]=shape;
+        a.heading[i]=At<uint16_t>(r,0x64);
+    }
     float x=At<float>(r,0x48), y=At<float>(r,0x4c), z=At<float>(r,0x50);
     float extent=At<float>(r,0x54), baseRadius=At<float>(r,0x58);
     a.mass[i]=At<float>(r,0x68); a.inverse[i]=At<float>(r,0x6c);
@@ -506,12 +551,25 @@ void Gather(Job& j,U i) {
         a.auditX[i]=x; a.auditY[i]=y; a.auditZ[i]=z;
         a.auditExtent[i]=extent; a.auditRadius[i]=baseRadius;
     }
-    float radius=adjust==1 ? Add(baseRadius,j.bump) : baseRadius;
-    U l=Cell(Sub(x,radius),j), rgt=Cell(Add(x,radius),j);
-    U t=Cell(Sub(z,radius),j), b=Cell(Add(radius,z),j);
     B* nodes=At<B*>(r,0xa8);
-    if (l>rgt || t>b || count>At<U>(r,0xb0) ||
-        static_cast<ULONGLONG>(rgt-l+1)*(b-t+1)!=count) {
+    const U cap=At<U>(r,0xb0);
+    U l,rgt,t,b;
+    // The incremental publication already rounded this exact pose with
+    // the same grid, bump and FP controls. It never authorizes node memory;
+    // the live header audit below runs for every inserted row.
+    const bool reuse=j.project && !changed && j.view->sig_bump[i]==U(adjust==1) &&
+        j.view->sig_nodes[i]==Address(nodes) && j.view->sig_cap[i]==cap && nodes;
+    if (reuse) {
+        l=a.left[i]; rgt=a.right[i]; t=a.top[i]; b=a.bottom[i];
+        ++reused;
+    } else {
+        float radius=adjust==1 ? Add(baseRadius,j.bump) : baseRadius;
+        l=Cell(Sub(x,radius),j); rgt=Cell(Add(x,radius),j);
+        t=Cell(Sub(z,radius),j); b=Cell(Add(radius,z),j);
+        ++recomputed;
+    }
+    if (l>rgt || t>b || rgt>j.maximum || b>j.maximum || count>cap ||
+        (rgt-l+1)*(b-t+1)!=count) {
         if (j.owned) { Diagnose(OwnCoverage,i,nodes,0xffffffffu); Fail(j,LayoutFallbacks); return; }
         a.nativeRecord[i]=1; Diagnose(OwnCoverage,i,nodes,NodeCell(j,nodes));
         // A lagging/mismatched geometry snapshot must not hide contacts in its actual native cells.
@@ -519,7 +577,7 @@ void Gather(Job& j,U i) {
         return;
     }
     if (j.rows) {
-        const U mask=a.active[i]==1 ? a.flags[i]&7 : 0;
+        const U mask=active==1 ? flags&7 : 0;
         const U packed=l|(t<<10)|(mask<<20)|(adjust==1?kAdjusted:0)|(done?kDone:0);
         j.rows[i]={x,z,baseRadius,packed,0xffffffffu,team};
         // Compact rows retire the team and adjustment columns. Capture the
@@ -527,7 +585,7 @@ void Gather(Job& j,U i) {
         if (j.fold) { j.vx[i]=At<float>(r,0x80); j.vz[i]=At<float>(r,0x84); }
     }
     // The published inclusive bounds must equal the live geometry, or the borrowed CSR is stale.
-    if (j.owned && (j.view->left[i]!=l || j.view->right[i]!=rgt || j.view->top[i]!=t || j.view->bottom[i]!=b)) {
+    if (j.owned && !reuse && (j.view->left[i]!=l || j.view->right[i]!=rgt || j.view->top[i]!=t || j.view->bottom[i]!=b)) {
         if (!j.repair) { Diagnose(OwnCoverage,i,nodes,0xffffffffu); Fail(j,LayoutFallbacks); return; }
         changed=true;
     }
@@ -539,21 +597,7 @@ void Gather(Job& j,U i) {
     if (!j.owned || changed) {
         a.auditLeft[i]=l; a.auditRight[i]=rgt; a.auditTop[i]=t; a.auditBottom[i]=b;
     }
-    U n=0;
-    for (U y=t;y<=b;++y) for (U x=l;x<=rgt;++x,++n) {
-        U cell=(y<<j.shift)+x; B* node=nodes+n*0x1c; U reason=0;
-        if (At<U>(node,0)!=8) reason=OwnType;
-        else if (At<U>(node,4)!=a.serial[i]) reason=OwnId;
-        else if (At<B*>(node,8)!=r+0x30) reason=OwnPayload;
-        else if (At<B*>(node,12)!=r) reason=OwnOwner;
-        else if (At<U*>(node,24)!=j.nativeCells+cell) reason=OwnCell;
-        if (reason) {
-            // Owned mode has no record-local native query: any inconsistent own node is stale topology.
-            if (j.owned) { Diagnose(reason,i,node,cell); Fail(j,LayoutFallbacks); return; }
-            a.nativeRecord[i]=1; Diagnose(reason,i,node,cell);
-            MarkCell(j,cell); MarkCell(j,NodeCell(j,node));
-        }
-    }
+    CheckNodes(j,i,r,nodes,l,rgt,t,b);
 }
 // Phase B selection and packet numerics consume one immutable dispatch snapshot.
 struct Input {
@@ -577,7 +621,7 @@ struct Input {
     COLLIDE_INPUT(inverse,float,inverse,0x6c)
 #undef COLLIDE_INPUT
 };
-struct PacketCursor { U next,end,rejected; };
+struct PacketCursor { U next,end,rejected,mirrors; };
 template<bool Compact> __forceinline U MakePacket(Job& j,PacketCursor& cursor,U i,U s,U cell,U querySerial) {
     Arena& a=*arena; Input r={i}, n={s};
     if (!Compact && ((n.active()!=1) | (r.exclusion()==a.serial[s]) | (n.exclusion()==querySerial))) return 0xffffffffu;
@@ -606,14 +650,18 @@ template<bool Compact> __forceinline U MakePacket(Job& j,PacketCursor& cursor,U 
     float dy=Sub(r.y(),n.y());
     if (!Greater(Greater(0,dy)?r.extent():n.extent(),Abs(dy))) return 0xffffffffu;
     // With two null shapes the original leaf returns zero without touching the threshold.
-    if (r.shape() | n.shape()) {
+    const U shapeR=j.project && !(r.flags()&kHasShape)?0:r.shape();
+    const U shapeS=j.project && !(n.flags()&kHasShape)?0:n.shape();
+    if (shapeR | shapeS) {
         ++a.shaped[i];
         using Radius = unsigned char (__cdecl*)(float*,U,U,float,float,float,float,U,U);
-        if (reinterpret_cast<Radius>(V(0x81a670))(&threshold,r.shape(),n.shape(),dx,dz,rr,rs,r.heading(),n.heading()) &&
+        // 81A6B1, 81A712 and 81A738 consume a heading only for a non-null shape.
+        if (reinterpret_cast<Radius>(V(0x81a670))(&threshold,shapeR,shapeS,dx,dz,rr,rs,
+                shapeR?r.heading():0,shapeS?n.heading():0) &&
             !Greater(threshold,distance)) return 0xffffffffu;
     }
     if (cursor.next==cursor.end) {
-        cursor.next=static_cast<U>(_InterlockedExchangeAdd(&j.contactCount.value,static_cast<LONG>(j.tile)));
+        cursor.next=static_cast<U>(_InterlockedExchangeAdd(&j.contactCount,static_cast<LONG>(j.tile)));
         cursor.end=cursor.next+j.tile;
     }
     U index=cursor.next++;
@@ -628,7 +676,7 @@ template<bool Compact> __forceinline U MakePacket(Job& j,PacketCursor& cursor,U 
     if (index>=j.packetSlots) return 0xffffffffu;
     Packet& p=a.packets[index]; p.other=s;
     float weight=Mul(r.inverse(),n.mass());
-    if (n.fixed()==1) weight=j.one;
+    if (j.project ? (n.flags()&kFixedOne)!=0 : n.fixed()==1) weight=j.one;
     else if (different) {
         if (Compact?j.rows[i].adjusted():r.adjust()==1) weight=Mul(weight,j.weightR);
         if (Compact?j.rows[s].adjusted():n.adjust()==1) weight=Mul(weight,j.weightS);
@@ -663,10 +711,10 @@ bool AccountCandidates(Job& j,U& total,U count,U reason,U record,U detail) {
 // streams each query once in parallel. Compile-time selection adds no per-pair indirect call.
 // `tally`: rebuild = BFS queue length; packet = candidate total of the calling chunk only (its sole writer),
 // bounded by kPairs; every owner addition is checked before it can wrap.
-template<bool Rebuild,bool Compact=false> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* cursor=nullptr) {
+template<bool Rebuild,bool Compact=false,bool Reciprocal=false> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* cursor=nullptr) {
     Arena& a=*arena;
     if (!Rebuild) a.first[i]=kNoPacket;
-    if (!a.rec[i] || !a.active[i] || !(a.flags[i]&3) || a.nativeRecord[i] ||
+    if (!a.rec[i] || !(a.flags[i]&3) || a.nativeRecord[i] ||
         (j.owned && !j.inserted[i])) { a.span[i]=0; return true; }
     U epoch=0;
     U* stamps=nullptr;
@@ -696,8 +744,12 @@ template<bool Rebuild,bool Compact=false> bool Enumerate(Job& j,U chunk,U i,U& t
         const U key=x|(y<<10);
         for (U n=first;n<last;++n) {
             U s=occupant[n];
-            if (s>=j.count) { Fail(j,LayoutFallbacks); a.span[i]=0; return false; }
-            if (s==i) continue;
+            // Gather already checked every borrowed occupant, and RepairView
+            // admits only audited live slots. With registry ranks, a ranked
+            // lower slot owns both visits. Holes and unranked destinations
+            // are never queried, so still test those in either direction.
+            if (!Reciprocal && s>=j.count) { Fail(j,LayoutFallbacks); a.span[i]=0; return false; }
+            if (Reciprocal ? (s<=i && a.rank[s]!=kEnd) : s==i) continue;
             if (Compact) {
                 if ((key^j.rows[s].cell)&axes) continue;
             } else if (j.owned) {
@@ -709,14 +761,20 @@ template<bool Rebuild,bool Compact=false> bool Enumerate(Job& j,U chunk,U i,U& t
                 if (stamps[s]==epoch) continue;
                 stamps[s]=epoch;
             }
-            if (++count>kPairs) { RefuseCapacity(j,CapacityQueryPairs,count,kPairs,i,chunk); return false; }
+            if (Reciprocal) {
+                // Both rectangles have the same first shared cell. Account
+                // the reverse even if the forward packet fails eligibility.
+                const U mirror=j.rows[s].rank!=kEnd;
+                cursor->mirrors+=mirror;
+                count+=1+mirror;
+            } else if (++count>kPairs) { RefuseCapacity(j,CapacityQueryPairs,count,kPairs,i,chunk); return false; }
             if (Rebuild) {
                 if (!Enqueue(j,j.fullIdentity?s:(a.serial[s]&0xffff),tally)) return false;
             } else {
                 // Count even ineligible/rejected candidates, but never allocate storage for them.
-                const bool reject=Compact?((j.rows[s].cell&kDone)!=0 || j.rows[s].rank<a.rank[i]):
+                const bool reject=Compact?((j.rows[s].cell&kDone)!=0 || (!Reciprocal && j.rows[s].rank<a.rank[i])):
                     (a.done[s] || a.rank[s]<a.rank[i]);
-                if (a.rank[i]==0xffffffffu || reject) { ++cursor->rejected; continue; }
+                if ((!Reciprocal && a.rank[i]==0xffffffffu) || reject) { ++cursor->rejected; continue; }
                 U index=MakePacket<Compact>(j,*cursor,i,s,n,a.serial[i]);
                 if (j.failure) return false;
                 if (index==0xffffffffu) continue;
@@ -724,6 +782,7 @@ template<bool Rebuild,bool Compact=false> bool Enumerate(Job& j,U chunk,U i,U& t
                 else a.packets[previous].flags=(a.packets[previous].flags&kPacketFlagMask)|(index<<2);
                 previous=index;
                 ++a.accepted[i];
+                if (j.linked && !j.project) _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&a.incomingCount[s]));
             }
         }
     }
@@ -741,10 +800,18 @@ void Reduce(Job& j,U i) {
         const Packet& p=a.packets[a.outgoing[a.acceptedFirst[i]+n]];
         x=Sub(x,p.px); z=Sub(z,p.pz); ax=Add(ax,Abs(p.px)); az=Add(az,Abs(p.pz));
     }
-    for (U n=0;n<a.incomingCount[i];++n) {
-        const Packet& p=a.packets[a.incoming[a.incomingFirst[i]+n]];
+    const auto add=[&](U packet) {
+        const Packet& p=a.packets[packet];
         x=Add(x,p.nx); z=Add(z,p.nz); ax=Add(ax,Abs(p.nx)); az=Add(az,Abs(p.nz));
-    }
+    };
+    if (j.project && j.linked) {
+        // The last ordinal + 1 identifies both the tail and a nonempty chain.
+        const U tail=a.incomingCount[i];
+        if (tail) for (U n=a.incomingFirst[i];;n=a.incoming[n]) {
+            add(a.outgoing[n]);
+            if (n+1==tail) break;
+        }
+    } else for (U n=0;n<a.incomingCount[i];++n) add(a.incoming[a.incomingFirst[i]+n]);
     if (j.fold) {
         At<float>(r,0x70)=x; At<float>(r,0x74)=z;
         At<float>(r,0x78)=ax; At<float>(r,0x7c)=az;
@@ -766,25 +833,34 @@ ULONGLONG ChunkPrefix(const Job& j,U chunk,U chunks,ULONGLONG total) {
 }
 // Split the dense record-order prefix sum by contacts, not records: melee runs cluster.
 U PlanStart(const Job& j,U chunk) {
+    if (j.linked) return j.planOffset[chunk];
     return static_cast<U>(ChunkPrefix(j,chunk,j.planChunks,j.acceptedTotal));
 }
 void PlanRange(Job& j,U chunk) {
     Arena& a=*arena;
     U at=PlanStart(j,chunk),end=PlanStart(j,chunk+1);
     if (at>=end) return;
-    U i=static_cast<U>(std::upper_bound(a.acceptedFirst,a.acceptedFirst+j.primaryCount,at)-a.acceptedFirst)-1;
+    U i=j.linked ? j.planRecord[chunk] :
+        static_cast<U>(std::upper_bound(a.acceptedFirst,a.acceptedFirst+j.primaryCount,at)-a.acceptedFirst)-1;
     // Use a private sparse range so the owner need not rescan unframed contacts.
     U* rows=j.sparse+at;
     U planned=0,deferred=0;
     bool nonPort=false,enemyFence=false,opaque=false;
+    // In slot order these are exactly the final callback ordinals. Emit
+    // directly from the two live pointers instead of decoding the outgoing
+    // links and registry again during the label pass.
+    U front=at,back=end,writes=0,avoid=0;
     for (;at<end && !j.failure;++i) {
-        U last=(std::min)(a.acceptedFirst[i]+a.accepted[i],end);
+        U last=j.linked ? at+a.accepted[i] : (std::min)(a.acceptedFirst[i]+a.accepted[i],end);
         if (at>=last) continue;
-        if (!a.nativeRecord[i] && a.active[i] && (a.flags[i]&3)) {
+        if (!a.nativeRecord[i] && (a.flags[i]&3)) {
             B* r=a.rec[i];
+            U packet=a.first[i];
             for (U n=at;n<last;++n) {
                 auto& plan=a.plans[n];
-                U other=a.packets[a.outgoing[n]].other;
+                const Packet& pair=a.packets[j.linked?packet:a.outgoing[n]];
+                U other=pair.other;
+                if (j.linked) packet=pair.flags>>2;
                 kntwr_contact::Predict(*j.contact,plan,r,a.rec[other],j.overlap);
                 if ((j.effects || j.prepareStream) && plan.kind==kntwr_contact::KindDiffTeam)
                     kntwr_contact::PredictEnemyArm(*j.contact,plan,r,a.rec[other]);
@@ -792,6 +868,15 @@ void PlanRange(Job& j,U chunk) {
                 if (plan.kind==kntwr_contact::KindDiffTeam)
                     enemyFence|=!(plan.flags&kntwr_contact::FlagEnemyArm);
                 else if (plan.kind!=kntwr_contact::KindPort) opaque=true;
+                if (j.direct) {
+                    using namespace kntwr_contact;
+                    if (plan.kind==KindDiffTeam) batch.pending[--back]={&plan,r,a.rec[other]};
+                    else {
+                        batch.pending[front++]={&plan,r,a.rec[other]};
+                        avoid+=(plan.flags&FlagAvoid)!=0;
+                        writes+=!(plan.flags&FlagAvoid) && (plan.flags&(FlagWriteR|FlagWriteS));
+                    }
+                }
                 if (plan.kind==kntwr_contact::KindDeferred) {
                     // The unfinished row holds registry slots until Predict replaces it.
                     plan.keyR=i; plan.keyS=other;
@@ -801,6 +886,11 @@ void PlanRange(Job& j,U chunk) {
             planned+=last-at;
         }
         at=last;
+    }
+    if (j.direct) {
+        auto& out=j.streamChunk[chunk];
+        out.fences=end-back; out.writes=writes; out.avoid=avoid;
+        out.tracker=front-j.planOffset[chunk]-writes-avoid;
     }
     j.nonPort[chunk]=nonPort;
     j.enemyFence[chunk]=enemyFence;
@@ -844,7 +934,8 @@ void BuildStream(Job& j,U chunk,U start,U end) {
     Arena& a=*arena;
     auto& out=j.streamChunk[chunk];
     U at=out.first;
-    for (U n=start;n<end && n<j.workCount;++n) {
+    if (j.direct) at+=out.tracker+out.writes+out.avoid;
+    else for (U n=start;n<end && n<j.workCount;++n) {
         const U i=a.order[n],first=a.acceptedFirst[i];
         for (U p=first;p<first+a.accepted[i];++p) {
             const auto& plan=a.plans[p];
@@ -915,7 +1006,14 @@ void Body(Job& j,U chunk) {
         for (U n=start;n<end && !j.failure;++n) AuditCell(j,a.occupied[n]);
         return;
     }
-    if (j.phase==ContactPlanPhase) { PlanRange(j,chunk); return; }
+    if (j.phase==ContactPlanPhase) {
+        if (j.linked && j.prepareStream && !j.direct) {
+            const U start=chunk*j.chunkSize;
+            CountStream(j,chunk,start,(std::min)(start+j.chunkSize,j.count));
+        }
+        PlanRange(j,chunk);
+        return;
+    }
     U start=chunk*j.chunkSize,end=(std::min)(start+j.chunkSize,j.count);
     if (j.prepareStream && j.phase==(j.fold?IncomingFillPhase:ReducePhase)) CountStream(j,chunk,start,end);
     if (j.balanced && (j.phase==PacketPhase || j.phase==IncomingFillPhase)) {
@@ -938,25 +1036,35 @@ void Body(Job& j,U chunk) {
     // Packet publishes per-chunk totals. Incoming expands the chunk prefix
     // directly into the dense outgoing list, including zero-contact records.
     U pairs=0,shaped=0,contacts=j.phase==IncomingFillPhase?j.chunkContacts[chunk]:0;
-    U hits=0,cost=0;
+    U hits=0,cost=0,blockCount=0;
+    U reused=0,recomputed=0,eligible=0;
+    if (j.phase==GatherPhase && j.project && start<end) {
+        const U bytes=(end-start)*sizeof(U);
+        memset(a.incomingCount+start,0,bytes);
+        memset(a.labelDirty+start,0,end-start);
+        memset(a.nativeRecord+start,0,bytes);
+        if (start<j.primaryCount) {
+            const U primaryBytes=((std::min)(end,j.primaryCount)-start)*sizeof(U);
+            memset(a.accepted+start,0,primaryBytes);
+            memset(a.shaped+start,0,primaryBytes);
+        }
+    }
+    ULONGLONG membership=0;
+    bool permuted=false;
     PacketCursor cursor{};
     for (U i=start;i<end && !j.failure;++i) {
         // Query metadata is primary-sized; secondary registry records are destinations only.
         if (i>=j.primaryCount && (j.phase==NativeClassifyPhase ||
             j.phase==PacketPhase || j.phase==IncomingFillPhase)) continue;
-        if ((j.phase==GatherPhase || j.phase==CommitPhase || j.phase==LabelCommitPhase) && i+8<end && a.rec[i+8]) {
-            _mm_prefetch(reinterpret_cast<const char*>(a.rec[i+8]+0x40),_MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(a.rec[i+8]+0x80),_MM_HINT_T0);
-        }
         if (j.phase==GatherPhase) {
-            Gather(j,i);
+            Gather(j,i,reused,recomputed);
             // For complete full-ID rebuilds the registry is already a unique
             // permutation. Assign both directions in the same gather chunk;
             // the old work vector is output-only until numeric admission.
             if (j.slotOrder && i<j.primaryCount) {
                 if (!a.rec[i]) { Fail(j,LayoutFallbacks); return; }
                 a.order[i]=i;
-                if (a.active[i] && (a.flags[i]&3)) a.rank[i]=i;
+                if ((a.flags[i]&3)) a.rank[i]=i;
             }
             // The previous scatter cursor is an inverse-rank hint only. Check
             // against today's work pointer, not an order slot another lane writes.
@@ -964,20 +1072,30 @@ void Body(Job& j,U chunk) {
                 const U n=a.incomingCursor[i];
                 if (n<j.workCount && j.work[n]==Address(a.rec[i])) {
                     ++hits;
-                    if (a.active[i] && (a.flags[i]&3)) a.rank[i]=n;
+                    if ((a.flags[i]&3)) a.rank[i]=n;
                 }
             }
-            if (j.rows) j.rows[i].rank=a.rank[i];
+            if (j.rows) {
+                j.rows[i].rank=a.rank[i];
+                if (a.rec[i]) membership+=j.view->inserted[i];
+                if (!j.rebuild && i<j.workCount && a.order[i]!=i) permuted=true;
+            }
         }
         else if (j.phase==PacketPhase) {
             if (a.nativeRecord[i]) continue;
-            if (j.rows) Enumerate<false,true>(j,chunk,i,pairs,&cursor);
+            if (j.reciprocal) {
+                eligible+=a.rank[i]!=kEnd;
+                Enumerate<false,true,true>(j,chunk,i,pairs,&cursor);
+            }
+            else if (j.rows) Enumerate<false,true>(j,chunk,i,pairs,&cursor);
             else Enumerate<false>(j,chunk,i,pairs,&cursor);
             if (j.balanced) {
                 cost+=2+a.span[i]+4*a.accepted[i];
+                blockCount+=a.accepted[i];
                 if ((i+1)%kBlock==0 || i+1==j.primaryCount) {
                     blockCost[i/kBlock]=cost;
-                    cost=0;
+                    blockContacts[i/kBlock]=blockCount;
+                    cost=blockCount=0;
                 }
             }
             if (!binding.no_stream) {
@@ -996,7 +1114,7 @@ void Body(Job& j,U chunk) {
                 if (index>=j.packetSlots) { Fail(j,LayoutFallbacks); return; }
                 const Packet& packet=a.packets[index];
                 a.outgoing[at++]=index;
-                _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&a.incomingCount[packet.other]));
+                if (!j.linked || j.project) _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&a.incomingCount[packet.other]));
                 index=packet.flags>>2;
             }
             if (index!=kNoPacket) { Fail(j,LayoutFallbacks); return; }
@@ -1014,23 +1132,63 @@ void Body(Job& j,U chunk) {
                 if (a.badCell[(y<<j.shift)+x]) a.nativeRecord[i]=1;
         }
     }
-    if (j.phase==GatherPhase) j.rankHits[chunk]=hits;
+    if (j.phase==GatherPhase) {
+        if (j.project) {
+            j.reused[chunk]=reused;
+            j.recomputed[chunk]=recomputed;
+        }
+        j.rankHits[chunk]=hits;
+        j.membership[chunk]=membership;
+        j.permuted[chunk]=permuted;
+    }
     // One store per chunk, read by the owner only after the dispatch barrier.
     if (j.phase==PacketPhase) {
         j.chunkPairs[chunk]=pairs;
+        j.eligible[chunk]=eligible;
         j.chunkContacts[chunk]=contacts;
         j.chunkShaped[chunk]=shaped;
         j.unused[chunk]=cursor.end-cursor.next;
-        j.rankRejects[chunk]=cursor.rejected;
+        j.rankRejects[chunk]=cursor.rejected+cursor.mirrors;
+        j.mirrors[chunk]=cursor.mirrors;
     }
 }
 void Scatter(const Job& j) {
+    if (j.project && j.linked) {
+        // One writer walks the already-ordered links. Use dense outgoing
+        // ordinals (not packet tile addresses) as next links, so neither
+        // per-contact atomic counts nor a registry-wide prefix is needed.
+        Arena& a=*arena;
+        U at=0;
+        for (U i=0;i<j.primaryCount;++i) {
+            a.acceptedFirst[i]=at;
+            for (U n=a.first[i];n!=kNoPacket;n=a.packets[n].flags>>2) {
+                const U target=a.packets[n].other;
+                U& tail=a.incomingCount[target];
+                if (tail) a.incoming[tail-1]=at;
+                else a.incomingFirst[target]=at;
+                a.outgoing[at]=n;
+                tail=++at;
+            }
+        }
+        return;
+    }
     U incoming=0;
     for (U i=0;i<j.count;++i) {
         arena->incomingFirst[i]=arena->incomingCursor[i]=incoming;
         incoming+=arena->incomingCount[i];
     }
     // Stable record/candidate order, independent of packet allocation/worker completion.
+    if (j.linked) {
+        U at=0;
+        for (U i=0;i<j.primaryCount;++i) {
+            arena->acceptedFirst[i]=at;
+            for (U n=arena->first[i];n!=kNoPacket;n=arena->packets[n].flags>>2) {
+                arena->outgoing[at++]=n;
+                arena->incoming[arena->incomingCursor[arena->packets[n].other]++]=n;
+            }
+        }
+        return;
+    }
     for (U n=0;n<j.acceptedTotal;++n) {
         U index=arena->outgoing[n],other=arena->packets[index].other;
         arena->incoming[arena->incomingCursor[other]++]=index;
@@ -1194,7 +1352,7 @@ void AuditCell(Job& j,U cell) {
 // membership census/storage, not the deduplicated logical candidate ceiling.
 bool NativeNeighbors(Job& j,U i,U* queued) {
     Arena& a=*arena; B* r=a.rec[i]; a.span[i]=0;
-    if (!j.rebuild || !r || !a.active[i] || !(a.flags[i]&3)) return true;
+    if (!j.rebuild || !r || !(a.flags[i]&3)) return true;
     memset(a.scratch,0,0x2004);
     U visits=0,count=0,nodes=At<U>(r,0xac); B* base=At<B*>(r,0xa8);
     for (U n=0;n<nodes;++n) {
@@ -1396,7 +1554,7 @@ bool RepairView(Job& j) {
 // estimate for each 64-record tile. The prefix is a scheduling hint only.
 void BalancePackets(Job& j) {
     const U blocks=(j.primaryCount+kBlock-1)/kBlock;
-    j.balanced=!binding.no_tail && j.owned && blocks>=j.chunks*2;
+    j.balanced=!binding.no_tail && j.owned && blocks>=j.chunks;
     ++tailWords[j.balanced?BalanceUses:BalanceFallbacks];
     if (!j.balanced) return;
     ULONGLONG total=0;
@@ -1489,21 +1647,15 @@ bool Prepare(Job& j,void* manager) {
         j.inserted=j.view->inserted;
         j.repair=j.fullIdentity && !binding.no_tail;
     }
-    // Validate the borrowed extent before any chunk follows its occupant array.
     U members=0;
-    if (j.owned) {
-        for (U i=0;i<j.count;++i) {
-            const U count=arena->rec[i]?j.view->inserted[i]:0;
-            if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
-            members+=count;
-        }
-        if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
-    }
     phaseWords[RegistryUs]+=Micros(registryStart);
     ownerClock.Next(OwnerOther);
     j.fusedGather=j.owned && !binding.no_fused_gather;
     if (j.fusedGather && !binding.no_packet_rows && kLanes>=2 && (j.mxcsr&0x1f80)==0x1f80) {
         j.rows=reinterpret_cast<PacketRow*>(arena->sum70);
+        j.project=!binding.no_projection && j.view->sig_nodes && j.view->sig_cap && j.view->sig_bump &&
+            j.view->cw==j.cw && j.view->mxcsr==(j.mxcsr&0xffc0u) &&
+            !memcmp(&j.bump,&j.view->bump_bits,sizeof(float));
         j.fold=!binding.no_fold && !binding.no_dense_redistribution && !binding.no_stream &&
             binding.contact_mode==kntwr_contact::ModeWorkers;
         j.vx=reinterpret_cast<float*>(arena->team);
@@ -1511,8 +1663,33 @@ bool Prepare(Job& j,void* manager) {
         // A native retry lazily clears both borrowed stamp lanes on first use.
         arena->epochs[0]=arena->epochs[1]=0xffffffffu;
     }
+    // Compact Gather only range-checks the bounded occupant IDs. The
+    // published counts are folded in the same chunks before enumeration.
+    const auto checkMembers=[&] {
+        for (U i=0;i<j.count;++i) {
+            const U count=arena->rec[i]?j.view->inserted[i]:0;
+            if (count>kMembers-members) { RefuseCapacity(j,CapacityTotalMemberships,members+count,kMembers,i); return false; }
+            members+=count;
+        }
+        if (members!=j.view->memberships) { Fail(j,LayoutFallbacks); return false; }
+        return true;
+    };
+    if (j.owned && !j.rows && !checkMembers()) return false;
+    arena->serial=j.project?j.view->serial:arena->auditSerial;
     Timing start=Begin(j); Dispatch(j,GatherPhase); End(j,start,GatherUs,GatherThreadUs);
     if (j.failure) return false;
+    if (j.rows) {
+        ULONGLONG total=0;
+        // An eligible slot sees at most kMembers visits. Doubling its
+        // accounting cannot overflow the per-query ceiling on this route.
+        j.reciprocal=!binding.no_reciprocal && !binding.no_stream && (!j.rebuild || j.slotOrder) &&
+            j.workCount==j.primaryCount && kPairs>=2*kMembers;
+        for (U c=0;c<j.chunks;++c) {
+            total+=j.membership[c];
+            if (j.permuted[c]) j.reciprocal=false;
+        }
+        if (total!=j.view->memberships && !checkMembers()) return false;
+    }
     start=Begin(j);
     if (j.owned) {
         if (!j.fusedGather) {
@@ -1590,7 +1767,7 @@ bool Prepare(Job& j,void* manager) {
             U slot=arena->order[n];
             if (Seen(slot)) { Fail(j,LayoutFallbacks); return false; }
             See(slot);
-            if (arena->active[slot] && (arena->flags[slot]&3)) {
+            if ((arena->flags[slot]&3)) {
                 arena->rank[slot]=n;
                 if (j.rows) j.rows[slot].rank=n;
                 if (arena->nativeRecord[slot]) ++j.nativeQueries;
@@ -1606,16 +1783,18 @@ bool Prepare(Job& j,void* manager) {
     phaseWords[RankUs]+=Micros(rankStart)-(words[RebuildUs]-beforeOrder);
     ownerClock.Next(OwnerFold);
     BalancePackets(j);
+    j.linked=j.reciprocal && j.balanced && j.fold && binding.workers;
     start=Begin(j); Dispatch(j,PacketPhase); End(j,start,PairsUs,PairsThreadUs); if (j.failure) return false;
     if (j.balanced) previousPrimary=j.primaryCount;
     // Fold the single-writer chunk totals before the dispatch-snapshot check and before any game write.
-    U measuredContacts=static_cast<U>(j.contactCount.value);
+    U measuredContacts=static_cast<U>(j.contactCount);
     pipelineWords[PacketReservations]+=measuredContacts/j.tile;
     if (j.chunks>kLanes) pipelineWords[ExtraChunks]+=j.chunks-kLanes;
     for (U n=0;n<j.chunks;++n) {
         if (!AccountCandidates(j,j.totalPairs,j.chunkPairs[n],CapacityGlobalPairFold,0xffffffffu,n)) return false;
         measuredContacts-=j.unused[n];
         pipelineWords[RankRejects]+=j.rankRejects[n];
+        reciprocalWords[ReverseOmitted]+=j.mirrors[n];
     }
     if (measuredContacts>kNoPacket) {
         j.terminal=1;
@@ -1660,7 +1839,24 @@ bool Prepare(Job& j,void* manager) {
         !binding.no_contact_validation_workers && (binding.workers || !binding.no_tail) && contacts>=2*kPlanGrain &&
         ULONGLONG(contacts)*sizeof(kntwr_contact::EffectRow)<=ULONGLONG(kMembers)*3*sizeof(float) &&
         ULONGLONG(contacts)*sizeof(kntwr_contact::EffectRun)<=ULONGLONG(kMembers)*3*sizeof(U);
-    Dispatch(j,IncomingFillPhase); if (j.failure) return false;
+    if (j.linked && j.fold && j.prepareStream) {
+        // Split at record boundaries, weighted by this stage's actual contacts.
+        // The links are immutable. Plan and redistribution consume them directly
+        // while Scatter publishes the stable dense lists for commit and replay.
+        const U blocks=(j.primaryCount+kBlock-1)/kBlock;
+        U block=0,prefix=0;
+        for (U c=1;c<j.chunks;++c) {
+            const U boundary=static_cast<U>(ChunkPrefix(j,c,j.chunks,contacts));
+            const U limit=blocks-(j.chunks-c);
+            do { prefix+=blockContacts[block++]; } while (block<limit && prefix<boundary);
+            j.planRecord[c]=block*kBlock;
+            j.planOffset[c]=prefix;
+        }
+        j.planOffset[j.chunks]=contacts;
+    } else {
+        Dispatch(j,IncomingFillPhase); if (j.failure) return false;
+        j.linked=false;
+    }
     if (!j.fold) {
         Scatter(j);
         Dispatch(j,ReducePhase);
@@ -1674,7 +1870,7 @@ bool Prepare(Job& j,void* manager) {
 }
 template<bool Dense> void Redistribute(Job& j,U i,const Packet& p) {
     Arena& a=*arena;
-    if ((Dense?a.fixed[p.other]:At<B>(a.rec[p.other],0x66)) ||
+    if ((Dense?(j.project ? a.flags[p.other]&kFixedAny : a.fixed[p.other]):At<B>(a.rec[p.other],0x66)) ||
         (!(p.flags&2) && !((Dense?a.flags[i]:At<U>(a.rec[i],0x38))&0x20))) return;
     float& rx=Dense?j.vx[i]:At<float>(a.rec[i],0x80);
     float& rz=Dense?j.vz[i]:At<float>(a.rec[i],0x84);
@@ -1708,6 +1904,11 @@ template<bool Dense> void RedistributePass(Job& j) {
     for (U n=0;n<j.workCount;++n) {
         U i=a.order[n];
         if (a.rank[i]==0xffffffffu) continue;
+        if (Dense && j.linked) {
+            for (U p=a.first[i];p!=kNoPacket;p=a.packets[p].flags>>2)
+                Redistribute<true>(j,i,a.packets[p]);
+            continue;
+        }
         for (U p=0;p<a.accepted[i];++p) {
             const Packet& packet=a.packets[a.outgoing[a.acceptedFirst[i]+p]];
             Redistribute<Dense>(j,i,packet);
@@ -1961,17 +2162,12 @@ void DrainPending(Job& j,bool& continued) {
 void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
     Arena& a=*arena; B* r=a.rec[i];
     ++words[Records];
-    if (!a.active[i] || !(a.flags[i]&3)) return;
+    if (!(a.flags[i]&3)) return;
     ++words[EligibleQueries];
     if (a.nativeRecord[i]) { ++words[NodeFallbacks]; NativeQuery(r); return; }
     words[Pairs]+=a.span[i];
     for (U n=0;n<a.accepted[i];++n) {
         const Packet& p=a.packets[a.outgoing[a.acceptedFirst[i]+n]];
-        if (n+4<a.accepted[i]) {
-            const Packet* next=&a.packets[a.outgoing[a.acceptedFirst[i]+n+4]];
-            _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(a.rec[next->other]),_MM_HINT_T0);
-        }
         B* s=a.rec[p.other];
         // Native-local queries need their original +40 progression. Only this cold mixed
         // path interleaves redistribution and callbacks; supported stages time whole passes.
@@ -2019,11 +2215,14 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
     if (j.nativeQueries) At<B>(r,0x40)=1;
 }
 void PrepareStream(Job& j) {
-    if (!j.prepareStream || !j.contact || !kntwr_contact::CanValidateOnWorkers(*j.contact)) return;
+    if (!j.prepareStream || !j.contact || !kntwr_contact::CanValidateOnWorkers(*j.contact)) {
+        j.direct=false;
+        return;
+    }
     bool enemy=false,opaque=false;
     j.clean=true;
     for (U c=0;c<j.planChunks;++c) {
-        if (j.chunkDeferred[c]) { j.clean=false; return; }
+        if (j.chunkDeferred[c]) { j.direct=j.clean=false; return; }
         if (j.nonPort[c]) j.clean=false;
         enemy|=j.enemyFence[c];
         opaque|=j.opaque[c];
@@ -2034,12 +2233,30 @@ void PrepareStream(Job& j) {
     if (!j.effects && !j.partition) return;
     if (j.partition) j.clean=true;
     j.stream=true;
+    if (j.direct && !j.clean) {
+        // A foreign or partially admitted enemy stream retains the old
+        // exact fence positions. No provisional row has been published.
+        j.direct=false;
+        for (U c=0;c<j.chunks;++c) {
+            j.streamChunk[c]={};
+            const U start=c*j.chunkSize;
+            CountStream(j,c,start,(std::min)(start+j.chunkSize,j.count));
+        }
+    }
     U first=0;
     for (U c=0;c<j.chunks;++c) {
         auto& out=j.streamChunk[c];
-        const U count=out.first;
-        out.first=first;
-        first+=count;
+        if (j.direct) {
+            out.first=j.planOffset[c];
+            // Only the totals are published. These independent partitions
+            // count every eligible query and every candidate exactly once.
+            out.eligible=j.eligible[c];
+            out.pairs=j.chunkPairs[c];
+        } else {
+            const U count=out.first;
+            out.first=first;
+            first+=count;
+        }
     }
     batch.pending=reinterpret_cast<kntwr_contact::EffectRow*>(arena->cellX);
     batch.runs=reinterpret_cast<kntwr_contact::EffectRun*>(arena->csr);
@@ -2136,7 +2353,9 @@ void Apply(Job& j) {
         CommitLabels(j);
     }
     if (contactStageOpen) {
-        j.planChunks=(std::max)(1u,(std::min)(kChunks,j.acceptedTotal/kPlanGrain));
+        j.planChunks=j.linked?j.chunks:(std::max)(1u,(std::min)(kChunks,j.acceptedTotal/kPlanGrain));
+        j.direct=j.project && j.linked && j.effects && j.prepareStream;
+        if (j.direct) batch.pending=reinterpret_cast<kntwr_contact::EffectRow*>(a.cellX);
         const U beforeRedistribute=words[RedistributeUs];
         ULONGLONG wall=Clock();
         Dispatch(j,ContactPlanPhase);
@@ -2190,6 +2409,7 @@ void Apply(Job& j) {
     bool continuedAfterFault=false; U contactIndex=0; Timing callbacks=Begin(j);
     ownerClock.Next(OwnerWalk);
     ++pipelineWords[j.stream?StreamUses:StreamFallbacks];
+    ++reciprocalWords[j.linked?LinkedUses:LinkedFallbacks];
     if (j.stream) {
         ApplyStream(j,continuedAfterFault);
         contactIndex=j.acceptedTotal;
@@ -2303,6 +2523,8 @@ U GuardedStage(void* manager,U stageFn,U queryFn,U freeFn,volatile U* guardCount
 U RebuildGuards() { return static_cast<U>(rebuildGuards); }
 void SamplePacket(U out[PacketWordCount]) { memcpy(out,packetWords,sizeof packetWords); }
 void SampleFold(U out[FoldWordCount]) { memcpy(out,foldWords,sizeof foldWords); }
+void SampleReciprocal(U out[ReciprocalWordCount]) { memcpy(out,reciprocalWords,sizeof reciprocalWords); }
+void SampleProjection(U out[ProjectionWordCount]) { memcpy(out,projectionWords,sizeof projectionWords); }
 bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
     memset(phaseWords,0,sizeof(phaseWords));
@@ -2314,6 +2536,8 @@ bool Start(const Binding& value) {
     memset(worstWords,0,sizeof worstWords);
     memset(packetWords,0,sizeof packetWords);
     memset(foldWords,0,sizeof foldWords);
+    memset(reciprocalWords,0,sizeof reciprocalWords);
+    memset(projectionWords,0,sizeof projectionWords);
     stageTick=0;
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
@@ -2473,6 +2697,15 @@ U StageImpl(void* manager,bool nativeOnly) {
     U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
     ++packetWords[job.rows && !job.failure?RowUses:RowFallbacks];
     ++foldWords[job.fold && !job.failure?FoldUses:FoldFallbacks];
+    ++reciprocalWords[job.reciprocal && !job.failure?ReciprocalUses:ReciprocalFallbacks];
+    ++projectionWords[job.project && !job.failure?ProjectionUses:ProjectionFallbacks];
+    if (job.project && !job.failure) {
+        for (U n=0;n<job.chunks;++n) {
+            projectionWords[ProjectedRecords]+=job.reused[n];
+            projectionWords[RecomputedRecords]+=job.recomputed[n];
+        }
+        if (job.direct) projectionWords[ProjectedPlans]+=job.acceptedTotal;
+    }
     if (job.fold && !job.failure) foldWords[FoldContacts]+=job.acceptedTotal;
     if (stageTick>=2502 && stageTick<=4001) {
         ++packetWords[MiddleStages];

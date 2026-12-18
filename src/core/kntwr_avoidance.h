@@ -111,6 +111,23 @@ struct GroupStats {
 };
 static GroupStats groupStats;
 static GroupWindow warmup;
+// --soldier-ordered only. Keep combinations, not just marginal totals:
+// an animation can be both running and a two-member group with no reserves.
+struct CombatStrata {
+    struct Sample { Q groups,ticks; } shape[65]; // 64: unknown virtual
+    Q limit[8]; // [group+28], last bin is >=7
+};
+static CombatStrata combatStrata[4];
+static bool combatTiming;
+static bool compactCombat;
+struct CombatTotals { U uses,fallbacks,unitHits,visits,repeated,original; };
+static CombatTotals combatTotals;
+inline void EnableCombat(bool selected) {
+    static constexpr Span spans[]={{0x66C3B0,0x254},{0x566A70,0x11C},{0x55AC40,0x18}};
+    static constexpr U reloc[]={0x66C436,0x66C480,0x66C48F,0x66C518,0x66C52E,0x66C5DA,0x66C5E6,0};
+    compactCombat=selected && authenticated && Verify(spans,_countof(spans),reloc,0xa760111fu);
+    combatTotals={};
+}
 static bool fastGroups;
 static void __fastcall PreparePairs(void*,U);
 inline GroupWindow& Window(U tick) {
@@ -139,6 +156,9 @@ inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWo
     trackerStats={};
     groupStats={};
     warmup={};
+    memset(combatStrata,0,sizeof combatStrata);
+    wchar_t diagnostic[2];
+    combatTiming=GetEnvironmentVariableW(L"KNTWR_SOLDIER_ORDERED",diagnostic,2)==1 && diagnostic[0]==L'1';
     fastGroups=false;
 }
 inline void EnableGroups(bool selected) {
@@ -497,6 +517,124 @@ inline Q* Refusal(U manager,U table) {
        At(group,0x14)!=V(0x624670) || At(group,0x18)!=V(0x672580)) return &refused.group_slots;
     return At(manager,0x88) ? &refused.pending : nullptr;
 }
+// 566A70 always rearms the unit timeout. 55AC40 is a pure getter; an
+// already active notification cannot reach the battle event virtual.
+inline void TouchUnit(U unit) {
+    if(At<Byte>(unit,0xC78+0xB4)) {
+        At<U>(unit,0xC78+0x10)=50;
+        ++combatTotals.unitHits;
+    } else Native<Method>(0x566A70)(unit+0xC78);
+}
+// 66E680. Visit the members in native order, once per distinct (host,other)
+// in this group. After a successful visit 52EDB0 exits at its bitmap test on
+// every repeat. Neither the unit notification nor a movement runs in this loop.
+inline bool CombatVisits(U group,bool full) {
+    using namespace kntwr_contact;
+    const U n=At(group,0x24);
+    if(n>5) return Native<Predicate>(0x66E680)(group)==1;
+    U hosts[5],seen[5]={},used=0;
+    Tracker trackers[5]={};
+    for(U i=0;i<n;++i) {
+        const U member=At(group,0x10+4*i),host=Native<U(__thiscall*)(U)>(0x664A50)(member);
+        if(host) {
+            U index=0;
+            while(index<used && hosts[index]!=host) ++index;
+            if(index==used) hosts[used++]=host;
+            auto& tracker=trackers[index];
+            for(U k=0;k<n;++k) if(k!=i) {
+                const U bit=1u<<k;
+                if(seen[index]&bit) { ++combatTotals.repeated; continue; }
+                const U other=At(group,0x10+4*k);
+                if(!At(other,0x1F0)) continue;
+                const Visit result=(tracker.address || BindTracker(tracker,host+0x74C,full)) ?
+                    TrackVisit(tracker,At(other,0x2C),member,other):Visit::Original;
+                if(result==Visit::Original) {
+                    Native<void(__thiscall*)(U,U,U)>(0x52EDB0)(host+0x74C,member,other);
+                    ++combatTotals.original;
+                } else if(result==Visit::Unit)
+                    PublishUnitPair(tracker.address,reinterpret_cast<void*>(member),reinterpret_cast<void*>(other));
+                seen[index]|=bit;
+                ++combatTotals.visits;
+            }
+        }
+        if(At(member,0x18) || At<Byte>(member,0xB4)==1 ||
+           (!At<Byte>(member,0xEC) && !At<Byte>(member,0x37A)) || At(member,0x224)==0x14) return true;
+    }
+    At<Method>(At(group),0x18)(group);
+    return false;
+}
+// Both live primary slots, the native animation, movement, reserve retirement
+// and event stay in their original order. Only the nested scans are shortened.
+inline bool CombatStep(U g,bool full) {
+    if(At<Byte>(g,0x3F4)==1) {
+        const U a=At(g,0x30),b=At(g,0x34);
+        const auto expired=Native<Byte(__thiscall*)(U,U)>(0x62F750);
+        if(At(a,0x44)!=At(b,0x44) && (expired(a,b)==1 || expired(b,a)==1)) return true;
+    }
+    const float step=At<float>(V(0x131A7B0));
+    const auto elapsed=_mm_add_ss(_mm_set_ss(At<float>(g,0xE0)),_mm_set_ss(step));
+    At<float>(g,0xE0)=_mm_cvtss_f32(_mm_min_ss(_mm_set_ss(At<float>(g,0x3E8)),elapsed));
+    if(Native<Predicate>(At(g,0x64)?0x6752E0:0x674FC0)(g)==1) return true;
+    At<Byte>(g,0x3EC)=0;
+    memcpy(reinterpret_cast<void*>(g+0xAC),reinterpret_cast<void*>(V(0x14D0850)),12);
+    for(U i=0;i<At(g,0x38);++i) {
+        const U member=At(g,0x30+4*i),unit=At(member,0x1F0);
+        if(unit) {
+            TouchUnit(unit);
+            At<Byte>(At(At(member,0x1F0),0x1E8),0x5F)=1;
+        }
+        At<float>(g,0xAC)+=At<float>(member,0x48);
+        At<float>(g,0xB0)=At<float>(member,0x4C)+At<float>(g,0xB0);
+        At<float>(g,0xB4)=At<float>(member,0x50)+At<float>(g,0xB4);
+    }
+    const float inv=At<float>(V(0x1318048))/float(At(g,0x38));
+    At<float>(g,0xAC)*=inv; At<float>(g,0xB0)*=inv; At<float>(g,0xB4)*=inv;
+    for(U i=0;i<At(g,0x48);++i)
+        if(const U unit=At(At(g,0x3C+4*i),0x1F0)) TouchUnit(unit);
+    if(CombatVisits(g,full)) return true;
+    if(At<Byte>(g,0x9C)==1 && !At<Byte>(g,0x9E) &&
+       float(At(At(At(g,4),8),0x58))*step>=At<float>(g,0xA4)) Native<Method>(0x62E2A0)(g);
+    return false;
+}
+inline void ActiveCombat(U manager,U tick) {
+    const bool full=kntwr_query_identity::FullSerials();
+    CombatStrata& sample=combatStrata[tick>=4002 ? 3 : tick>=2502 ? 2 : tick>=1002 ? 1 : 0];
+    // 6792B0 reloads both vector and count after the release virtual.
+    U& count=At(manager,0x74);
+    for(U i=count-1;i<count;--i) {
+        const U group=At<U*>(manager,0x78)[i],table=At(group);
+        U mask=64;
+        if(combatTiming && table==V(0x1334250)) {
+            mask=(At(group,0x64)!=0) | ((At<Byte>(group,0x9C)!=0)<<1) |
+                 ((At(group,0x38)==2)<<2) | ((At(group,0x48)==0)<<3) |
+                 ((At<Byte>(group,0x3F4)==1)<<4) | ((At<Byte>(group,0x3EE)!=0)<<5);
+            const U limit=At(group,0x28);
+            ++sample.limit[limit<7 ? limit : 7];
+        }
+        const Q begin=combatTiming?Now():0;
+        const bool direct=compactCombat && table==V(0x1334250) && At(table,0xC)==V(0x66C3B0) && At(group,0x38)==2;
+        if(direct) ++combatTotals.uses; else ++combatTotals.fallbacks;
+        if(direct ? CombatStep(group,full) : At<Predicate>(table,0xC)(group)==1) {
+            At<WithMember>(At(manager),0xC)(manager,group);
+            U* groups=At<U*>(manager,0x78);
+            groups[i]=groups[count-1];
+            --count;
+        }
+        if(combatTiming) {
+            sample.shape[mask].ticks+=Now()-begin;
+            ++sample.shape[mask].groups;
+        }
+    }
+}
+inline void SnapshotCombat(volatile U* words) {
+    const U before=sequence;
+    if(before&1) return;
+    _ReadWriteBarrier();
+    CombatStrata copy[4];
+    memcpy(copy,combatStrata,sizeof copy);
+    _ReadWriteBarrier();
+    if(before==sequence) memcpy(const_cast<U*>(words),copy,sizeof copy);
+}
 inline bool Combat(U manager,U tick) {
     if(!fastGroups) return false;
     ++sequence;
@@ -521,7 +659,7 @@ inline bool Combat(U manager,U tick) {
     window.c8Pairs+=count;
     window.c8Groups+=At(manager,0x74);
     const Q active=Now();
-    Native<Method>(0x6792B0)(manager);
+    ActiveCombat(manager,tick);
     const Q end=Now();
     window.c8Ticks+=end-start; window.c8ActiveTicks+=end-active;
     _ReadWriteBarrier();

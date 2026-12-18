@@ -85,6 +85,8 @@ struct Binding {
     bool no_slot_order;
     bool no_packet_rows;
     bool no_fold;
+    bool no_reciprocal;
+    bool no_projection;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -145,6 +147,11 @@ enum PacketWord : uint32_t { RowUses, RowFallbacks, MiddleStages, MiddleDispatch
 void SamplePacket(uint32_t out[PacketWordCount]);
 enum FoldWord : uint32_t { FoldUses, FoldFallbacks, FoldContacts, FoldScatterUs, FoldWordCount };
 void SampleFold(uint32_t out[FoldWordCount]);
+enum ReciprocalWord : uint32_t { ReciprocalUses, ReciprocalFallbacks, ReverseOmitted, LinkedUses, LinkedFallbacks, ReciprocalWordCount };
+void SampleReciprocal(uint32_t out[ReciprocalWordCount]);
+enum ProjectionWord : uint32_t { ProjectionUses, ProjectionFallbacks, ProjectedRecords, RecomputedRecords,
+    ProjectedPlans, ProjectionWordCount };
+void SampleProjection(uint32_t out[ProjectionWordCount]);
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
 // Exact planned reservation (base + contact seed) after Start, without allocation;

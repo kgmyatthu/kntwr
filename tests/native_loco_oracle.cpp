@@ -4598,7 +4598,7 @@ static Scenario WorldMix(U count, bool wide) {
         for (float& push : s.push) push = 0.f;
         if (i % 16 == 8) {
             s.vt = VtClass;
-            if (i % 64 != 56) s.kids = {i % 128 == 8 ? i + 1 : i - 1};
+            if (i % 64 != 56) s.kids = {!wide && i % 128 == 8 ? i + 1 : i - 1};
         } else if (i % 64 < 3) s.a1 = 0;
         sc.agents.push_back(s); sc.list.push_back(i);
     }
@@ -4674,9 +4674,11 @@ static void WorldMixBench() {
     StageGatherPatch gather;
     constexpr U count = 32768, stages = 16;
     const Scenario sc = WorldMix(count, true);
-    Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {4109u, 13u, 13u, 4109u, 3085u, 2061u, 781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {32781u, 13u, 13u, 32781u, 32781u, 13u, 13u, 32781u,
+                   8205u, 13u, 13u, 8205u, 4109u, 13u, 13u, 4109u, 3085u, 2061u,
+                   781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+        Pool pool(false, 8);
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4694,6 +4696,8 @@ static void WorldMixBench() {
         binding.no_empty_geometry = (mode & 1024) != 0;
         binding.no_compact_walk = (mode & 2048) != 0;
         binding.no_ground_step = (mode & 4096) != 0;
+        binding.no_steady_move = (mode & 8192) != 0;
+        binding.no_stream_move = (mode & 32768) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4892,9 +4896,15 @@ static void WorkerStoreCases() {
     }
     currentCase = "identity ordinal grid checks batched old heads including same-size moves";
     {
-        const Scenario sc = WorldMix(128, false);
+        Scenario sc = WorldMix(128, false);
+        // As in the live roster, every actual child precedes its parent.
+        // The reversed-registry case above still exercises the late child.
+        sc.agents[8].kids = {7};
+        sc.agents[24].kids = {7}; // Two ordered writes to one receiver, through different parents.
+        const U saved = Get<U>(At(0x132BA04), 0xB0);
+        Put(At(0x132BA04), 0xB0, Fn(&StageGather));
         std::vector<U> reference[3];
-        for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+        for (U workers : {0u, 1u, 3u, 8u}) for (bool disabled : {true, false}) {
             Pool pool(false, workers);
             World world(sc);
             GridRegistry registry(world);
@@ -4905,7 +4915,8 @@ static void WorkerStoreCases() {
             binding.no_batch_heads = disabled;
             binding.no_stall_sampling = disabled;
             binding.no_compact_walk = binding.no_empty_geometry = disabled;
-            binding.no_ground_step = disabled;
+            binding.no_ground_step = binding.no_steady_move = disabled;
+            binding.no_stream_move = disabled;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "aligned grid starts");
             for (U stage = 0; stage < 3; ++stage) {
@@ -4914,6 +4925,12 @@ static void WorkerStoreCases() {
                 // A count change with an old node in another 8x8 tile must
                 // fall back to the owner even if the new footprint fits.
                 if (stage == 1) Put(world.agents[17]->b.p(), 0x48, 4.f);
+                if (stage == 2) {
+                    // Class reservation succeeds, then MOVE leaves the map.
+                    // Its proxy event must be discarded before owner staging.
+                    Put(world.agents[40]->b.p(), 0x48, 9999.75f);
+                    Put(world.agents[40]->b.p(), 0xD4, 2.f);
+                }
                 if (stage == 1) {
                     ContendedMix mix(pool, false, disabled);
                     mix.Step(world, stage);
@@ -4936,6 +4953,20 @@ static void WorkerStoreCases() {
             loco::SampleGround(ground);
             Require(disabled ? !ground[0] && !ground[1] : ground[0] && ground[1],
                     "both stationary and marching World routes enter the single-step kernel");
+            U motion[loco::MotionWordCount]{};
+            loco::SampleMotion(motion);
+            EqU("packed warm stages include the inline prefix", motion[loco::MotionPacked], disabled ? 0 : 2);
+            U stream[loco::StreamWordCount]{};
+            loco::SampleStream(stream);
+            EqU("a refused class reservation doesn't invalidate the other packed movers",
+                stream[loco::StreamRecovered], disabled ? 0 : 1);
+            EqU("a cancelled proxy is staged once by the owner",
+                U(std::count_if(world.log.begin(), world.log.end(), [](const VRec& e) { return e.id == RecStaging; })), 1);
+            Require(disabled ? !stream[loco::GroupUses] : stream[loco::GroupUses] &&
+                    stream[loco::GroupChildren] && stream[loco::GroupRelinksDone],
+                    "closed child and cross-tile effects share the disjoint plan");
+            Require(disabled ? !motion[loco::MotionRetained] : motion[loco::MotionRetained] && motion[loco::MotionChecked],
+                    "only proven footprints survive the roster and grid changes");
             EqU("two warm unique worklists", steady[loco::CompactLists], disabled ? 0 : 2);
             EqU("cold worklist rebuild", steady[loco::CompactFallbacks], disabled ? 0 : 1);
             EqU("empty sweep retains its policy call", steady[loco::EmptySweeps], steady[loco::EmptyResolves]);
@@ -5007,6 +5038,7 @@ static void WorkerStoreCases() {
             }
             CallStop(); ++cases;
         }
+        Put(At(0x132BA04), 0xB0, saved);
     }
     currentCase = "reverse grid ordinals survive only an unchanged registry and movement order";
     {

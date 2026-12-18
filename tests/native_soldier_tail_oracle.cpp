@@ -4,6 +4,7 @@
 #include "collision/native_query_identity.h"
 #include "worker/native_worker_dispatch.h"
 #include "kntwr_runtime.h"
+#include <unordered_map>
 
 extern "C" ntw_u32 __stdcall ntw_pool_init(ntw_pool*, const ntw_pool_config*);
 extern "C" ntw_u32 __stdcall ntw_pool_shutdown(ntw_pool*);
@@ -21,8 +22,10 @@ struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U windows[KNTWR_SOLDIER_WINDOW_WORDS], ordered[KNTWR_SOLDIER_ORDERED_WORDS];
     U recovery[KNTWR_SOLDIER_RECOVERY_WORDS];
     U gates[KNTWR_SOLDIER_GATE_WORDS];
+    static inline U detail[KNTWR_SOLDIER_DETAIL_WORDS];
+    U rows[KNTWR_SOLDIER_ROW_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery, gates);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery, gates, detail, rows);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -860,14 +863,29 @@ void LinkedBegins() {
         }
         std::memset(lookup,0,sizeof(lookup));
         prior[0] = firstRoot;
-        phase = "13472A4 controller submits a direct route with a live request";
+        phase = "13472A4 replaces attacking order through a populated transition row";
+        Actor priorTarget{};
+        U animDb[12]{}, anim[5]{}, clip[]{0x167,A(world->clip.data()),0};
+        std::vector<U> transition(9*0x49*7), clips(0x360*6), slots(0x360);
+        std::vector<std::array<U,22>> weights(n);
+        U* change = transition.data() + (8*0x49+4)*7;
+        change[0]=0x167; change[6]=1;
+        clips[0x167*6+5]=1; slots[0x167]=A(clip);
+        animDb[11]=A(clips.data()); anim[0]=A(animDb); anim[4]=A(slots.data());
+        assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
         const auto route = [&] {
             prepare();
+            Put(priorTarget.a,0x474,n);
+            Put(world->model.data(),0x50,0x51a3c74du);
             for (U i=0;i<n;++i) {
                 auto* a=actors[i].a;
                 Put(a,0x2d4,A(At(0x13472a4))); Put(a,0x308,4u); Put(a,0x30c,4u);
+                Put(a,0x22c,A(At(0x1333e3c))); Put(a,0x284,A(priorTarget.a));
+                weights[i]={};
+                Put(a,0x1d8,8u); Put(a,0x21c,A(transition.data())); Put(a,0x218,A(anim));
+                Put(a,0x464,11u); Put(a,0x46c,A(weights[i].data()));
                 Put(a,0x318,0x3456u); a[0x31a]=i&1; a[0x31b]=(i>>1)&1;
-                a[0x31c]=0; a[0x619]=a[0x118]=1;
+                a[0x31c]=a[0x118]=0; a[0x619]=1;
                 Put(a,0x110,1u); Put(a,0x328,0u);
                 Put(a,0x39c,A(&prior[0]));
             }
@@ -876,7 +894,9 @@ void LinkedBegins() {
         route();
         reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
         const auto routed = actors;
+        const auto liveWeights = weights;
         const auto liveRequests = fresh;
+        assert(Get<float>(routed[0].a,0x448)==1.f && Get<U>(routed[0].a,0x1d8)==4);
         assert(Get<U>(paths,0x708)==n && Get<U>(paths,0x6f8)==n);
         for (U workers : {1u,3u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
             route();
@@ -885,6 +905,8 @@ void LinkedBegins() {
             kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
             Stats words{}; words.Read();
             assert(words.gates[4*KNTWR_GATE_route_uses]==(flags?0:n));
+            assert(words.rows[4]==(flags?0:n) && !Get<U>(priorTarget.a,0x474));
+            assert(weights==liveWeights);
             assert(Get<U>(paths,0x708)==n && Get<U>(paths,0x6f8)==n && fresh==liveRequests);
             for (U i=0;i<n;++i) {
                 auto* a=actors[i].a;
@@ -894,6 +916,20 @@ void LinkedBegins() {
             }
             assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
         }
+        // An already-emitted attack passes LocalNode. The pending move is
+        // then classified by its watcher, not as a rejected melee query.
+        route();
+        for (auto& actor : actors) {
+            actor.a[0x29d] = 1;
+            Put(actor.a,0x2d4,A(At(0x13493b8)));
+        }
+        StartPool(1);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,nullptr,false);
+        kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+        Stats moveStats{}; moveStats.Read();
+        assert(moveStats.rows[4] == n && !moveStats.rows[5]);
+        assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+        assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
         prior[0]=firstRoot;
         phase = "one shared root, alternating children and unlinked first submissions";
         for (U workers : {1u, 3u}) {
@@ -1524,7 +1560,7 @@ void FireVolley() {
             assert(Get<U>(a,0x22c)==A(At(0x13487b8)) && Get<U>(a,0x24c)==A(At(0x14542ec)));
             if (!(i%3)) Put(a,0x494,0u);
             if (i&1) {
-                Put(a,0x24c,A(At(0x14542f0)));
+                Put(a,0x24c,A(At(i&2 ? 0x1454304 : 0x14542f0)));
                 a[0x117]=1;
             } else if (!(i%4)) {
                 Put(a,0x24c,A(At((i&4) ? 0x1454300 : 0x14542fc)));
@@ -1585,8 +1621,7 @@ void FireVolley() {
     const auto submitted = groups;
     assert(Get<U>(groups[0].base.a,0x494)==A(entry) && Get<U>(groups[0].base.a,0x6ec)==0x30040);
     assert(!Get<U>(groups[1].base.a,0x494) && Get<U>(groups[1].base.a,0x6e0)==0x30060);
-    // Neither a retained blocker nor an already acknowledged order is a
-    // fresh 6D6577 ray. Both still take the complete native order update.
+    // Only the blocked half must reissue the turn + firing row on tick two.
     reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(army);
     const auto retained = groups;
     for (U workers : {1u,3u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
@@ -1602,9 +1637,9 @@ void FireVolley() {
         for (U i=0;i<formations;++i) CompareBytes(&submitted[i],&groups[i],sizeof(LargeActor),phase);
         kntwr_soldier_tail::Run(A(army),delta,A(&pool),false);
         Stats again{}; again.Read();
-        assert(again.ordered[4*KNTWR_ORDERED_formation_uses]==stats.ordered[4*KNTWR_ORDERED_formation_uses]);
-        assert(again.ordered[4*KNTWR_ORDERED_formation_fallbacks]==stats.ordered[4*KNTWR_ORDERED_formation_fallbacks]+(formations+1)/2);
-        assert(again.gates[4*KNTWR_GATE_formation_cached]==(formations+1)/2);
+        assert(again.ordered[4*KNTWR_ORDERED_formation_uses]==stats.ordered[4*KNTWR_ORDERED_formation_uses]+(flags ? 0 : (formations+1)/2));
+        assert(again.ordered[4*KNTWR_ORDERED_formation_fallbacks]==stats.ordered[4*KNTWR_ORDERED_formation_fallbacks]+(flags ? (formations+1)/2 : 0));
+        assert(again.gates[4*KNTWR_GATE_formation_cached]==(flags ? (formations+1)/2 : 0));
         assert(again.gates[4*KNTWR_GATE_formation_done]==formations/2);
         for (U i=0;i<formations;++i) CompareBytes(&retained[i],&groups[i],sizeof(LargeActor),"retained formation order");
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
@@ -2113,11 +2148,37 @@ void Combat() {
         fullRoster(); StartPool(workers);
         kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,true);
         kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+        Stats rows{}; rows.Read();
+        assert(rows.rows[0]+rows.rows[1]==n*750 && rows.rows[2]>0 && rows.rows[2]==rows.rows[3]);
         assert(Get<U>(targets[1].a,0x474)==n && last==members[749]);
         for (const auto& actor : actors) assert(Get<U>(actor.a,0x284)==members[0]);
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
     }
     TimeClass("roster 750",A(combatManager),n,&depth,fullRoster);
+    // Equal scores straddling a work boundary must preserve slot order;
+    // an earlier wave's winner is not necessarily the final minimum.
+    phase = "target competition across roster work blocks";
+    U splitMembers[4097];
+    for (auto& m : splitMembers) m=A(lost.a);
+    splitMembers[0]=members[0];
+    splitMembers[4096]=members[1];
+    opponents[0]=targets[1];
+    Put(opponents[0].a,0x2c,0xfedcba98u);
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
+    Put(world->group.data(),0x2cc,U(std::size(splitMembers))); Put(world->group.data(),0x2d0,A(splitMembers));
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
+    Put(lost.a,0,A(At(0x1333714)));
+    for (U workers : {1u,3u}) for (U penalty : {0u,1u}) {
+        fullRoster(); StartPool(workers);
+        Put(targets[1].a,0x474,penalty);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,true);
+        kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+        Stats rows{}; rows.Read();
+        assert(rows.rows[1]==n*4097 && rows.rows[2]==n*2 && rows.rows[3]==n);
+        assert(Get<U>(targets[1].a,0x474)==(penalty ? 1 : n) && Get<U>(opponents[0].a,0x474)==(penalty ? n : 0));
+        for (const auto& actor : actors) assert(Get<U>(actor.a,0x284)==members[penalty]);
+        assert(last==members[1] && ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+    }
     assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
     Put(world->group.data(),0xa8c,0u); Put(world->group.data(),0xa90,0u);
     Put(world->group.data(),0x2cc,0u); Put(world->group.data(),0x2d0,0u);
@@ -2182,6 +2243,10 @@ void Combat() {
                     Put(a, 0x248, A(targets[1].a)); Put(a, 0x2f4, A(targets[1].a));
                     Put(a, 0x1d8, 0u); Put(a, 0x220, 2u);
                     if (test == 1 && (i & 1)) Put(a,0,A(At(0x132c0c8)));
+                    if (test == 1 && !(i&3)) {
+                        Put(a,0,A(At(0x132ba04)));
+                        Put(a,0x694,1000.f); Put(a,0x698,1.f);
+                    }
                     if (test == 1 && (i & 2)) Put(a,0x224,5u);
                     if (test == 2 && (i & 1)) {
                         weights[i] = {};
@@ -2240,7 +2305,66 @@ void Combat() {
             }
             assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
         }
-        if (test == 1) TimeClass("pursuit",A(combatManager),n,&depth,prepare);
+        if (test == 1) {
+            TimeClass("pursuit",A(combatManager),n,&depth,prepare);
+            phase = "pursuit timeout with an exclusive child and a pending parent transfer";
+            Wrapper root{}, child{};
+            const auto check = [&] {
+                const auto wrapper = [](U w) -> const Wrapper& { return *reinterpret_cast<const Wrapper*>(w); };
+                std::unordered_map<U,U> refs;
+                for (const auto& actor : actors)
+                    if (const U w = Get<U>(actor.a,0x39c)) ++refs[w];
+                U tail = 0, count = 0;
+                for (U w = Get<U>(routes,0x15c); w; w = wrapper(w)[5]) {
+                    assert(++count <= n+2 && wrapper(w)[4] == tail && wrapper(w)[2]);
+                    tail = w;
+                    if (const U parent = wrapper(w)[3]) {
+                        assert(!wrapper(parent)[3]); // All requests point straight to the root.
+                        ++refs[parent];
+                    }
+                }
+                assert(count == Get<U>(routes,0x708) && tail == Get<U>(routes,0x160));
+                assert(count == refs.size());
+                for (U w = Get<U>(routes,0x15c); w; w = wrapper(w)[5])
+                    assert(refs.at(w) == wrapper(w)[2]);
+                for (U w = Get<U>(routes,0x170); w; w = wrapper(w)[0])
+                    assert(++count <= n+2 && !refs.contains(w));
+                assert(count == n+2);
+            };
+            const auto timeout = [&] {
+                prepare();
+                root = child = stockWrappers.back();
+                root[4] = child[5] = 0;
+                root[5] = A(&child);
+                child[3] = child[4] = A(&root);
+                Put(routes,0x15c,A(&root)); Put(routes,0x160,A(&child)); Put(routes,0x708,2u);
+                Put(actors.back().a,0x39c,A(&child));
+                // Both clocks reach 0.5. Only the last rider satisfies 66D971.
+                for (U i : {0u,n-1}) {
+                    Put(actors[i].a,0x148,1.f); Put(actors[i].a,0x14c,i ? 0.f : 0.5f);
+                    Put(actors[i].a,0x258,0.4f);
+                }
+                check();
+            };
+            timeout();
+            reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(combatManager);
+            check();
+            const auto expected = std::to_array(routes);
+            assert(Get<U>(routes,0x6f8) == 1 && Get<U>(routes,0x708) == n-1);
+            for (U workers : {0u,1u,3u,8u}) {
+                timeout();
+                StartPool(workers);
+                kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,false);
+                kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+                check();
+                assert(actors.back().a[0x234] && !Get<U>(actors.back().a,0x39c));
+                assert(std::to_array(routes) == expected);
+                Stats stats{}; stats.Read();
+                const U* row = stats.paths + (stats.heavy[0] ? 2*KNTWR_PATH_COUNT : 0);
+                assert(row[2*KNTWR_PATH_follow] == n-1);
+                assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+            }
+        }
     }
     targets[1] = opponent;
     links[1][5] = oldNext;
@@ -2318,6 +2442,50 @@ void Combat() {
         for (U i=0;i<n;++i) CompareBytes(&replaced[i],&actors[i],sizeof(Actor),phase);
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
     }
+    phase="formation attack replaces pursuit with a weighted order transition";
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
+    constexpr U attackSeed=0x721a9541;
+    for (U next : {8u,10u}) {
+        auto* row=transitions.data()+(4*0x49+next)*7;
+        row[0]=0x167; row[2]=0x360; row[6]=2;
+    }
+    const auto charge=[&] {
+        install();
+        Put(world->model.data(),0x50,attackSeed);
+        for (U i=0;i<n;++i) {
+            auto* a=actors[i].a;
+            Put(a,0x22c,A(At(i&1 ? 0x1333ea4 : 0x1348b44)));
+            Put(a,0x248,A(targets[1].a));
+            Put(a,0x1d8,4u); Put(a,0x21c,A(transitions.data())); Put(a,0x218,A(animations));
+            a[0x35d]=B(i&1);
+        }
+    };
+    Put(At(0x1333e44),0,A(At(0x66d750)));
+    charge();
+    U animated=0;
+    for (auto& actor:actors) {
+        Put(world->model.data(),0x50,kntwr_move_guard::IdleSeed(attackSeed,
+            Get<U>(world->model.data(),0x58),Get<U>(actor.a,0x2c)));
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x66ce00))(actor.a);
+        // The no-target stop cancels +444 but preserves the transition
+        // speed written by 66670E for a selected clip.
+        animated+=Get<float>(actor.a,0x448)==1.f;
+    }
+    assert(animated && animated<n);
+    const auto charged=actors;
+    Put(At(0x1333e44),0,reinterpret_cast<U>(&kntwr_soldier_tail::CombatStep));
+    for (U workers:{1u,3u}) {
+        charge(); StartPool(workers);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,false);
+        kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+        Stats stats{}; stats.Read();
+        assert(stats.detail[4*KNTWR_DETAIL_replace_uses]==n && !stats.melee[2*KNTWR_MELEE_fallbacks]);
+        assert(Get<U>(world->model.data(),0x50)==kntwr_move_guard::NextSeed(attackSeed));
+        for (U i=0;i<n;++i) CompareBytes(&charged[i],&actors[i],sizeof(Actor),phase);
+        assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+    }
+    for (U next : {8u,10u}) transitions[(4*0x49+next)*7+6]=0;
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
     phase="pending stop supersedes an attack and releases its target";
     const auto disarm=[&] {
         replace();

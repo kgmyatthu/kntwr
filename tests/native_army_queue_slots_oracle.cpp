@@ -5,6 +5,7 @@
 #include "army/native_army_queue_slots.h"
 #include "army/native_unit_update_phases.h"
 #include "worker/native_worker_dispatch.h"
+#include <array>
 #include <map>
 
 extern "C" {
@@ -177,6 +178,209 @@ U __fastcall LayoutCapacity(void*, U, U, U n) { return n; }
 U __fastcall MarkNearby(U* record, U, U, U) { return record[3]=1; }
 U __fastcall FirstNearby(U* records, U, U, U) { return records[3]; }
 U __fastcall CandidateIndex(U* index) { return index[1]; }
+U __fastcall DeclineOffer(U* policy,U,U unit,U target) {
+    policy[7]=policy[7]*31+unit;
+    policy[8]=target;
+    return 0;
+}
+void GenerationTrace() {
+    namespace gen=phases::generation;
+    Check(gen::words[1]==511 && gen::words[0]==gen::bytes,"nine mapped generator and row bodies authenticated");
+    U side[0x4C/4]{},policy[12]{},manager[0x8C/4]{},policyTable[5]{},offers[5]{};
+    U targetTable[20]{},target[]={Addr(targetTable),77},rows[4][0x70/4]{},rowList[4]{};
+    targetTable[0x48/4]=Addr(&CandidateIndex);
+    policy[0]=Addr(policyTable); policyTable[2]=Addr(&DeclineOffer);
+    policyTable[4]=NativeAddress(0x74A090);
+    policy[6]=Addr(side); policy[3]=Addr(offers);
+    offers[3]=4; offers[4]=Addr(rowList);
+    for (U i=0;i<4;++i) {
+        rowList[i]=Addr(rows[i]); rows[i][0x60/4]=i+1; rows[i][0x68/4]=i==2;
+    }
+    U obj=Addr(policy);
+    manager[0x80/4]=1; manager[0x84/4]=Addr(&obj);
+    const U before=gen::calls[gen::Missile],eval=gen::calls[gen::MissileEligible];
+    gen::Generate(Addr(manager));
+    using Run=void (__thiscall*)(U,U);
+    reinterpret_cast<Run>(NativeAddress(0x792440))(Addr(policy),Addr(target));
+    const U order=policy[7]; policy[7]=policy[8]=0;
+    gen::Rows<gen::MissileRows,U>(Addr(policy),0,Addr(target));
+    Check(policy[7]==order && order==(31+2)*31+4 && policy[8]==77 &&
+        gen::calls[gen::Missile]==before+1 && gen::calls[gen::MissileEligible]==eval+3,
+        "generator trace preserves native unit order, eligibility and arguments");
+}
+void ObjectivePairs(U* side,U workers) {
+    namespace g=phases::generation;
+    Check(g::flank!=0,"private flank policy authenticated");
+    U units[2][0xE80/4]{},type[2][0x28/4]{},army[0x220/4]{},layout[0x28/4]{};
+    U formations[2][0x2790/4]{},policy[8]{},groups[0x500/4]{},manager[8]{},state[3]{},model[0xBC/4]{};
+    U region[0x234/4]{},link[6]{},weapon[0x64/4]{},ammo[0x28/4]{};
+    auto put=[](U* p,U offset,float value) { Put<float>(reinterpret_cast<uint8_t*>(p),offset,value); };
+    const U a=Addr(units[0]),b=Addr(units[1]),self=Addr(policy);
+    policy[0]=NativeAddress(0x1344124); policy[1]=Addr(state); policy[6]=Addr(manager);
+    manager[3]=Addr(groups); state[2]=Addr(model); model[0xB0/4]=Addr(army);
+    army[0xD8/4]=Addr(side);
+    link[5]=Addr(region);
+    put(layout,0x24,29);
+    for (U i=0;i<2;++i) {
+        U* u=units[i];
+        u[0x14/4]=Addr(state); u[0x2C/4]=Addr(type[i]);
+        u[0x1EC/4]=Addr(army); u[0xAA0/4]=1; u[0x2CC/4]=790;
+        u[0xADC/4]=Addr(formations[i]); u[0x384/4]=Addr(layout);
+        formations[i][(0x62C+0x11C)/4]=Addr(link);
+        put(formations[i],0x62C+0xB0,float(i)*40);
+        type[i][0x1C/4]=4;
+    }
+    U form=Addr(formations[1]),owner[]={0,0,Addr(model)},world[0x2708/4]{};
+    units[0][0xC00/4]=Addr(owner);
+    units[1][0xAB0/4]=1; units[1][0xAB4/4]=Addr(&form);
+    model[0xB0/4]=Addr(world);
+    const auto primary=reinterpret_cast<decltype(&g::PrimaryTest)>(NativeAddress(0x7D05F0));
+    Check(!(primary(a,b)&255) && !(g::PrimaryTest(a,b)&255),"no contacts excludes the primary engagement");
+    U contact[]={a,0,0};
+    units[1][0xC00/4]=Addr(owner); units[0][0xB14/4]=b;
+    formations[1][0x764/4]=1; formations[1][0x768/4]=Addr(contact);
+    Check((primary(a,b)&255) && (g::PrimaryTest(a,b)&255),"existing contact and order still reach native primary selection");
+    model[0xB0/4]=Addr(army);
+    const U n=side[0x44/4];
+    side[0x44/4]=0;
+    using Eligibility=bool (__thiscall*)(U,U,U*,U);
+    const auto stock=reinterpret_cast<Eligibility>(NativeAddress(0x798800));
+    g::NextObjective();
+    const U prefix=g::counts[g::PrefixHit],geometries=g::counts[g::GeometryMiss];
+    for (float z:{5.f,5.f,38.f,38.f,-38.f}) {
+        U objective[6]{},copy[6]{};
+        put(objective,0,88); put(objective,4,z);
+        memcpy(copy,objective,sizeof copy);
+        const bool expected=stock(self,a,objective,b);
+        const bool got=bool(uint8_t(g::FlankTest(self,0,a,Addr(copy),b)));
+        Check(got==expected && expected && !memcmp(copy,objective,sizeof copy),
+              "same pair, distinct flank endpoints: native eligibility and bid payload");
+    }
+    Check(g::counts[g::PrefixHit]==prefix+4 && g::counts[g::GeometryMiss]==geometries+3 &&
+          g::counts[g::GeometryHit]>=2,"shared pair does not merge different geometries");
+    side[0x44/4]=n;
+    // The regular grid has one box centred exactly on the source. Move
+    // it out before the next generation to allow unobstructed short paths.
+    const U middle=sm::D(side[0x48/4]+4*(6*16+8));
+    put(reinterpret_cast<U*>(sm::D(middle+0xADC)),0x644,2000.f);
+    g::NextObjective();
+    const auto original=reinterpret_cast<bool (__thiscall*)(U,U,const U*)>(
+        g_clones.entries[KNTWR_CLONE_NEIGHBOR_790C70]);
+    U obstacles=0;
+    uint64_t native=0,projected=0;
+    for(U i=0;i<300;++i) {
+        float destination[2]={float(int(i%23)-11)*42+5,float(int(i/23)-7)*32+7};
+        const U* end=reinterpret_cast<const U*>(destination);
+        const auto t=sm::Clock();
+        const bool old=original(self,a,end);
+        const auto t1=sm::Clock();
+        const bool now=g::Direct(self,0,a,end);
+        const auto t2=sm::Clock();
+        native+=t1-t; projected+=t2-t1;
+        obstacles+=!old;
+        Check(old==now && old==g::Direct(self,0,a,end) && !g_queryDepth,
+              "widened 790C70 preserves jump-table cases and depth on misses and hits");
+    }
+    Check(obstacles && obstacles<300,"both blocked and unobstructed flank corridors");
+    printf("flank workers=%u corridor=300 blocked=%u native_us=%llu projected_us=%llu\n",
+           workers,obstacles,sm::Micros(native),sm::Micros(projected));
+    put(formations[1],0x62C+0xB0,601.f);
+    g::NextObjective();
+    U objective[6]{};
+    Check(!uint8_t(g::FlankTest(self,0,a,Addr(objective),b)) && !stock(self,a,objective,b),
+          "next generation does not inherit earlier acceptance");
+    policy[0]=NativeAddress(0x134403C);
+    const U rejected=g::counts[g::MeleeReject];
+    using Eligible=bool (__thiscall*)(U,U,U);
+    const auto melee=reinterpret_cast<Eligible>(NativeAddress(0x7980E0));
+    for (float d:{181.f,180.f,179.f,600.f}) {
+        g::NextObjective();
+        put(formations[1],0x62C+0xB0,d);
+        Check(melee(self,a,b)==bool(uint8_t(g::MeleeTest(self,0,a,b))),
+              "melee range uses the front centre and includes an exact tie");
+    }
+    Check(g::counts[g::MeleeReject]==rejected+2,"melee rejection and surviving stock policy");
+    policy[0]=NativeAddress(0x13440B0);
+    const U missile=g::counts[g::MissileReject];
+    units[0][0xDC4/4]=Addr(weapon);
+    weapon[0x24/4]=Addr(ammo); ammo[4]=19;
+    weapon[0x60/4]=120;
+    g::NextObjective();
+    for (float d:{200.f,250.f,501.f}) {
+        put(formations[1],0x644,d);
+        put(formations[1],0x650,8);
+        put(formations[1],0x654,6);
+        const U method=NativeAddress(0x798230);
+        const auto stockMissile=reinterpret_cast<Eligible>(method);
+        Check(!stockMissile(self,a,b) && !uint8_t(g::MissileTest(self,method,a,b)),
+              "missile rejection agrees with native rectangular distance upper bound");
+    }
+    Check(g::counts[g::MissileReject]==missile+3,"missile cache reused for three out-of-range targets");
+}
+void Regeneration(U workers) {
+    namespace cr=phases::corridor;
+    using Box=cr::Box;
+    const auto routes=phases::ProjectionRoutes();
+    kntwr_clone_set wide{};
+    Check(!kntwr_build_army_projection(&g_clones,Addr(g_base),g_bindings,&routes,&wide),
+          "regeneration routes replace guarded large-mode targets");
+    phases::widened=&wide;
+    constexpr U n=192;
+    U side[0x4C/4]{},enemies[n],reference[KNTWR_NEIGHBOR_CAPACITY+1],actual[KNTWR_NEIGHBOR_CAPACITY+1];
+    std::vector<std::array<U,0xAE0/4>> units(n);
+    std::vector<std::array<U,0x668/4>> formations(n);
+    for(U i=0;i<n;++i) {
+        enemies[i]=Addr(units[i].data()); units[i][0xADC/4]=Addr(formations[i].data());
+        const float angle=float(i)*.353f,c=std::cos(angle),s=std::sin(angle);
+        Box b{float(int(i%16)-8)*70,float(int(i/16)-6)*50,0,30,5,c,s,-s,c};
+        memcpy(formations[i].data()+0x644/4,&b,sizeof b);
+    }
+    side[0x44/4]=n; side[0x48/4]=Addr(enemies);
+    U army[0xF8/4]{},next[0xF8/4]{},armies[]={Addr(army),Addr(next)};
+    side[0x20/4]=2; side[0x24/4]=Addr(armies);
+    army[0xF0/4]=51; army[0xF4/4]=Addr(enemies); army[0xD8/4]=Addr(side);
+    next[0xF0/4]=n-52; next[0xF4/4]=Addr(enemies+51);
+    for (U i=0;i<n;++i) {
+        units[i][1]=i/2; // duplicate IDs must both be excluded
+        units[i][0x10/4]=NativeAddress(0x13212EC);
+        units[i][0x1EC/4]=Addr(army);
+    }
+    const auto allies=reinterpret_cast<decltype(&cr::Collect<true>)>(g_clones.entries[KNTWR_CLONE_NEIGHBOR_6C9C60]);
+    const auto old=reinterpret_cast<decltype(&cr::Collect<false>)>(g_clones.entries[KNTWR_CLONE_NEIGHBOR_701140]);
+    const U before=sm::regenWords[sm::Culled];
+    sm::regeneration=true;
+    cr::Begin();
+    if (phases::generation::enabled) GenerationTrace();
+    else phases::generation::NextObjective();
+    uint64_t oldAlly=0,newAlly=0;
+    for (U i=0;i<200;++i) {
+        const float angle=float(i)*.063f,c=std::cos(angle),s=std::sin(angle);
+        Box q{float(i)-100,0,0,32,450,c,s,-s,c};
+        memset(reference,0x35,sizeof reference);
+        memset(actual,0x35,sizeof actual);
+        old(0,0,reference,Addr(side),&q);
+        cr::Collect<false>(0,0,actual,Addr(side),&q);
+        Check(!memcmp(reference,actual,sizeof actual),"regeneration preserves native order and untouched slots");
+        const U source=enemies[(i+104)%n];
+        const auto t0=sm::Clock();
+        allies(0,0,reference,source,&q);
+        const auto t1=sm::Clock();
+        cr::Collect<true>(0,0,actual,source,&q);
+        oldAlly+=t1-t0; newAlly+=sm::Clock()-t1;
+        Check(!memcmp(reference,actual,sizeof actual) && cr::allied.n==n-1,
+              "ally lists preserve ID exclusions, army order, unfilled lanes, and native tail");
+    }
+    cr::End();
+    printf("ally workers=%u native_us=%llu projected_us=%llu\n",workers,sm::Micros(oldAlly),sm::Micros(newAlly));
+    const U culled=sm::regenWords[sm::Culled]-before;
+    cr::Begin();
+    ObjectivePairs(side,workers);
+    cr::End();
+    Check(culled && culled<(2*n-3)*200 && !g_queryDepth,"both separation and exact geometry execute");
+    printf("regeneration workers=%u culled=%u\n",workers,culled);
+    phases::widened=nullptr;
+    VirtualFree(wide.allocation,0,MEM_RELEASE);
+}
 void WideQueries(ntw_pool& pool,U unit,U* side,U* army,U* members,U workers) {
     namespace corridor=phases::corridor;
     using Box=corridor::Box;
@@ -1142,10 +1346,13 @@ void __fastcall CompleteQuery(U,U,U path) {
 }
 U __fastcall PlainMap(U,U,U) { return 1; }
 uint64_t assignmentDigest;
-enum class March { Straight, Implicit, Crossing };
+enum class March { Straight, Implicit, Crossing, Replace };
 void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool distant=false,bool readyFar=false,
                   March kind=March::Straight) {
-    const bool implicit=kind==March::Implicit, approach=kind==March::Crossing;
+    const bool implicit=kind==March::Implicit, replace=kind==March::Replace;
+    const bool approach=kind==March::Crossing || replace;
+    const U followHits=sm::regenWords[sm::R2Published],forcedHits=sm::regenWords[sm::R2ForcedUsed];
+    const U limitedHits=sm::counts[sm::Limited];
     const U implicitHits=sm::burstWords[sm::ImplicitUsed], crossingHits=sm::burstWords[sm::CrossingUsed];
     const U firstHits=sm::burstWords[sm::ApproachUsed];
     constexpr U count=5;
@@ -1231,12 +1438,20 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
                     Put<float>(m.unit,0xAF0,1);
                     Put<U>(m.unit,0xBF4,n);
                     Put<U>(m.unit,0x27C,0);
+                    if (replace) {
+                        // 53804C/53805A retire the previous queued R2.
+                        // Only the command with no cached target stays clean.
+                        Put<U>(m.formation,0x460,1);
+                        Put<uint8_t>(m.formation,0x470,1);
+                        Put<uint8_t>(m.cmdObj,0x44,k!=1);
+                        Put<U>(f.path,0x10,1);
+                    }
                     for (auto* man:m.men) {
                         Put<U>(man,0x1E8,Addr(speed)); Put<U>(man,0x1F0,units[k]);
                         Put<U>(man,0x28,Addr(m.tickObj)); Put<U>(man,0x2CC,Addr(man));
                         Put<U>(man,0x2D4,NativeAddress(0x13493B8));
                         Put<uint8_t>(man,0x35B,1);
-                        Put<float>(man,0x48,128); Put<float>(man,0x50,64);
+                        Put<float>(man,0x48,replace ? 500.f : 128.f); Put<float>(man,0x50,64);
                     }
                 }
             }
@@ -1256,6 +1471,18 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
         Check(!sm::cost.prepared,"previous ring selector misses implicit headings and immediate terminal crossings");
         as::EndSettled();
         sm::bursts=true;
+        if (replace) {
+            sm::regeneration=false;
+            as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
+            Check(!sm::cost.prepared,"previous selector has no job for a replacement R2");
+            as::EndSettled();
+            sm::regeneration=qs::limited=true;
+            // Capture 80: the army already has a projected R2 at the
+            // address where 51A530 will construct its replacement.
+            qs::BeginBatch(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+            Check(qs::count==count && qs::jobs[0].command==Addr(live[0].m.cmdObj) &&
+                  qs::jobs[0].ready==(n<=800),"old command has a live stage projection before replacement");
+        }
     } else if (n<=800) {
         // 6642C0 rejects the destination. 51A8E3 is not forced either:
         // the command will only issue ordinary path requests this tick.
@@ -1295,7 +1522,7 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
     }
     as::PrepareSettled(partial ? &PartialTeam : &ntw_pool_dispatch,Addr(&pool));
     const bool eligible=n<=800;
-    Check(sm::cost.prepared==(eligible ? count-1 : 0),"only moves already issued may prepare destinations");
+    Check(sm::cost.prepared==(eligible ? count-1-U(replace) : 0),"only moves already issued may prepare destinations");
     g_cmdTickOwner=GetCurrentThreadId(); g_cmdEpochMask=kCmdRouted;
     static std::map<std::pair<U,U>,std::vector<U>> results;
     assignmentDigest=14695981039346656037ull;
@@ -1334,13 +1561,53 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
             using Ctor=U (__thiscall*)(void*,U,U,U*);
             const auto ctor=Addr(phases::code+phases::enterOffset+0xB0);
             reinterpret_cast<Ctor>(ctor)(m.cmdObj,f.formation,f.formation+0x41C,spec);
-            Check(m.cmdObj[0x44],"real 51A530 and 584E10 crossed on the initial request");
-            const auto* slots=Get<U*>(m.cmdObj,0x68);
-            const U base=Get<U>(m.cmdObj,0x54);
-            for (U i=0;i<n;++i) {
-                const U off=slots[i]-base;
-                Check(off<36*n && !(off%36),"first assignment uses one live slot per member");
-                assigned[off/36]=i;
+            if (replace) {
+                Check(!m.cmdObj[0x44] && !!m.formation[0x278C]==(k!=1) && !Get<U>(f.path,0x10),
+                      "521F94 sets dirty only for the displaced cached command");
+                Put<U>(m.formation,0x420,Addr(m.cmdObj));
+                Put<U>(m.formation,0x460,1);
+                Put<U>(m.formation,0x51C,n);
+                Put<U>(m.formation,0x524,Addr(std::calloc(n,12)));
+                if (k==1 && eligible) {
+                    // An unrelated FSM can request slots outside StormRoute2Gate.
+                    // This must not consume either the retired job or the new R2.
+                    U actual[5]{}, expected[5]{};
+                    const U misses=qs::counts[qs::Fallbacks];
+                    Check(!qs::command,"FSM generation has no R2 scope");
+                    phases::Generate(m.layout,nullptr,Addr(actual),container,0x42900000,n);
+                    reinterpret_cast<phases::Generator>(m.layoutVtbl[9])(m.layout,nullptr,Addr(expected),container,0x42900000,n);
+                    Check(qs::counts[qs::Fallbacks]==misses+1 && actual[2]==n && expected[2]==n && actual[4]==expected[4],
+                          "non-R2 call generates the native slot vector once");
+                    for (U i=0;i<n;++i) {
+                        auto* a=reinterpret_cast<const uint8_t*>(actual[3]+36*i);
+                        auto* b=reinterpret_cast<const uint8_t*>(expected[3]+36*i);
+                        Check(*a==*b && !memcmp(a+4,b+4,22) && !memcmp(a+28,b+28,8),
+                              "non-R2 generation matches native after command address reuse");
+                    }
+                    HostFree(reinterpret_cast<void*>(actual[3]));
+                    HostFree(reinterpret_cast<void*>(expected[3]));
+                }
+                const U unprojected=sm::policyCounters[sm::R2Unprojected];
+                const U dirty=sm::burstWords[sm::NativeR2];
+                qs::command=Addr(m.cmdObj);
+                reinterpret_cast<void (__thiscall*)(void*)>(phases::code+phases::r2Offset)(m.cmdObj);
+                qs::command=0;
+                if (eligible && k==4)
+                    Check(sm::burstWords[sm::NativeR2]==dirty+1 &&
+                          sm::policyCounters[sm::R2Unprojected]==unprojected+1,
+                          "late forced R2 has no issued projection and is not a slot validation miss");
+                const U* rebuilt=Get<U*>(m.formation,0x1C);
+                for (U i=0;i<n;++i) assigned[i]=qs::D(rebuilt[i]+0x1F4);
+                Check(!m.formation[0x278C] && m.cmdObj[0x7C],"new R2 ran exactly at the owner's callback");
+            } else {
+                Check(m.cmdObj[0x44],"real 51A530 and 584E10 crossed on the initial request");
+                const auto* slots=Get<U*>(m.cmdObj,0x68);
+                const U base=Get<U>(m.cmdObj,0x54);
+                for (U i=0;i<n;++i) {
+                    const U off=slots[i]-base;
+                    Check(off<36*n && !(off%36),"first assignment uses one live slot per member");
+                    assigned[off/36]=i;
+                }
             }
             for (U off:{0x54u,0x68u,0x78u}) HostFree(Get<void*>(m.cmdObj,off));
         } else if (distant) {
@@ -1390,19 +1657,26 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
         }
         for (const U index:assigned) assignmentDigest=(assignmentDigest^index)*1099511628211ull;
         sm::insideUnit=false;
-        auto& expected=results[{n,k+(approach ? 5*count : implicit ? 4*count : readyFar ? 3*count : distant ? 2*count : ring ? count : 0)}];
+        auto& expected=results[{n,k+(replace ? 6*count : approach ? 5*count : implicit ? 4*count : readyFar ? 3*count : distant ? 2*count : ring ? count : 0)}];
         if (expected.empty()) expected=assigned;
         else Check(assigned==expected,"destination assignment independent of workers and inline claims");
         reinterpret_cast<void (__thiscall*)(U)>(NativeAddress(0x623BD0))(container);
         HostFree(reinterpret_cast<void*>(container));
-        Check(sm::cost.published==(eligible ? (k ? 2u : 1u) : 0u),
+        Check(sm::cost.published==(eligible ? (k && !replace ? 2u : 1u) : 0u),
               "validated destination only, late, modified and stale poses fall back in this call");
     }
     g_cmdTickOwner=0; g_cmdEpochMask=0;
     ResetList();
     if (approach) {
+        if (replace) {
+            Check(sm::regenWords[sm::R2Published]==followHits+2u*eligible &&
+                  sm::regenWords[sm::R2ForcedUsed]==forcedHits+eligible &&
+                  sm::counts[sm::Limited]==limitedHits+eligible,
+                  "new R2 publishes forced and limited rows only with the original ring, speed and cursor");
+            sm::regeneration=qs::limited=false;
+        }
         Check(sm::burstWords[sm::ApproachUsed]==firstHits+2u*eligible &&
-              sm::burstWords[sm::CrossingUsed]==crossingHits+2u*eligible,
+              sm::burstWords[sm::CrossingUsed]==crossingHits+2u*eligible*!replace,
               "two pristine crossings; live speed, late and replaced orders stay on owner");
         PatchJump(0x810D80,reinterpret_cast<const void*>(&CompleteQuery));
     } else if (distant) {
@@ -1427,7 +1701,7 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false,bool
     if (implicit || approach) sm::issue=sm::lazyMoves=false;
     printf("destination workers=%u men=%u partial=%u ring=%u prepared=%u published=%u\n",
            workers,n,U(partial),U(ring),sm::cost.prepared,sm::cost.published);
-    as::EndSettled(); sm::End(); sm::settled=false;
+    as::EndSettled(); qs::End(); sm::End(); sm::settled=false;
 }
 // Same installed assignment gates, pool, route and mutable static guard;
 // only the owner thread (and the helper who claims each block) changes.
@@ -1439,9 +1713,11 @@ struct MigratingOwner {
         auto& run=*static_cast<MigratingOwner*>(p);
         const bool migrated=run.owner!=GetCurrentThreadId();
         as::StageLists lists(true);
+        if(run.kind==March::Straight) Regeneration(run.workers);
         Destinations(*run.pool,run.workers,790,migrated,true,true,false,run.kind);
-        const U origin=run.kind==March::Crossing ? 1u : 2u;
-        Check(sm::cost.byOrigin[origin]==5 && sm::cost.publishedByOrigin[origin]==2,
+        const U origin=run.kind==March::Crossing ? 1u : run.kind==March::Replace ? 0u : 2u;
+        const U limited=run.kind==March::Replace;
+        Check(sm::cost.byOrigin[origin]==5-limited && sm::cost.publishedByOrigin[origin]==2-limited,
               "two validated publications and three native owner solves on either owner");
         return 0;
     }
@@ -1740,7 +2016,7 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
     Check(sm::cost.published==(stale ? 0u : expected),"only pristine solves published");
     as::EndSettled(); sm::End(); sm::settled=false;
 }
-void Stage(U workers, bool timed, bool search=false,bool migrate=false) {
+void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limits=false) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
         reinterpret_cast<U>(&CreateEventW), reinterpret_cast<U>(&CloseHandle),
@@ -1751,6 +2027,8 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false) {
     sm::batch = !timed;
     sm::reads = !timed;
     sm::bidCache = !timed;
+    phases::generation::enabled=migrate && workers!=1 && workers!=8;
+    phases::generation::objectives=migrate;
     sm::stageRows = sm::projected = !timed;
     sm::farMoves=sm::ringMoves=sm::destinations=!timed;
     sm::bursts=!timed;
@@ -1773,12 +2051,21 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false) {
                         timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance),
                         migrate ? g_clones.entries[KNTWR_CLONE_SOLVER_617510] : 0) != 0, "private routes");
     if (migrate) {
-        for (const auto kind:{March::Straight,March::Implicit,March::Crossing}) Migrate(pool,workers,kind);
-        for (auto kind:{March::Implicit,March::Crossing}) {
-            Destinations(pool,workers,200,false,true,true,false,kind);
-            Destinations(pool,workers,801,false,true,true,false,kind);
+        if (limits) {
+            // The 801-row cases intentionally run the entire native search.
+            // Keep them separate from repeated tick-owner migration.
+            for (auto kind:{March::Implicit,March::Crossing,March::Replace}) {
+                Destinations(pool,workers,200,false,true,true,false,kind);
+                Destinations(pool,workers,801,false,true,true,false,kind);
+            }
+            Destinations(pool,workers,200,false,false,false,true);
+            Destinations(pool,workers,790,true,false,false,true);
+            for (U n:{200u,790u,801u}) LazyOrders(pool,workers,n,false);
+            LazyOrders(pool,workers,790,true);
+        } else {
+            for (auto kind:{March::Straight,March::Implicit,March::Crossing,March::Replace}) Migrate(pool,workers,kind);
         }
-        if (workers>3) {
+        if (!limits && workers>3) {
             // Same 16-solve stage as the baseline. Exercise both the
             // previous four lanes and a full team on the same pool.
             auto* b=kntwr_army_settled::batch;
@@ -1791,10 +2078,6 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false) {
             Settled(pool,workers,790,false,false);
             Check(sm::burstWords[sm::PeakLanes]==workers+1,"all participants consumed the large batch");
         }
-        Destinations(pool,workers,200,false,false,false,true);
-        Destinations(pool,workers,790,true,false,false,true);
-        for (U n:{200u,790u,801u}) LazyOrders(pool,workers,n,false);
-        LazyOrders(pool,workers,790,true);
         phases::Stop(); qs::Stop(); sm::Stop();
         Check(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"migrated pool stop");
         return;
@@ -1924,7 +2207,8 @@ int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::vector<uint8_t> file, table;
     const bool search=argc==4 && !strcmp(argv[3],"--search");
-    const bool migrate=argc==4 && !strcmp(argv[3],"--tick-digest-migrate");
+    const bool limits=argc==4 && !strcmp(argv[3],"--move-limits");
+    const bool migrate=limits || (argc==4 && !strcmp(argv[3],"--tick-digest-migrate"));
     Check((argc==3 || search || migrate) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
           Sha256(file.data(), file.size()) == kImageSha && Sha256(table.data(), table.size()) == kTableSha &&
           MapImage(file, table), "pinned image and angle table");
@@ -1948,7 +2232,7 @@ int main(int argc, char** argv) {
         for (U workers:{0u,1u,3u,8u}) {
             sm::bursts=true;
             Check(as::Start(binding) && as::StartSettled(workers),"migrated owner and helper workspaces");
-            Stage(workers,false,false,true);
+            Stage(workers,false,false,true,limits);
             Check(as::Stop(),"migrated solver stop");
             qs::solverRows={};
         }

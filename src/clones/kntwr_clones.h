@@ -556,10 +556,11 @@ uint32_t kntwr_build_loco_participant(uint32_t wrap, uint32_t move, uint32_t cla
 uint32_t kntwr_build_brain_worker_family(const kntwr_clone_set* primary, uint32_t image_base,
     const uint32_t bindings[KNTWR_BIND_COUNT], kntwr_clone_set* out);
 /* Owner-only widened neighborhood bodies. The four list writers replace
-   6C9D50, 701260, 6C9E40 and 701310; the two corridor collectors retain
-   the original append and failure paths and replace only 55A1B0. */
+   6C9D50, 701260, 6C9E40 and 701310. Optional planner gates wrap the
+   widened collectors (including their failure paths) and map queries. */
 typedef struct kntwr_army_projection_routes {
     uint32_t flank_allies, flank_enemies, controller_allies, controller_enemies, intersects;
+    uint32_t corridor_enemies, corridor_allies, endpoint, reachable;
 } kntwr_army_projection_routes;
 uint32_t kntwr_build_army_projection(const kntwr_clone_set* primary, uint32_t image_base,
     const uint32_t bindings[KNTWR_BIND_COUNT], const kntwr_army_projection_routes* routes, kntwr_clone_set* out);

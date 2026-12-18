@@ -209,6 +209,11 @@ def main():
             assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
             assert stalls['slow']['packet']['helperless'] == 7
             assert receipt['collide']['fold'] == dict(enabled=not flags, uses=19, fallbacks=20, contacts=21, scatter_us=22)
+            assert receipt['collide']['reciprocal'] == dict(enabled=not flags, uses=31, fallbacks=32,
+                reverse_omitted=33, linked_uses=34, linked_fallbacks=35)
+            assert receipt['collide']['projection'] == dict(enabled=not flags, uses=46, fallbacks=47,
+                records=48, recomputed=49, plans=50)
+            assert receipt['last_status']['collide_projection_words'] == list(range(46, 51))
             packet = receipt['collide']['packet_rows']
             assert packet['enabled'] is (not flags)
             assert (packet['uses'], packet['fallbacks'], packet['middle_stages']) == (400, 401, 402)
@@ -228,6 +233,14 @@ def main():
             avoidance = receipt['avoidance']
             groups = avoidance['groups']
             assert groups['enabled'] is (not flags) and groups['prepared'] == 10 and groups['combat_serial'] == 14
+            combat = avoidance['combat_strata']
+            assert avoidance['combat_visits'] == dict(enabled=not flags, uses=40, fallbacks=41,
+                active_units=42, visits=43, repeated=44, original=45)
+            assert receipt['last_status']['contact_batch_words'] == list(range(31, 46))
+            assert combat['0-1001']['shapes'] == []
+            assert combat['4002+']['shapes'] == [dict(mask=15, groups=2 << 32, us=1000000)]
+            assert combat['4002+']['limit_28_last_ge7'] == [0, 0, 0, 0, 0, 91, 0, 0]
+            assert receipt['last_status']['combat_strata_words'][-6] == 91
             assert groups['windows'][2]['first_tick'] == 4002 and groups['windows'][2]['model_cc']['sum_us'] == 1000000
             assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
             names = 'uses fallbacks hosts worker_rows owner_rows unit_pairs growth_stops'.split()
@@ -281,6 +294,26 @@ def main():
             assert ranked[0]['records'] == 127713 and ranked[0]['child_relocations'] == 6075
             assert ranked[0]['phases']['kernel'] == dict(wall_us=59300, tick_cycles=(1 << 32) + 77)
             assert ranked[0]['phases']['cleanup']['wall_us'] == 9
+            assert loco['owned']['steady_move'] == dict(enabled=not flags, uses=531, fallbacks=532, retained_rows=533, checked_rows=534)
+            stream = loco['owned']['stream_move']
+            assert stream['enabled'] is (not flags) and stream['recovered_stages'] == 553
+            assert stream['groups']['children'] == 556 and stream['groups']['fallbacks'] == sum(range(557, 564))
+            probe = receipt['pool_stall_probe']
+            assert probe['enabled'] is bool(flags) and len(probe['rows']) == int(bool(flags))
+            if flags:
+                row = probe['rows'][0]
+                assert (row['tick'], row['callback'], row['chunk'], row['hard_fault_delta']) == (4873, 'locoown', 387, 2)
+                assert row['samples'][0]['state'] == 'Waiting' and row['samples'][0]['reason'] == 'WrPageIn'
+                assert row['samples'][1]['state'] == 'Ready' and row['module'] == 'ntdll'
+                assert row['lock_owner'] == 1000 and row['lock_role'] == 'visual'
+            tail = receipt['pool_tail']
+            assert tail['enabled'] is (not flags) and not tail['chunk_clocks']
+            top, other = tail['rows']
+            assert top['callback'] == 'locoown' and top['tick'] == 1886 and top['wall_us'] == 78000
+            assert top['owner_cycles'] == (1 << 32) + 71 and top['last_lane'] == 8
+            assert top['last_cycles'] == (2 << 32) + 90 and top['last_leave_us'] == 77930
+            assert top['last_chunk'] == dict(index=82, start_us=400, finish_us=77929, cycles=(3 << 32) + 73)
+            assert other['last_chunk'] is None
             busy = receipt['pool_busy']
             assert busy['rejoin_enabled'] is (not flags) and busy['uses'] == 2 and busy['fallbacks'] == 1
             assert busy['rows'] == [dict(caller='locoown', caller_rva=1000, last_caller_thread=33, caller_is_tick=True,
@@ -372,6 +405,13 @@ def main():
                 assert receipt['soldier_ordered']['2502-4001']['lost_uses'] == 43
                 assert receipt['soldier_ordered']['4002+']['release_fallbacks'] == 12
                 assert receipt['soldier_gates']['2502-4001']['attack_order'] == dict(steps=3 << 32, us=73)
+                assert receipt['soldier_rows'] == dict(inline_rows=101, split_rows=102, callbacks=103, searches=104,
+                                                       move_uses=105, move_fallbacks=106, terminal_uses=107, terminal_fallbacks=108)
+                detail = receipt['soldier_detail']
+                assert detail['4002+']['active_wait']['steps'] == 73
+                selected, = detail['selected']
+                assert selected['tick'] == 5069 and selected['gates']['begin_attack']['steps'] == 3789
+                assert selected['detail']['active_wait']['us'] == 129
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
@@ -428,6 +468,20 @@ def main():
                 assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
                 assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
                 assert summaries['planner_corridor'] == dict(enabled=receipt['large_battle_requested'], uses=155, fallbacks=4)
+                trace=summaries['generation_trace']
+                assert summaries['planner_objectives']==dict(enabled=receipt['large_battle_requested'], uses=24, fallbacks=25,
+                    prefix_hits=12, prefix_misses=13, corridor_hits=14, corridor_misses=15, enemy_scans=16, native_scans=17,
+                    melee_rejects=18, melee_native=19, missile_rejects=20, missile_native=21, group_lookups=22, group_reuses=23,
+                    native_generators=104, storage_bytes=105, code_bytes=106)
+                assert trace['enabled'] and trace['code_bytes']==20 and trace['pin_mask']==21
+                assert trace['times']['792440']==dict(calls=40, us=41) and trace['times']['exact_polygon']==dict(calls=54, us=55)
+                assert summaries['planner_generation']==dict(enabled=receipt['large_battle_requested'], uses=22, fallbacks=21,
+                    endpoint_hits=20, endpoint_misses=19, same_cell=18, route_searches=17, collectors=16,
+                    endpoint_us=15, route_us=14, collector_us=13)
+                # The fixture does not install the memo/slots prerequisites in cfg.
+                assert summaries['r2_generation']==dict(enabled=False, prepared=12, uses=11, fallbacks=10,
+                    unused=9, forced_prepared=8, forced_uses=7, first_misses=6, repeat_misses=5,
+                    outside_r2=100, issued_r2=101, existing_r2=102, unprojected_r2=103)
                 assert summaries['formation_joint_seed']['uses']==9 and summaries['formation_joint_seed']['fallbacks']==28
                 assert summaries['target_joint_seed']['higher']==16 and summaries['target_joint_seed']['primary']==17
                 assert summaries['dominant']['100us_to_1ms']==[dict(command_type_va=19,calls=20,
@@ -483,6 +537,7 @@ def main():
                 assert receipt['ai_ctrl_score'] == dict(enabled=True, uses=2, fallbacks=3)
                 assert receipt['ai_score_run'] == dict(enabled=False, uses=27, fallbacks=11)
                 assert receipt['ai_score_terms'] == dict(enabled=False, uses=22, fallbacks=16)
+                assert receipt['ai_score_range'] == dict(enabled=False, uses=36, fallbacks=37, shared_rosters=38, cold_rosters=39)
                 assert phases['enabled'] and phases['ticks'] == 6 and phases['moved_pairs'] == 10
                 for j, name in enumerate(('rebuild', 'greedy', 'scorer', 'top_two', 'assignment')):
                     base = 13 + 4*j

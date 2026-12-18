@@ -10,7 +10,7 @@ void Reset();
 void Snapshot(volatile uint32_t* words, volatile uint32_t* heavy, volatile uint32_t* watcher,
               volatile uint32_t* batch, volatile uint32_t* compact, volatile uint32_t* melee, volatile uint32_t* paths,
               volatile uint32_t* bursts, volatile uint32_t* windows, volatile uint32_t* ordered, volatile uint32_t* recovery,
-              volatile uint32_t* gates);
+              volatile uint32_t* gates, volatile uint32_t* detail, volatile uint32_t* rows);
 void BindNode(uint32_t delta, uint32_t body, uint32_t flags, uint32_t brainFlags, uint32_t search,
               const volatile uint32_t* candidates, volatile long* queryDepth, bool rosterWorkers, bool jitter = false);
 void __fastcall CombatStep(uint32_t node);

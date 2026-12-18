@@ -65,7 +65,7 @@ struct Job {
     ntw_solver::StepRow rows[ntw_solver::kMaxM];
     ntw_solver::StepResult swap;
     U included, vector, prefix, active, requested;
-    bool tail, mounted, initial, due, lazy;
+    bool tail, mounted, initial, due, lazy, issued;
     U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
@@ -74,6 +74,9 @@ constexpr U bytes = sizeof(Job) * maxJobs;
 inline Job* jobs;
 inline bool limited;
 inline U count, command, delta, forcedHelper;
+// 555CD3 emits one vector immediately before 555CEB. Remember its
+// provenance, not the address of a job that a replacement can recycle.
+inline kntwr_army_samples::PolicyWord emitted=kntwr_army_samples::R2Unprojected;
 enum Word : U { Precomputed, Consumed, Mismatched, Unused, Fallbacks, ForcedUses, ForcedFallbacks, Words };
 static_assert(Words == KNTWR_ARMY_QUEUE_WORDS);
 inline std::atomic<U> counts[Words];
@@ -371,16 +374,17 @@ inline void Predict(Job& j) {
     out[j.swap.a] = j.rows[j.swap.b].man;
     out[j.swap.b] = j.rows[j.swap.a].man;
 }
+inline void Retire(Job& j) {
+    j.ready=false;
+    j.vector=j.active=0;
+}
 // An intervening assignment can replace the layout even when it happens
 // to rebuild the same member list. Do not reuse the earlier projection.
 inline void Invalidate(U f) {
     if (!kntwr_army_samples::stageRows) return;
     // The first issue job contains only geometry, not assignment rows.
     // It is checked against the actual container after the new assignment.
-    for (U i=0;i<count;++i) if (jobs[i].formation==f && !jobs[i].initial) {
-        jobs[i].ready=false;
-        jobs[i].vector=jobs[i].active=0;
-    }
+    for (U i=0;i<count;++i) if (jobs[i].formation==f && !jobs[i].initial) Retire(jobs[i]);
 }
 // The same role partition and best exchange that produced the distance
 // prediction also supply the final rows. Validate against the original order,
@@ -559,7 +563,7 @@ inline void __fastcall Compute(void* context, U index) {
     auto& j = static_cast<Job*>(context)[index];
     const U saved = _mm_getcsr();
     j.vector = j.active = 0;
-    j.lazy=j.due=false;
+    j.issued=j.lazy=j.due=false;
     if (kntwr_army_samples::batch) {
         j.ready = false;
         if (j.initial) {
@@ -712,7 +716,7 @@ inline U __fastcall FirstSlots(U layout,U cmd,U out,U container,U width,U men) {
     if (sm::issue && !D(cmd+0x10)) {
         for (U i=0;i<count;++i) {
             auto& j=jobs[i];
-            if (!j.initial || j.formation!=D(cmd+4)) continue;
+            if (!j.initial || !j.command || j.formation!=D(cmd+4)) continue;
             const bool ok=j.ready && j.path==D(cmd+0x18) && j.command==UnitCommand(j.owner) &&
                 Matches(j,layout,container,width,men);
             j.ready=false;
@@ -729,13 +733,20 @@ inline U __fastcall Generate(void* layout, void* edx, U out, U container, U widt
         auto& j = jobs[i];
         if (j.initial || !j.ready || j.command != command) continue;
         j.ready = false;
-        if (!Matches(j, l, container, width, men)) { Add(Mismatched); break; }
+        if (!Matches(j, l, container, width, men)) {
+            if (j.issued) kntwr_army_samples::RecordRegen(kntwr_army_samples::R2Miss);
+            Add(Mismatched);
+            break;
+        }
+        if (j.issued) kntwr_army_samples::RecordRegen(kntwr_army_samples::R2Published);
         EmitSlots(j,out,men);
+        emitted=j.issued ? kntwr_army_samples::R2Issued : kntwr_army_samples::R2Existing;
         if (j.vector) j.vector = out;
         Add(Consumed);
         return out;
     }
     Add(Fallbacks);
+    emitted=kntwr_army_samples::R2Unprojected;
     return reinterpret_cast<decltype(&Generate)>(D(D(l) + 0x24))(layout, edx, out, container, width, men);
 }
 // Assignment at 555CEB can reorder the same data array. Only reuse the

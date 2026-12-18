@@ -43,13 +43,15 @@ static void __fastcall Refresh(U self, U) {
     }
 }
 static void Float(B* p, U offset, float value) { memcpy(p + offset, &value, 4); }
-static bool Run(U delta, U entry, U tick, U count, Result& out) {
-    B planner[0xC0] = {}, owner[0x180] = {}, type[3][0x30] = {};
+static bool Run(U delta, U entry, U tick, U count, Result& out, bool nativeRefresh=false) {
+    B planner[0xC0] = {}, owner[0x620] = {}, type[3][0x30] = {};
+    static U refreshed[kNodes][kUnits];
     U vt[13] = {}, getter = 0x57E910 + delta, targets[kNodes];
     result = &out; out.count = 0; valid = true;
     vt[5] = vt[9] = reinterpret_cast<U>(&Active);
     vt[6] = 0x7B1270 + delta;
     vt[11] = vt[12] = reinterpret_cast<U>(&Refresh);
+    if(nativeRefresh) vt[12]=0x7B5D80+delta;
     Put(planner, 0x74, count); Put(planner, 0x78, A(units));
     Put(planner, 0x98, kNodes); Put(planner, 0x9C, kNodes); Put(planner, 0xA0, A(nodes));
     Put(owner, 0x174, kNodes); Put(owner, 0x178, A(targets));
@@ -59,6 +61,10 @@ static bool Run(U delta, U entry, U tick, U count, Result& out) {
         Put(node[j], 0, A(vt)); Put(node[j], 0x24, count); Put(node[j], 0x2C, A(members[j]));
         Put(node[j], 0x30, A(owner)); Put(node[j], 0x138, 80 + j * 3); Put(node[j], 0x13C, j);
         Put(node[j], 0x140, j % 2); Put(node[j], 0x144, 3 + j);
+        if(nativeRefresh) {
+            Put(node[j],0xB0,count); Put(node[j],0xB8,A(refreshed[j]));
+            Put(node[j],0x50,80+j*3);
+        }
         Put(regions[j], 0x70, j);
         Float(regions[j], 8, 62.f * j); Float(regions[j], 0x20, 62.f * j);
         Float(regions[j], 0x34, 1.f); Float(regions[j], 0x40, 1.f);
@@ -73,6 +79,19 @@ static bool Run(U delta, U entry, U tick, U count, Result& out) {
         Float(frames[i], 0x6E4, float(i * 7 % 50));
     }
     reinterpret_cast<void(__thiscall*)(void*, U)>(entry)(planner, 0);
+    if(nativeRefresh) {
+        // No observer in the refresh slot: compare each complete ordered
+        // membership vector and the final top-two rows left by the engine.
+        for(U k=0;k<kNodes;++k) {
+            U n; memcpy(&n,node[k]+0x28,4);
+            if(n>count-out.count) return false;
+            for(U i=0;i<n;++i) {
+                auto& choice=out.choices[out.count++];
+                choice.winner=nodes[k]; choice.unit=members[k][i];
+                memcpy(choice.top,rows,sizeof choice.top);
+            }
+        }
+    }
     for (U i = 0; i < count; ++i) if (unit[i][0xB44]) valid = false;
     return valid && !allocated && out.count == count;
 }

@@ -1,5 +1,4 @@
-// Site-6 locality census and warm-touch / prefetch A/B (native_brain_locality.h). Owner thread only. Never writes game
-// memory: reads of entity fields and PREFETCHT0 only; every bookkeeping store goes to this module's own state.
+// Site-6 locality census. Only the original step writes game memory.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -10,7 +9,6 @@
 #include <cmath>
 #include <cstring>
 #include "native_brain_locality.h"
-#include "native_brain2.h"
 #include "native_region_table.h"
 static_assert(sizeof(void*) == 4, "the locality census reads the 32-bit Win32 x86 game");
 #pragma comment(lib, "advapi32.lib")   // EventRegister / EventWrite (mark mode)
@@ -30,41 +28,37 @@ struct Storage {
     U sortA[kDeepCap], sortB[kDeepCap];
     U tuple[kDeepCap][kTypeCount - 1]; // deep stage: object pointers of types 1..15 (post-step loads)
 };
-struct Arm { U64 n, sum, touchSum; double sq, touchSq; U hist[KNTWR_BRAIN_LOC_HIST_BINS]; };
+struct Sample { U64 n, sum; double sq; U hist[KNTWR_BRAIN_LOC_HIST_BINS]; };
 struct Bucket { U64 n, sum; double sq; };
 struct Slot { U line, epoch, flags; };
 
 Storage* g_store;
 kntwr_region::Table g_probe;
 U g_probeQueries;
-U g_delta, g_member, g_mode, g_shift = kDefaultShift, g_deepShift = kDefaultDeepShift, g_state, g_started, g_configured;
+U g_member, g_mode, g_shift = kDefaultShift, g_deepShift = kDefaultDeepShift, g_state, g_started, g_configured;
 // Static line tables: per type and object alignment (address & 63) the first hot offset of every distinct line.
 uint16_t g_reps[kTypeCount][64][kRepMax];
 uint8_t g_nrep[kTypeCount][64];
-U g_span[kTypeCount];
 // Per-stage state.
-U g_stage, g_k, g_h, g_blockA, g_deep, g_n;
+U g_stage, g_k, g_h, g_deep, g_n;
 U g_prevE, g_prevUnit, g_run;
 bool g_havePrev, g_prevValid;
 U g_prevT[kTypeCount];
 U64 g_stageStart;
 // Totals.
 U64 g_occurrences, g_members, g_timed, g_loopCycles, g_deepCycles, g_cheapSum, g_deepMembers;
-U g_stages, g_deepStages, g_unreadable, g_deepOverflow, g_touchSkipped, g_cheapN, g_maxStage, g_lastStage, g_faults;
-U g_blocksA, g_blocksB;
-U64 g_prefetchIssued;
+U g_stages, g_deepStages, g_unreadable, g_deepOverflow, g_cheapN, g_maxStage, g_lastStage, g_faults;
 U64 g_pairs, g_samePage, g_sameLine, g_sameUnit, g_ascending, g_descending, g_equal, g_unitRuns, g_inversions, g_inversionPairs;
 U64 g_spanSum, g_spanMax, g_entityPagesSum, g_entityPagesMax;
 U g_deltaHist[KNTWR_BRAIN_LOC_DELTA_BINS], g_runHist[KNTWR_BRAIN_LOC_RUN_BINS];
 U g_rows[kTypeCount + 1][KNTWR_BRAIN_LOC_TYPE_WORDS];
 Bucket g_buckets[KNTWR_BRAIN_LOC_BUCKETS];
-Arm g_arms[KNTWR_BRAIN_LOC_ARMS];
+Sample g_sample;
 // Calibration and scratch.
 U g_calTscKhz, g_floorX16, g_floorSpreadX16, g_floor, g_calSamples;
 U g_samples[kCal];
 Slot g_slots[512];
 U g_epoch;
-volatile uint8_t g_sink;
 
 inline U D(U address) { return *reinterpret_cast<const volatile U*>(address); }
 inline U64 Tsc() { unsigned aux; _mm_lfence(); const U64 t = __rdtscp(&aux); _mm_lfence(); return t; }
@@ -95,7 +89,6 @@ void BuildTables() {
     std::memset(g_reps, 0, sizeof(g_reps)); std::memset(g_nrep, 0, sizeof(g_nrep));
     for (U t = 0; t < kTypeCount; ++t) {
         const TypeSpec& spec = kTypeSpecs[t];
-        g_span[t] = spec.offsets[spec.count - 1] + 4;
         for (U a = 0; a < 64; ++a) {
             U last = ~0u, n = 0;
             for (U i = 0; i < spec.count; ++i) {
@@ -108,14 +101,13 @@ void BuildTables() {
 }
 void ZeroCounters() {
     g_occurrences = g_members = g_timed = g_loopCycles = g_deepCycles = g_cheapSum = g_deepMembers = 0;
-    g_stages = g_deepStages = g_unreadable = g_deepOverflow = g_touchSkipped = g_cheapN = g_faults = 0;
-    g_prefetchIssued = 0;
-    g_maxStage = g_lastStage = g_blocksA = g_blocksB = 0;
+    g_stages = g_deepStages = g_unreadable = g_deepOverflow = g_cheapN = g_faults = 0;
+    g_maxStage = g_lastStage = 0;
     g_pairs = g_samePage = g_sameLine = g_sameUnit = g_ascending = g_descending = g_equal = g_unitRuns = 0;
     g_inversions = g_inversionPairs = g_spanSum = g_spanMax = g_entityPagesSum = g_entityPagesMax = 0;
     std::memset(g_deltaHist, 0, sizeof(g_deltaHist)); std::memset(g_runHist, 0, sizeof(g_runHist));
-    std::memset(g_rows, 0, sizeof(g_rows)); std::memset(g_buckets, 0, sizeof(g_buckets)); std::memset(g_arms, 0, sizeof(g_arms));
-    g_stage = g_k = g_h = g_blockA = g_deep = g_n = 0;
+    std::memset(g_rows, 0, sizeof(g_rows)); std::memset(g_buckets, 0, sizeof(g_buckets)); g_sample = {};
+    g_stage = g_k = g_h = g_deep = g_n = 0;
     g_prevE = g_prevUnit = g_run = 0; g_havePrev = g_prevValid = false; g_probeQueries = 0;
 }
 
@@ -196,52 +188,7 @@ Counted Union(const U* cur, const U* prev, bool havePrev, U* perTypeLines, U* pe
     return c;
 }
 
-// ---- warm touch / prefetch --------------------------------------------------------------------------------------
-// Volatile read of the first hot offset of every distinct line of the occurrence's objects. The entity region was proven
-// readable; every sub-object is probed before its first byte is read, an unreadable one is skipped (never faults).
-void TouchSet(U e) {
-    U n; const uint16_t* r = Reps(0, e, n);
-    for (U j = 0; j < n; ++j) g_sink = *reinterpret_cast<const volatile uint8_t*>(e + r[j]);
-    for (U ty = 1; ty < kTypeCount; ++ty) {
-        const U p = D(e + kTypeSpecs[ty].field);
-        if (p < kMinPtr) continue;
-        if (!g_probe.Readable(p, g_span[ty], g_probeQueries)) { ++g_touchSkipped; continue; }
-        r = Reps(ty, p, n);
-        for (U j = 0; j < n; ++j) g_sink = *reinterpret_cast<const volatile uint8_t*>(p + r[j]);
-    }
-}
-inline void PrefetchEntity(U e) {
-    U n; const uint16_t* r = Reps(0, e, n);
-    for (U j = 0; j < n; ++j) _mm_prefetch(reinterpret_cast<const char*>(e + r[j]), _MM_HINT_T0);
-    g_prefetchIssued += n;
-}
-// Chain lines: pointer fields of an entity whose readability is proven here (the loads are real; the prefetches are not).
-void PrefetchChain(U e) {
-    if (!g_probe.Readable(e, kEntityBytes, g_probeQueries)) return;
-    for (U ty = 1; ty < kTypeCount; ++ty) {
-        const U p = D(e + kTypeSpecs[ty].field);
-        if (p < kMinPtr) continue;
-        U n; const uint16_t* r = Reps(ty, p, n);
-        for (U j = 0; j < n; ++j) _mm_prefetch(reinterpret_cast<const char*>(p + r[j]), _MM_HINT_T0);
-        g_prefetchIssued += n;
-    }
-}
-void IssuePrefetch() {
-    U cursor, end;
-    if (!kntwr_brain2::WorklistWindow(&cursor, &end)) return;
-    if (g_mode == ModePrefetch1) {
-        if (cursor + 4 >= end) return;
-        const U next = D(cursor + 4);
-        if (next < kMinPtr) return;
-        PrefetchEntity(next); PrefetchChain(next);
-    } else {
-        if (cursor + 8 < end) { const U ahead = D(cursor + 8); if (ahead >= kMinPtr) PrefetchEntity(ahead); }
-        if (cursor + 4 < end) { const U next = D(cursor + 4); if (next >= kMinPtr) PrefetchChain(next); }
-    }
-}
-
-// ---- accounting -------------------------------------------------------------------------------------------------
-void Account(const U* cur, bool prevValid, bool armA, U64 stepCycles, U64 touchCycles, bool touched) {
+void Account(const U* cur, bool prevValid, U64 stepCycles) {
     // The accounting uses SSE double arithmetic and log2; the game must observe the MXCSR it had before (sticky flags included).
     const unsigned csr = _mm_getcsr();
     U perLines[kTypeCount], perPages[kTypeCount];
@@ -251,16 +198,10 @@ void Account(const U* cur, bool prevValid, bool armA, U64 stepCycles, U64 touchC
         ++g_rows[ty][TimedValid]; g_rows[ty][TimedLinesSum] += perLines[ty]; g_rows[ty][TimedPagesSum] += perPages[ty];
     }
     ++g_rows[kAll][TimedValid]; g_rows[kAll][TimedLinesSum] += c.lines; g_rows[kAll][TimedPagesSum] += c.pages;
-    const bool split = g_mode != ModeCensus;
-    Arm& arm = g_arms[split && armA ? 1 : 0];
     const U64 v = stepCycles > g_floor ? stepCycles - g_floor : 0;
-    ++arm.n; arm.sum += v; arm.sq += static_cast<double>(v) * static_cast<double>(v);
-    ++arm.hist[StepBin(v)];
-    if (touched) {
-        const U64 t = touchCycles > g_floor ? touchCycles - g_floor : 0;
-        arm.touchSum += t; arm.touchSq += static_cast<double>(t) * static_cast<double>(t);
-    }
-    if (prevValid && !(split && armA)) {
+    ++g_sample.n; g_sample.sum += v; g_sample.sq += static_cast<double>(v) * static_cast<double>(v);
+    ++g_sample.hist[StepBin(v)];
+    if (prevValid) {
         Bucket& b = g_buckets[std::min<U>(c.newer / 4, KNTWR_BRAIN_LOC_BUCKETS - 1)];
         ++b.n; b.sum += v; b.sq += static_cast<double>(v) * static_cast<double>(v);
     }
@@ -348,7 +289,7 @@ void DeepAnalyze() {
 }
 
 // ---- per occurrence ---------------------------------------------------------------------------------------------
-void Post(U e, bool timed, bool nextTimed, bool armA, U64 stepCycles, U64 touchCycles, bool touched) {
+void Post(U e, bool timed, bool nextTimed, U64 stepCycles) {
     const U unit = D(e + 0x1F0);
     if (g_havePrev) {
         ++g_pairs;
@@ -370,25 +311,15 @@ void Post(U e, bool timed, bool nextTimed, bool armA, U64 stepCycles, U64 touchC
         }
         ++g_n;
     }
-    if (timed) Account(t, g_prevValid, armA, stepCycles, touchCycles, touched);
+    if (timed) Account(t, g_prevValid, stepCycles);
     std::memcpy(g_prevT, t, sizeof(t));
     g_prevValid = true;
 }
-// Fault containment. The region table proves readability with VirtualQuery, but a proof is stale inside a stage once native code
-// frees or decommits (native_region_table.h), so every DIAGNOSTIC read of game memory (post-step census loads, touch loads, chain
-// loads, worklist look-ahead) runs inside one of these handlers: a fault is counted (header word diag_faults), the diagnostic op is
-// abandoned and MXCSR is restored. The native step is never inside a handler and runs exactly once.
-__declspec(noinline) bool TouchGuarded(U e) {
-    __try { TouchSet(e); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { ++g_faults; return false; }
-}
-__declspec(noinline) bool IssueGuarded() {
-    __try { IssuePrefetch(); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { ++g_faults; return false; }
-}
-__declspec(noinline) bool PostGuarded(U e, bool timed, bool nextTimed, bool armA, U64 stepCycles, U64 touchCycles, bool touched) {
+// Native code may decommit a region after its readability check. Protect only
+// the post-step census; the original step is never inside this handler.
+__declspec(noinline) bool PostGuarded(U e, bool timed, bool nextTimed, U64 stepCycles) {
     const unsigned csr = _mm_getcsr();
-    __try { Post(e, timed, nextTimed, armA, stepCycles, touchCycles, touched); return true; }
+    __try { Post(e, timed, nextTimed, stepCycles); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         _mm_setcsr(csr); ++g_faults; g_prevValid = false; g_havePrev = false;
         return false;
@@ -411,18 +342,12 @@ U RequiredStorageBytes() { return static_cast<U>(sizeof(Storage)); }
 U StorageBytes() { return g_store ? static_cast<U>(sizeof(Storage)) : 0; }
 uint64_t InversionCount(U* values, U* scratch, U n) { return CountInversions(values, scratch, n); }
 bool GuardedForTest(U op, U address, U bytes) {
-    switch (op) {
-    case 0: return g_probe.Readable(address, bytes, g_probeQueries);
-    case 1: return TouchGuarded(address);
-    case 2: return PostGuarded(address, true, false, false, 1000, 0, false);
-    default: __try { PrefetchChain(address); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { ++g_faults; return false; }
-    }
+    return op == 0 ? g_probe.Readable(address, bytes, g_probeQueries) : PostGuarded(address, true, false, 1000);
 }
 
 bool Start(U imageBase, U mode, U sampleShift, U deepShift) {
     Stop(); Reset();
-    g_configured = 1u << (mode == ModeCensus ? 0 : mode);   // bit0 census, bit1 warm, bit2 prefetch 1, bit3 prefetch 2
-    if (mode != ModeCensus) g_configured |= 1;
+    g_configured = mode == ModeMark ? 17u : 1u;
     if (mode == ModeMark) {   // pure pass-through: no storage, no calibration, no census; only the two ETW stage markers
         g_mode = mode; g_shift = sampleShift > 16 ? 16 : sampleShift; ZeroCounters();
         if (EventRegister(&kMarkProvider, nullptr, nullptr, &g_etw) != ERROR_SUCCESS) { g_etw = 0; g_state = 3; return false; }
@@ -435,7 +360,7 @@ bool Start(U imageBase, U mode, U sampleShift, U deepShift) {
         g_store = static_cast<Storage*>(VirtualAlloc(nullptr, sizeof(Storage), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!g_store) { g_state = 3; return false; }
     }
-    g_delta = imageBase - 0x400000; g_member = imageBase - 0x400000 + 0x66CE00;
+    g_member = imageBase - 0x400000 + 0x66CE00;
     g_mode = mode; g_shift = sampleShift > 16 ? 16 : sampleShift; g_deepShift = deepShift > 16 ? 16 : deepShift;
     BuildTables();
     Calibrate();
@@ -486,26 +411,12 @@ void RunOccurrence(U entity, U brainClass, U original, const U* cloneEntries) {
         reinterpret_cast<Step>(original)(reinterpret_cast<void*>(entity));
         return;
     }
-    bool armA = false, touch = false, prefetch = false;
-    if (g_mode == ModeWarm) { armA = (h >> 8) & 1; touch = timed && armA; }
-    else if (g_mode >= ModePrefetch1) {
-        if (!(k & (kBlock - 1))) { g_blockA = Mix2(g_stage ^ 0x5BD1E995u, k / kBlock) & 1; ++(g_blockA ? g_blocksA : g_blocksB); }
-        armA = g_blockA != 0; prefetch = armA;
-    }
-    U64 t0 = 0, t1 = 0, touchCycles = 0;
-    if (timed) {
-        if (touch) { const U64 ts = Tsc(); TouchGuarded(entity); touchCycles = TscEnd() - ts; }
-        t0 = Tsc();
-        if (prefetch) IssueGuarded();
-        reinterpret_cast<Step>(original)(reinterpret_cast<void*>(entity));
-        t1 = TscEnd();
-    } else {
-        if (prefetch) IssueGuarded();
-        reinterpret_cast<Step>(original)(reinterpret_cast<void*>(entity));
-    }
+    const U64 t0 = timed ? Tsc() : 0;
+    reinterpret_cast<Step>(original)(reinterpret_cast<void*>(entity));
+    const U64 elapsed = timed ? TscEnd() - t0 : 0;
     const bool cheap = !timed && !nextTimed && !g_deep && (k & 63) == 5;
     const U64 c0 = cheap ? __rdtsc() : 0;
-    PostGuarded(entity, timed, nextTimed, armA, t1 - t0, touchCycles, touch);
+    PostGuarded(entity, timed, nextTimed, elapsed);
     if (cheap) { g_cheapSum += __rdtsc() - c0; ++g_cheapN; }
 }
 void Snapshot(U* w) {
@@ -517,17 +428,16 @@ void Snapshot(U* w) {
     w[BracketFloorX16] = g_floorX16; w[BracketFloorSpreadX16] = g_floorSpreadX16;
     Put64(w + LoopCyclesLo, g_loopCycles); Put64(w + DeepCyclesLo, g_deepCycles);
     w[CheapCostX16] = g_cheapN ? static_cast<U>(g_cheapSum * 16 / g_cheapN) : 0; w[CheapSamples] = g_cheapN;
-    w[Unreadable] = g_unreadable; w[DeepOverflowStages] = g_deepOverflow; w[TouchSkipped] = g_touchSkipped;
-    w[PrefetchIssued] = static_cast<U>(g_prefetchIssued); w[ProbeQueries] = g_probeQueries; w[Faults] = g_faults;
-    w[MaxStageMembers] = g_maxStage; w[LastStageMembers] = g_lastStage; w[BlocksA] = g_blocksA; w[BlocksB] = g_blocksB;
-    w[BlockSize] = kBlock; w[CalibrationSamples] = g_calSamples;
+    w[Unreadable] = g_unreadable; w[DeepOverflowStages] = g_deepOverflow;
+    w[ProbeQueries] = g_probeQueries; w[Faults] = g_faults;
+    w[MaxStageMembers] = g_maxStage; w[LastStageMembers] = g_lastStage;
+    w[CalibrationSamples] = g_calSamples;
     std::memcpy(w + KNTWR_BRAIN_LOC_DELTA_BASE, g_deltaHist, sizeof(g_deltaHist));
     U* sc = w + KNTWR_BRAIN_LOC_SCALAR_BASE;
     Put64(sc + PairsLo, g_pairs); sc[SamePage] = static_cast<U>(g_samePage); sc[SameLine] = static_cast<U>(g_sameLine);
     sc[SameUnit] = static_cast<U>(g_sameUnit); sc[Ascending] = static_cast<U>(g_ascending);
     sc[Descending] = static_cast<U>(g_descending); sc[Equal] = static_cast<U>(g_equal); sc[UnitRuns] = static_cast<U>(g_unitRuns);
     Put64(sc + InversionsLo, g_inversions); Put64(sc + InversionPairsLo, g_inversionPairs);
-    sc[PrefetchIssuedHi] = static_cast<U>(g_prefetchIssued >> 32);
     sc[SpanKbSum] = static_cast<U>(g_spanSum); sc[SpanKbMax] = static_cast<U>(g_spanMax);
     sc[DeepMembersLo] = static_cast<U>(g_deepMembers);
     sc[EntityPagesSum] = static_cast<U>(g_entityPagesSum); sc[EntityPagesMax] = static_cast<U>(g_entityPagesMax);
@@ -537,11 +447,8 @@ void Snapshot(U* w) {
         U* q = w + KNTWR_BRAIN_LOC_BUCKET_BASE + b * KNTWR_BRAIN_LOC_BUCKET_WORDS;
         q[0] = static_cast<U>(g_buckets[b].n); Put64(q + 1, g_buckets[b].sum); PutDouble(q + 3, g_buckets[b].sq);
     }
-    for (U a = 0; a < KNTWR_BRAIN_LOC_ARMS; ++a) {
-        U* q = w + KNTWR_BRAIN_LOC_ARM_BASE + a * KNTWR_BRAIN_LOC_ARM_WORDS;
-        q[0] = static_cast<U>(g_arms[a].n); Put64(q + 1, g_arms[a].sum); PutDouble(q + 3, g_arms[a].sq);
-        Put64(q + 5, g_arms[a].touchSum); PutDouble(q + 7, g_arms[a].touchSq);
-        std::memcpy(w + KNTWR_BRAIN_LOC_HIST_BASE + a * KNTWR_BRAIN_LOC_HIST_BINS, g_arms[a].hist, sizeof(g_arms[a].hist));
-    }
+    U* q = w + KNTWR_BRAIN_LOC_ARM_BASE;
+    q[0] = static_cast<U>(g_sample.n); Put64(q + 1, g_sample.sum); PutDouble(q + 3, g_sample.sq);
+    std::memcpy(w + KNTWR_BRAIN_LOC_HIST_BASE, g_sample.hist, sizeof(g_sample.hist));
 }
 } // namespace kntwr_brain_locality

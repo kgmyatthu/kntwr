@@ -24,6 +24,10 @@ struct GridView {
     // (cell_count words). The build uses bit 31 of these words as a transient tally; published values never carry it.
     const uint32_t* cell_dense;
     const uint32_t* node_type;
+    // Optional inputs of the exact published footprint. Valid for inserted
+    // records only. They do not certify live native node headers or links.
+    const uint32_t *sig_nodes, *sig_cap, *sig_bump;
+    uint32_t bump_bits, mxcsr, cw;
 };
 // Fresh registry identity only; never a geometry publication. Primary null holes
 // retain their indices and unique secondary records follow. Borrowed until the

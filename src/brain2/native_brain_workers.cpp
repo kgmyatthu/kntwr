@@ -657,15 +657,9 @@ __declspec(noinline) bool RunCloneGuarded(Arena& a, Current& c, U entry) {
     c.jumpArmed = false;
     return true;
 }
-// The live footprint's cache lines, a few ordinals ahead of the walk/capture that will read them (never faults).
-inline void PrefetchFootprint(U entity) {
-    const char* p = reinterpret_cast<const char*>(static_cast<uintptr_t>(entity));
-    for (U off = 0; off < kReceiverBytes; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
-}
 // One worklist ordinal. False only after a REAL fault: sticky is set and the chunk stops. Sets c.captured when the
 // clone run starts and c.cloned when it returns (RunSlot's phase split).
 bool RunSlotBody(Arena& a, Participant& p, U ordinal) {
-    if (ordinal + 1 < a.count) PrefetchFootprint(a.list[ordinal + 1]);
     Slot& slot = a.slots[ordinal];
     const U entity = a.list[ordinal];
     memset(&slot, 0, sizeof(slot));
@@ -815,7 +809,6 @@ void __fastcall Chunk(void* context, U chunk) {
                 a.slots[i].entity = a.list[i]; a.slots[i].state = SlotUnprocessed; a.slots[i].stamp = a.stamp;
             }
         } else {
-            if (begin < end) PrefetchFootprint(a.list[begin]);
             for (U i = begin; i < end; ++i) {
                 if (g_sticky) break;
                 if (!RunSlot(a, *p, i)) break;
@@ -1224,7 +1217,6 @@ bool RunWorklist(U manager, const U* cloneEntries) {
     enum : U { SegmentCommit, SegmentOwner };
     ULONGLONG segmentTicks[2] = {}, segmentStart = Tsc();
     U segment = SegmentCommit;
-    constexpr U kCommitPrefetch = 4;
     // The native loop, verbatim: live cursor, ==1 filter, end reloaded from live data/count after EVERY entry.
     U cursor = D(manager + 0x264);
     const U origin = cursor;
@@ -1237,14 +1229,6 @@ bool RunWorklist(U manager, const U* cloneEntries) {
             const bool speculative = k < count && a.list[k] == entity;
             const B state = speculative ? SlotState(a, a.slots[k]) : B(SlotUnprocessed);
             if (state == SlotComputed || state == SlotRefused) ++walkedSpeculated;
-            // The commit digest reads the whole live footprint: request a later computed ordinal's lines now.
-            if (k + kCommitPrefetch < count) {
-                const Slot& ahead = a.slots[k + kCommitPrefetch];
-                if (SlotState(a, ahead) == SlotComputed) {
-                    PrefetchFootprint(ahead.entity);
-                    if (ahead.timer) _mm_prefetch(reinterpret_cast<const char*>(static_cast<uintptr_t>(ahead.timer)), _MM_HINT_T0);
-                }
-            }
             const U kind = state == SlotComputed ? SegmentCommit : SegmentOwner;
             if (kind != segment) {
                 const ULONGLONG t = Tsc();

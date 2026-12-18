@@ -43,12 +43,14 @@ struct Stage {
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
     bool noLeaves, leaf, commandLeaf, noCompact, queueNative;
-    bool acquired, clearsHolder, clearsTerrain, submitting, installingAttack, stoppingAttack;
+    bool acquired, clearsHolder, clearsTerrain, submitting, installingAttack, stoppingAttack, deferRider;
     uint32_t refusal;
 };
 // Live 585D10 occurrence only, before any mutation. NativeStep selects the
 // original entry for closed arms outside the translated quiet move.
 Result SplitCandidate(uint32_t actor, uint32_t imageDelta, Stage& stage) noexcept;
+// 66D92C, for an unfinished pursuit node before its timer advances.
+bool FollowTimeout(uint32_t actor, uint32_t imageDelta) noexcept;
 // After the caller has proved the embedded 13493B8 begin and direct route.
 Result ReissueTail(uint32_t actor, uint32_t imageDelta, Stage& stage) noexcept;
 } // namespace kntwr_move_guard

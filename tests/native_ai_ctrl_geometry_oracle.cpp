@@ -700,26 +700,29 @@ static void TestRebuild(bool bench) {
     Require(!status[3] && status[4] == 1 && P::Rebuild(clone) == clone, "unmatched greedy target installs nothing");
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u, 3u}) {
+    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+        const bool nativeRefresh=route>=5;
         const bool reuse = route != 0, run = route >= 2;
         if (run && clocks) continue;
         P::Reset();
         if (clocks) P::Build(ranked, delta);
         G::Reset();
-        G::ScoreTerms(route==3);
+        G::ScoreTerms(route>=3);
+        G::ScoreRange(route>=4);
         const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse,
                                    run ? ranked.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] : 0);
         AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, P::Scorer(scorer));
+        AC::ShareRoster(route==6);
         G::Configure(false, true, false);
         const U target = P::Rebuild(clone);
         uint64_t elapsed = 0;
         for (U t = 0; t < passes; ++t) {
             ctrl_stage::Result expected, actual;
-            Require(ctrl_stage::Run(delta, A(At(0x7492F0)), t, n, expected), "native moving planner rebuild");
+            Require(ctrl_stage::Run(delta, A(At(0x7492F0)), t, n, expected,nativeRefresh), "native moving planner rebuild");
             P::Tick();
             LARGE_INTEGER begin, end;
             QueryPerformanceCounter(&begin);
-            const bool ok = ctrl_stage::Run(delta, target, t, n, actual);
+            const bool ok = ctrl_stage::Run(delta, target, t, n, actual,nativeRefresh);
             QueryPerformanceCounter(&end);
             elapsed += end.QuadPart - begin.QuadPart;
             Require(ok && ctrl_stage::Equal(expected, actual), "moving planner matches every winner, assignment and top-two score");
@@ -736,7 +739,12 @@ static void TestRebuild(bool bench) {
         U runs[2];
         G::ScoreRunCounts(runs);
         U terms[2]; G::ScoreTermCounts(terms);
-        Require(terms[0]==(route==3 ? runs[0] : 0) && terms[0]+terms[1]==status[1]+status[2],
+        U range[2]; G::ScoreRangeCounts(range);
+        U roster[2]; AC::RosterCounts(roster);
+        Require((roster[0]!=0)==(route==6) && roster[1],"known native refresh shares only within each assignment round");
+        Require((range[0]!=0)==(route>=4) && range[0]+range[1]==status[1]+status[2],
+                "only the range route scores through the final eligible candidate");
+        Require(terms[0]==(route>=3 ? runs[0] : 0) && terms[0]+terms[1]==status[1]+status[2],
                 "only uninterrupted assignment hits can reuse node terms");
         Require((runs[0] != 0) == run && runs[0] + runs[1] == status[1] + status[2],
                 "only an uninterrupted assignment hit run reuses the floating-point proof");

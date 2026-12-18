@@ -37,9 +37,15 @@ struct RoundRank {
     U scoreSticky;
 };
 RoundRank g_rounds[kRoundRegions];
+// Last fully validated roster in this assignment round. Other nodes may
+// have different target rectangles, but the same input positions.
+const RoundRank* g_validated;
+U g_validRoster;
 U g_scorer, g_ordinal, g_hits, g_misses;
 U g_assignmentReturn, g_runHits, g_termHits;
 bool g_terms;
+bool g_range;
+U g_rangeHits;
 bool g_memo;
 struct Rank {
     U list, count, cw, mxControl, sticky, gathered, expected;
@@ -193,6 +199,7 @@ void ResetAddends(RoundRank& row) {
 void SaveRound(U c) {
     if (g_rank.count > kRoundUnits) return;
     RoundRank& row = RoundSlot(g_r);
+    if (g_validated==&row) g_validated=nullptr;
     row.pass = ai_ctrl_batch_current()->pass;
     row.c = c; row.list = g_rank.list; row.count = g_rank.count;
     row.r = g_r; row.rx = g_rx; row.rz = g_rz;
@@ -211,6 +218,10 @@ void SaveRound(U c) {
 }
 // 7B1495 skips equal IDs before touching V+ADC. Validate those poses only when first needed.
 bool MatchRound(const RoundRank& row, U id, bool deferred) {
+    const U roster=ai_ctrl_batch_current()->roster;
+    if (!deferred && g_validated && roster==g_validRoster && row.count==g_validated->count &&
+        row.cw==g_validated->cw && row.mxControl==g_validated->mxControl &&
+        !std::memcmp(row.inputs,g_validated->inputs,row.count*sizeof(row.inputs[0]))) return true;
     for (U i = 0; i < row.count; ++i) {
         const auto& in = row.inputs[i];
         if (deferred) {
@@ -228,7 +239,9 @@ bool MatchRound(const RoundRank& row, U id, bool deferred) {
         if (x != in.px || z != in.pz) return false;
     }
     // A changed parent can yield the same X/Z but raise a new exception computing Y.
-    return (_mm_getcsr() & 0x3fu & ~g_rank.sticky) == 0;
+    if (_mm_getcsr() & 0x3fu & ~g_rank.sticky) return false;
+    if (!g_rank.deferred) { g_validated=&row; g_validRoster=roster; }
+    return true;
 }
 void TryRound(U c, U id, U sticky) {
     if (g_rank.tried) {
@@ -340,6 +353,57 @@ U Score(U n, U u, const U* hist, U addend, bool reuse) {
     return score;
 }
 
+// Stack at the cloned 7491AE call, preceded by the gate's three saves.
+// Consume only an uninterrupted integer suffix. The clone still retires
+// its final result and handles a miss or callback at the precise next slot.
+struct ScoreFrame {
+    U candidate, ordinal, result, address, u, c, locals[5], best, unused, score;
+    struct Top { U first, score, second, runner; } *top;
+};
+static_assert(offsetof(ScoreFrame,top)==6*4+0x20);
+bool __fastcall ScoreSuffix(U n, U ordinal, ScoreFrame* f) {
+    const RoundRank* row = g_rank.scoreRow;
+    if (f->address != g_assignmentReturn || !g_rank.integerRun || !row || ordinal >= row->count ||
+        !row->addend[ordinal] || row->inputs[ordinal].v != f->u) return false;
+    const U* hist = kntwr_ai_ctrl::CurrentHistogram(f->c);
+    if (!hist) return false;
+    // 7CF3F0 clears B44 on every winner. If all current members were
+    // assigned, none can occur among the candidates still to be scored.
+    if (g_rank.memberCount && g_rank.memberCount<=row->count) {
+        U i=0;
+        while (i<g_rank.memberCount && !*reinterpret_cast<const unsigned char*>(Rd(g_rank.members+4*i)+0xB44)) ++i;
+        if (i==g_rank.memberCount) g_rank.memberCount=0;
+    }
+    U candidate = f->u, result = Score(n, candidate, hist, row->addend[ordinal], true), served = 1;
+    auto& top = *f->top;
+    for (++ordinal; ordinal < row->count; ++ordinal) {
+        const U u = row->inputs[ordinal].v;
+        // 749166..749199, 55CBD0 and 55AB80. The list and every slot
+        // identity were checked when the current round was admitted.
+        if (!*reinterpret_cast<const unsigned char*>(u + 0xB41) ||
+            !*reinterpret_cast<const unsigned char*>(u + 0xB44) ||
+            *reinterpret_cast<const unsigned char*>(Rd(u + 0xADC) + 0x278D) ||
+            !Rd(u + 0xAA0) || Rd(u + 0xAA0) == 2 || !Rd(u + 0x2CC) || Rd(u + 0xB34) == 6) continue;
+        if (!row->addend[ordinal]) break;
+        // 7CDFC0 followed by the global best: strict signed comparisons
+        // preserve the first winner and allow a tied runner.
+        if (int32_t(result) > int32_t(top.score)) {
+            top.second = top.first; top.runner = top.score;
+            top.first = candidate; top.score = result;
+        } else if (int32_t(result) > int32_t(top.runner)) {
+            top.second = candidate; top.runner = result;
+        }
+        if (int32_t(result) > int32_t(f->score)) { f->best = candidate; f->score = result; }
+        candidate = u;
+        result = Score(n, u, hist, row->addend[ordinal], true);
+        ++served;
+    }
+    f->candidate = candidate; f->ordinal = ordinal - 1; f->result = result;
+    g_hits += served; g_runHits += served; g_rangeHits += served;
+    kntwr_ai_ctrl::CountScoreRange(served - 1);
+    return true;
+}
+
 U __fastcall MemoScore(U n, U ordinal, U u, U c) {
     // After each refresh the first native clone call resolves R and validates every slot.
     // A different ID must also have forced validation of the excluded poses. From then to
@@ -374,13 +438,41 @@ U __fastcall MemoScore(U n, U ordinal, U u, U c) {
     g_ordinal = ordinal;
     return reinterpret_cast<U(__thiscall*)(U,U,U)>(g_scorer)(n, u, c);
 }
+__declspec(naked) void RangeGate() {
+    __asm {
+        push eax
+        push edi
+        push esi
+        push ecx
+        push edx
+        lea eax, [esp+8]
+        push eax
+        call ScoreSuffix
+        test al,al
+        pop edx
+        pop ecx
+        pop esi
+        pop edi
+        pop eax
+        jz miss
+        ret 8
+    miss:
+        jmp MemoScore
+    }
+}
 }  // namespace
 
 uint32_t Scorer(U clone, bool memo, U assignment) {
     g_assignmentReturn = memo && assignment ? assignment + 0x120 : 0;
     g_scorer = clone;
     g_memo = memo;
+    if (g_assignmentReturn && g_range && g_terms) return reinterpret_cast<U>(&RangeGate);
     return memo ? reinterpret_cast<U>(&MemoScore) : clone;
+}
+void ScoreRange(bool enabled) { g_range=enabled; g_rangeHits=0; g_validated=nullptr; }
+void ScoreRangeCounts(volatile U* row) {
+    row[0]=g_rangeHits;
+    row[1]=g_hits+g_misses-g_rangeHits;
 }
 void ScoreTerms(bool enabled) { g_terms=enabled; g_termHits=0; }
 void ScoreTermCounts(volatile U* row) {

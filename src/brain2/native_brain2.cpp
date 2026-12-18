@@ -1570,12 +1570,6 @@ void WitnessBegin(U manager) {
         ++g_witness[WitnessSnapshotFaults]; g_witnessOpen = true; return;
     }
     for (U i = 0; i < count; ++i) {
-        // The walk reads three cache lines per soldier (+0/+30, +1F0, +444) in worklist order; a prefetch never
-        // faults, so the soldier eight ordinals ahead is requested before its readability is proven.
-        if (i + 8 < count) {
-            const char* ahead = reinterpret_cast<const char*>(static_cast<uintptr_t>(D(data + 4 * (i + 8))));
-            _mm_prefetch(ahead, _MM_HINT_T0); _mm_prefetch(ahead + 0x1F0, _MM_HINT_T0); _mm_prefetch(ahead + 0x444, _MM_HINT_T0);
-        }
         const U entity = D(data + 4 * i);
         if (!entity || !ProbeRegionContains(entity, 0x44C)) { if (entity) ++g_witness[WitnessSnapshotFaults]; continue; }
         if (B(entity + 0x30) != 1) continue;
@@ -1681,16 +1675,6 @@ U WitnessEnd() {
 void WitnessAbort() { g_witnessOpen = false; }
 U WitnessProbeQueries() { return g_probeQueries; }
 const StageObserver* g_observer;
-U g_workManager, g_workCursor;
-bool WorklistWindow(U* cursor, U* end) {
-    const U manager = g_workManager, at = g_workCursor;
-    if (!manager || !at) return false;
-    const U data = *reinterpret_cast<volatile U*>(manager + 0x264);
-    const U last = data + 4 * *reinterpret_cast<volatile U*>(manager + 0x260);
-    if (at < data || at >= last) return false;
-    *cursor = at; *end = last;
-    return true;
-}
 void SetStageObserver(const StageObserver* observer) { g_observer = observer; }
 void RunWorklist(U manager, const U* cloneEntries) {
     BeginDispatch();
@@ -1699,13 +1683,12 @@ void RunWorklist(U manager, const U* cloneEntries) {
     const StageObserver* const observer = g_observer;
     if (observer) observer->begin(manager);
     const OccurrenceRunner* const runner = g_censusEnabled ? nullptr : g_runner;
-    if (runner) { runner->begin(manager); g_workManager = manager; }
+    if (runner) runner->begin(manager);
     U cursor = *reinterpret_cast<volatile U*>(manager + 0x264);
     U end = cursor + 4 * *reinterpret_cast<volatile U*>(manager + 0x260);
     while (cursor != end) {
         const U entity = *reinterpret_cast<volatile U*>(cursor);
         if (*reinterpret_cast<volatile uint8_t*>(entity + 0x30) == 1) {
-            if (runner) g_workCursor = cursor;
             RunOccurrence(entity, cloneEntries);
             if (observer) observer->observe(entity);
         }
@@ -1713,7 +1696,7 @@ void RunWorklist(U manager, const U* cloneEntries) {
         end = *reinterpret_cast<volatile U*>(manager + 0x264) +
               4 * *reinterpret_cast<volatile U*>(manager + 0x260);
     }
-    if (runner) { g_workManager = g_workCursor = 0; runner->end(); }
+    if (runner) runner->end();
     if (observer) observer->end();
     if (witness) WitnessEnd();
 }
