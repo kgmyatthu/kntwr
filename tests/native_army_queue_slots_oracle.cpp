@@ -729,7 +729,6 @@ void Targets(U workers, U n) {
     env.one = 1; env.pairWeight = 0.5f;
     env.listGlobal = reinterpret_cast<U*>(NativeAddress(0x14A4134));
     env.listGuard = reinterpret_cast<int32_t*>(NativeAddress(0x14A4140));
-    env.tlsIndex = reinterpret_cast<U*>(NativeAddress(0x1841BB8));
     env.alloc = reinterpret_cast<decltype(env.alloc)>(NativeAddress(0x444B40));
     env.release = reinterpret_cast<decltype(env.release)>(NativeAddress(0xFF7EF0));
     std::vector<U> list(n);
@@ -871,7 +870,7 @@ void InitialOrders(ntw_pool& pool,U workers,U n,bool stale) {
           "initial slot projection used only when owner inputs still match");
     qs::End(); sm::End(); sm::issue=false;
 }
-void Reissue(U workers,U n) {
+void Reissue(U workers,U n,bool directed=false) {
     Fixture f;
     f.Init(n,true);
     auto& m=f.m;
@@ -880,6 +879,15 @@ void Reissue(U workers,U n) {
     Put<U>(m.tickObj,8,Addr(model));
     Put<uint8_t>(m.cmdObj,0x3c,n==790 ? 0 : 1);
     Put<U>(m.cmdObj,0x30,0);
+    std::vector<uint8_t> markers(n);
+    const U straight=sm::ringWords[sm::StraightMen];
+    if (directed) {
+        Put<U>(m.cmdObj,0x20,1);
+        Put<float>(m.cmdObj,0x40,80);
+        Put<U>(m.cmdObj,0x78,Addr(markers.data()));
+        Put<float>(f.node,0x94,1);
+        for (U i=0;i<n;++i) Put<U>(m.men[i],0x1F4,i);
+    }
     for(auto* p:m.men) {
         Put<U>(p,0x2cc,Addr(p));
         Put<U>(p,0x28,Addr(m.tickObj));
@@ -915,6 +923,7 @@ void Reissue(U workers,U n) {
         printf("reissue workers=%u men=%u stock=%u us=%llu\n",workers,n,U(loop==NativeAddress(0x5850cd)),sm::Micros(best));
     }
     Check(sm::counts[sm::Requests]==before+8*n,"per-loop request tally");
+    if (directed) Check(sm::ringWords[sm::StraightMen]==straight+8*n,"nonterminal orders use the straight loop");
     sm::settled=false;
 }
 void Bids(U workers) {
@@ -970,7 +979,7 @@ void Bids(U workers) {
     Check(b::misses==misses+1,"pressure changed by another commit invalidates an entry score");
     printf("bids workers=%u rows=%u stock_us=%llu memo_us=%llu hits=%u misses=%u\n",workers,count,stock,fast,b::hits,b::misses);
 }
-void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
+void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false, bool coldStage = false) {
     Fixture stock, live;
     stock.Init(n, false); live.Init(n, false);
     if (repeat) for (auto* f : {&stock, &live}) {
@@ -980,6 +989,11 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     }
     U army[0x1B0/4]{}, unit = Addr(live.m.unit);
     army[0xF0/4] = 1; army[0xF4/4] = Addr(&unit);
+    auto& guard=*reinterpret_cast<int32_t*>(NativeAddress(0x14A40B0));
+    const auto completed=guard;
+    if (coldStage) guard=-1;
+    as::StageLists stage(true);
+    guard=completed; // the static completed after stage admission, before the first job
     qs::limited = true;
     U moved=UINT32_MAX;
     qs::BeginBatch(Addr(army), &ntw_pool_dispatch, Addr(&pool));
@@ -1037,10 +1051,11 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false) {
     const auto diff = Diff(a,b);
     Check(diff.empty(), diff.c_str());
     if (n <= ntw_solver::kMaxM) {
-        Check(sm::counts[sm::Limited] == used + !changed && sm::counts[sm::LimitedFallback] == missed + changed,
-              "worker solve validates every man, not just projection");
+        const bool refused=changed || coldStage;
+        Check(sm::counts[sm::Limited] == used + !refused && sm::counts[sm::LimitedFallback] == missed + refused,
+              "worker solve requires a completed stage guard and validates every man");
         Check(sm::counts[sm::Distance] == distance+!changed, "post-swap distance requires current poses");
-        Check(sm::counts[sm::Packed] == packed+!changed, "validated worker role partition publishes once");
+        Check(sm::counts[sm::Packed] == packed+!refused, "validated worker role partition publishes once");
     }
     qs::End();
     qs::limited = false;
@@ -1113,11 +1128,19 @@ void __stdcall PartialTeam(U pool,U body,U lanes,void* context) {
     ntw_pool_dispatch(pool,body,lanes-1,context);
     reinterpret_cast<sm::BodyFn>(body)(context,lanes-1);
 }
-void Destinations(ntw_pool& pool,U workers,U n,bool partial) {
+// Supply a completed, straight navigation query at the map boundary.
+// 51E3B0, 8020B0 and 7E66F0 still allocate and initialize the native path.
+void __fastcall CompleteQuery(U,U,U path) {
+    auto* p=reinterpret_cast<U*>(path);
+    p[0x14/4]=3; p[0x18/4]=1;
+}
+void Destinations(ntw_pool& pool,U workers,U n,bool partial,bool ring=false) {
     constexpr U count=5;
     Fixture live[count];
     U moves[count][0x5C/4]{}, units[count], army[0x1B0/4]{}, models[count][0x2364/4]{};
-    U maps[count][0x134/4]{}, id=NativeAddress(0x461180);
+    U maps[count][0x710/4]{}, paths[count][0xDC/4]{}, id=NativeAddress(0x461180);
+    const U published=sm::ringWords[sm::RingPublished], replaced=sm::ringWords[sm::RingReplaced],
+            reordered=sm::ringWords[sm::RingReordered], cancelled=sm::ringWords[sm::RingCancelled];
     U cellVtbl[9]{}, cell=Addr(cellVtbl);
     cellVtbl[8]=NativeAddress(0x461180);
     const auto before=[](sm::DestinationWord w){ return sm::destinationWords[w].load(); };
@@ -1144,24 +1167,70 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial) {
         move[0x40/4]=(k%2 ? 0x3000u : 0xA000u)<<16;
         move[0x44/4]=1; move[0x48/4]=0x42900000; move[0x50/4]=Addr(f.path);
         Put<U>(f.path,0x14,3); Put<U>(f.path,0x18,1); Put<U>(f.path,0x84,Addr(f.node));
+        Put<float>(m.formation,0x6DC,128); Put<float>(m.formation,0x6E4,64);
+        if (ring) {
+            // No internal action exists yet. Only the 51D770 command is
+            // present at the army snapshot; 58203A must still issue it.
+            Put<U>(m.unit,0x14,Addr(m.tickObj));
+            Put<U>(m.unit,0x390,units[k]); Put<U>(m.unit,0x394,units[k]+0x940);
+            Put<U>(m.unit,0x930,k==4 ? 0 : 1); Put<U>(m.unit,0xA60,0);
+            Put<U>(m.unit,0xA40,0); Put<U>(m.unit,0xA68,0x100);
+            Put<U>(m.tickObj2,0x54,1); // preview disabled, keep the actual move
+            U args[15]{};
+            memcpy(args,move+6,20);
+            args[10]=move[0x40/4]; args[11]=1; args[12]=move[0x48/4]; args[13]=0x10001;
+            reinterpret_cast<U (__thiscall*)(U,U,U,U*)>(NativeAddress(0x51D770))(
+                units[k]+0x398,units[k]+0x390,0,args);
+            maps[k][0x138/4]=Addr(paths[k]);
+        }
     }
     army[0xF0/4]=count; army[0xF4/4]=Addr(units);
     sm::Prepare(Addr(army)); sm::settled=true;
-    sm::cost={}; sm::destinations=false;
+    sm::cost={}; sm::destinations=ring; sm::ringMoves=false;
     as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
-    Check(!sm::cost.prepared,"legacy ready moves without path+8C miss before native layout construction");
+    Check(!sm::cost.prepared,"legacy snapshot misses ring moves without an internal action and ready moves without path+8C");
     as::EndSettled();
-    sm::destinations=true;
+    sm::destinations=sm::ringMoves=true;
+    if (n<=800) {
+        // 6642C0 rejects the destination. 51A8E3 is not forced either:
+        // the command will only issue ordinary path requests this tick.
+        const auto counter=ring ? sm::RingFar : sm::ReadyFar;
+        const U skipped=sm::ringWords[counter];
+        for (auto& f:live) Put<float>(f.m.formation,0x6DC,8192);
+        as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
+        Check(!sm::cost.prepared && sm::ringWords[counter]==skipped+4,
+              "outside the native destination bound, no unused solve is dispatched");
+        as::EndSettled();
+        for (auto& f:live) Put<float>(f.m.formation,0x6DC,128);
+    }
+    if (ring && n<=800) {
+        as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
+        Put<U>(live[0].m.unit,0x930,0); Put<U>(live[1].m.unit,0x934,1);
+        as::EndSettled();
+        Check(sm::ringWords[sm::RingCancelled]==cancelled+1 && sm::ringWords[sm::RingReordered]==reordered+1,
+              "cancelled and rotated heads retire without publication");
+        Put<U>(live[0].m.unit,0x930,1); Put<U>(live[1].m.unit,0x934,0);
+        sm::cost={};
+    }
     as::PrepareSettled(partial ? &PartialTeam : &ntw_pool_dispatch,Addr(&pool));
     const bool eligible=n<=800;
     Check(sm::cost.prepared==(eligible ? count-1 : 0),"only moves already issued may prepare destinations");
     g_cmdTickOwner=GetCurrentThreadId(); g_cmdEpochMask=kCmdRouted;
     static std::map<std::pair<U,U>,std::vector<U>> results;
     for (U k=0;k<count;++k) {
-        auto& f=live[k]; auto& m=f.m; auto& move=moves[k];
-        if (k==2) ++move[6];
-        Put<U>(m.unit,0xA60,1);
+        auto& f=live[k]; auto& m=f.m;
         sm::insideUnit=true;
+        if (ring) {
+            Put<U>(m.unit,0x930,1);
+            if (k==2) Put<U>(m.unit,0x39C,9999); // same address, different order serial
+            reinterpret_cast<void (__thiscall*)(U)>(phases::ringEntry)(units[k]+0x388);
+            Check(qs::UnitCommand(units[k])==units[k]+0x940 && Get<U>(m.unit,0x990)==Addr(paths[k]) &&
+                  Get<U>(m.unit,0x3AC)==1,"550D20 issued the action and ticked the ring once");
+        } else {
+            if (k==2) ++moves[k][6];
+            Put<U>(m.unit,0xA60,1);
+        }
+        auto* move=reinterpret_cast<U*>(qs::UnitCommand(units[k]));
         reinterpret_cast<void (__thiscall*)(U*)>(phases::moveEntry)(move);
         ++move[4]; // 582094
         Check(move[0x54/4]==1 && Get<U>(m.formation,0x488)==NativeAddress(0x1333D6C),
@@ -1196,7 +1265,7 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial) {
             HostFree(reinterpret_cast<void*>(vector[3]));
         }
         sm::insideUnit=false;
-        auto& expected=results[{n,k}];
+        auto& expected=results[{n,k+(ring ? count : 0)}];
         if (expected.empty()) expected=assigned;
         else Check(assigned==expected,"destination assignment independent of workers and inline claims");
         reinterpret_cast<void (__thiscall*)(U)>(NativeAddress(0x623BD0))(container);
@@ -1207,9 +1276,13 @@ void Destinations(ntw_pool& pool,U workers,U n,bool partial) {
     g_cmdTickOwner=0; g_cmdEpochMask=0;
     ResetList();
     Check(before(sm::DestPath)==hits+eligible && before(sm::DestLayout)==layouts+eligible &&
-          before(sm::DestLate)==late+1 && before(sm::DestChanged)==changed+eligible &&
+          before(sm::DestLate)==late+(ring ? (eligible ? 2 : count) : 1) &&
+          before(sm::DestChanged)==changed+(!ring && eligible) &&
           before(sm::DestRows)==rows+eligible,"destination reasons separate late issue, gate input and final validation");
-    printf("destination workers=%u men=%u partial=%u prepared=%u published=%u\n",workers,n,U(partial),sm::cost.prepared,sm::cost.published);
+    if (ring) Check(sm::ringWords[sm::RingPublished]==published+2*eligible &&
+                    sm::ringWords[sm::RingReplaced]==replaced+eligible,"ring publications exclude replaced commands");
+    printf("destination workers=%u men=%u partial=%u ring=%u prepared=%u published=%u\n",
+           workers,n,U(partial),U(ring),sm::cost.prepared,sm::cost.published);
     as::EndSettled(); sm::End(); sm::settled=false;
 }
 void QueuedGeometry(ntw_pool& pool,U workers,U n) {
@@ -1220,6 +1293,7 @@ void QueuedGeometry(ntw_pool& pool,U workers,U n) {
     const U container=Get<U>(m.cmdObj,0x18);
     auto* vector=reinterpret_cast<U*>(m.cmdObj+0x38);
     Put<U>(m.cmdObj,0,NativeAddress(0x1325428));
+    Put<U>(m.cmdObj,0x1C,NativeAddress(0x1450C84));
     Put<U>(m.cmdObj,0x24,Addr(m.layout)); Put<U>(m.cmdObj,0x28,container);
     Put<float>(m.cmdObj,0x2C,72); Put<uint8_t>(m.cmdObj,0x35,1);
     // A native command already owns its poses even when a fresh projection
@@ -1247,6 +1321,17 @@ void QueuedGeometry(ntw_pool& pool,U workers,U n) {
           "legacy projection misses the cached vector and selected R2");
     as::EndSettled();
     sm::destinations=true;
+    const U past=sm::ringWords[sm::CachePast],busy=sm::ringWords[sm::CacheBusy];
+    Put<U>(m.cmdObj,0x1C,NativeAddress(0x1450C88));
+    as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
+    Check(sm::cost.prepared==1 && sm::ringWords[sm::CachePast]==past+1,"already assigned command is not prepared again");
+    as::EndSettled(); sm::cost={};
+    Put<U>(m.cmdObj,0x1C,NativeAddress(0x1450C84));
+    Put<uint8_t>(m.men.back(),0x35B,1);
+    as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
+    Check(sm::cost.prepared==1 && sm::ringWords[sm::CacheBusy]==busy+1,"active order prevents entry into the cached assignment");
+    as::EndSettled(); sm::cost={};
+    Put<uint8_t>(m.men.back(),0x35B,0);
     as::PrepareSettled(&ntw_pool_dispatch,Addr(&pool));
     Check(sm::cost.prepared==2,"cached and selected R2 solves prepared");
     g_cmdTickOwner=GetCurrentThreadId(); g_cmdEpochMask=kCmdRouted;
@@ -1422,7 +1507,7 @@ void Stage(U workers, bool timed, bool search=false) {
     sm::reads = !timed;
     sm::bidCache = !timed;
     sm::stageRows = sm::projected = !timed;
-    sm::destinations=!timed;
+    sm::ringMoves=sm::destinations=!timed;
     qs::solverRows={&ntw_pool_dispatch,Addr(&pool)};
     if (search) {
         for (U n:{200u,790u,801u}) { Search(workers,n); Targets(workers,n); }
@@ -1497,9 +1582,11 @@ void Stage(U workers, bool timed, bool search=false) {
         for (U n : {200u,790u,801u}) {
             InitialOrders(pool,workers,n,false);
             Reissue(workers,n);
+            Reissue(workers,n,true);
             Limited(pool,n,false);
         }
         InitialOrders(pool,workers,790,true);
+        Limited(pool,200,false,false,true);
         Limited(pool,200,true);
         Limited(pool,790,false,true);
         sm::stageRows=true;
@@ -1534,6 +1621,8 @@ void Stage(U workers, bool timed, bool search=false) {
         }
         for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false);
         for (U n:{200u,790u}) Destinations(pool,workers,n,true);
+        for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false,true);
+        Destinations(pool,workers,790,true,true);
         for (U n:{200u,790u}) QueuedGeometry(pool,workers,n);
         for (U n:{200u,790u,801u}) Settled(pool,workers,n,false,false);
         Settled(pool,workers,200,true,false);
@@ -1566,6 +1655,7 @@ int main(int argc, char** argv) {
     PatchJump(0xFF7EF0, reinterpret_cast<const void*>(&TrackFree));
     SetUnitPredicate(0);
     PatchJump(0x53C5FF, reinterpret_cast<const void*>(&Navigation));
+    PatchJump(0x810D80, reinterpret_cast<const void*>(&CompleteQuery));
     // Mapped image has no game TLS. Enter 67A790 with a prewarmed vector
     // after its one-time TLS initialization check, preserving its native frame.
     memcpy(reinterpret_cast<void*>(NativeAddress(0x67A790)),"\x83\xEC\x14\x56\x57\x8B\xF9",7);

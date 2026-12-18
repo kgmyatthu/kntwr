@@ -296,6 +296,8 @@ struct Pool {
         auto& lane = *static_cast<Lane*>(p);
         Pool& pool = *lane.pool;
         OwnedTls tls;
+        const U epoch = pool.order ? 0x80000000u : 0x7FFFFFFFu;
+        Put(tls.block, 8, epoch);
         if (pool.setIndex) pool.setIndex(lane.index);
         for (;;) {
             const U claim = static_cast<U>(InterlockedIncrement(&pool.next));
@@ -305,6 +307,7 @@ struct Pool {
             pool.body(pool.context, chunk);
         }
         if (pool.setIndex) pool.setIndex(0);
+        Check(Get<U>(tls.block, 8) == epoch, "private execution leaves participant CRT epochs unchanged");
         return 0;
     }
     static void __stdcall Dispatch(U user, U body, U chunks, void* context) {
@@ -374,6 +377,23 @@ struct Banks {
     }
     ~Banks() { for (auto& b : bank) kernel::DestroyBank(*b); }
 };
+void StaticGuardCases(Image& image, Banks& banks, U unit) {
+    currentCase = "private static completed on a different thread";
+    OwnedTls tls;
+    auto* guard = image.At(0x14A2F8C);
+    const U saved = Get<U>(guard, 0);
+    for (U epoch : {0x80000000u, 0xFFFFFFFEu}) {
+        Put(tls.block, 8, epoch);
+        for (U state : {0u, 0xFFFFFFFFu, 0x80000001u}) {
+            Put(guard, 0, state);
+            const auto& r = kernel::ComputeEntry(0x4F4E60, unit, nullptr, 0, *banks.bank[0]);
+            Check(state == 0x80000001u ? r.Computed() && r.eax == A(image.At(0x14A2F58)) : !r.Computed(),
+                  "only a published static returns the mapped singleton");
+            Check(Get<U>(guard,0) == state && Get<U>(tls.block,8) == epoch, "no worker publishes an initializer");
+        }
+    }
+    Put(guard, 0, saved);
+}
 struct NativeReturn { U eax; int32_t stackDelta; };
 NativeReturn CallNative(U target, U receiver, const U* args, U count) {
     NativeReturn result = {};
@@ -1350,6 +1370,55 @@ Run RunCase(World& world, Scenario scenario, U workers, U order, bool mappedNati
     }
     return run;
 }
+void PostCapacityCase(World& world) {
+    currentCase = "whole-stage fallback on post arena exhaustion";
+    nativeWorld = &world;
+    nativeOwner = GetCurrentThreadId();
+    OwnedTls tls;
+    std::vector<B> expected;
+    for (U pass = 0; pass < 3; ++pass) {
+        world.Reset();
+        auto* u = world.unit[0];
+        // Two dirty formation images per occurrence exceed the 2 MiB post arena.
+        Put(u, 0xACC, 2u);
+        Put(world.extra[0], 4, A(world.form[1]));
+        Put(world.form[1], 0x510, A(u));
+        Put(world.form[1], 4, A(world.root));
+        Put(world.form[1], 0x508, B{1}); // 55775C: secondary formation already has an active FSM.
+        Put(world.form[1], 0x509, B{1});
+        Put(world.form[0], 0x2788, 2u); // 580B94 decrements both formation counters.
+        Put(world.form[1], 0x2788, 2u);
+        Put(world.container, 0xF0, parallel::kMaxOccurrences);
+        for (U i = 0; i < parallel::kMaxOccurrences; ++i) Put(world.list, 4*i, A(u));
+        if (!pass) {
+            NativeUnit(u);
+            NativeUnit(u);
+            expected = world.State();
+            continue;
+        }
+        Pool pool{};
+        pool.workers = pass == 1 ? 1 : 3;
+        pool.order = pass - 1;
+        volatile long owner = static_cast<long>(nativeOwner);
+        parallel::Binding binding{A(world.image.base), &Pool::Dispatch, A(&pool), pool.workers, &owner};
+        Check(parallel::Start(binding), "start capacity-limited stage");
+        parallel::Probe before{}, after{};
+        parallel::Snapshot(before);
+        parallel::BeginStage(world.container, A(world.model), false);
+        parallel::Unit(u, &NativeUnit);
+        parallel::Unit(u, &NativeUnit);
+        Put(world.container, 0xF0, 2u); // The native loop shrinks after the first two ordinals.
+        parallel::EndStage();
+        parallel::Snapshot(after);
+        parallel::Stop();
+        Check(after.lane[parallel::Eligible] - before.lane[parallel::Eligible] == parallel::kMaxOccurrences,
+              "all repeated occurrences eligible before dispatch");
+        Check(after.lane[parallel::Committed] == before.lane[parallel::Committed] &&
+              after.lane[parallel::SerialFallback] - before.lane[parallel::SerialFallback] == 1,
+              "one stage-level refusal, not two individual redos or claim-order commits");
+        Check(world.State() == expected, "overflow executes each visited ordinal natively exactly once");
+    }
+}
 void StageCases(World& world) {
     const Scenario scenarios[] = {Scenario::Computed, Scenario::Repeated, Scenario::Duplicates, Scenario::Shrink,
         Scenario::Growth, Scenario::Replace, Scenario::MixedRefusal, Scenario::SolverOwner};
@@ -1868,6 +1937,7 @@ int main(int argc, char** argv) {
     {
         Banks banks(A(image.base));
         EntryControl(image, banks);
+        StaticGuardCases(image, banks, A(world.unit[0]));
         GateCases(banks);
         RefusalPartitionCases(banks);
         UnavailableCases(image, banks);
@@ -1889,6 +1959,7 @@ int main(int argc, char** argv) {
     MoveStageCases(world);
     ManyMoveStageCases(world);
     StageCases(world);
+    PostCapacityCase(world);
     kernel::Shutdown();
     LadderVariantCases(world);
     printf("native_army_parallel_oracle: PASS (%lu checks)\n", static_cast<unsigned long>(checks));

@@ -248,7 +248,7 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
         return true;
     }
     case 0x1333f74: return d(0x250) || b(0x24d); // 66DCA8 countdown
-    case 0x13340e4: return !playing; // 66E060
+    case 0x13340e4: return !playing || stage.acquired; // 66E060 or private radial query
     case 0x1334118: return (!playing || stage.acquired) && d(0x240) == d(0x28); // 66E220 or private radial query
     case 0x133414c: return b(0x260) && d(0x240) == d(0x28); // 66E5B5
     case 0x1334180: return d(0x248) && !Load<B>(d(0x248), 0xec); // 6758E2

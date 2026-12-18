@@ -272,12 +272,9 @@ bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
 }
 
 bool ListInitialized(const Env& env) {
-    if (!env.listGuard || !env.tlsIndex) return false;
-    // 0x502770: MOV EAX,FS:[2C]; EDX=[tls_index]; EDX=[EAX+EDX*4]; EAX=[guard]; CMP EAX,[EDX+8]; JG init
-    const uint32_t* tlsArray = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(__readfsdword(0x2C)));
-    const uint8_t* block = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tlsArray[*env.tlsIndex]));
-    const int32_t epoch = *reinterpret_cast<const int32_t*>(block + 8);
-    return *env.listGuard <= epoch;
+    // 126DEF6 publishes a completed static below -1. A new owner's cached
+    // epoch can lag that publication; 126DF40 would only refresh its TLS.
+    return env.listGuard && *env.listGuard < -1;
 }
 
 namespace {
@@ -971,10 +968,9 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
             return Fail(counters, r);
     }
     if (replicate) {
-        if (!env.listGlobal || !env.alloc || !env.release) return Fail(counters, kReasonEnv);
-        if (!env.listGuard || !env.tlsIndex) return Fail(counters, kReasonEnv);
-        if (env.listGlobal[1] != 0) return Fail(counters, kReasonListState);
+        if (!env.listGlobal || !env.alloc || !env.release || !env.listGuard) return Fail(counters, kReasonEnv);
         if (!ListInitialized(env)) return Fail(counters, kReasonGuard);
+        if (env.listGlobal[1] != 0) return Fail(counters, kReasonListState);
     }
     const float def = ctx[0], nos = ctx[1];
     const bool simd = (policy == kSimd || policy == kSimdSse || policy == kSimdAvx2 || policy == kPruned || policy == kIndexed) && limit == 0 && !census;

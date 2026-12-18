@@ -27,6 +27,21 @@ namespace g = kntwr_brain_hot_helpers::guard;
 using Step = void(__thiscall*)(U);
 static_assert(sizeof(void*) == 4);
 constexpr U Chunk = 256;
+// 126DF40: 0 = cold, -1 = constructing. 126DEF6 publishes a completed
+// negative epoch. A lagging thread's CRT epoch would only force the slow
+// header to refresh its TLS; it must not select the native vs private RNG.
+// Freeze these decisions before dispatch, including for ordered callbacks.
+struct StaticGuards {
+    bool combat, grid, lookup, roster, fire, radial[2], impulse[2];
+} stageGuards;
+StaticGuards CaptureGuards(U delta) {
+    const auto ready = [delta](U va) { return *reinterpret_cast<const volatile LONG*>(delta + va) < -1; };
+    const bool radial = ready(0x14dec88);
+    return {ready(0x14def78) && ready(0x14def7c), ready(0x14dec9c) && ready(0x14dec74),
+            ready(0x14d0a7c), ready(0x14a3e74), ready(0x14decb0),
+            {radial && ready(0x14df040), radial && ready(0x14defb0)},
+            {ready(0x14df0b8), ready(0x14df028)}};
+}
 enum Mode : U { Stock, TwoPhase };
 struct ModeTotals { uint64_t stages, stage, admitted, phaseA, duplicateCheck, phaseB, phaseC; };
 static_assert(sizeof(ModeTotals) == KNTWR_SOLDIER_TAIL_MODE_WORDS * sizeof(U));
@@ -190,7 +205,7 @@ struct PackedRoster {
 struct Shove {
     U first, end, hits, contacts;
     U direction[3];
-    bool executed;
+    bool executed, response;
 };
 struct Late {
 #define FIELD(name) U name;
@@ -231,7 +246,7 @@ struct alignas(64) ChunkResult {
     Nearby nearby;
     PackedRoster roster;
     std::vector<Shove> shoves;
-    std::vector<U> shoveNeighbors;
+    std::vector<U> shoveNeighbors[2];
     MeleeCounts melee;
     Late late;
     U owners, expanded, region, folded, blocked, contactCount, visited, groupSearches;
@@ -531,10 +546,9 @@ static_assert(offsetof(Approach, x) == 8 && offsetof(Approach, endZ) == 20 &&
 // 6497D0 -> 649560. Claim the same whole-query lease as the capacity
 // clone, but resolve the full-serial bank once, not once per cell link.
 // Native callbacks, low-word dirty list and clear delimit its lifetime.
-bool Grid(U a, U neighbors, U arc, int epoch) {
+bool Grid(U a, U neighbors, U arc) {
     const U delta = nodeDelta;
-    if (queryEntry != delta + 0x6497d0 || g::Load<int>(delta + 0x14dec9c) > epoch ||
-        g::Load<int>(delta + 0x14dec74) > epoch) return false;
+    if (queryEntry != delta + 0x6497d0 || !stageGuards.grid) return false;
     if (!(Byte(a + 0x34) & 3)) return true;
     _InterlockedIncrement(queryDepth);
     if (!kntwr_query_identity::FullSerials()) {
@@ -1230,8 +1244,7 @@ void ContinueSearch(const Search& s, U node, U best, uint64_t start) {
     ++commit[KNTWR_COMMIT_approach_uses];
     const auto reachable = reinterpret_cast<B(__thiscall*)(U,U)>(nodeDelta + 0x63e2e0);
     const bool resolved = p.resolved && (p.regionId == UINT32_MAX ||
-        (D(nodeDelta + 0x14d0a70) && !D(nodeDelta + 0x14d0a74) &&
-         g::Load<int>(nodeDelta + 0x14d0a7c) <= g::Load<int>(D(__readfsdword(0x2c) + 4*D(nodeDelta + 0x1841bb8)), 8)));
+        (stageGuards.lookup && D(nodeDelta + 0x14d0a70) && !D(nodeDelta + 0x14d0a74)));
     if (target != best && !(resolved && p.reachable) && !reachable(a, target)) {
         ++commit[KNTWR_COMMIT_approach_unreachable];
         return FinishLane(node, &p, target, 0);
@@ -1283,7 +1296,7 @@ U Reselect(U a, U other, U scratch, U best, float& distance) {
     return best;
 }
 
-U ConsumeSearch(const Search& s, U node, int epoch, bool measure) {
+U ConsumeSearch(const Search& s, U node, bool measure) {
     const bool split = !(afterSequence & 15);
     const bool parts = split || classStart;
     const bool timed = measure || parts;
@@ -1303,7 +1316,7 @@ U ConsumeSearch(const Search& s, U node, int epoch, bool measure) {
     if (newOrder && !s.ordinal) return KNTWR_COMMIT_changed;
     if (D(neighbors + 12) || s.contacts > D(neighbors + 8) || (s.contacts && !D(scratch + 8)))
         return KNTWR_COMMIT_capacity;
-    if (s.mask && (g::Load<int>(delta + 0x14dec9c) > epoch || g::Load<int>(delta + 0x14dec74) > epoch ||
+    if (s.mask && (!stageGuards.grid ||
         D(bitmap + 0x200c) || D(delta + 0x14dec94) || D(D(D(a + 0x28) + 8) + 0xa4) != s.grid ||
         s.full != kntwr_query_identity::FullSerials())) return KNTWR_COMMIT_grid;
     // Reacquire through the live cell before dereferencing any saved actor:
@@ -1500,13 +1513,13 @@ U ConsumeSearch(const Search& s, U node, int epoch, bool measure) {
 }
 
 template<bool reduce, bool measure>
-void Nearest(U node, int epoch) {
+void Nearest(U node) {
     const U delta = nodeDelta, a = D(node + 4);
     const U neighbors = delta + 0x14525a4, scratch = delta + 0x14525b8;
     const auto start = measure ? Qpc() : 0;
     RememberDestination(node, a, delta);
     const U arc = g::Load<uint16_t>(delta + 0x14d0840);
-    if (!reduce || !Grid(a, neighbors, arc, epoch))
+    if (!reduce || !Grid(a, neighbors, arc))
         reinterpret_cast<void(__thiscall*)(U,U,float,U)>(queryEntry)(a, neighbors, 3.f, arc);
     const auto queried = measure ? Qpc() : 0;
     const U count = D(neighbors + 12);
@@ -1798,7 +1811,6 @@ struct Job {
     unsigned short cw;
     Streams streams;
     bool cache, search, full, melee;
-    int epoch;
 };
 enum : B { Refused, Conflict, Quiet, QuietBlocked, Native, Idle, RebuildIdle, StopWithReleases, Death, Follow, Reissue, Melee, Pursue, InstallIdle, InstallPose, Shoving };
 
@@ -1812,12 +1824,14 @@ struct IdleDispatch {
     U slots[13]; // 133405C .. 133408C
     U original, seed;
     bool redirectActor;
+    U refusal;
 };
 void __fastcall PrivateIdle(U node) {
     const auto& dispatch = *reinterpret_cast<const IdleDispatch*>(D(node));
     D(node) = dispatch.original;
     const U a = D(node + 4);
     const U root = D(a + 0x28), nodeRoot = D(node + 0x14), weightsRoot = D(a + 0x45c);
+    if (observeIdle) observeIdle(a, dispatch.refusal);
     // 66DD10 and 6631A0 only use these roots for the mode (+B0) and
     // random word. 80E028 and the transition picker 817BD6 must share
     // the same word as the three calls to 5FC070, in native draw order.
@@ -1833,13 +1847,15 @@ void __fastcall PrivateIdle(U node) {
     D(node + 0x14) = nodeRoot;
 }
 
-void StepIdle(U a, U serial, const Streams& streams, Step step, IdleDispatch& dispatch, bool redirectActor) {
+void StepIdle(U a, U serial, const Streams& streams, Step step, IdleDispatch& dispatch, bool redirectActor,
+              U refusal = UINT32_MAX) {
     if (!dispatch.original) {
         dispatch.original = D(a + 0x22c);
         std::memcpy(dispatch.slots, reinterpret_cast<const void*>(dispatch.original), sizeof(dispatch.slots));
         dispatch.slots[2] = reinterpret_cast<U>(&PrivateIdle);
     }
     dispatch.redirectActor = redirectActor;
+    dispatch.refusal = refusal;
     dispatch.seed = guard::IdleSeed(streams.seed, streams.tick, serial);
     D(a + 0x22c) = reinterpret_cast<U>(&dispatch);
     step(a);
@@ -1931,7 +1947,7 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
     // Publish the assignment and 553590 scratch tail with the other groups.
     if (!destination && !s.approach.target && s.roster.bounds && (!D(a+0x284) || s.clearTracker) &&
         D(a+0x288) <= 1 && !Byte(a+0xb4) && !D(a+0x10) && !D(a+0x18) &&
-        g::Load<int>(delta+0x14a3e74) <= job.epoch && D(delta+0x1450ce8) && !D(delta+0x1450cec)) {
+        stageGuards.roster && D(delta+0x1450ce8) && !D(delta+0x1450cec)) {
         m.roster = true;
         if (s.roster.best) {
             s.refusal = PrepareApproach(s, out.visits.data());
@@ -1992,8 +2008,8 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
         if (!own || !other || D(own + 0x20) != D(other + 0x20)) return reject(counts.reach);
     }
     if (p.blocked && p.regionId != UINT32_MAX) m.region = p.regionId;
-    if (m.region != UINT32_MAX && (!D(delta + 0x14d0a70) || D(delta + 0x14d0a74) ||
-        g::Load<int>(delta + 0x14d0a7c) > job.epoch)) return reject(counts.reach);
+    if (m.region != UINT32_MAX && (!stageGuards.lookup || !D(delta + 0x14d0a70) || D(delta + 0x14d0a74)))
+        return reject(counts.reach);
     const float dx = g::Sub(p.endX, p.x), dz = g::Sub(p.endZ, p.z);
     const float distance = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(g::Add(g::Mul(dx, dx), g::Mul(dz, dz)))));
     const bool close = target && !D(a + 0x178) && g::Above(g::Load<float>(delta + 0x1325d1c), distance);
@@ -2075,16 +2091,17 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
     return true;
 }
 
-// 66E210: gather the radial neighbours and project onto the action
+// 66E050 and 66E210 gather the radial neighbours and project onto the action
 // vector at stage entry. An impulse can replace the recipient's embedded
 // node (650753), so only the owner's ordered pass may apply it.
 bool PrepareShove(U a, const Job& job, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
     ++out.late.shove_fallbacks;
     const U delta = job.delta;
-    if (!job.melee || D(a) != delta+0x1333714 || D(a+0x224) != 0x11 || !D(a+0x444) ||
+    const bool response = D(a+0x22c) == delta+0x13340e4;
+    const U list = delta+(response ? 0x14525cc : 0x14525e0);
+    if (!job.melee || D(a) != delta+0x1333714 || D(a+0x224) != (response ? 0x10u : 0x11u) || !D(a+0x444) ||
         !Byte(a+0x23c) || D(a+0x240) != D(a+0x28) || D(D(a+0x28)+8) != job.streams.model ||
-        g::Load<int>(delta+0x14df040) > job.epoch || g::Load<int>(delta+0x14dec88) > job.epoch ||
-        D(delta+0x14525ec) || D(delta+0x14dec80)) return false;
+        !stageGuards.radial[response] || D(list+12) || D(delta+0x14dec80)) return false;
     cache.acquired = true;
     result = guard::SplitCandidate(a,delta,cache);
     cache.acquired = false;
@@ -2095,7 +2112,7 @@ bool PrepareShove(U a, const Job& job, guard::Stage& cache, guard::Result& resul
     s.team = D(a+0x44);
     s.full = job.full;
     s.first = s.end = U(out.visits.size());
-    if (s.mask && (Gather<true>(s,out) != KNTWR_COMMIT_COUNT || s.contacts > D(delta+0x14525e8) ||
+    if (s.mask && (Gather<true>(s,out) != KNTWR_COMMIT_COUNT || s.contacts > D(list+8) ||
                    s.end-s.first > D(delta+0x14dec68))) {
         out.nearby.grid = 0;
         out.visits.resize(s.first);
@@ -2104,6 +2121,7 @@ bool PrepareShove(U a, const Job& job, guard::Stage& cache, guard::Result& resul
     const float radius = g::Add(g::Load<float>(a,0x58),g::Load<float>(delta+0x1318038));
     const float x = g::Load<float>(a,0x48), z = g::Load<float>(a,0x50);
     auto& plan = out.shoves.emplace_back();
+    plan.response = response;
     plan.first = s.first;
     plan.end = s.end;
     plan.contacts = s.contacts;
@@ -2118,7 +2136,7 @@ bool PrepareShove(U a, const Job& job, guard::Stage& cache, guard::Result& resul
         if (_mm_comige_ss(_mm_set_ss(g::Mul(r,r)),_mm_set_ss(g::Add(g::Mul(dx,dx),g::Mul(dz,dz)))))
             out.visits[s.first+plan.hits++].action = uint16_t(i-s.first);
     }
-    if (plan.hits && g::Load<int>(delta+0x14df0b8) > job.epoch) {
+    if (plan.hits && !stageGuards.impulse[response]) {
         out.shoves.pop_back();
         return false;
     }
@@ -2128,9 +2146,9 @@ bool PrepareShove(U a, const Job& job, guard::Stage& cache, guard::Result& resul
 struct ShoveDispatch { U slots[13]; Shove* plan; };
 void __fastcall PrivateShove(U node) {
     auto& dispatch = *reinterpret_cast<ShoveDispatch*>(D(node));
-    D(node) = nodeDelta+0x1334118;
+    D(node) = nodeDelta+(dispatch.plan->response ? 0x13340e4 : 0x1334118);
     if (D(D(node+4)+0x444)) dispatch.plan->executed = true;
-    else reinterpret_cast<Step>(nodeDelta+0x66e210)(node); // timer only
+    else reinterpret_cast<Step>(D(D(node)+8))(node); // timer or completion only
 }
 
 void StepShove(U a, ChunkResult& out, Shove& plan) {
@@ -2140,7 +2158,7 @@ void StepShove(U a, ChunkResult& out, Shove& plan) {
     dispatch.plan = &plan;
     D(a+0x22c) = reinterpret_cast<U>(&dispatch);
     reinterpret_cast<Step>(nodeDelta+0x66ce00)(a);
-    if (D(a+0x22c) == reinterpret_cast<U>(&dispatch)) D(a+0x22c) = nodeDelta+0x1334118;
+    if (D(a+0x22c) == reinterpret_cast<U>(&dispatch)) D(a+0x22c) = nodeDelta+(plan.response ? 0x13340e4 : 0x1334118);
     --out.counts[KNTWR_TAIL_node_other];
     if (!plan.executed) return;
     ++out.late.shove_uses;
@@ -2149,24 +2167,28 @@ void StepShove(U a, ChunkResult& out, Shove& plan) {
     const U visited = plan.end-plan.first;
     if (out.touched.size() < visited) out.touched.resize(visited);
     if (out.touchedCount < visited) out.touchedCount = visited;
-    if (out.shoveNeighbors.size() < plan.contacts) out.shoveNeighbors.resize(plan.contacts);
+    auto& neighbors = out.shoveNeighbors[plan.response];
+    if (neighbors.size() < plan.contacts) neighbors.resize(plan.contacts);
     U n=0;
     for (U i=plan.first;i<plan.end;++i) {
         const auto& v = out.visits[i];
         out.touched[i-plan.first] = uint16_t(v.serial);
-        if (v.other) out.shoveNeighbors[n++] = v.other;
+        if (v.other) neighbors[n++] = v.other;
     }
 }
 
 void PublishShoves(const ChunkResult& out, U delta) {
-    if (!out.shoveNeighbors.empty())
-        std::memcpy(reinterpret_cast<void*>(D(delta+0x14525f0)),out.shoveNeighbors.data(),4*out.shoveNeighbors.size());
-    const U scratch = delta+0x14df048;
+    for (U i=0;i<2;++i) {
+        const auto& list = out.shoveNeighbors[i];
+        if (!list.empty()) std::memcpy(reinterpret_cast<void*>(D(delta+(i ? 0x14525dc : 0x14525f0))),list.data(),4*list.size());
+    }
     for (const auto& plan : out.shoves) if (plan.executed) {
+        const U scratch = delta+(plan.response ? 0x14defb8 : 0x14df048);
+        const auto apply = reinterpret_cast<void(__thiscall*)(U,U,const U*)>(delta+(plan.response ? 0x7f1c60 : 0x7f1900));
         for (U i=0;i<plan.hits;++i) {
             const U target = out.visits[plan.first+out.visits[plan.first+i].action].other;
             reinterpret_cast<void(__thiscall*)(U,U)>(delta+0x7fc120)(scratch,target);
-            reinterpret_cast<void(__thiscall*)(U,U,const U*)>(delta+0x7f1900)(scratch,0,plan.direction);
+            apply(scratch,0,plan.direction);
             reinterpret_cast<Step>(delta+0x7f7140)(scratch);
         }
     }
@@ -2631,7 +2653,7 @@ bool DirectRequest(U a, const Job& job, Begin& b) {
     const U model = job.streams.model, delta = job.delta;
     if (!model || D(D(a + 0x28) + 8) != model || Byte(model + 0x54) ||
         (soldierFlags & (KNTWR_NO_SOLDIER_COMPACT | KNTWR_NO_SOLDIER_REUSE)) ||
-        !D(delta + 0x14d0a70) || D(delta + 0x14d0a74) || g::Load<int>(delta + 0x14d0a7c) > job.epoch) return false;
+        !stageGuards.lookup || !D(delta + 0x14d0a70) || D(delta + 0x14d0a74)) return false;
     const U paths = D(model + 0xb4), old = b.old = D(a + 0x39c);
     if (!paths || D(paths) != D(a + 0x28) || (old && D(old + 4) != D(paths))) return false;
     if (b.reuse) {
@@ -3096,8 +3118,7 @@ bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
     const bool reuse = labels != 1 && b.reuse && b.reuse == old && Byte(old + 0x20) == 1 &&
         Byte(old + 0x21) == 1 && D(old + 0x68) == b.polygon &&
         !std::memcmp(reinterpret_cast<const void*>(old + 0x24), b.previous, sizeof(b.previous)) &&
-        D(delta + 0x14d0a70) && !D(delta + 0x14d0a74) &&
-        g::Load<int>(delta + 0x14d0a7c) <= g::Load<int>(D(__readfsdword(0x2c) + 4*D(delta + 0x1841bb8)), 8);
+        stageGuards.lookup && D(delta + 0x14d0a70) && !D(delta + 0x14d0a74);
     const U paths = D(D(D(a + 0x28) + 8) + 0xb4);
     const bool inplace = reuse && ExclusiveChild(old, paths);
     if (inplace) {
@@ -3378,7 +3399,7 @@ U PrepareFire(U a, const Job& job, ChunkResult& out) {
         ++out.burst[KNTWR_BURST_fire_plans];
         return U(out.fire.size());
     }
-    if (!D(a+0x218) || !D(D(a+0x218)+16) || g::Load<int>(job.delta+0x14decb0) > job.epoch)
+    if (!D(a+0x218) || !D(D(a+0x218)+16) || !stageGuards.fire)
         return reject(out.late.fire_reject_cold);
     const U clip = D(a+0x318) == 1 ? 0x85 : 0x82;
     reinterpret_cast<U(__thiscall*)(U,float*,U)>(job.delta+0x65af30)(a,shot.ray.from,clip);
@@ -3692,7 +3713,7 @@ void __fastcall Compute(void* context, U chunk) {
         output.visits.clear();
         output.nearby.grid = output.roster.key = 0;
         output.shoves.clear();
-        output.shoveNeighbors.clear();
+        for (auto& list : output.shoveNeighbors) list.clear();
         output.facing.clear();
         output.weights.clear();
     }
@@ -3758,7 +3779,8 @@ void __fastcall Compute(void* context, U chunk) {
                     ++output.Detail(cache.refusal ? cache.refusal : NodeRefusal(D(a + 0x22c) - job.delta, output));
                 const bool installing = item.rejection == KNTWR_TAIL_watcher_begin;
                 if (installing) item.search = 0;
-                if (item.rejection == KNTWR_TAIL_node_other && D(a+0x22c) == job.delta+0x1334118) {
+                if (item.rejection == KNTWR_TAIL_node_other &&
+                    (D(a+0x22c) == job.delta+0x1334118 || D(a+0x22c) == job.delta+0x13340e4)) {
                     direct = shoving = PrepareShove(a,job,cache,result,output);
                     if (direct) output.slot[i-first] = B(output.shoves.size()-1);
                 } else if ((installing && D(a + 0x2d4) == job.delta + 0x1348f7c) ||
@@ -4313,10 +4335,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     }
     if (job.search && !(soldierFlags & (KNTWR_NO_SOLDIER_APPROACH | KNTWR_NO_SOLDIER_BATCH | KNTWR_NO_SOLDIER_COMPACT)) &&
         !(nodeFlags & KNTWR_SOLDIER_NODE_PHASES)) {
-        const U tls = D(__readfsdword(0x2c) + 4*D(delta + 0x1841bb8));
-        job.epoch = g::Load<int>(tls, 8);
-        job.melee = g::Load<int>(delta + 0x14def78) <= job.epoch && g::Load<int>(delta + 0x14def7c) <= job.epoch &&
-            g::Load<int>(delta + 0x14dec9c) <= job.epoch && g::Load<int>(delta + 0x14dec74) <= job.epoch &&
+        job.melee = stageGuards.combat && stageGuards.grid &&
             !D(delta + 0x14525c4) && !D(delta + 0x14525b0) && !D(delta + 0x14dec6c) && !D(delta + 0x14dec94);
     }
     const U chunks = (count + Chunk - 1) / Chunk;
@@ -4560,7 +4579,8 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         }
         const bool linkedBegin = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
         const auto stock = [&] {
-            if (privateIdle) StepIdle(a, serial, job.streams, step, dispatch, true);
+            if (privateIdle) StepIdle(a, serial, job.streams, step, dispatch, true,
+                                      classifiedHere ? job.items[i].rejection : U(KNTWR_TAIL_REASON_COUNT));
             else if (entry == delta + 0x6f4660 && !(soldierFlags & KNTWR_NO_SOLDIER_BATCH)) GroupStep(a, delta);
             else step(a);
         };
@@ -4592,7 +4612,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             stock();
             switch (vt) {
             case 0x1333ea4: work.pursuit += Qpc()-before; break;
-            case 0x1334118: case 0x133414c: work.shove += Qpc()-before; break;
+            case 0x13340e4: case 0x1334118: case 0x133414c: work.shove += Qpc()-before; break;
             case 0x13487b8: case 0x1348838: work.firing += Qpc()-before; break;
             case 0x1348d2c: case 0x1348688: work.orders += Qpc()-before; break;
             }
@@ -4767,19 +4787,14 @@ void __fastcall CombatStep(U node) {
     pending = nullptr;
     const bool reduce = !(nodeFlags & KNTWR_NO_SOLDIER_NODE);
     const bool measure = (nodeFlags & KNTWR_SOLDIER_NODE_PHASES) && !(nodeSequence++ & 15);
-    // Native must initialize both static vectors, including CRT thread
-    // epochs and atexit registration, before any part of our prefix runs.
-    const U tls = D(__readfsdword(0x2c) + 4*D(nodeDelta + 0x1841bb8));
-    const int epoch = g::Load<int>(tls, 8);
-    if ((!reduce && !measure) || g::Load<int>(nodeDelta + 0x14def78) > epoch ||
-        g::Load<int>(nodeDelta + 0x14def7c) > epoch || D(nodeDelta + 0x14525c4)) {
+    if ((!reduce && !measure) || !stageGuards.combat || D(nodeDelta + 0x14525c4)) {
         ++commit[!reduce && !measure ? KNTWR_COMMIT_disabled : KNTWR_COMMIT_scratch];
         ++workerTotals.fallbacks;
         ++nodeTotals.fallbacks;
         return original(node);
     }
     const auto entered = outerStart ? Qpc() : 0;
-    const U reason = prepared ? ConsumeSearch(*prepared, node, epoch, measure) : pendingReason;
+    const U reason = prepared ? ConsumeSearch(*prepared, node, measure) : pendingReason;
     if (reason == KNTWR_COMMIT_COUNT) {
         if (entered) {
             ++commit[KNTWR_COMMIT_step_samples];
@@ -4794,11 +4809,11 @@ void __fastcall CombatStep(U node) {
     ++workerTotals.fallbacks;
     if (reduce) {
         ++nodeTotals.uses;
-        if (measure) Nearest<true,true>(node, epoch);
-        else Nearest<true,false>(node, epoch);
+        if (measure) Nearest<true,true>(node);
+        else Nearest<true,false>(node);
     } else {
         ++nodeTotals.fallbacks;
-        Nearest<false,true>(node, epoch);
+        Nearest<false,true>(node);
     }
 }
 
@@ -4809,9 +4824,8 @@ static bool UseRoster(U list, U actor, U target) {
     if (r.unit != target || resolving->actor != actor || D(target + 0x2cc) != r.count ||
         D(target + 0x2d0) != r.members || D(r.members + 4*(r.count-1)) != r.last ||
         (Byte(actor + 0xb4) == 1 ? D(actor + 0x504) : D(actor + 0x10) || D(actor + 0x18))) return false;
-    const U delta = nodeDelta, tls = D(__readfsdword(0x2c) + 4*D(delta + 0x1841bb8));
-    if (g::Load<int>(delta + 0x14a3e74) > g::Load<int>(tls, 8) ||
-        !D(delta + 0x1450ce8) || D(delta + 0x1450cec)) return false;
+    const U delta = nodeDelta;
+    if (!stageGuards.roster || !D(delta + 0x1450ce8) || D(delta + 0x1450cec)) return false;
     if (r.best && (D(r.members + 4*r.index) != r.best || D(r.best + 0x2c) != r.serial ||
         reinterpret_cast<B(__thiscall*)(U)>(delta + 0x679750)(r.best) != 1 ||
         reinterpret_cast<B(__thiscall*)(U,U)>(delta + 0x679700)(r.best, actor) != 1)) return false;
@@ -4879,6 +4893,7 @@ void Run(U manager, U delta, U pool, bool probe) {
         stockLoop(manager);
         row.stage = Qpc() - start;
     } else {
+        stageGuards = CaptureGuards(delta);
         stageMelee = {};
         work = {};
         std::memset(stageBurst, 0, sizeof(stageBurst));

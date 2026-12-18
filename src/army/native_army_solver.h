@@ -115,6 +115,16 @@ bool Start(const Binding& binding);
 // armed for CommandRouteInstalled()/Stop() retry and the rest of the module is stopped regardless.
 bool Stop();
 bool CommandRouteInstalled();
+// The owner samples both native static guards before any army dispatch.
+class StageLists {
+    const volatile int32_t *previous = nullptr, *previousTarget = nullptr;
+    int32_t formation, target;
+public:
+    explicit StageLists(bool owner);
+    ~StageLists();
+    StageLists(const StageLists&) = delete;
+    StageLists& operator=(const StageLists&) = delete;
+};
 // Per-army work is joined before native unit traversal. A stopped batch
 // never publishes, even if a later army reuses a command address.
 unsigned long long SettledBytes(U workers);

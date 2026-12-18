@@ -1284,6 +1284,10 @@ void Draws() {
     }
 }
 
+void __fastcall FinishCombatInit(void*, void*) {
+    // Earlier native row completes a static which was cold at stage entry.
+    Put(At(0x14def78),0,0x80000000u);
+}
 B* victim;
 void __fastcall KillTarget(void*, void*) {
     assert(GetCurrentThreadId() == owner && victim[0xec] == 1);
@@ -1758,10 +1762,15 @@ void Combat() {
     TimeClass("empty melee",A(combatManager),n,&depth,empty);
     phase = "active shove: shared target, opposite directions";
     assert(VirtualProtect(At(0x14df040),128,PAGE_READWRITE,&old));
-    for (U va : {0x14df040u,0x14df0b8u,0x14dec88u}) Put(At(va),0,0x80000000u);
+    assert(VirtualProtect(At(0x14defb0),128,PAGE_READWRITE,&old));
+    for (U va : {0x14defb0u,0x14df028u,0x14df040u,0x14df0b8u,0x14dec88u}) Put(At(va),0,0x80000000u);
     U radials[16]{},single{},all{},playing[32]{},action[]{0,A(playing),0};
     Put(playing,0x50,128u);
     Put(At(0x14dec78),4,64u); Put(At(0x14dec78),12,A(coords));
+    U responses[16]{},replySingle{},replyAll{};
+    Put(At(0x14525cc),8,16u); Put(At(0x14525cc),16,A(responses));
+    Put(At(0x14defb8),0x14,1u); Put(At(0x14defb8),0x1c,A(&replySingle));
+    Put(At(0x14defb8),0x64,1u); Put(At(0x14defb8),0x6c,A(&replyAll));
     Put(At(0x14525e0),8,16u); Put(At(0x14525e0),16,A(radials));
     Put(At(0x14df048),0x14,1u); Put(At(0x14df048),0x1c,A(&single));
     Put(At(0x14df048),0x64,1u); Put(At(0x14df048),0x6c,A(&all));
@@ -1776,7 +1785,7 @@ void Combat() {
         for (U i=0;i<n;++i) {
             auto* a=actors[i].a;
             a[0xb4]=0;
-            Put(a,0x22c,A(At(0x1334118))); Put(a,0x224,0x11u);
+            Put(a,0x22c,A(At(i&2 ? 0x13340e4 : 0x1334118))); Put(a,0x224,i&2 ? 0x10u : 0x11u);
             Put(a,0x444,A(action)); Put(a,0x178,0u);
             Put(a,0x248,i&1 ? -1.f : 1.f); Put(a,0x250,0u);
         }
@@ -1794,10 +1803,34 @@ void Combat() {
         Stats stats{}; stats.Read();
         assert(stats.windows[2*KNTWR_WINDOW_shove_uses]==n && stats.windows[2*KNTWR_WINDOW_shove_targets]==(n+1)/2);
         assert(stats.windows[2*KNTWR_WINDOW_nearby_uses]==n-chunks);
+        assert(responses[0]==A(targets[0].a) && radials[0]==A(targets[0].a));
         CompareBytes(&pushed,&targets[0],sizeof(Actor),phase);
         for (U i=0;i<n;++i) CompareBytes(&shoved[i],&actors[i],sizeof(Actor),phase);
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
     }
+    // The radial action never initializes the acquisition vectors. Their
+    // completed state, not the caller's last observed CRT epoch, determines
+    // admission of all 257 occurrences in both chunks.
+    phase = "cold or completed melee scratch";
+    for (U guard : {0u, UINT32_MAX, 0x80000001u}) {
+        shove();
+        StartPool(3);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,true);
+        Put(At(0x14def78),0,guard);
+        auto& epoch = reinterpret_cast<U**>(__readfsdword(0x2c))[_tls_index][2];
+        const U saved = epoch;
+        epoch = 0x80000000u;
+        kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+        epoch = saved;
+        Stats stats{}; stats.Read();
+        const U admitted = guard == 0x80000001u ? n : 0;
+        assert(stats.windows[2*KNTWR_WINDOW_shove_uses] == admitted);
+        assert(stats.windows[2*KNTWR_WINDOW_shove_fallbacks] == n - admitted);
+        CompareBytes(&pushed,&targets[0],sizeof(Actor),phase);
+        for (U i=0;i<n;++i) CompareBytes(&shoved[i],&actors[i],sizeof(Actor),phase);
+        assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+    }
+    Put(At(0x14def78),0,0x80000000u);
     TimeClass("shove",A(combatManager),n,&depth,shove);
     targets[0] = recipient;
     links[0][5] = next;
@@ -2092,6 +2125,19 @@ void Combat() {
     Actor mutator{};
     Put(mutator.a, 0, A(kill)); mutator.a[0x30] = 1;
     entries[0] = A(mutator.a);
+    phase = "one guard snapshot across ordered rows";
+    kill[3] = reinterpret_cast<U>(&FinishCombatInit);
+    reset(); StartPool(3);
+    Put(At(0x14def78),0,0u);
+    Put(At(0x14525c4),0,0u);
+    kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,0,A(At(0x553420)),nullptr,&depth,false);
+    kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+    Stats cold{}; cold.Read();
+    assert(cold.watcher[KNTWR_SOLDIER_COMMIT_BASE + 2*KNTWR_COMMIT_scratch] == n-1);
+    assert(cold.melee[2*KNTWR_MELEE_disabled] == n-1 && Get<U>(targets[1].a,0x474) == n-1);
+    assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
+    phase = "target dies after worker search";
+    kill[3] = reinterpret_cast<U>(&KillTarget);
     victim = targets[1].a;
     for (U workers : {1u, 3u}) {
         reset(); StartPool(workers);

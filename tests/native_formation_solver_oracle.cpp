@@ -521,7 +521,6 @@ ntw_solver::Env MakeEnv() {
     env.alloc = (void*(__cdecl*)(uint32_t, uint32_t))(uintptr_t)NativeAddress(0x444B40);
     env.release = (void(__cdecl*)(void*))(uintptr_t)NativeAddress(0xFF7EF0);
     env.listGuard = (const int32_t*)(uintptr_t)NativeAddress(kGuardVa);
-    env.tlsIndex = (const uint32_t*)(uintptr_t)NativeAddress(kTlsIndexVa);
     return env;
 }
 
@@ -932,6 +931,36 @@ int OwnedSolveTests(ntw_solver::Workspace& reference) {
     return bad;
 }
 
+// Use a private game TLS slot, never the test executable's own CRT epoch.
+struct SolverOwner {
+    const Fixture& fixture;
+    const World& world;
+    ntw_solver::Workspace& ws;
+    int32_t epoch;
+    Run result{};
+    static DWORD WINAPI ExecuteOnThread(void* context) {
+        auto& owner = *static_cast<SolverOwner*>(context);
+        const uint32_t original = __readfsdword(0x2C);
+        uint32_t slots[513]{};
+        int32_t block[] = {0, 0, owner.epoch};
+        if (!original || _tls_index >= 512) return 1;
+        std::memcpy(slots, reinterpret_cast<const void*>(original), (_tls_index + 1) * sizeof(uint32_t));
+        slots[512] = reinterpret_cast<uint32_t>(block);
+        __writefsdword(0x2C, reinterpret_cast<uint32_t>(slots));
+        Execute(kSolveDefault, owner.fixture, owner.world, owner.ws, owner.result, false);
+        __writefsdword(0x2C, original);
+        return block[2] != owner.epoch;
+    }
+    bool Solve() {
+        HANDLE thread = CreateThread(nullptr, 0, &ExecuteOnThread, this, 0, nullptr);
+        if (!thread) return false;
+        DWORD code = 1;
+        const bool ok = WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code);
+        CloseHandle(thread);
+        return ok && !code;
+    }
+};
+
 // ---- fallback behaviour ---------------------------------------------------------------------------------------------------------
 int FallbackTests(Rng& r, ntw_solver::Workspace& ws) {
     int bad = 0;
@@ -980,13 +1009,38 @@ int FallbackTests(Rng& r, ntw_solver::Workspace& ws) {
         const uint32_t d = ListWords()[2];
         int32_t* guard = (int32_t*)(uintptr_t)NativeAddress(kGuardVa);
         const int32_t keep = *guard;
-        *guard = 0x7FFFFFFF;
-        check(!ntw_solver::ListInitialized(env), "ListInitialized must report false for guard INT_MAX");
-        auto o = ntw_solver::Solve(ws, env, ctx, e.data(), e.data() + e.size(), 0, FLT_MAX, &eax, &c);
-        check(o == ntw_solver::kFallback && c.fallback == ntw_solver::kReasonGuard && untouched(e, w.init, 8, 0, d), "uninitialised guard must fall back untouched");
+        for (int32_t state : {0, -1, INT_MAX}) {
+            *guard = state;
+            const auto o = ntw_solver::Solve(ws, env, ctx, e.data(), e.data() + e.size(), 0, FLT_MAX, &eax, &c);
+            check(o == ntw_solver::kFallback && c.fallback == ntw_solver::kReasonGuard && untouched(e, w.init, 8, 0, d),
+                  "cold, initializing and invalid guards must fall back untouched");
+        }
         *guard = keep;
         check(ntw_solver::ListInitialized(env), "ListInitialized must report true for guard INT_MIN");
         TeardownList();
+    }
+    {
+        Rng local{53};
+        Fixture f = MakeStorm(local, 200, 1);
+        f.cap0 = 2;
+        World w; BuildWorld(f, w);
+        SolverOwner fresh{f, w, ws, INT_MIN}, warm{f, w, ws, -2};
+        auto& index = *reinterpret_cast<uint32_t*>(NativeAddress(kTlsIndexVa));
+        auto& guard = *reinterpret_cast<int32_t*>(NativeAddress(kGuardVa));
+        const auto savedIndex = index;
+        const auto savedGuard = guard;
+        index = 512;
+        guard = INT_MIN + 1;
+        const bool ran = fresh.Solve() && warm.Solve();
+        index = savedIndex;
+        guard = savedGuard;
+        const auto& a = fresh.result;
+        const auto& b = warm.result;
+        check(ran && a.outcome == ntw_solver::kSolved && b.outcome == ntw_solver::kSolved &&
+              a.eax == b.eax && a.ctr.iterations == b.ctr.iterations && a.cap == b.cap && !a.count && !b.count &&
+              a.data == b.data && !a.events.empty() && a.events == b.events &&
+              !std::memcmp(a.entries.data(), b.entries.data(), f.m * sizeof(Entry12)),
+              "completed list: identical fresh/warm route, assignment, iteration count and allocator sequence");
     }
     // 4. malformed ranges / null arguments
     {

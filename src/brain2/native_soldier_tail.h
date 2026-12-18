@@ -2,6 +2,8 @@
 #include <cstdint>
 
 namespace kntwr_soldier_tail {
+// Optional tick-digest observer. UINT32_MAX denotes a phase-B invocation.
+inline void (*observeIdle)(uint32_t actor, uint32_t refusal);
 // Run on the tick owner. The live list and all borrowed inputs expire at return.
 void Run(uint32_t manager, uint32_t imageDelta, uint32_t pool, bool probe);
 void Reset();

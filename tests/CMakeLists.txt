@@ -1265,6 +1265,10 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --capacity-tick-shutdown)
     set_tests_properties(native_capacity_tick_shutdown PROPERTIES LABELS "image;battle" TIMEOUT 30)
     kntwr_note_registered(native_capacity_tick_shutdown)
+    add_test(NAME kntwr_tick_digest
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --tick-digest)
+    set_tests_properties(kntwr_tick_digest PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+    kntwr_note_registered(kntwr_tick_digest)
     add_test(NAME kntwr_timer_stream_ai_worker
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --ai-timer-stream)
     set_tests_properties(kntwr_timer_stream_ai_worker PROPERTIES LABELS "image;timer-stream" TIMEOUT 30)

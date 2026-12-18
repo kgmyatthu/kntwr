@@ -37,6 +37,7 @@ U g_delta, g_nativeSolve, g_nativeAssign, g_cloneAssign, g_cacheCloneAssign;
 LimitedSink g_limitedSink;   // nullable: set from Binding::limitedSink at Start, cleared at Stop
 ntw_solver::Workspace* g_ws;
 ntw_solver::Env g_env;
+const volatile int32_t* g_targetGuard;
 LARGE_INTEGER g_frequency;
 u64 g_tscPerSecond;      // rdtsc ticks per second, calibrated against QPC at Start
 U g_ownerTid, g_assignDepth, g_curFormation, g_curMembers;
@@ -458,7 +459,7 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     if (sm::batch && qs::limited && qs::command) {
         const auto begin=Now();
         if (tail && !sm::projected) sm::Note(sm::RowTail);
-        else if (g_env.listGlobal[1] || g_env.listGlobal[0]<n || !ntw_solver::ListInitialized(g_env)) sm::Note(sm::RowList);
+        else if (!ntw_solver::ListInitialized(g_env) || g_env.listGlobal[1] || g_env.listGlobal[0]<n) sm::Note(sm::RowList);
         else if (qs::CommitPacked(f,slots,rows,selected,n,overlay,tail)) {
             *reinterpret_cast<U*>(entries+8)=n;
             sm::Add(sm::Packed);
@@ -504,8 +505,8 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
         // Growth and static initialization are observable. Only replace the
         // solve when the native list already has enough space and is idle.
         const auto begin = Now();
-        predicted = !g_env.listGlobal[1] && g_env.listGlobal[0] >= count-prefix &&
-            ntw_solver::ListInitialized(g_env) && qs::CommitLimited(f, slots, rows, prefix, count);
+        predicted = ntw_solver::ListInitialized(g_env) && !g_env.listGlobal[1] &&
+            g_env.listGlobal[0] >= count-prefix && qs::CommitLimited(f, slots, rows, prefix, count);
         kntwr_army_samples::Add(predicted ? kntwr_army_samples::Limited : kntwr_army_samples::LimitedFallback);
         if (predicted) {
             const auto elapsed=Now()-begin;
@@ -637,7 +638,7 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
     const auto start = Now();
     ntw_solver::Env env = g_env;
     env.listGlobal = reinterpret_cast<U*>(V(0x14A4134));
-    env.listGuard = reinterpret_cast<const int32_t*>(V(0x14A4140));
+    env.listGuard = g_targetGuard;
     ntw_solver::Counters c{};
     U eax = 0;
     const bool solved = !limit && thr == FLT_MAX &&
@@ -935,7 +936,7 @@ bool Start(const Binding& binding) {
     g_env.alloc = reinterpret_cast<void* (__cdecl*)(uint32_t, uint32_t)>(static_cast<uintptr_t>(V(0x444b40)));
     g_env.release = reinterpret_cast<void (__cdecl*)(void*)>(static_cast<uintptr_t>(V(0xff7ef0)));
     g_env.listGuard = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(V(0x14a40b0)));
-    g_env.tlsIndex = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(V(0x1841bb8)));
+    g_targetGuard = reinterpret_cast<const int32_t*>(V(0x14A4140));
     namespace qs = kntwr_army_queue_slots;
     kntwr_pool_census::Name(&kntwr_army_samples::Claims::Run,"armymeas");
     kntwr_pool_census::Name(&kntwr_army_samples::Compute,"armysamp");
@@ -977,6 +978,22 @@ bool Start(const Binding& binding) {
     return true;
 }
 bool CommandRouteInstalled() { return _InterlockedCompareExchange(&g_cmdInstalled, 0, 0) != 0; }
+StageLists::StageLists(bool owner) {
+    if (!owner || !g_started) return;
+    // A cold guard can complete during the pass. Only the following pass
+    // may change route; count, capacity and all rows still validate live.
+    previous = g_env.listGuard;
+    previousTarget = g_targetGuard;
+    formation = *previous;
+    target = *previousTarget;
+    g_env.listGuard = &formation;
+    g_targetGuard = &target;
+}
+StageLists::~StageLists() {
+    if (!previous) return;
+    g_env.listGuard = previous;
+    g_targetGuard = previousTarget;
+}
 namespace staged=kntwr_army_settled;
 unsigned long long SettledBytes(U workers) {
     return sizeof(staged::Batch)+(staged::Lanes(workers)-1)*ntw_solver::WorkspaceBytes();
@@ -1048,8 +1065,11 @@ void EndSettled() {
     auto* b=staged::batch;
     if (!b) return;
     for (U k=0;k<b->count;++k) {
-        const auto& j=b->jobs[k];
+        auto& j=b->jobs[k];
         if (!j.ready || j.consumed) continue;
+        if (j.ring && !j.ringRejected) {
+            if (staged::CheckRing(j,j.issuer!=0)) kntwr_army_samples::Ring(kntwr_army_samples::RingUnused);
+        }
         kntwr_army_samples::Accumulate(kntwr_army_samples::Unused);
         if (j.oriented) kntwr_army_samples::Destination(kntwr_army_samples::DestUnused);
     }

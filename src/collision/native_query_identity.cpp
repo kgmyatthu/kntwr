@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -14,19 +15,20 @@ struct Page {
     uint32_t bits[2048];
 };
 struct Bank {
-    Bank* threadNext;
-    Bank* allNext;
+    Bank* next;
     const uint32_t* native;
     Page* pages;
 };
 namespace {
-constexpr uint32_t bankBucketCount = 256;
-SRWLOCK allocationLock = SRWLOCK_INIT;
-Bank* allBanks = nullptr;
-volatile LONG generation = 1;
-// Fixed 1 KiB per thread on x86; bucket chains have no population limit.
-__declspec(thread) Bank* threadBankBuckets[bankBucketCount] = {};
-__declspec(thread) LONG threadGeneration = 0;
+// Clone splices also resolve their bitmap here, once per native visit. Keep
+// the common hit an acquire load into stable storage, not a lock per visit.
+// Only the bitmap's exclusive owner mutates its pages or retires that key.
+struct Bucket {
+    std::atomic<const uint32_t*> key;
+    Bank first;
+    SRWLOCK lock;
+};
+Bucket buckets[2048]{};
 void (__cdecl* volatile capacityFailure)(uint32_t) = nullptr;
 
 [[noreturn]] void Exhausted() {
@@ -49,33 +51,67 @@ Page* NewPage(uint32_t high) {
     p->high = high;
     return p;
 }
-uint32_t BankBucket(const uint32_t* native) {
+Bucket& BankBucket(const uint32_t* native) {
     const uint32_t key = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(native));
-    return (key * 2654435761u) >> 24;
+    return buckets[(key * 2654435761u) >> 21];
+}
+void FreePages(Bank& bank) {
+    while (bank.pages) {
+        Page* p = bank.pages;
+        bank.pages = p->next;
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+    bank.native = nullptr;
+}
+Bank& Lookup(Bucket& bucket, const uint32_t* native) {
+    AcquireSRWLockExclusive(&bucket.lock);
+    Page* page = nullptr;
+    __try {
+        for (Bank* b = &bucket.first; b; b = b->next)
+            if (b->native == native) return *b;
+        // At the creation counter transition, all preexisting native bits
+        // belong to page zero. Seed only once, never on an owner handoff.
+        page = NewPage(0);
+        std::memcpy(page->bits, native, sizeof(page->bits));
+        Bank* b = &bucket.first;
+        if (b->native) {
+            b = static_cast<Bank*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Bank)));
+            if (!b) Exhausted();
+            b->next = bucket.first.next;
+            bucket.first.next = b;
+        }
+        b->native = native;
+        b->pages = page;
+        page = nullptr;
+        if (b == &bucket.first) bucket.key.store(native, std::memory_order_release);
+        return *b;
+    } __finally {
+        if (page) HeapFree(GetProcessHeap(), 0, page);
+        ReleaseSRWLockExclusive(&bucket.lock);
+    }
 }
 }
 Bank& OwnerBank(const uint32_t* native) {
-    const LONG current = InterlockedCompareExchange(&generation, 0, 0);
-    if (threadGeneration != current) {
-        std::memset(threadBankBuckets, 0, sizeof(threadBankBuckets));
-        threadGeneration = current;
+    Bucket& bucket = BankBucket(native);
+    if (bucket.key.load(std::memory_order_acquire) == native) return bucket.first;
+    return Lookup(bucket, native);
+}
+void Release(const uint32_t* native) {
+    Bucket& bucket = BankBucket(native);
+    AcquireSRWLockExclusive(&bucket.lock);
+    if (bucket.first.native == native) {
+        bucket.key.store(nullptr, std::memory_order_release);
+        FreePages(bucket.first);
+    } else {
+        Bank** link = &bucket.first.next;
+        while (*link && (*link)->native != native) link = &(*link)->next;
+        if (Bank* b = *link) {
+            *link = b->next;
+            FreePages(*b);
+            HeapFree(GetProcessHeap(), 0, b);
+        }
     }
-    Bank*& head = threadBankBuckets[BankBucket(native)];
-    for (Bank* b = head; b; b = b->threadNext) if (b->native == native) return *b;
-    auto* b = static_cast<Bank*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Bank)));
-    if (!b) Exhausted();
-    b->native = native;
-    b->pages = NewPage(0);
-    // If the creation counter crossed 65536 inside this query, existing native
-    // bits belong to serials in page zero. Do not forget these earlier visits.
-    std::memcpy(b->pages->bits, native, sizeof(b->pages->bits));
-    b->threadNext = head;
-    head = b;
-    AcquireSRWLockExclusive(&allocationLock);
-    b->allNext = allBanks;
-    allBanks = b;
-    ReleaseSRWLockExclusive(&allocationLock);
-    return *b;
+    ReleaseSRWLockExclusive(&bucket.lock);
 }
 void SetManager(void* value) {
     InterlockedExchangePointer(&manager, value);
@@ -90,14 +126,15 @@ bool FullSerials() {
 void Stop() {
     // Runtime calls only after owner/AI workers have quiesced.
     SetManager(nullptr);
-    AcquireSRWLockExclusive(&allocationLock);
-    while (allBanks) {
-        Bank* b = allBanks; allBanks = b->allNext;
-        while (b->pages) { Page* p = b->pages; b->pages = p->next; HeapFree(GetProcessHeap(), 0, p); }
-        HeapFree(GetProcessHeap(), 0, b);
+    for (Bucket& bucket : buckets) {
+        bucket.key.store(nullptr, std::memory_order_relaxed);
+        FreePages(bucket.first);
+        while (Bank* b = bucket.first.next) {
+            bucket.first.next = b->next;
+            FreePages(*b);
+            HeapFree(GetProcessHeap(), 0, b);
+        }
     }
-    InterlockedIncrement(&generation);
-    ReleaseSRWLockExclusive(&allocationLock);
 }
 void Visited::Prepare(size_t identities) {
     if (identities > (std::numeric_limits<uint32_t>::max)() / 2u) throw std::length_error("query identity capacity");
@@ -134,10 +171,8 @@ uint32_t Seen(Bank& bank, uint32_t serial, bool mark) {
     const uint32_t* native = bank.native;
     const uint32_t word = (serial & 0xFFFFu) >> 5;
     const uint32_t bit = 1u << (serial & 31u);
-    // Stock 542AA0 clears the low bit through its u16 touched list. Its first
-    // subsequent zero-bit visit starts a fresh lifetime for ALL high pages of
-    // that low identity. This also handles nested queries using distinct banks,
-    // bank reuse across battles, and queries that return before any hit.
+    // 542AA0 clears words using its u16 touched list. The first subsequent
+    // zero-bit visit resets this low identity on ALL pages, on any owner.
     if (!(native[word] & bit))
         for (Page* p = bank.pages; p; p = p->next) p->bits[word] &= ~bit;
     const uint32_t high = serial >> 16;

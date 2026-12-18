@@ -707,14 +707,24 @@ inline U __fastcall SubmitEntry(U man,U edx,U order) {
 }
 // Consume only a straight run with no callbacks or path-list writes.
 // Resume at the first region lookup, request virtual, diagnostic display
-// or command+20 assignment path. Keep the selected cursor move in order.
+// or actual cache assignment. Keep the selected cursor move in order.
 inline U __fastcall StraightOrders(U command,U* frame) {
     const U n=frame[0x8C/4];
     unit_orders::Path(command,frame);
     BeginOrders(n);
     const auto* c=reinterpret_cast<const uint8_t*>(command);
-    if (!samples::settled || samples::D(command+0x20) ||
+    const bool directed=samples::D(command+0x20)!=0;
+    if (!samples::settled || (directed && !samples::ringMoves) ||
         *reinterpret_cast<uint8_t*>(samples::D(samples::D(samples::D(command+0x14)+8)+0xB0)+0x23A0)) return 0;
+    // 5516D0 tests the same terminal segment and length for every slot.
+    // Leave the first actual cache assignment and every later effect in
+    // native order. The selected man's update writes command+34, not node.
+    const U node=frame[0xD0/4];
+    const bool terminal=directed && node && !samples::D(node+8);
+    const float terminalDistance=terminal ? samples::F(command+0x40) : 0.f;
+    if (directed && (!node || !samples::D(command+0x78) ||
+        (terminal && (samples::F(reinterpret_cast<U>(frame)+0xD4)>=1 ||
+            terminalDistance>reinterpret_cast<float (__thiscall*)(U)>(imageDelta+0x7FE8A0)(node))))) return 0;
     const U selected=c[0x3C] ? n : samples::D(command+0x30);
     const bool force=(frame[0xF8/4]&255)!=0;
     const auto* men=reinterpret_cast<const U*>(samples::D(samples::D(command+4)+0x1C));
@@ -736,6 +746,14 @@ inline U __fastcall StraightOrders(U command,U* frame) {
         const U slot=frame[0x48/4]+i*36;
         if (!*reinterpret_cast<const uint8_t*>(slot) || samples::D(slot+0x14) ||
             (m[0x35B]==1 && samples::D(man+0x2D4)!=imageDelta+0x13493B8)) break;
+        if (directed) {
+            if (*reinterpret_cast<uint8_t*>(samples::D(command+0x78)+samples::D(man+0x1F4))) break;
+            if (terminal) {
+                const float x=samples::F(slot+4)-samples::F(node+0x8C);
+                const float z=samples::F(slot+12)-samples::F(node+0x90);
+                if (z*(-samples::F(node+0x98))+x*(-samples::F(node+0x94))>=terminalDistance) break;
+            }
+        }
         memcpy(order,reinterpret_cast<const void*>(slot+4),20);
         SubmitEntry(man,0,reinterpret_cast<U>(order));
         if (i==selected) {
@@ -747,6 +765,10 @@ inline U __fastcall StraightOrders(U command,U* frame) {
             if (radius*radius>x*x+z*z)
                 reinterpret_cast<void (__thiscall*)(U,U,U)>(imageDelta+0x7F0790)(command+0x34,order[8],0);
         }
+    }
+    if (directed && fastSubmissions) {
+        samples::Ring(samples::StraightUnits);
+        samples::Ring(samples::StraightMen,fastSubmissions);
     }
     return i;
 }
@@ -1282,6 +1304,52 @@ inline bool BindDestination(const Body& unit,uint8_t* target) {
     unit.Redirect(0x582081,reinterpret_cast<U>(&ActionGate));
     return true;
 }
+// Keep 582680's update, queue-pop and destructor logic in place. Only
+// +4 of a real ring move needs to identify the 550D20 constructor call.
+inline U ringEntry, ringType, ringEnter;
+inline U __fastcall ConstructMove(U move,U cmd,U owner,U queue,U args) {
+    const U result=reinterpret_cast<U (__thiscall*)(U,U,U,U)>(imageDelta+0x51E3B0)(move,owner,queue,args);
+    kntwr_army_settled::OnIssue(cmd,move,owner,queue,args);
+    return result;
+}
+__declspec(naked) inline void IssueGate() {
+    __asm {
+        mov edx,edi
+        jmp ConstructMove
+    }
+}
+__declspec(naked) inline void RingGate() {
+    __asm {
+        cmp eax,dword ptr [ringType]
+        jne ordinary
+        call dword ptr [ringEnter]
+        jmp resume
+    ordinary:
+        call dword ptr [eax+4]
+    resume:
+        mov byte ptr [esi+89h],1
+        ret
+    }
+}
+constexpr U ringBytes=0xF0+0x32C;
+inline bool BindRing(uint8_t* target) {
+    const Body ring{0x582680,imageDelta+0x582680,target};
+    const Body enter{0x550A00,imageDelta+0x550A00,target+0xF0};
+    constexpr uint16_t rel[]={0x210,0x2AA};
+    if (!ring.Pin(0xE9,0xC403473958C49F1Eull) || !enter.Pin(0x32C,0x036918E4D9813323ull,rel,2) ||
+        samples::D(imageDelta+0x1321CA8)!=imageDelta+0x550A00) return false;
+    for (U site:{0x5826A6u,0x5826E8u,0x582757u}) ring.Redirect(site,ring.Target(site));
+    for (U site:{0x550A52u,0x550A67u,0x550B0Eu,0x550B5Fu,0x550BA5u,0x550BB1u,0x550BD2u,
+                 0x550C35u,0x550C4Au,0x550CECu,0x550D10u}) enter.Redirect(site,enter.Target(site));
+    ringEntry=reinterpret_cast<U>(ring.copy);
+    ringType=imageDelta+0x1321CA4;
+    ringEnter=reinterpret_cast<U>(enter.copy);
+    memset(ring.copy+0x78,0x90,10);
+    ring.copy[0x78]=0xE8;
+    ring.Redirect(0x5826F8,reinterpret_cast<U>(&RingGate));
+    enter.Redirect(0x550D20,reinterpret_cast<U>(&IssueGate));
+    return true;
+}
 inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0,
                U enter=0) {
     const U geometryOffset = enterOffset+(enter ? 0x490 : 0);
@@ -1289,12 +1357,15 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
     const U projection=planner+(samples::bidCache ? bids::bytes : 0);
     const U moveOffset=projection+(samples::projected ? 0x1110 : 0);
-    const U size=moveOffset+(samples::destinations ? 0x18E : 0);
+    const U ringOffset=moveOffset+(samples::destinations ? 0x190 : 0);
+    const U size=ringOffset+(samples::ringMoves ? ringBytes : 0);
     controller=samples::classifier=0;
     samples::resultCapacity=nativeLists ? KNTWR_NEIGHBOR_CAPACITY : 100;
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!code) return 0;
     imageDelta = delta;
+    ringEntry=0;
+    if (samples::ringMoves && !BindRing(code+ringOffset)) { Stop(); return 0; }
     LARGE_INTEGER hz;
     QueryPerformanceFrequency(&hz);
     samples::frequency = hz.QuadPart;
@@ -1364,7 +1435,7 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
         !Call<0x581FFB, KNTWR_UNIT_PHASE_preparation>::Bind(unit, stock ? reinterpret_cast<U>(prep.copy) : 0) ||
         !Call<0x582002, KNTWR_UNIT_PHASE_post_preparation>::Bind(unit) ||
         !Call<0x58202E, KNTWR_UNIT_PHASE_fsm>::Bind(unit) ||
-        !Call<0x58203A, KNTWR_UNIT_PHASE_commands>::Bind(unit) ||
+        !Call<0x58203A, KNTWR_UNIT_PHASE_commands>::Bind(unit,ringEntry) ||
         !Call<0x5820A0, KNTWR_UNIT_PHASE_driver_remove, U>::Bind(unit) ||
         !Call<0x5820DE, KNTWR_UNIT_PHASE_formations>::Bind(unit, stock ? reinterpret_cast<U>(&Formation) : 0) ||
         !Call<0x582112, KNTWR_UNIT_PHASE_attachment_remove, U>::Bind(unit) ||
@@ -1420,6 +1491,7 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
         for (U site : {0x581F67u,0x581F9Bu,0x581FBFu,0x581FCBu,0x581FD6u,0x581FFBu,0x58203Au,
                        0x5820A0u,0x5820DEu,0x582112u,0x582125u,0x582134u,0x582143u,0x582187u})
             unit.Redirect(site,unit.Target(site));
+        if (ringEntry) unit.Redirect(0x58203A,ringEntry);
         if (!flanks) unit.Redirect(0x582002,unit.Target(0x582002));
         Call<0x58202E,KNTWR_UNIT_PHASE_fsm>::Bind(unit);
         Call<0x58214A,KNTWR_UNIT_PHASE_engagement>::Bind(unit);

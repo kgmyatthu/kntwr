@@ -64,8 +64,7 @@ struct Env {                   // every address already relocated
     uint32_t* listGlobal;      // &[0x14A40A4]: [0] cap, [1] count, [2] data
     void* (__cdecl* alloc)(uint32_t count, uint32_t zero);   // 0x444B40 (count*4 bytes through the game heap)
     void (__cdecl* release)(void* p);                        // 0xFF7EF0
-    const int32_t* listGuard;  // &[0x14A40B0]  thread-safe-static guard of the list (native init path when > epoch)
-    const uint32_t* tlsIndex;  // &[0x1841BB8]  the image's _tls_index slot (epoch = [[fs:2C] + index*4] + 8)
+    const volatile int32_t* listGuard;  // 0x14A40B0 for formation, 0x14A4140 for targets
     void (*observeSwap)(uint32_t worstSlot, uint32_t otherSlot) = nullptr; // oracle: compare ordered swaps
     CostRowDispatcher rows = nullptr;
     void* rowContext = nullptr;
@@ -136,7 +135,7 @@ void SearchGroup(Workspace&,uint32_t group,uint32_t groups);
 
 enum Outcome : int { kSolved = 0, kFallback = 1 };   // kFallback: nothing written, caller runs native 0x502770
 
-// Same test the native prologue makes (0x502783..0x502793): true when the list static is initialised for this thread.
+// Owner-only admission before any worker dispatch; private solves never touch the native list.
 bool ListInitialized(const Env&);
 
 // Bit-exact replacement of one 0x502770 call (loop policy kSimd; limit != 0 and census mode run the scalar loop).  Writes the

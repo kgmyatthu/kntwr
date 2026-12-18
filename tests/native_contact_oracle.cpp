@@ -1223,6 +1223,12 @@ static void HighTrackerIdentity(World& w) {
     Require(ok && appended==1 && kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),65537,0) &&
         !kntwr_query_seen(reinterpret_cast<U*>(tracker+0x20),1,0),
         "owner sees only the worker's high page after an aliased low-bit reset");
+    std::thread([&] {
+        C::Tracker rebound{};
+        ok=C::BindTracker(rebound,A(tracker),true) && C::TrackKey(rebound,65537,appended);
+    }).join();
+    Require(ok && appended==1 && Get<U>(tracker,0x202c)==1,
+        "a later dispatch on a different owner rebinds the same high-serial mark");
     Require(C::Replay(st, plan, agents[0], agents[1], &CapacityOriginal, nullptr, g_replayNativeCallbacks) &&
         Get<U>(tracker, 0x202c) == 2 && g_replayNativeCallbacks==1,
         "serial replay appends only the remaining alias after a worker visit");

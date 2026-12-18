@@ -1319,7 +1319,7 @@ bool ApplyEffects(const Stage& st,const EffectRow* rows,const EffectRun* runs,co
             }
         } else next=published;
         if (run.fault) { ++next; ++faults; }
-        // Resolve TLS banks on the owner only. The bitmap, its touched list and any
+        // Resolve banks once per owner run. The bitmap, its touched list and any
         // allocation are consumed R then S, including when both sides share a host.
         while (next<run.end) {
             __try {

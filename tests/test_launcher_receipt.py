@@ -431,6 +431,8 @@ def main():
                 assert summaries['settled']['uses']==7 and summaries['settled']['fallbacks']==13
                 assert summaries['first_slots']['uses']==94 and summaries['first_slots']['fallbacks']==93
                 assert summaries['destinations']['uses']==93 and summaries['destinations']['existing_uses']==32
+                assert summaries['ring_moves']['uses']==42 and summaries['ring_moves']['fallbacks']==3
+                assert summaries['ring_moves']['cancelled']==41 and summaries['ring_moves']['unused']==30
                 assert summaries['destinations']['late']==45 and summaries['destinations']['build_failed']['roles']==39
                 assert summaries['settled_sources']['unit_used']==99 and summaries['settled_sources']['missing_other']==85
                 assert slow['dispatches']==[dict(kind='samples',helpers=0),dict(kind='exchange',helpers=2),

@@ -37,7 +37,7 @@ static_assert(sizeof(Probe) == 64, "army parallel probe protocol");
 // Start clears it and Stop retains the final snapshot, independent of shadow mode.
 // Reasons 1..20 match private::Reason; 21..31 are PreUnreadable, PreAlloc,
 // PreTransition, PreRecorder, PreFormation, PreQueue, PreScratch, StageSolver,
-// StageCapacity, StageTls, StartAdmission. VA=0 means no instruction site.
+// StageCapacity, ReservedTls, StartAdmission. VA=0 means no instruction site.
 // 32 = private capture's secondary formation-count gate (U+ACC == 0 or >8),
 // before instruction execution, VA=581F30; 33 = eligible occurrence whose chunk
 // did not produce any result (pre-compute sentinel), VA=0. Leases wait, not refuse.

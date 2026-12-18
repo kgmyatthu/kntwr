@@ -22,7 +22,7 @@ namespace priv = kntwr_army_private;
 namespace observed = kntwr_army_unit;
 constexpr U kPrivateReasons = static_cast<U>(priv::Reason::Count);
 enum Refusal : U { PreUnreadable = kPrivateReasons, PreAlloc, PreTransition, PreRecorder,
-    PreFormation, PreQueue, PreScratch, StageSolver, StageCapacity, StageTls, StartAdmission,
+    PreFormation, PreQueue, PreScratch, StageSolver, StageCapacity, ReservedTls, StartAdmission,
     PreCaptureFormationCount, PreComputeNotRun, kReasons };
 static_assert(PreCaptureFormationCount == 32 && PreComputeNotRun == 33 && kReasons <= 256,
     "frozen army refusal reason IDs");
@@ -47,7 +47,7 @@ struct State {
     bool started = false, stage = false, dispatched = false, blocked = false, invalid = false;
     U container = 0, model = 0, root = 0, list = 0, count = 0, ordinal = 0;
     U modelRng = 0, recorderRing = 0, planner = 0, opaque = 0, capturedOpaque = 0;
-    U control = 0, mxcsr = 0, tlsEpoch = 0, tlsValid = 0;
+    U control = 0, mxcsr = 0;
     U startFailure = 0, startDetail = 0;
     std::uint64_t startRefusals = 0;
     std::uint64_t membership = 0, completed = 0, commitsAfterOwner = 0, lanes[kLanes] = {}, refused[kReasons] = {};
@@ -151,37 +151,6 @@ void SetFpu(U control, U csr) {
     __asm fldcw cw
     _mm_setcsr(csr);
 }
-U TlsSlot() {
-    const U array = static_cast<U>(__readfsdword(0x2c));
-    if (!array) return 0;
-    const U index = D(V(0x1841bb8));
-    if (index > 0x10000) return 0;
-    const U block = D(array + 4 * index);
-    return block ? block + 8 : 0;
-}
-bool CaptureTls() {
-    bool ok = false;
-    ++kntwr::probeDepth;
-    __try { const U slot = TlsSlot(); if (slot) { g.tlsEpoch = D(slot); ok = true; } }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    --kntwr::probeDepth;
-    return ok;
-}
-bool MirrorTls() {
-    if (!g.tlsValid) return true; // The private interpreter itself never enters native runtime gates.
-    bool ok = false;
-    ++kntwr::probeDepth;
-    __try {
-        const U slot = TlsSlot();
-        if (slot) {
-            if (static_cast<LONG>(g.tlsEpoch) > static_cast<LONG>(D(slot)))
-                *reinterpret_cast<volatile U*>(slot) = g.tlsEpoch;
-            ok = true;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    --kntwr::probeDepth;
-    return ok;
-}
 bool Read(U p, U bytes, U& queries) { return g.table.Readable(p, bytes, queries); }
 bool Membership(U& queries, std::uint64_t& hash) {
     if (!Read(g.container + 0xf0, 8, queries) || D(g.container + 0xf0) != g.count ||
@@ -266,12 +235,12 @@ void __fastcall Chunk(void*, U chunk) {
     const U bank = Lease(), savedControl = FpuControl(), savedMxcsr = _mm_getcsr();
     __try {
         SetFpu(g.control, g.mxcsr);
-        const bool tls = MirrorTls();
+        // 53C1CE, 53D286 and 502793 are private warm NOPs. Never transfer
+        // the owner's CRT epoch to a worker that will execute unrelated jobs.
         const U begin = chunk * kChunkUnits, end = begin + kChunkUnits < g.count ? begin + kChunkUnits : g.count;
         for (U i = begin; i < end; ++i) {
             auto& o = g.storage->occurrence[i];
             if (o.reason != PreComputeNotRun) continue;
-            if (!tls) { o.reason = StageTls; continue; }
             Save(o, priv::ComputeOccurrence(o.unit, g.storage->banks[bank]));
         }
     } __finally {
@@ -318,7 +287,7 @@ void Dispatch() {
         BlockStage(g.count > kMaxOccurrences ? StageCapacity : PreUnreadable);
         return;
     }
-    g.control = FpuControl(); g.mxcsr = _mm_getcsr(); g.tlsValid = CaptureTls() ? 1u : 0u;
+    g.control = FpuControl(); g.mxcsr = _mm_getcsr();
     g.arenaUsed = 0;
     if (g.count) g.binding.dispatch(g.binding.pool, Address(reinterpret_cast<const void*>(&Chunk)),
         (g.count + kChunkUnits - 1) / kChunkUnits, nullptr); // ntw_pool_dispatch joins before returning.
@@ -328,6 +297,14 @@ void Dispatch() {
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     --kntwr::probeDepth;
     if (!rngUnchanged) Fatal(1);
+    // Workers reserve output in claim order. If it did not all fit, that
+    // order must not select which ordinals commit frozen vs live inputs.
+    for (U i = 0; i < g.count; ++i) {
+        if (g.storage->occurrence[i].reason == StageCapacity) {
+            BlockStage(StageCapacity);
+            return;
+        }
+    }
     for (U i = 0; i < g.count; ++i) {
         const auto& o = g.storage->occurrence[i];
         if (o.computed) ++g.lanes[Computed];

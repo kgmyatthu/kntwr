@@ -276,6 +276,7 @@ typedef struct Options {
     wchar_t receipt[MAXP];
     wchar_t tick_log[MAXP];
     BOOL soldier_work_trace; /* --soldier-work-trace: opt-in ABI 9 --tick-log tail */
+    BOOL tick_digest, tick_digest_end;
     wchar_t timer_stream[MAXP];
     wchar_t sample_stream[MAXP];
     uint32_t mask;
@@ -351,7 +352,7 @@ typedef struct Options {
     BOOL army_samples, no_army_samples;
     BOOL no_army_search, no_army_limited, no_army_targets, no_army_index;
     BOOL no_army_batch, no_army_rows, no_army_seed, no_army_reads;
-    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations;
+    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations, no_army_ring_moves;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -7048,6 +7049,13 @@ static BOOL write_receipt(Run *r, int exit_code)
                "\"missing_path\":%u,\"missing_layout\":%u,\"missing_other\":%u},",
                settled && !r->opt.no_army_batch && !r->opt.no_army_issue ? "true":"false",issue[4],issue[5],issue[6],issue[7],
                issue[0],issue[1],issue[2],issue[3],issue[8],issue[9],issue[10],issue[11],issue[12],issue[13],issue[14],issue[15]);
+        const uint32_t *ring=r->last.army_ring_words;
+        sb_fmt(&b,"\"ring_moves\":{\"enabled\":%s,\"selected\":%u,\"issued\":%u,\"admitted\":%u,\"uses\":%u,\"fallbacks\":%u,"
+               "\"cancelled\":%u,\"reordered\":%u,\"replaced\":%u,\"waiting\":%u,\"changed\":%u,\"far\":%u,\"ready_far\":%u,"
+               "\"cache_past\":%u,\"cache_busy\":%u,\"straight_units\":%u,\"straight_men\":%u,\"unused\":%u},",
+               settled && !r->opt.no_army_destinations && !r->opt.no_army_ring_moves ? "true":"false",
+               ring[0],ring[1],ring[2],ring[3],ring[0]-ring[3],ring[4],ring[5],ring[6],ring[7],ring[8],ring[9],ring[10],
+               ring[11],ring[12],ring[13],ring[14],ring[15]);
         const uint32_t *dest=r->last.army_destination_words;
         sb_fmt(&b,"\"destinations\":{\"enabled\":%s,\"selected\":%u,\"prepared\":%u,\"admitted\":%u,"
                "\"uses\":%u,\"path\":%u,\"layout\":%u,\"late\":%u,\"changed\":%u,\"container\":%u,\"unused\":%u,\"rows\":%u,"
@@ -8679,6 +8687,7 @@ static int install_runtime(Run *r)
                                (r->opt.no_army_settled ? KNTWR_NO_ARMY_SETTLED : 0u) |
                                (r->opt.no_army_issue ? KNTWR_NO_ARMY_ISSUE : 0u) |
                                (r->opt.no_army_destinations ? KNTWR_NO_ARMY_DESTINATIONS : 0u) |
+                               (r->opt.no_army_ring_moves ? KNTWR_NO_ARMY_RING_MOVES : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -9245,6 +9254,16 @@ static BOOL launch_game(Run *r)
                 (unsigned long)(__popcnt(r->opt.gp_filter.runs[0]) + __popcnt(r->opt.gp_filter.runs[1]) + __popcnt(r->opt.gp_filter.runs[2]) + __popcnt(r->opt.gp_filter.runs[3])));
         if (r->opt.no_d3d9_swap) say(L"  gameplay patch: D3D9 swap OFF (--no-d3d9-swap: Direct3DCreate9 runs 65, 92 left stock)\n");
     }
+    if (r->opt.tick_digest) {
+        wchar_t path[MAXP];
+        DWORD len = GetFullPathNameW(r->opt.receipt, MAXP, path, NULL);
+        if (!len || len + 16 >= MAXP || wcscat_s(path, MAXP, L".tick-digest.csv") ||
+            !SetEnvironmentVariableW(L"KNTWR_TICK_DIGEST_CSV", path) ||
+            !SetEnvironmentVariableW(L"KNTWR_TICK_DIGEST_END", r->opt.tick_digest_end ? L"1" : L"0")) {
+            errsay(L"Cannot set the tick digest sidecar path.\n");
+            return FALSE;
+        }
+    } else SetEnvironmentVariableW(L"KNTWR_TICK_DIGEST_CSV", NULL);
     if (r->opt.formation_census && r->opt.activate) {   /* the in-process census reads its path / period from the game's environment */
         wchar_t ev[16];
         SetEnvironmentVariableW(L"KNTWR_FORMATION_CENSUS_CSV", r->opt.formation_census_csv);
@@ -9728,6 +9747,7 @@ static void usage(void)
         L"  --no-army-settled keep ready formation solves and order construction on their original paths.\n"
         L"  --no-army-issue   generate the first movement slots on the tick thread.\n"
         L"  --no-army-destinations   disable queued destination and cached layout solve projection.\n"
+        L"  --no-army-ring-moves   disable pending unit move projection and directed order batching.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -9829,6 +9849,8 @@ static void usage(void)
         L"                        profile, grid_census or ai_census also writes FILE.profile.bin at observation end (before exit/stop)\n"
         L"  --tick-log FILE       retain every observed tick (10 ms launcher polls, maximum 200000 entries)\n"
         L"                        write NTW2TLOG binary at observation end; receipt includes summary and loss count\n"
+        L"  --tick-digest         Hash simulation state at sites 5/6/13/18/24 and tick end in RECEIPT.tick-digest.csv (slow)\n"
+        L"  --tick-digest=end     Hash the same state at tick end only, without draw probes or detail rows\n"
         L"  --soldier-work-trace  Append site 6 target-search counts and timing to --tick-log (ABI 9); needs live or shadow target cull\n"
         L"  --timer-stream PATH   observation-only ABI9 timer stream; PATH must end in timers.ntt9 and requires profile\n"
         L"  --sample-ring PATH    sampled IP + validated scan candidates (not unwinds); samples.nts1 basename, explicit profile\n"
@@ -10094,6 +10116,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-army-settled")) o->no_army_settled = TRUE;
         else if (!wcscmp(name, L"--no-army-issue")) o->no_army_issue = TRUE;
         else if (!wcscmp(name, L"--no-army-destinations")) o->no_army_destinations = TRUE;
+        else if (!wcscmp(name, L"--no-army-ring-moves")) o->no_army_ring_moves = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -10216,6 +10239,11 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--game")) { NEEDVAL(); wcsncpy_s(o->game, MAXP, val, _TRUNCATE); }
         else if (!wcscmp(name, L"--replay")) { NEEDVAL(); wcsncpy_s(o->replay, MAXP, val, _TRUNCATE); }
         else if (!wcscmp(name, L"--receipt")) { NEEDVAL(); wcsncpy_s(o->receipt, MAXP, val, _TRUNCATE); }
+        else if (!wcscmp(name, L"--tick-digest")) {
+            if (val && wcscmp(val, L"end")) { errsay(L"Expected --tick-digest or --tick-digest=end.\n"); return -1; }
+            o->tick_digest = TRUE;
+            o->tick_digest_end = val != NULL;
+        }
         else if (!wcscmp(name, L"--tick-log")) {
             NEEDVAL();
             if (!val[0] || wcslen(val) >= MAXP) { errsay(L"--tick-log needs a nonempty path shorter than MAXP.\n"); return -1; }
@@ -10540,10 +10568,11 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
                L"an explicit --ai-prepass-census opts out of it).\n");
         return -1;
     }
-    if (o->unit_order_trace && (!o->receipt[0] || wcslen(o->receipt)+18>=MAXP || !o->activate ||
+    if ((o->unit_order_trace || o->tick_digest) && (!o->receipt[0] || wcslen(o->receipt)+18>=MAXP || !o->activate ||
         !(o->mask & (KNTWR_PROFILE | KNTWR_AI_ASYNC | KNTWR_BRAIN2 | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD |
                      KNTWR_LOCO | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL)))) {
-        errsay(L"--unit-order-trace requires runtime activation, --receipt and a manager route (e.g. --features profile).\n");
+        errsay(L"%ls requires runtime activation, --receipt and a manager route (e.g. --features profile).\n",
+               o->tick_digest ? L"--tick-digest" : L"--unit-order-trace");
         return -1;
     }
     if (o->unit_update_phases &&
@@ -10942,6 +10971,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                                (r->opt.no_army_settled ? KNTWR_NO_ARMY_SETTLED : 0u) |
                                (r->opt.no_army_issue ? KNTWR_NO_ARMY_ISSUE : 0u) |
                                (r->opt.no_army_destinations ? KNTWR_NO_ARMY_DESTINATIONS : 0u) |
+                               (r->opt.no_army_ring_moves ? KNTWR_NO_ARMY_RING_MOVES : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);

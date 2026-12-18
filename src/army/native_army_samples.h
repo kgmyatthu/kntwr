@@ -51,6 +51,16 @@ inline bool projected, jointSeed;
 inline bool settled;
 inline bool issue;
 inline bool destinations;
+inline bool ringMoves;
+enum RingWord : U { RingSelected, RingIssued, RingGate, RingPublished, RingCancelled,
+    RingReordered, RingReplaced, RingWaiting, RingMismatch, RingFar, ReadyFar,
+    CachePast, CacheBusy, StraightUnits, StraightMen, RingUnused, RingWords };
+inline std::atomic<U> ringWords[RingWords];
+inline void Ring(RingWord word,U count=1) {
+    auto& a=ringWords[word];
+    const U old=a.load(std::memory_order_relaxed);
+    a.store(count>UINT32_MAX-old ? UINT32_MAX : old+count,std::memory_order_relaxed);
+}
 enum DestinationWord : U {
     DestSelected, DestPrepared, DestGate, DestPath, DestLayout, DestLate, DestChanged,
     DestContainer, DestUnused, DestRows, DestGeometry, DestRole, DestSmall, DestSolve,
@@ -379,7 +389,8 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     cost={};
     insideUnit=jointSeed=settled=false;
-    destinations=issue=false;
+    destinations=issue=ringMoves=false;
+    for (auto& w:ringWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:issueWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:destinationWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:stageWords) w.store(0,std::memory_order_relaxed);

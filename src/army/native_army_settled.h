@@ -19,6 +19,8 @@ static_assert(sizeof(Slot)==36);
 struct Job {
     U f, layout, owner, command, serial, type, source, width, cursor[2], query;
     U issuer, progress;
+    U ring, ringCount, ringSerial, ringArgs[15];
+    bool ringRejected;
     const qs::Job* r2;
     U selected;
     // 582ECC passes a stack copy of these exact inputs to 7F2680.
@@ -67,27 +69,92 @@ inline bool Path(Job& j,U path) {
 inline U MemberCount(U owner) {
     return reinterpret_cast<U (__thiscall*)(U)>(qs::delta+0x5698A0)(owner);
 }
-inline bool Destination(Job& j,U move,U path) {
-    // The command has a completed path but no forced 51A8E3 solve.
-    // 65D740 uses the destination with path width; 65D7D0 uses move width.
-    // A world cell is not a parent. 7E44A0 may resolve it to a different
-    // position via 7FF280; Admit compares the complete resulting request.
-    if (!sm::destinations || !Byte(move+0x44) || D(move+0x28) ||
+inline bool Near(Job& j);
+inline bool Destination(Job& j,U point,U angle,U width,U path) {
+    // 65D740 uses path width; 65D7D0 uses move width. A world cell is
+    // not a parent. Admit compares the complete post-7FF280 request.
+    if (!sm::destinations || !width || D(point+0x10) || (path && width!=D(path+0x54)) ||
         D(D(j.layout)+0xC)!=qs::delta+0x63A1D0 || D(D(j.layout)+0x10)!=qs::delta+0x642D00 ||
         D(D(j.layout)+0x14)!=qs::delta+0x642B50) return false;
-    const U width=D(move+0x48);
-    if (!width || width!=D(path+0x54)) return false;
     j.moveCount=MemberCount(j.owner);
     if (!j.moveCount) return false;
     j.source=path; j.moveWidth=j.width=width;
     j.moveRadius=D(j.owner+0x2EC);
-    j.moveAngle=*reinterpret_cast<const uint16_t*>(move+0x42);
-    memcpy(j.destination,reinterpret_cast<void*>(move+0x18),sizeof j.destination);
+    j.moveAngle=angle;
+    memcpy(j.destination,reinterpret_cast<void*>(point),sizeof j.destination);
     memcpy(j.layoutFields,reinterpret_cast<void*>(j.layout+8),sizeof j.layoutFields);
+    if (sm::ringMoves && !Near(j)) {
+        sm::Ring(j.ring ? sm::RingFar : sm::ReadyFar);
+        return false;
+    }
     j.oriented=true;
     j.kind=sm::LayoutHit;
     sm::Destination(sm::DestSelected);
     return true;
+}
+// 582680 calls the head's +4 once, before advancing the internal action
+// queue at 582081. 51D250 assigns a serial even when a slot is recycled.
+inline U Head(U owner) {
+    const U count=D(owner+0x930), head=D(owner+0x934);
+    return count && count<=10 && head<10 ? owner+0x398+0x90*head : 0;
+}
+inline bool Pending(U cmd) {
+    return Byte(cmd+0x80) && !Byte(cmd+0x81) && !Byte(cmd+0x10) && !Byte(cmd+0x1D);
+}
+inline bool HasRing(Job& j) {
+    const U u=j.owner, cmd=Head(u);
+    if (!cmd || D(cmd)!=qs::delta+0x1321CA4 || !Pending(cmd) || !Byte(cmd+0x50) ||
+        !Byte(cmd+0x5A) || D(cmd+8)!=cmd-8 || D(cmd-8)!=u || D(cmd+12)!=u+0x940) return false;
+    const U previous=D(u+0x384);
+    const U width=Byte(cmd+0x58) ? D(cmd+0x54) : previous ? D(previous+0x24) : 0;
+    j.ring=cmd;
+    j.ringCount=D(u+0x930);
+    j.ringSerial=D(cmd+4);
+    memcpy(j.ringArgs,reinterpret_cast<void*>(cmd+0x24),sizeof j.ringArgs);
+    j.command=j.f+0x488; j.type=qs::delta+0x1333D6C;
+    if (!Destination(j,cmd+0x24,*reinterpret_cast<uint16_t*>(cmd+0x4E),width,0)) return false;
+    sm::Ring(sm::RingSelected);
+    return true;
+}
+inline bool CheckRing(Job& j,bool issued) {
+    if (j.ringRejected) return false;
+    const U head=Head(j.owner);
+    sm::RingWord miss;
+    if (!head) miss=sm::RingCancelled;
+    else if (head!=j.ring || D(j.owner+0x930)!=j.ringCount) miss=sm::RingReordered;
+    else if (D(head)!=qs::delta+0x1321CA4 || D(head+4)!=j.ringSerial ||
+             D(head+8)!=head-8 || D(head-8)!=j.owner || D(head+12)!=j.owner+0x940 ||
+             memcmp(j.ringArgs,reinterpret_cast<void*>(head+0x24),sizeof j.ringArgs))
+        miss=sm::RingReplaced;
+    else if (!Byte(head+0x80) || Byte(head+0x10) || Byte(head+0x1D) ||
+             Byte(head+0x81)!=issued) miss=sm::RingCancelled;
+    else return true;
+    sm::Ring(miss);
+    j.ringRejected=true;
+    return false;
+}
+inline void OnIssue(U cmd,U move,U owner,U queue,U args) {
+    if (!batch || !sm::insideUnit) return;
+    for (U i=0;i<batch->count;++i) {
+        auto& j=batch->jobs[i];
+        if (!j.ring || j.owner!=owner || j.issuer || !j.ready) continue;
+        if (!CheckRing(j,false)) return;
+        const auto* issued=reinterpret_cast<const uint8_t*>(args);
+        const auto* order=reinterpret_cast<const uint8_t*>(j.ringArgs);
+        if (cmd!=j.ring || queue!=owner+0x940 || qs::UnitCommand(owner)!=move ||
+            D(move)!=qs::delta+0x1323BB0 || D(move+4)!=owner || D(move+8)!=queue ||
+            memcmp(order,issued,20) || issued[0x28]!=order[0x28] ||
+            (issued[0x28] && memcmp(issued+0x14,order+0x14,20)) ||
+            memcmp(issued+0x2A,order+0x2A,3) || D(args+0x30)!=j.moveWidth ||
+            memcmp(issued+0x34,order+0x35,2)) {
+            j.ringRejected=true;
+            sm::Ring(sm::RingMismatch); return;
+        }
+        j.issuer=move; j.progress=D(move+0x10); j.source=D(move+0x50);
+        sm::Ring(sm::RingIssued);
+        if (!qs::Complete(j.source)) { j.ringRejected=true; sm::Ring(sm::RingWaiting); }
+        return;
+    }
 }
 inline bool Queue(Job& j) {
     const U cmd=Current(j.f);
@@ -99,6 +166,19 @@ inline bool Queue(Job& j) {
         j.source=D(cmd+0x28); j.width=D(cmd+0x2C);
         // 51B3A2 already materialized the complete terrain-correct poses.
         j.cached=sm::destinations && D(cmd+0x40)==D(j.f+0x18) && D(cmd+0x44);
+        if (sm::ringMoves) {
+            // Only entering 1450C88 calls 4F84CD→5736B0. An active
+            // request with no target makes 63E290 return false at once.
+            if (D(cmd+0x1C)!=qs::delta+0x1450C84) { sm::Ring(sm::CachePast); return false; }
+            const U members=D(j.f+0x1C);
+            for (U i=0;i<D(j.f+0x18);++i) {
+                const U man=D(members+4*i);
+                if (*reinterpret_cast<const uint8_t*>(man+0x35B)==1 &&
+                    *reinterpret_cast<const uint8_t*>(man+0x2E4)!=1 && !D(man+0x224)) {
+                    sm::Ring(sm::CacheBusy); return false;
+                }
+            }
+        }
     } else if (sm::destinations && j.type==qs::delta+0x1325470 && Byte(j.f+0x278C) && !D(j.f+0x2788)) {
         // 581B38 forces the projected R2. 576B42 fixes the chosen man
         // ahead of the active suffix on all but the first invocation.
@@ -130,11 +210,13 @@ inline bool Select(Job& j,U f) {
     j.f=f; j.owner=D(f+0x510); j.layout=D(f+0x628);
     if (!j.owner || !j.layout) return false;
     const U state=f+0x488;
-    j.issuer=j.query=0;
+    j.ring=j.issuer=j.query=0; j.ringRejected=false;
     j.r2=nullptr; j.selected=UINT32_MAX;
     j.pending=j.surfaces=false;
     j.oriented=j.cached=j.queued=false;
     j.generated=0;
+    if (sm::ringMoves && D(j.owner+0xADC)==f && HasRing(j)) return true;
+    if (j.ring) return false;
     // 582081 invokes 582DD0 before it visits this unit's formation list.
     // A ready movement order replaces even an active FSM at 582F18. Never
     // follow the cancelled path that 582DEA releases and requests afresh.
@@ -142,7 +224,8 @@ inline bool Select(Job& j,U f) {
         j.issuer=move; j.progress=D(move+0x10);
         j.command=state; j.query=0; j.type=qs::delta+0x1333D6C;
         const U path=D(move+0x50);
-        return Byte(path+0x8C) ? Path(j,path) : Destination(j,move,path);
+        return Byte(path+0x8C) ? Path(j,path) :
+            Byte(move+0x44) && Destination(j,move+0x18,*reinterpret_cast<uint16_t*>(move+0x42),D(move+0x48),path);
     }
     if (Byte(f+0x508) && D(state)==qs::delta+0x1333D6C && !Byte(state+0x10)) {
         j.command=state; j.type=D(state); j.serial=D(state+4); j.query=0;
@@ -240,6 +323,28 @@ inline bool Line(Job& j,nf::Input& in) {
     in.pieces=&p; in.pieceCount=1;
     return true;
 }
+// 6642C0 uses the bounding box of the destination, not the distance to
+// its first slot. A distant move with +8C clear normally just reissues
+// orders; 585269 does not need its assignment until a terminal approach.
+inline bool Near(Job& j) {
+    nf::Input in{};
+    memcpy(&in.f,&j.width,4);
+    memcpy(&in.layout8,j.layoutFields,16);
+    if (!Line(j,in)) return false;
+    const auto& p=j.line;
+    float child[0x78/4],box[4];
+    memcpy(child+3,p.p0,8); memcpy(child+5,p.p1,8);
+    memcpy(child+24,p.step,8); memcpy(child+26,p.step,8);
+    child[28]=child[29]=p.width;
+    reinterpret_cast<void (__thiscall*)(float*,float*)>(qs::delta+0x63E4B0)(child,box);
+    const float dx=box[2]-box[0],dz=box[3]-box[1];
+    const float radius=std::sqrt((dx*dx+dz*dz)*.25f)+sm::F(j.f+0x670);
+    const float range=radius>.01f ? radius : .01f;
+    float center[3];
+    reinterpret_cast<void (__thiscall*)(U,float*)>(qs::delta+0x80E9D0)(j.f+0x6DC,center);
+    const float x=center[0]-(box[0]+dx*.5f), z=center[2]-(box[1]+dz*.5f);
+    return range*range>x*x+z*z;
+}
 inline bool PoseMatches(const Job& j) {
     for (U i=0;i<j.roster.n;++i) {
         const U m=j.roster.men[i];
@@ -254,6 +359,7 @@ inline void Admit(U move,U request,U container) {
         auto& j=batch->jobs[i];
         if (j.issuer!=move || j.source!=D(move+0x50)) continue;
         if (!j.oriented || !j.ready || j.generated) return;
+        if (j.ring && !CheckRing(j,true)) return;
         const float radius=sm::F(j.owner+0x2EC)*2.f;
         if (j.owner!=D(request) || D(request+4) || D(request+8) || D(request+0x2C)!=UINT32_MAX ||
             memcmp(&radius,reinterpret_cast<void*>(request+0x28),4) ||
@@ -274,6 +380,7 @@ inline void Admit(U move,U request,U container) {
             sm::Destination(sm::DestContainer); return;
         }
         j.generated=container;
+        if (j.ring) sm::Ring(sm::RingGate);
         sm::Destination(sm::DestGate);
         return;
     }
@@ -310,7 +417,10 @@ inline bool Geometry(Job& j) {
     in.pieces=pieces;
     in.origin.frame=-1;
     if (j.oriented) {
-        if (!Line(j,in)) return false;
+        if (sm::ringMoves) {
+            in.origin.x=j.line.p0[0]; in.origin.z=j.line.p0[1];
+            in.pieces=&j.line; in.pieceCount=1;
+        } else if (!Line(j,in)) return false;
     } else if (j.kind==sm::PathHit) {
         for (U node=j.cursor[0];node;node=D(node+4)) {
             if (in.pieceCount==qs::maxPieces) return false;
@@ -444,9 +554,12 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         auto& j=batch->jobs[k];
         if (j.f!=f || j.consumed || !j.ready) continue;
         j.consumed=true;
+        if (j.ring && (!CheckRing(j,true) || !j.issuer || !j.generated)) {
+            sm::Accumulate(sm::Replaced); return false;
+        }
         const auto reason=ctx[0]!=0 || ctx[1]!=FLT_MAX || thr!=FLT_MAX || c.telemetry ||
             (_mm_getcsr()&~63u)!=sm::mxcsr || qs::Control()!=sm::control ||
-            env.listGlobal[1] || env.listGlobal[0]<m || !ns::ListInitialized(env) ? sm::PolicyChanged : Validate(j,begin,m);
+            !ns::ListInitialized(env) || env.listGlobal[1] || env.listGlobal[0]<m ? sm::PolicyChanged : Validate(j,begin,m);
         sm::Accumulate(reason);
         if (reason!=sm::Published) {
             if (j.oriented && j.generated) sm::Destination(sm::DestRows);
@@ -461,6 +574,7 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         if (j.cached) sm::Destination(sm::CachedPublished);
         if (j.queued) sm::Destination(sm::QueuePublished);
         if (j.issuer) sm::NoteIssue(sm::UnitPublished);
+        if (j.ring) sm::Ring(sm::RingPublished);
         if (j.pending) sm::NoteIssue(sm::PendingPublished);
         if (j.surfaces) sm::NoteIssue(sm::SurfacePublished);
         return true;

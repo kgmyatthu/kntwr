@@ -531,12 +531,93 @@ void HighDomain(const Image& patched, const Image& stock) {
     kntwr_query_identity::SetManager(nullptr);
 }
 
-// Direct consumer seam: kntwr_query_seen over test-owned native bitmaps. No native image runs here;
-// only actual Seen results are asserted. More than 256 distinct bitmap addresses guarantee, by
-// pigeonhole, that some banks share any 256-way index of a thread's banks, without mirroring a hash.
+// Real 52EDB0: the first visit wins even if it failed the distance test.
+// The next tick's managers still observe those visits before 551B46 clears.
+struct TrackerFixture {
+    U tracker[0x2034/4]{}, pair[3]{};
+    H dirty[16]{};
+    B actor[0x600]{}, other[0x200]{};
+    void Visit(U serial, float x) {
+        Put<U>(other,0x2C,serial);
+        Put<float>(other,0x48,x);
+        reinterpret_cast<void (__thiscall*)(void*,void*,void*)>(clones.entries[KNTWR_CLONE_QUERY_52EDB0])(
+            tracker,actor,other);
+    }
+    static DWORD WINAPI Next(void* value) {
+        auto& f=*static_cast<TrackerFixture*>(value);
+        ResetFp();
+        f.Visit(65537,0); f.Visit(65538,0); // repeat the close and the far visit at close range
+        f.Visit(1,0); f.Visit(2,0);         // low aliases are distinct
+        f.Visit(65539,0);
+        return 0;
+    }
+    void Run(bool migrate) {
+        Put<U>(tracker,4,1); Put<U>(tracker,12,Addr(pair));
+        Put<U>(tracker,0x2028,16); Put<U>(tracker,0x2030,Addr(dirty));
+        Put<U>(other,0x1F0,194); Put<U>(other,0x44,1);
+        ResetFp();
+        Visit(65537,0); Visit(65538,100);
+        Require(pair[1]==1 && Get<U>(tracker,0x202C)==2,"both first visits recorded, only the close one counted");
+        if (migrate) {
+            HANDLE thread=CreateThread(nullptr,0,&Next,this,0,nullptr);
+            Require(thread && WaitForSingleObject(thread,60000)==WAIT_OBJECT_0,"second tracker owner finished");
+            CloseHandle(thread);
+        } else Next(this);
+        Visit(65539,0);
+        Require(query_depth==0 && Get<U>(tracker,8)==1 && pair[0]==194 && pair[1]==4 &&
+                Get<U>(tracker,0x202C)==5,"repeat visits never increment the unit pair, even after owner handoff");
+    }
+};
+void BenchmarkBanks() {
+    // Cost to bind every host once, separate from the row loop using its borrowed bank.
+    constexpr U hosts=512, passes=2048;
+    std::vector<TrackerFixture> fixture(hosts);
+    kntwr_query_identity::Bank* bound[hosts];
+    for (U i=0;i<hosts;++i) {
+        fixture[i].Run(false);
+        bound[i]=&kntwr_query_identity::OwnerBank(fixture[i].tracker+8);
+    }
+    LARGE_INTEGER frequency,start,end;
+    QueryPerformanceFrequency(&frequency);
+    double times[9]{};
+    for (double& ns:times) {
+        U matches=0;
+        QueryPerformanceCounter(&start);
+        for (U p=0;p<passes;++p)
+            for (U i=0;i<hosts;++i)
+                matches+=&kntwr_query_identity::OwnerBank(fixture[i].tracker+8)==bound[i];
+        QueryPerformanceCounter(&end);
+        Require(matches==passes*hosts,"registry returns the same bank as each mapped tracker");
+        ns=(end.QuadPart-start.QuadPart)*1e9/frequency.QuadPart/(passes*hosts);
+    }
+    std::sort(times,times+9);
+    std::printf("OwnerBank: median %.2f ns/lookup, %.2f us/%u hosts (9 x %u lookups)\n",
+                times[4],times[4]*hosts/1000,hosts,passes*hosts);
+}
+void TrackerHandoff(const Image& image, bool bench) {
+    current="52EDB0 owner migration, pending unit pairs and native clear";
+    U manager[0x200/4]{}; Put<U>(manager,0x1F0,120000);
+    kntwr_query_identity::SetManager(manager);
+    TrackerFixture serial, moved;
+    serial.Run(false); moved.Run(true);
+    Require(!memcmp(serial.pair,moved.pair,sizeof serial.pair) && !memcmp(serial.dirty,moved.dirty,sizeof serial.dirty) &&
+            !memcmp(serial.actor,moved.actor,sizeof serial.actor) && !memcmp(serial.tracker+8,moved.tracker+8,8192),
+            "serial and migrated tracker bytes, dirty order, flags and pending unit pairs agree");
+    U* bitmap=moved.tracker+8;
+    reinterpret_cast<void (__thiscall*)(void*)>(image.At(0x542AA0))(bitmap);
+    moved.Visit(65537,0);
+    Require(moved.pair[1]==5 && Get<U>(moved.tracker,0x202C)==1 && !kntwr_query_seen(bitmap,1,0),
+            "native reset begins a new visit lifetime across all aliases");
+    kntwr_query_identity::Release(bitmap);
+    Require(!kntwr_query_seen(bitmap,65537,0) && kntwr_query_seen(bitmap,1,0),
+            "recycled address reseeds its new page zero, not the released tracker's high page");
+    if (bench) BenchmarkBanks();
+    kntwr_query_identity::Stop();
+    ++cases;
+}
+
 namespace bank_boundary {
 constexpr U kMain = 600, kWorker = 300, kWorkers = 2, kTotal = kMain + kWorker * kWorkers, kWords = 2048;
-static_assert(kMain > 256 && kWorker > 256, "every thread's bank count exceeds a 256-way index");
 std::vector<U> storage;
 U* Bm(U i) { return storage.data() + static_cast<size_t>(i) * kWords; }
 void NativeSet(U* bm, U serial) { bm[(serial & 0xFFFFu) >> 5] |= 1u << (serial & 31u); }
@@ -628,7 +709,7 @@ DWORD WINAPI WorkerMain(void* context) {
     Prepare(w.first, w.count); Create(w.first, w.count); Marks(w.first, w.count); Cross(w.first, w.count);
     SetEvent(w.ready);                                // alive but quiescent while Stop executes
     Require(WaitForSingleObject(w.go, 60000) == WAIT_OBJECT_0, "worker released after Stop");
-    FreshGeneration(w.first, w.count);                // stale per-thread state cannot survive the new generation
+    FreshGeneration(w.first, w.count);
     return 0;
 }
 
@@ -647,7 +728,7 @@ void Run() {
     }
     Prepare(0, kMain); Create(0, kMain); Marks(0, kMain); Cross(0, kMain);
     ResetLifetime(0, kMain); ++cases;
-    // Caller-owned banks are per thread: concurrent workers on distinct bitmaps are populated too.
+    // Populate disjoint bitmaps concurrently, then join before changing owners.
     for (U t = 0; t < kWorkers; ++t)
         Require(WaitForSingleObject(workers[t].ready, 60000) == WAIT_OBJECT_0, "worker populated its banks");
     current = "query bank lookup: Stop with alive callers then reuse";
@@ -657,10 +738,9 @@ void Run() {
     Require(WaitForMultipleObjects(kWorkers, threads, TRUE, 60000) == WAIT_OBJECT_0, "workers finished");
     for (HANDLE h : threads) CloseHandle(h);
     for (const Worker& w : workers) { CloseHandle(w.ready); CloseHandle(w.go); }
-    current = "query bank lookup: thread isolation";
-    // Workers marked their own banks on bitmaps main never queried: only the native page-zero bit is shared.
+    current = "query bank lookup: bitmap ownership follows the simulation, not the thread";
     for (U i = kMain; i < kTotal; ++i) {
-        Require(Peek(Bm(i), UId(i)) == 0, "another thread's bank marks are invisible");
+        Require(Peek(Bm(i), UId(i)) == 1, "worker's high-page marks are visible to the next owner");
         Require(Peek(Bm(i), PreId(i)) == 1, "native page-zero bit is visible to every thread");
     }
     // And the reverse, with a live thread created after main's marks on the same bitmap address.
@@ -669,8 +749,11 @@ void Run() {
     HANDLE other = CreateThread(nullptr, 0, &ProbeMain, &probe, 0, nullptr);
     Require(other != nullptr && WaitForSingleObject(other, 60000) == WAIT_OBJECT_0, "probe thread joined");
     CloseHandle(other);
-    Require(probe.peek == 0 && probe.visited == 0 && probe.after == 1, "second thread has its own bank on the same bitmap");
-    Require(Peek(probe.bm, probe.serial) == 1, "main bank is unchanged by the second thread");
+    Require(probe.peek == 1 && probe.visited == 1 && probe.after == 1, "second owner sees the first owner's mark");
+    Require(Peek(probe.bm, probe.serial) == 1, "handoff preserves the original mark");
+    for (U i=0;i<kTotal;i+=2) kntwr_query_identity::Release(Bm(i));
+    for (U i=0;i<kTotal;++i)
+        Require(Peek(Bm(i), UId(i)) == (i&1), "retirement drops only the recycled bitmap's marks");
     ++cases;
     // Two Stops with no query between them, then reuse again with the same thread and bitmaps.
     current = "query bank lookup: repeated generations";
@@ -683,18 +766,20 @@ void Run() {
 } // namespace
 
 int main(int argc, char** argv) {
-    Require(argc == 3, "usage: native_query_identity_oracle <approved-patched.exe> <approved-stock.exe>");
+    Require(argc == 3 || (argc==4 && !std::strcmp(argv[3],"--bench-banks")),
+            "usage: native_query_identity_oracle <approved-patched.exe> <approved-stock.exe> [--bench-banks]");
     Image patched, stock;
     patched.Map(argv[1], "13fcab6298cd5e0072b3598a83cf02627c58f944edbee5258b637655c82cbad4");
     stock.Map(argv[2], "44880ec1770f600163a336eec83b4366901484c5cceec83dc326e2932f02a054");
     Emit(patched);
     LowDomain(patched, stock);
     HighDomain(patched, stock);
+    TrackerHandoff(patched,argc==4);
     bank_boundary::Run();
     kntwr_query_identity::Stop();
     if (clones.allocation) VirtualFree(clones.allocation, 0, MEM_RELEASE);
     std::printf("PASS native_query_identity_oracle: %u actual emitted-root cases; stock lowdomain equivalence; "
         "full pointer identities 1/65535/65536/65537/119999; native geometry, order, reset, contexts and nested banks; "
-        "direct Seen >256 banks, native-bit/high-page resets, Stop reuse, thread isolation\n", cases);
+        "52EDB0 owner migration, native-bit/high-page resets, bitmap release and Stop reuse\n", cases);
     return 0;
 }

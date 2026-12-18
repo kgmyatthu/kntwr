@@ -762,6 +762,16 @@ U CodeAddress(U va) {
     const U index = Find(va);
     return index == ~0u ? 0 : Pointer(g_code.text) + g_code.node[index].offset;
 }
+// These pinned private bodies compare a static guard in EAX with [TLS+8].
+// Their cold edges refuse at 126DF40; never base that choice on the worker.
+bool EpochCompare(U va) {
+    switch (va) {
+    case 0x4F4E74: case 0x4FFFC7: case 0x502C6D: case 0x57B1B8: case 0x57B1D2:
+    case 0x584A74: case 0x584A8E: case 0x67A7AB: case 0x7FD091: case 0x7FD0AB:
+        return true;
+    default: return false;
+    }
+}
 bool Emit(U index, uint8_t* output, U origin, U& bytes) {
     const auto& s = g_code.spec[index];
     const uint8_t* source = reinterpret_cast<const uint8_t*>(Live(s.va));
@@ -772,7 +782,9 @@ bool Emit(U index, uint8_t* output, U origin, U& bytes) {
         bytes = w.at;
         return true;
     }
-    if (s.va == 0x18F0209 || s.va == 0x18F0D02 || s.va == 0x18ED03A) {
+    if (EpochCompare(s.va)) {
+        w.Byte(0x83); w.Byte(0xF8); w.Byte(0xFE); // cmp eax,-2; jg init iff not completed
+    } else if (s.va == 0x18F0209 || s.va == 0x18F0D02 || s.va == 0x18ED03A) {
         // Overlay PIC thunks pop the call's return as an image-identity base.
         // An emitted continuation is not that identity, so push the pinned
         // native PC explicitly and enter the next translated row.
