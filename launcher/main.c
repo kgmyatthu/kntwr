@@ -353,7 +353,7 @@ typedef struct Options {
     BOOL army_samples, no_army_samples;
     BOOL no_army_search, no_army_limited, no_army_targets, no_army_index;
     BOOL no_army_batch, no_army_rows, no_army_seed, no_army_reads;
-    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations, no_army_ring_moves, no_army_far_moves, no_army_lazy_moves;
+    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations, no_army_ring_moves, no_army_far_moves, no_army_lazy_moves, no_army_bursts;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -7070,6 +7070,14 @@ static BOOL write_receipt(Run *r, int exit_code)
                "\"uses\":%u,\"periodic_uses\":%u,\"ready_uses\":%u,\"fallbacks\":%u,\"unused\":%u},",
                settled && !r->opt.no_army_batch && !r->opt.no_army_destinations && !r->opt.no_army_ring_moves &&
                !r->opt.no_army_lazy_moves ? "true":"false",lm[0],lm[1],lm[2],lm[3],lm[4]+lm[5],lm[4],lm[5],lm[6],lm[7]);
+        const uint32_t *burst=r->last.army_burst_words;
+        sb_fmt(&b,"\"burst_batches\":{\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u,\"peak_lanes\":%u,"
+               "\"implicit\":{\"prepared\":%u,\"uses\":%u,\"fallbacks\":%u},"
+               "\"first_slots\":{\"prepared\":%u,\"uses\":%u,\"fallbacks\":%u},"
+               "\"crossing\":{\"prepared\":%u,\"uses\":%u,\"fallbacks\":%u,\"unused\":%u,\"stale\":%u},"
+               "\"missing\":{\"forced\":%u,\"r2\":%u,\"layout\":%u,\"other\":%u}},",
+               settled && !r->opt.no_army_bursts ? "true":"false",burst[0],burst[1],burst[2],burst[3],burst[4],burst[5],
+               burst[6],burst[7],burst[8],burst[9],burst[10],burst[11],burst[12],burst[13],burst[14],burst[15],burst[16],burst[17]);
         const uint32_t *dest=r->last.army_destination_words;
         sb_fmt(&b,"\"destinations\":{\"enabled\":%s,\"selected\":%u,\"prepared\":%u,\"admitted\":%u,"
                "\"uses\":%u,\"path\":%u,\"layout\":%u,\"late\":%u,\"changed\":%u,\"container\":%u,\"unused\":%u,\"rows\":%u,"
@@ -7332,6 +7340,19 @@ static BOOL write_receipt(Run *r, int exit_code)
             const uint32_t *recovery = r->last.soldier_recovery_words + 4*row;
             sb_fmt(&b, ",\"lost_uses\":%u,\"lost_fallbacks\":%u,\"release_uses\":%u,\"release_fallbacks\":%u}",
                    recovery[0], recovery[1], recovery[2], recovery[3]);
+        }
+        sb_fmt(&b, "},\n");
+#define KNTWR_GATE_NAME(name) #name,
+        static const char *gate_names[] = { KNTWR_SOLDIER_GATE_FIELDS(KNTWR_GATE_NAME) };
+#undef KNTWR_GATE_NAME
+        const uint32_t *gate = r->last.soldier_gate_words;
+        sb_fmt(&b, "  \"soldier_gates\": {\"diagnostic\":%s", r->opt.soldier_ordered ? "true" : "false");
+        for (unsigned row = 0; row < _countof(ranges); ++row) {
+            sb_fmt(&b, ",\"%s\":{", ranges[row]);
+            for (unsigned i = 0; i < _countof(gate_names); ++i, gate += 4)
+                sb_fmt(&b, "%s\"%s\":{\"steps\":%I64u,\"us\":%I64u}", i ? "," : "", gate_names[i],
+                       s0_u64(gate), s0_u64(gate + 2));
+            sb_fmt(&b, "}");
         }
         sb_fmt(&b, "},\n");
         const uint32_t *burst = r->last.soldier_burst_words;
@@ -7675,6 +7696,8 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_u32_array(&b, "soldier_ordered_words", s->soldier_ordered_words, KNTWR_SOLDIER_ORDERED_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "soldier_recovery_words", s->soldier_recovery_words, KNTWR_SOLDIER_RECOVERY_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "soldier_gate_words", s->soldier_gate_words, KNTWR_SOLDIER_GATE_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
             sb_fmt(&b, ",\n    ");
@@ -8727,6 +8750,7 @@ static int install_runtime(Run *r)
                                (r->opt.no_army_ring_moves ? KNTWR_NO_ARMY_RING_MOVES : 0u) |
                                (r->opt.no_army_far_moves ? KNTWR_NO_ARMY_FAR_MOVES : 0u) |
                                (r->opt.no_army_lazy_moves ? KNTWR_NO_ARMY_LAZY_MOVES : 0u) |
+                               (r->opt.no_army_bursts ? KNTWR_NO_ARMY_BURSTS : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -9794,6 +9818,7 @@ static void usage(void)
         L"  --no-army-ring-moves   disable pending unit move projection and directed order batching.\n"
         L"  --no-army-far-moves    disable forced reverse-march solves, terminal slots and flank list validation.\n"
         L"  --no-army-lazy-moves   disable worker solves at the first terminal order crossing.\n"
+        L"  --no-army-bursts       disable adaptive solve batches and ring approach projections.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -10171,6 +10196,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-army-ring-moves")) o->no_army_ring_moves = TRUE;
         else if (!wcscmp(name, L"--no-army-far-moves")) o->no_army_far_moves = TRUE;
         else if (!wcscmp(name, L"--no-army-lazy-moves")) o->no_army_lazy_moves = TRUE;
+        else if (!wcscmp(name, L"--no-army-bursts")) o->no_army_bursts = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -11037,6 +11063,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                                (r->opt.no_army_ring_moves ? KNTWR_NO_ARMY_RING_MOVES : 0u) |
                                (r->opt.no_army_far_moves ? KNTWR_NO_ARMY_FAR_MOVES : 0u) |
                                (r->opt.no_army_lazy_moves ? KNTWR_NO_ARMY_LAZY_MOVES : 0u) |
+                               (r->opt.no_army_bursts ? KNTWR_NO_ARMY_BURSTS : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);

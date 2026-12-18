@@ -649,19 +649,22 @@ Reason Stationary(U a, U delta, bool queueKind, bool specialTable, Result& out, 
 
 // Read-only 66DD10 preflight. 5FC070 scales the high half by 1/65535;
 // these integer cutoffs are exact even with directed single-precision rounding.
-Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out, bool compact) noexcept {
+Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& out, bool compact,
+            bool installing = false) noexcept {
     const auto d = [a](U o) { return Load<U>(a, o); };
     const auto b = [a](U o) { return Load<B>(a, o); };
-    if (d(0x240) != root) return Reason::WrongNode;
+    if (!installing && d(0x240) != root) return Reason::WrongNode;
     if (d(0x444) || (mode > 1 && (b(0x18c) || (b(0x118) == 1 && ((d(0x110) & 1) || !b(0x117))))))
         return Reason::LocalQuiet;
-    const bool latched = b(0x250) != 0;
+    // 658E5E -> 61D92D/36: the replacement is always unlatched 49h.
+    const U descriptor = installing ? 0x49 : d(0x24c);
+    const bool latched = !installing && b(0x250) != 0;
     const auto unchanged = [&](U requested) {
         // 6631E1 can remap zero to four on related kinds 0/1.
         return requested == order && order != 10 && (order || Load<U>(d(0), 0xa8) == delta + 0x461180);
     };
-    if (!first && !latched && d(0x24c) != 0x49)
-        return unchanged(d(0x24c)) ? Reason::LocalQuiet : Reason::ChangedOrder;
+    if (!first && !latched && descriptor != 0x49)
+        return unchanged(descriptor) ? Reason::LocalQuiet : Reason::ChangedOrder;
     const U model = Load<U>(root, 8);
     U state = IdleSeed(Load<U>(model, 0x50), Load<U>(model, 0x58), d(0x2c));
     const auto draw = [&] {
@@ -674,15 +677,15 @@ Reason Idle(U a, U root, U unit, U mode, U order, bool first, U delta, Result& o
         // 663300 adds at most one weight per row. 7EE7AB grows the array
         // only when the existing capacity cannot fit the whole range.
         constexpr U ranges[]{0x14520b0,0x14520c0,0x14520c8,0x14520d0,0x14520b8,0x14520e8,0x14520d8,0x14520e0};
-        if (!compact || requested > 7 || !(out.flags & IdleDraw) || !d(0x21c) ||
+        if (!compact || requested > 7 || (!installing && !(out.flags & IdleDraw)) || !d(0x21c) ||
             d(0x45c) != root || Load<U>(d(0), 0xa8) != delta + 0x461180 ||
             Load<U>(d(0), 0xcc) != delta + 0x660020) return refuse();
         const U limit = Load<U>(delta + ranges[requested], 4);
         if (!d(0x46c) || limit > d(0x464) || limit > 11) return refuse();
-        out.flags |= RebuildIdle;
+        out.flags |= IdleDraw | RebuildIdle;
         return Reason::LocalQuiet;
     };
-    if (!first && d(0x24c) == 0x49 && (!latched || draw() <= 65)) { // 66DE62
+    if (!first && descriptor == 0x49 && (!latched || draw() <= 65)) { // 66DE62
         if (b(0x378))
             return order - 0x14 <= 2 || order == 6 || order == 7 ? Reason::LocalQuiet : change(7);
         if (unit && Load<int32_t>(unit, 0x194) >= 3 && Load<U>(Load<U>(Load<U>(d(0x218)), 0x2c), 0x59c))
@@ -727,7 +730,7 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const bool running = live && !stationary && b(0x2c4) == 1 && !b(0x234);
     const bool idle = running && node == 0x133405c && !mounted;
     const bool move = running && (node == 0x1348b44 || node == 0x1347270);
-    const bool replacingMove = reissue && !stage->acquired;
+    const bool replacingMove = (reissue && !stage->acquired) || (live && stage->installingAttack);
     bool beginIdle = idle && !b(0x23c) && !replacingMove;
     bool attachedDriver = false;
     bool watcherStop = false;
@@ -830,7 +833,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         if (route - 4 > 1) return Reason::WrongRoute;
         out.flags |= route == 4 ? Route4 : Route5;
     }
-    const U phase = d(0x224);
+    // 671B21 clears phase C for a pending 1348EEC (both getters null).
+    const U phase = live && stage->installingAttack ? 0 : d(0x224);
     if constexpr (live) {
         if (d(0x228) != a) { out.flags = DriverOwner; return Reason::Driver; }
         if (phase && d(0x5b8)) return Reason::ForeignAttachment;
@@ -894,10 +898,10 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 }
             } else if (primary) {
                 const U kind = wt - delta;
-                if (stage->acquired && node == 0x1333e3c && kind == 0x1348eec && !b(0x35c) && !b(0x2e4)) {
-                    // PrepareMelee proved the old destructor, replacement
-                    // descriptor and unchanged 665860 order before entry.
-                    if (leader || !running) return Reason::Driver;
+                if (stage->installingAttack) {
+                    // PrepareMelee proved the destructor, watcher and 665860 order.
+                    if (leader) return Reason::Driver;
+                    replaceNode = true;
                     out.flags = NativeStep;
                 } else if (!b(0x35c) && !b(0x2e4) && (kind == 0x1349054 || kind == 0x1349250 ||
                     kind == 0x1349298 || kind == 0x13472a4)) {
@@ -905,8 +909,9 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                     // 63CDD0 and the installer can both destroy the old embedded node.
                     if ((b(0x35d) == 1 && d(0x2d0) != a + 0x228) || !d(0x2dc) ||
                         Load<U>(d(0x2dc)) != a || d(0x2e0) != a + 0x228) return refuse(BeginReceiver);
-                    if (leader || (b(0x2c4) == 1 && (d(0x230) != a || (node != 0x1348b44 &&
-                        node != 0x1347270 && node != 0x133405c && node != 0x1334028)))) return refuse(BeginNode);
+                    if (leader || (b(0x2c4) == 1 && (d(0x230) != a || (!stage->stoppingAttack &&
+                        node != 0x1348b44 && node != 0x1347270 && node != 0x133405c && node != 0x1334028))))
+                        return refuse(BeginNode);
                     if (kind == 0x13472a4) {
                         if (!CloseDescriptor(a, unit, root, table, delta)) return Reason::Watcher;
                     } else if (kind == 0x1349054) {
@@ -992,7 +997,8 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         out.flags |= NonzeroPhase;
     }
     const U order = d(0x1d8);
-    const U stance = reissue ? (stage->acquired ? 2 : d(0x310)) : d(0x220);
+    const U stance = reissue ? (stage->acquired ? 2 : d(0x310)) :
+                     live && stage->installingAttack ? 0 : d(0x220);
     // 654658 can select D and write +88. A pursued actor with no +98
     // table cannot be a label subject: 69FBB0 requires it on every attach.
     // A mounted D reaches 5CB830 at 602F2E, or the group scan
@@ -1132,7 +1138,10 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
         } else if (beginIdle) {
             // 665E60 -> 6669B0: no request, subjects or attached list for
             // 8120F0/811970/7F7380 to release. 816F10 resets +110 before 66DDE2.
-            if (d(0x39c) || d(0x3bc) || d(0x3c8) || d(0x178) || !d(0xf8) || d(0x444) ||
+            const bool release = d(0x39c) || d(0x3bc) || d(0x3c8);
+            if ((release && (!replaceNode || stage->noCompact || d(0x3bc) > 4 ||
+                 (d(0x3bc) && !d(0x398)) || (d(0x3c8) && (!d(0x3bc) || !d(0x3cc))))) ||
+                d(0x178) || !d(0xf8) || d(0x444) ||
                 d(0x170) || (!replaceNode && d(0x240) != root) || (special ? order != 5 : order == 5)) {
                 if (!replaceNode) return Reason::WrongNode;
                 out.flags = DriverSecondary;
@@ -1141,9 +1150,15 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
             // +110 becomes zero and the controller exit may clear +117.
             // Unless the mode gate definitely skips, preflight the draw arm.
             if (mode <= 1 || (!b(0x18c) && (b(0x118) != 1 || b(0x117)))) {
-                if (replaceNode) { out.flags = DriverSecondary; return Reason::Driver; }
-                const auto reason = Idle(a, root, unit, 0, order, special, delta, out, !stage->noCompact);
-                if (reason != Reason::LocalQuiet) return reason;
+                if (replaceNode && (stage->noCompact || type != 0x1333714 || b(0x5c0) ||
+                    Idle(a, root, unit, 0, order, special, delta, out, true, true) != Reason::LocalQuiet)) {
+                    out.flags = DriverSecondary;
+                    return Reason::Driver;
+                }
+                if (!replaceNode) {
+                    const auto reason = Idle(a, root, unit, 0, order, special, delta, out, !stage->noCompact);
+                    if (reason != Reason::LocalQuiet) return reason;
+                }
             }
         } else if (idle && !replaceNode && !replacingMove) {
             const auto reason = Idle(a, root, unit, mode, order, special, delta, out, !stage->noCompact);

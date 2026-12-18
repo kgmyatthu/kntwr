@@ -13,7 +13,14 @@ namespace ns=ntw_solver;
 namespace nf=ntw_formation_layout;
 using sm::D;
 using sm::U;
-constexpr U maxLanes=4, maxBatch=32;
+constexpr U maxBatch=32;
+struct Approach {
+    U cap[0xA4/4], corridor[0xA4/4], path[0x90/4], move[0x5C/4];
+    U ring, serial, source;
+    qs::Job* slots;
+    qs::Crossing crossing;
+    bool matched;
+};
 struct Slot { U flag,x,y,z,cell,frame; uint16_t angle; U a,b; };
 static_assert(sizeof(Slot)==36);
 struct Job {
@@ -27,7 +34,8 @@ struct Job {
     U destination[5], moveAngle, moveWidth, moveRadius, moveCount, layoutFields[4], generated;
     nf::Piece line;
     sm::DestinationWord failure;
-    bool oriented, cached, queued, farForced, lazy;
+    bool oriented, cached, queued, farForced, lazy, implicit, proven;
+    Approach* approach;
     const sm::Roster* postR2;
     U cap[0xA4/4], corridor[0xA4/4];
     sm::StageWord kind;
@@ -47,13 +55,19 @@ struct Batch {
     U moveCount;
     struct Entry { U owner,head,serial,ready; } entry[sm::maxJobs];
     U entryCount, destinationCount;
-    ns::Workspace* workspace[maxLanes];
-    U lanes, active, count;
+    ns::Workspace* workspace[maxBatch];
+    U lanes, active, count, approachCount;
+    U order[maxBatch];
+    volatile LONG next;
+    Approach approaches[qs::maxJobs];
     ns::Env env;
     ns::Policy policy;
 };
 inline Batch* batch;
-inline U Lanes(U workers) { return workers<maxLanes ? workers+1 : maxLanes; }
+inline U Lanes(U workers) {
+    const U cap=sm::bursts ? maxBatch : 4;
+    return workers<cap ? workers+1 : cap;
+}
 inline bool Byte(U p) { return *reinterpret_cast<const uint8_t*>(p)!=0; }
 inline U Width(U state,U owner) {
     if (sm::F(state+0x48)>0) return D(state+0x48);
@@ -106,6 +120,53 @@ inline U Heading(float x,float z) {
     }
     return uint16_t(result);
 }
+// An already-issued, forward order also needs its first advanced slots
+// before 584E10 can decide whether it needs a terminal assignment. Keep
+// the two generated nodes private, including their links to this path.
+inline void Forward(const Job& j) {
+    if (!sm::bursts || !sm::issue || !batch || !qs::jobs ||
+        qs::count+batch->destinationCount+batch->approachCount>=qs::maxJobs) return;
+    auto& a=batch->approaches[batch->approachCount++];
+    a.slots=&qs::jobs[qs::maxJobs-batch->approachCount];
+    a.ring=j.ring; a.serial=j.ringSerial; a.source=0; a.matched=false;
+    memcpy(a.cap+3,j.cap+3,sizeof a.cap-12);
+    memcpy(a.corridor+3,j.corridor+3,sizeof a.corridor-12);
+    a.cap[0]=a.corridor[0]=reinterpret_cast<U>(a.path);
+    a.cap[1]=a.corridor[2]=0;
+    a.cap[2]=reinterpret_cast<U>(a.corridor);
+    a.corridor[1]=reinterpret_cast<U>(a.cap);
+    a.path[0x30/4]=1;
+    memcpy(a.path+0x40/4,j.destination,20);
+    a.path[0x54/4]=j.width;
+    a.path[0x80/4]=a.cap[2];
+    a.move[0x40/4]=j.moveAngle<<16;
+    a.slots->formation=j.f;
+}
+inline void __fastcall ProjectApproach(void* context,U k) {
+    auto& a=static_cast<Approach*>(context)[k];
+    auto& q=*a.slots;
+    q.ready=q.lazy=false;
+    const U f=q.formation;
+    if (!D(D(D(f+0x1C))+0x1E8)) return;
+    const U saved=_mm_getcsr();
+    const uint16_t cw=qs::Control(), desired=sm::control;
+    _mm_setcsr(sm::mxcsr);
+    __asm fldcw desired
+    auto* initial=a.path+0x84/4;
+    reinterpret_cast<U (__thiscall*)(U,U*,U,U*)>(qs::delta+0x555EA0)(f,initial,0,a.corridor);
+    U prefix[0x3C/4]{};
+    prefix[1]=f; prefix[6]=reinterpret_cast<U>(a.path);
+    prefix[8]=1; prefix[9]=*reinterpret_cast<const uint8_t*>(a.ring+0x59);
+    prefix[10]=1; prefix[13]=initial[0]; prefix[14]=initial[1];
+    q.initial=true;
+    if (qs::Project(q,f,reinterpret_cast<U>(prefix),a.ring)) {
+        q.command=reinterpret_cast<U>(a.move);
+        q.ready=nf::Generate(q.input,q.slots,q.input.men,&q.result)==nf::kOk && q.result.count==q.input.men;
+        q.lazy=sm::lazyMoves && q.ready && qs::InitialCrossing(q,&a.crossing);
+    }
+    __asm fldcw cw
+    _mm_setcsr(saved);
+}
 // Project the *first* 7FC950 probe, not the terrain search. Never enter
 // 56CF70/7FCA90. A moved probe, non-straight route or delayed query is
 // rejected against the real path at issue, before any result can publish.
@@ -151,8 +212,12 @@ inline bool FarPath(Job& j) {
     // the starting cap) for both 555EA0 and the 810D3A facing test.
     const float* start=reinterpret_cast<float*>(j.corridor+0x84/4);
     const float dot=(start[1]-cz)*sm::F(agg+0x38)+(start[0]-cx)*sm::F(agg+0x34);
-    if (!(dot<0)) { sm::Far(sm::FarForward); return false; }
     if (Seam(j.cap,j.corridor)) { sm::Far(sm::FarSeam); return false; }
+    if (!(dot<0)) {
+        sm::Far(sm::FarForward);
+        if (!j.implicit) Forward(j);
+        return false;
+    }
     j.cap[0]=j.cap[1]=j.corridor[0]=j.corridor[2]=0;
     j.cap[2]=reinterpret_cast<U>(j.corridor); j.corridor[1]=reinterpret_cast<U>(j.cap);
     j.farForced=true; j.kind=sm::PathHit;
@@ -187,7 +252,7 @@ inline bool AdmitFar(Job& j) {
 // is lazy. Reuse the unused tail of this pass's slot arena, not the solve
 // lanes. This does not issue a path, advance a command or run a solve.
 inline void Terminal(Job& j) {
-    if (!batch || !qs::jobs || qs::count+batch->destinationCount>=qs::maxJobs) return;
+    if (!batch || !qs::jobs || qs::count+batch->destinationCount+batch->approachCount>=qs::maxJobs) return;
     const U gen=D(D(j.layout)+0x24);
     if (gen!=qs::delta+qs::va::kGeneratorStock && gen!=qs::delta+qs::va::kGeneratorMod) return;
     const U world=D(j.owner+0x14),model=world ? D(world+8) : 0;
@@ -277,10 +342,13 @@ inline U Head(U owner) {
 inline bool Pending(U cmd) {
     return Byte(cmd+0x80) && !Byte(cmd+0x81) && !Byte(cmd+0x10) && !Byte(cmd+0x1D);
 }
-inline bool HasRing(Job& j) {
+inline bool Line(Job& j,nf::Input& in);
+inline bool HasRing(Job& j,Approach* approach=nullptr) {
     const U u=j.owner, cmd=Head(u);
-    if (!cmd || D(cmd)!=qs::delta+0x1321CA4 || !Pending(cmd) || !Byte(cmd+0x50) ||
-        !Byte(cmd+0x5A) || D(cmd+8)!=cmd-8 || D(cmd-8)!=u || D(cmd+12)!=u+0x940) return false;
+    if (!cmd || D(cmd)!=qs::delta+0x1321CA4 || !Pending(cmd) ||
+        D(cmd+8)!=cmd-8 || D(cmd-8)!=u || D(cmd+12)!=u+0x940) return false;
+    j.implicit=!Byte(cmd+0x50);
+    if (j.implicit ? !sm::bursts || !sm::farMoves || approach : !Byte(cmd+0x5A)) return false;
     const U previous=D(u+0x384);
     const U width=Byte(cmd+0x58) ? D(cmd+0x54) : previous ? D(previous+0x24) : 0;
     j.ring=cmd;
@@ -288,6 +356,26 @@ inline bool HasRing(Job& j) {
     j.ringSerial=D(cmd+4);
     memcpy(j.ringArgs,reinterpret_cast<void*>(cmd+0x24),sizeof j.ringArgs);
     j.command=j.f+0x488; j.type=qs::delta+0x1333D6C;
+    if (j.implicit) {
+        // 550B94 computes a heading for 537FD0, but both move constructors
+        // pass the neutral angle and force a route (550CA8 / 51E5AD).
+        if (!width || D(cmd+0x34) || D(D(j.layout)+0xC)!=qs::delta+0x63A1D0 ||
+            D(D(j.layout)+0x10)!=qs::delta+0x642D00 || D(D(j.layout)+0x14)!=qs::delta+0x642B50) return false;
+        j.moveCount=MemberCount(u);
+        j.moveWidth=j.width=width;
+        return j.moveCount && FarPath(j);
+    }
+    if (approach) {
+        j.approach=approach; j.oriented=j.lazy=true; j.kind=sm::LayoutHit;
+        j.moveCount=MemberCount(u); j.moveWidth=j.width=width; j.moveRadius=D(u+0x2EC);
+        j.moveAngle=*reinterpret_cast<uint16_t*>(cmd+0x4E);
+        memcpy(j.destination,j.ringArgs,sizeof j.destination);
+        memcpy(j.layoutFields,reinterpret_cast<void*>(j.layout+8),sizeof j.layoutFields);
+        nf::Input in{};
+        memcpy(&in.f,&width,4);
+        memcpy(&in.layout8,j.layoutFields,16);
+        return Line(j,in);
+    }
     if (!Destination(j,cmd+0x24,*reinterpret_cast<uint16_t*>(cmd+0x4E),width,0)) return false;
     if (!j.farForced) sm::Ring(sm::RingSelected);
     return true;
@@ -311,6 +399,13 @@ inline bool CheckRing(Job& j,bool issued) {
 }
 inline void OnIssue(U cmd,U move,U owner,U queue,U args) {
     if (!batch || !sm::insideUnit) return;
+    for (U i=0;i<batch->approachCount;++i) {
+        auto& a=batch->approaches[i];
+        if (a.ring!=cmd || a.serial!=D(cmd+4) || !a.slots->ready) continue;
+        const U path=D(move+0x50);
+        if (qs::Complete(path) && !Byte(path+0x8C) && D(path+0x34)==owner) a.source=path;
+        break;
+    }
     for (U i=0;i<batch->count;++i) {
         auto& j=batch->jobs[i];
         if (!j.ring || j.owner!=owner || j.issuer || !j.ready) continue;
@@ -321,8 +416,9 @@ inline void OnIssue(U cmd,U move,U owner,U queue,U args) {
             D(move)!=qs::delta+0x1323BB0 || D(move+4)!=owner || D(move+8)!=queue ||
             memcmp(order,issued,20) || issued[0x28]!=order[0x28] ||
             (issued[0x28] && memcmp(issued+0x14,order+0x14,20)) ||
-            memcmp(issued+0x2A,order+0x2A,3) || D(args+0x30)!=j.moveWidth ||
-            memcmp(issued+0x34,order+0x35,2)) {
+            D(args+0x30)!=j.moveWidth || issued[0x34]!=order[0x35] || !issued[0x35] ||
+            (j.implicit ? (issued[0x2C] || *reinterpret_cast<const uint16_t*>(issued+0x2A)!=
+                *reinterpret_cast<const uint16_t*>(qs::delta+0x14A3498)) : memcmp(issued+0x2A,order+0x2A,3))) {
             j.ringRejected=true;
             if (j.farForced) sm::Far(sm::FarChanged); else sm::Ring(sm::RingMismatch);
             return;
@@ -331,10 +427,54 @@ inline void OnIssue(U cmd,U move,U owner,U queue,U args) {
         if (j.farForced) {
             sm::Far(sm::FarIssued);
             j.ringRejected=!AdmitFar(j);
+            if (!j.ringRejected && j.implicit) j.generated=j.source;
             return;
         }
         sm::Ring(sm::RingIssued);
         if (!qs::Complete(j.source)) { j.ringRejected=true; sm::Ring(sm::RingWaiting); }
+        return;
+    }
+}
+inline U __fastcall FirstSlots(U layout,U cmd,U out,U container,U width,U men) {
+    if (batch && batch->approachCount && !D(cmd+0x10)) {
+        for (U i=0;i<batch->approachCount;++i) {
+            auto& a=batch->approaches[i];
+            auto& q=*a.slots;
+            if (q.formation!=D(cmd+4) || !a.source || a.source!=D(cmd+0x18)) continue;
+            if (!q.ready || q.owner!=D(q.formation+0x510) || Head(q.owner)!=a.ring ||
+                D(a.ring+4)!=a.serial || !qs::Matches(q,layout,container,width,men)) {
+                sm::CountBurst(sm::ApproachMiss);
+                break;
+            }
+            qs::EmitSlots(q,out,men);
+            a.matched=true;
+            sm::CountBurst(sm::ApproachUsed);
+            return out;
+        }
+    }
+    return qs::FirstSlots(layout,cmd,out,container,width,men);
+}
+// 585269 is entered only after the live 5516D0 returned true. Compare
+// the actual witness, not just the fact that *some* man crossed. A
+// changed target/cursor, marker, limit or pose never commits a stale solve.
+inline void __fastcall Threshold(U cmd,const U* frame) {
+    if (!batch || !sm::insideUnit) return;
+    for (U i=0;i<batch->count;++i) {
+        auto& j=batch->jobs[i];
+        if (!j.approach || j.f!=D(cmd+4) || j.consumed || !j.ready) continue;
+        const auto& a=*j.approach;
+        const auto& c=a.crossing;
+        const U path=D(cmd+0x18),node=frame[0xD0/4],slot=frame[0xE4/4],man=frame[0xF0/4];
+        if (a.matched && path==a.source && path==j.source && node && node==D(path+0x80) &&
+            !D(node+8) && SameNode(a.corridor,node) && frame[0xD4/4]==a.slots->cursor[1] &&
+            D(cmd+0x20)==j.generated && D(cmd+0x40)==c.limit && man==c.man && D(man+0x1F4)==c.id &&
+            D(cmd+0x78) && !Byte(D(cmd+0x78)+c.id) && frame[0xD8/4]==36*c.index &&
+            slot && !D(slot+0x10) && frame[0x84/4]==c.x && frame[0x88/4]==c.z) {
+            j.approach=nullptr;
+            j.proven=true;
+        } else {
+            sm::CountBurst(sm::CrossingStale);
+        }
         return;
     }
 }
@@ -397,7 +537,7 @@ inline bool Queue(Job& j) {
     } else return false;
     return j.source && j.width;
 }
-inline bool Select(Job& j,U f) {
+inline bool Select(Job& j,U f,Approach* approach=nullptr) {
     const U n=D(f+0x18);
     if (n<128 || n>ns::kMaxM) return false;
     j.f=f; j.owner=D(f+0x510); j.layout=D(f+0x628);
@@ -406,10 +546,12 @@ inline bool Select(Job& j,U f) {
     j.ring=j.issuer=j.query=0; j.ringRejected=false;
     j.r2=nullptr; j.selected=UINT32_MAX;
     j.pending=j.surfaces=false;
-    j.oriented=j.cached=j.queued=j.farForced=j.lazy=false;
+    j.oriented=j.cached=j.queued=j.farForced=j.lazy=j.implicit=false;
+    j.approach=nullptr; j.proven=false;
     j.postR2=nullptr;
     j.generated=0;
-    if (sm::ringMoves && D(j.owner+0xADC)==f && HasRing(j)) return true;
+    if (sm::ringMoves && D(j.owner+0xADC)==f && HasRing(j,approach)) return true;
+    if (approach) return false;
     if (j.ring) return false;
     // 582081 invokes 582DD0 before it visits this unit's formation list.
     // A ready movement order replaces even an active FSM at 582F18. Never
@@ -602,7 +744,7 @@ inline bool Geometry(Job& j) {
         CopySlots(j,j.r2->slots);
         return true;
     }
-    if (j.cached || (j.lazy && !j.issuer)) {
+    if (j.cached || (j.lazy && !j.issuer && !j.approach)) {
         memcpy(j.slots,reinterpret_cast<void*>(j.lazy ? j.source : D(j.command+0x44)),sizeof(Slot)*j.roster.n);
         return true;
     }
@@ -737,8 +879,8 @@ inline void __fastcall Execute(void* context,U lane) {
     _mm_setcsr(sm::mxcsr);
     __asm fldcw desired
     const float ctx[]={0,FLT_MAX};
-    for (U i=lane;i<b.count;i+=b.active) {
-        auto& j=b.jobs[i];
+    for (U i=lane;i<b.count;i=sm::bursts ? U(InterlockedIncrement(&b.next)-1) : i+b.active) {
+        auto& j=b.jobs[b.order[i]];
         j.consumed=false; j.counters={};
         j.ready=Pack(j) && ns::SolveWith(b.policy,false,*b.workspace[lane],b.env,ctx,j.after,j.after+j.n,0,
             FLT_MAX,&j.eax,&j.counters)==ns::kSolved;
@@ -782,10 +924,13 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         auto& j=batch->jobs[k];
         if (j.f!=f || j.consumed || !j.ready || (j.lazy && !cache)) continue;
         j.consumed=true;
-        if (j.ring && (!CheckRing(j,true) || !j.issuer || !j.generated)) {
+        if (j.approach || (j.ring && (!CheckRing(j,true) || !j.issuer || !j.generated))) {
+            if (j.approach || j.proven) sm::CountBurst(sm::CrossingMiss);
+            if (j.implicit) sm::CountBurst(sm::ImplicitMiss);
             sm::Accumulate(sm::Replaced); return false;
         }
         if (j.farForced && (!forced || !AdmitFar(j))) {
+            if (j.implicit) sm::CountBurst(sm::ImplicitMiss);
             sm::Accumulate(sm::Replaced); return false;
         }
         const auto reason=ctx[0]!=0 || ctx[1]!=FLT_MAX || thr!=FLT_MAX || c.telemetry ||
@@ -793,6 +938,8 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
             !ns::ListInitialized(env) || env.listGlobal[1] || env.listGlobal[0]<m ? sm::PolicyChanged : Validate(j,begin,m);
         sm::Accumulate(reason);
         if (reason!=sm::Published) {
+            if (j.proven) sm::CountBurst(sm::CrossingMiss);
+            if (j.implicit) sm::CountBurst(sm::ImplicitMiss);
             if (j.oriented && !j.lazy && j.generated) sm::Destination(sm::DestRows);
             if (j.farForced) sm::Far(sm::FarRows);
             return false;
@@ -801,20 +948,27 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         c=j.counters; eax=j.eax;
         const bool path=j.kind==sm::LayoutHit && D(j.command+0x20)==qs::delta+0x1452404;
         sm::Accumulate(path ? sm::PathHit : j.kind); ++sm::cost.published;
-        if (j.lazy) sm::LazyCount(j.issuer ? sm::LazyReadyPublished : sm::LazyPublished);
+        if (j.proven) sm::CountBurst(sm::CrossingUsed);
+        else if (j.lazy) sm::LazyCount(j.issuer ? sm::LazyReadyPublished : sm::LazyPublished);
         else if (j.oriented) sm::Destination(path ? sm::DestPath : sm::DestLayout);
         else if (path) sm::Destination(sm::ExistingPublished);
         if (j.cached) sm::Destination(sm::CachedPublished);
         if (j.queued) sm::Destination(sm::QueuePublished);
         if (j.issuer) sm::NoteIssue(sm::UnitPublished);
         if (forced) ++sm::cost.forcedPublished;
+        if (j.implicit) sm::CountBurst(sm::ImplicitUsed);
         if (j.farForced) { sm::Far(sm::FarPublished); ++sm::cost.farPublished; }
-        else if (j.ring) sm::Ring(sm::RingPublished);
+        else if (j.ring && !j.proven) sm::Ring(sm::RingPublished);
         if (j.pending) sm::NoteIssue(sm::PendingPublished);
         if (j.surfaces) sm::NoteIssue(sm::SurfacePublished);
         return true;
     }
     sm::Accumulate(sm::Missing);
+    if (sm::bursts && !cache) {
+        const U cmd=f ? Current(f) : 0;
+        sm::CountBurst(forced ? sm::NativePath : cmd && D(cmd)==qs::delta+0x1325470 ? sm::NativeR2 :
+            f && Byte(f+0x508) && D(f+0x4A8)==qs::delta+0x1452408 ? sm::NativeLayout : sm::NativeOther);
+    }
     if (f && Byte(f+0x508) && D(f+0x488)==qs::delta+0x1333D6C) {
         const U phase=D(f+0x4A8)-qs::delta;
         sm::NoteIssue(phase==0x1452404 ? sm::MissingPath : phase==0x1452408 ? sm::MissingLayout : sm::MissingQueue);

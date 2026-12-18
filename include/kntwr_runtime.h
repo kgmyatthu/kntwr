@@ -76,6 +76,8 @@ extern "C" {
 #define KNTWR_ARMY_RING_WORDS 16u
 #define KNTWR_NO_ARMY_FAR_MOVES 0x1000000u
 #define KNTWR_NO_ARMY_LAZY_MOVES 0x2000000u
+#define KNTWR_NO_ARMY_BURSTS 0x4000000u
+#define KNTWR_ARMY_BURST_WORDS 18u
 #define KNTWR_ARMY_LAZY_BASE 8u
 #define KNTWR_ARMY_ORIGIN_STRIDE 7u
 #define KNTWR_ARMY_LAZY_WORDS (KNTWR_ARMY_LAZY_BASE+KNTWR_ARMY_COST_ROWS*KNTWR_ARMY_ORIGIN_STRIDE)
@@ -91,7 +93,7 @@ extern "C" {
 #define KNTWR_ARMY_COST_WORDS (KNTWR_ARMY_COST_BASE+KNTWR_ARMY_COST_ROWS*KNTWR_ARMY_COST_STRIDE)
 #define KNTWR_ARMY_PROJECTION_WORDS 32u
 #define KNTWR_ARMY_CORRIDOR_WORDS 2u
-#define KNTWR_ARMY_SOLVER_FLAGS_VALID (KNTWR_ARMY_SOLVER_WORKERS | KNTWR_FORMATION_RANK_FLAGS | KNTWR_FORMATION_RANK_ADMISSION_CENSUS | KNTWR_ARMY_QUEUE_PACK | KNTWR_ARMY_QUEUE_SLOTS | KNTWR_NO_ARMY_SEARCH | KNTWR_NO_ARMY_LIMITED | KNTWR_NO_ARMY_TARGETS | KNTWR_NO_ARMY_INDEX | KNTWR_NO_ARMY_BATCH | KNTWR_NO_ARMY_ROWS | KNTWR_NO_ARMY_SEED | KNTWR_NO_ARMY_READS | KNTWR_NO_ARMY_STAGE_ROWS | KNTWR_NO_ARMY_BIDS | KNTWR_NO_ARMY_STEEP | KNTWR_NO_ARMY_PROJECTION | KNTWR_NO_ARMY_JOINT_SEED | KNTWR_NO_ARMY_SETTLED | KNTWR_NO_ARMY_ISSUE | KNTWR_UNIT_ORDER_TRACE | KNTWR_NO_ARMY_DESTINATIONS | KNTWR_NO_ARMY_RING_MOVES | KNTWR_NO_ARMY_FAR_MOVES | KNTWR_NO_ARMY_LAZY_MOVES)
+#define KNTWR_ARMY_SOLVER_FLAGS_VALID (KNTWR_ARMY_SOLVER_WORKERS | KNTWR_FORMATION_RANK_FLAGS | KNTWR_FORMATION_RANK_ADMISSION_CENSUS | KNTWR_ARMY_QUEUE_PACK | KNTWR_ARMY_QUEUE_SLOTS | KNTWR_NO_ARMY_SEARCH | KNTWR_NO_ARMY_LIMITED | KNTWR_NO_ARMY_TARGETS | KNTWR_NO_ARMY_INDEX | KNTWR_NO_ARMY_BATCH | KNTWR_NO_ARMY_ROWS | KNTWR_NO_ARMY_SEED | KNTWR_NO_ARMY_READS | KNTWR_NO_ARMY_STAGE_ROWS | KNTWR_NO_ARMY_BIDS | KNTWR_NO_ARMY_STEEP | KNTWR_NO_ARMY_PROJECTION | KNTWR_NO_ARMY_JOINT_SEED | KNTWR_NO_ARMY_SETTLED | KNTWR_NO_ARMY_ISSUE | KNTWR_UNIT_ORDER_TRACE | KNTWR_NO_ARMY_DESTINATIONS | KNTWR_NO_ARMY_RING_MOVES | KNTWR_NO_ARMY_FAR_MOVES | KNTWR_NO_ARMY_LAZY_MOVES | KNTWR_NO_ARMY_BURSTS)
 #define KNTWR_TICK_SPIN_ASSIST 0x1u /* kntwr_config::scheduling_flags bit (launcher --tick-spin-assist): experimental bounded pool scheduling spins plus legacy tick-scoped IAT wait assistance; simulation unchanged; explicit opt-in, never implied by --features all */
 #define KNTWR_POOL_CENSUS 0x2u /* scheduling_flags: measurement-only opt-in per-dispatch and per-chunk TSC census */
 #define KNTWR_SNAPSHOT_WORKERS 0x4u /* scheduling_flags bit (launcher --snapshot-workers): experimental chunked ntw_pool execution of the 0x78BE50 render snapshot task; explicit opt-in, never implied by --features all */
@@ -430,6 +432,23 @@ enum { KNTWR_SOLDIER_ORDERED_FIELDS(KNTWR_ORDERED_NAME) KNTWR_ORDERED_COUNT };
 #undef KNTWR_ORDERED_NAME
 #define KNTWR_SOLDIER_ORDERED_WORDS (16u*KNTWR_ORDERED_COUNT)
 #define KNTWR_SOLDIER_RECOVERY_WORDS 16u /* 4 windows: lost and release uses/fallbacks */
+#define KNTWR_SOLDIER_GATE_FIELDS(X) \
+    X(formation_idle) X(formation_done) X(formation_wait) X(formation_reset) X(formation_active) \
+    X(formation_cancel) X(formation_turn) X(formation_other) X(formation_duplicate) X(formation_cleanup) \
+    X(formation_cached) X(formation_query) X(formation_recheck) \
+    X(attack_disabled) X(attack_watcher) X(attack_done) X(attack_phase) X(attack_receiver) X(attack_actor) \
+    X(attack_order) X(attack_search) X(attack_tracker) X(attack_driver) X(attack_tail) \
+    X(attack_move) X(attack_fire) X(attack_follow) X(attack_stop) X(attack_other) \
+    X(secondary_watcher) X(secondary_node) X(secondary_actor) X(secondary_request) X(secondary_subjects) \
+    X(secondary_unlink) X(secondary_controller) X(secondary_order) X(secondary_draw) X(secondary_uses) \
+    X(route_heading) X(route_frame) X(route_phase) X(route_controller) X(route_kind) X(route_order) \
+    X(route_change) X(route_unit) X(route_far) X(route_uses) X(route_requests) X(route_subjects) \
+    X(begin_attack) X(begin_follow) X(begin_fire) X(begin_other) \
+    X(a_guard) X(a_melee) X(a_reissue) X(a_other) X(b_quiet) X(b_idle) X(b_reissue) X(b_melee) X(b_other)
+#define KNTWR_GATE_NAME(name) KNTWR_GATE_##name,
+enum { KNTWR_SOLDIER_GATE_FIELDS(KNTWR_GATE_NAME) KNTWR_GATE_COUNT };
+#undef KNTWR_GATE_NAME
+#define KNTWR_SOLDIER_GATE_WORDS (16u*KNTWR_GATE_COUNT) /* per window: count and elapsed us */
 #define KNTWR_COLLIDE_TAIL_WORDS 58u
 #define KNTWR_COLLIDE_PIPELINE_WORDS 71u
 #define KNTWR_COLLIDE_PHASE_WORDS 15u
@@ -1816,6 +1835,8 @@ typedef struct kntwr_status {
     uint32_t army_far_words[KNTWR_ARMY_FAR_WORDS];
     uint32_t soldier_recovery_words[KNTWR_SOLDIER_RECOVERY_WORDS];
     uint32_t army_lazy_words[KNTWR_ARMY_LAZY_WORDS];
+    uint32_t soldier_gate_words[KNTWR_SOLDIER_GATE_WORDS];
+    uint32_t army_burst_words[KNTWR_ARMY_BURST_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -2409,7 +2430,9 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,soldier_ordered_words)+KNTWR_SOLDIER_ORDERED_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_far_words) &&
               offsetof(kntwr_status,army_far_words)+KNTWR_ARMY_FAR_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,soldier_recovery_words) &&
               offsetof(kntwr_status,soldier_recovery_words)+KNTWR_SOLDIER_RECOVERY_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_lazy_words) &&
-              offsetof(kntwr_status,army_lazy_words)+KNTWR_ARMY_LAZY_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,army_lazy_words)+KNTWR_ARMY_LAZY_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,soldier_gate_words) &&
+              offsetof(kntwr_status,soldier_gate_words)+KNTWR_SOLDIER_GATE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_burst_words) &&
+              offsetof(kntwr_status,army_burst_words)+KNTWR_ARMY_BURST_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
@@ -2445,7 +2468,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_ARMY_QUEUE_SLOTS == 0x20u && KNTWR_NO_ARMY_SEARCH == 0x40u && KNTWR_NO_ARMY_LIMITED == 0x80u &&
               KNTWR_NO_ARMY_TARGETS == 0x100u && KNTWR_NO_ARMY_INDEX == 0x200u && KNTWR_NO_ARMY_BATCH == 0x400u &&
               KNTWR_NO_ARMY_ROWS == 0x800u && KNTWR_NO_ARMY_SEED == 0x1000u &&
-              KNTWR_NO_ARMY_READS == 0x2000u && KNTWR_ARMY_SOLVER_FLAGS_VALID == 0x3FFFFFFu &&
+              KNTWR_NO_ARMY_READS == 0x2000u && KNTWR_ARMY_SOLVER_FLAGS_VALID == 0x7FFFFFFu &&
               KNTWR_ARMY_SOLVER_MEMO == 0x10u && KNTWR_ARMY_SOLVER_SHADOW == 0x20u &&
               KNTWR_AI_PREPASS_CENSUS_WORDS == 82u && KNTWR_AI_POLY_WORDS == 32u && KNTWR_AI_RECORD_TEST_WORDS == 28u && KNTWR_AI_PREPASS_WORDS == 60u &&
               KNTWR_AI_PREPASS_CENSUS == 0x1u && KNTWR_AI_PRESIZE == 0x2u &&

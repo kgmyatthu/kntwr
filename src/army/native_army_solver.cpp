@@ -952,6 +952,7 @@ bool Start(const Binding& binding) {
     kntwr_pool_census::Name(&qs::RowDispatch::Group,"armygrp");
     kntwr_pool_census::Name(&kntwr_unit_phases::bids::Evaluate,"armybids");
     kntwr_pool_census::Name(&kntwr_army_settled::Execute,"armyfsm");
+    kntwr_pool_census::Name(&kntwr_army_settled::ProjectApproach,"armyfirst");
     g_wide = binding.targets && binding.mode == ModeMemo && qs::solverRows.dispatch;
     g_env.spatialSeed = binding.spatialSeed && binding.mode == ModeMemo;
     static_assert(ntw_solver::SeedRecovered+1==kntwr_army_samples::seedKinds);
@@ -1031,7 +1032,7 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
     namespace sm=kntwr_army_samples;
     auto* b=staged::batch;
     if (!b || !sm::settled) return;
-    b->count=b->moveCount=b->entryCount=b->destinationCount=0;
+    b->count=b->moveCount=b->entryCount=b->destinationCount=b->approachCount=0;
     for (U k=0;k<sm::formCount;++k) {
         const U f=sm::formKeys[k]-0x62C;
         if (sm::destinations) {
@@ -1052,6 +1053,15 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
         sm::NoteIssue(j.issuer ? sm::StageMove : j.kind==sm::QueueHit ? sm::StageOther : sm::StageFsm);
         ++b->count;
     }
+    if (b->approachCount) {
+        sm::DispatchMeasured(dispatch,pool,&staged::ProjectApproach,b->approachCount,b->approaches,sm::SamplesTeam);
+        for (U i=0;i<b->approachCount;++i) {
+            auto& a=b->approaches[i];
+            if (a.slots->ready) sm::CountBurst(sm::ApproachBuilt);
+            if (!a.slots->lazy || b->count==staged::maxBatch) continue;
+            if (staged::Select(b->jobs[b->count],a.slots->formation,&a)) ++b->count;
+        }
+    }
     if (b->destinationCount) {
         auto* jobs=staged::qs::jobs+staged::qs::count;
         sm::DispatchMeasured(dispatch,pool,&staged::GenerateTerminal,b->destinationCount,jobs,sm::SamplesTeam);
@@ -1060,6 +1070,23 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
     if (!b->count) return;
     const auto start=Now();
     b->active=b->count<b->lanes ? b->count : b->lanes;
+    // Long rows first. Each lane owns its workspace; a helper which
+    // finishes early claims the next complete solve, never another lane's
+    // partial search. The owner still visits the original formation order.
+    b->next=b->active;
+    for (U k=0;k<b->count;++k) {
+        U at=k;
+        if (sm::bursts) {
+            const auto men=sm::D(b->jobs[k].f+0x18);
+            while (at && sm::D(b->jobs[b->order[at-1]].f+0x18)<men) {
+                b->order[at]=b->order[at-1];
+                --at;
+            }
+        }
+        b->order[at]=k;
+    }
+    sm::CountBurst(sm::bursts && b->active>1 ? sm::Multi : sm::Single);
+    if (b->active>sm::burstWords[sm::PeakLanes]) sm::burstWords[sm::PeakLanes]=b->active;
     sm::DispatchMeasured(dispatch,pool,&staged::Execute,b->active,b,sm::SettledTeam);
     sm::cost.solveBatch+=Now()-start;
     for (U k=0;k<b->count;++k) {
@@ -1073,7 +1100,9 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
             sm::Accumulate(sm::Prepared); ++sm::cost.prepared;
             if (j.oriented && !j.lazy) sm::Destination(sm::DestPrepared);
             if (j.farForced) sm::Far(sm::FarPrepared);
-            if (j.lazy) sm::LazyCount(sm::LazyPrepared);
+            if (j.implicit) sm::CountBurst(sm::ImplicitPrepared);
+            if (j.approach) sm::CountBurst(sm::CrossingPrepared);
+            else if (j.lazy) sm::LazyCount(sm::LazyPrepared);
         } else {
             sm::Accumulate(sm::BuildFailed);
             sm::Destination(j.failure);
@@ -1086,7 +1115,8 @@ void EndSettled() {
     for (U k=0;k<b->count;++k) {
         auto& j=b->jobs[k];
         if (!j.ready || j.consumed) continue;
-        if (j.lazy) kntwr_army_samples::LazyCount(kntwr_army_samples::LazyUnused);
+        if (j.approach || j.proven) kntwr_army_samples::CountBurst(kntwr_army_samples::CrossingUnused);
+        else if (j.lazy) kntwr_army_samples::LazyCount(kntwr_army_samples::LazyUnused);
         if (j.farForced) kntwr_army_samples::Far(kntwr_army_samples::FarUnused);
         else if (j.ring && !j.ringRejected) {
             if (staged::CheckRing(j,j.issuer!=0)) kntwr_army_samples::Ring(kntwr_army_samples::RingUnused);
@@ -1094,7 +1124,7 @@ void EndSettled() {
         kntwr_army_samples::Accumulate(kntwr_army_samples::Unused);
         if (j.oriented && !j.lazy) kntwr_army_samples::Destination(kntwr_army_samples::DestUnused);
     }
-    b->count=b->destinationCount=b->entryCount=0;
+    b->count=b->destinationCount=b->entryCount=b->approachCount=0;
 }
 bool Stop() {
     // Called from StopModules (src/core/kntwr_runtime.cpp), which first waits until tickOwner == 0, so no gate/assign occurrence is live here.

@@ -140,7 +140,7 @@ struct Begin {
     U reuse, polygon, lastId, previous[16];
     U fresh, old;
     B slot;
-    bool used, installing, recycled, extended, boundary, change, forced, differentPolygon;
+    bool used, installing, recycled, extended, boundary, change, forced, differentPolygon, descriptor;
 };
 struct Ray {
     U kind;
@@ -212,14 +212,17 @@ struct Late {
     KNTWR_SOLDIER_LATE_FIELDS(FIELD)
 #undef FIELD
 };
+struct Sample { uint64_t count, ticks; };
 struct alignas(64) ChunkResult {
     uint64_t ticks[2];
     U counts[KNTWR_TAIL_REASON_COUNT];
+    Sample costs[KNTWR_GATE_COUNT-KNTWR_GATE_a_guard];
     Compact compact;
     Paths paths;
     Burst burst;
     U thread[2];
     U releaseCount, serialCount;
+    std::vector<U> disarmed;
     B serialSlots[Chunk];
     U candidates, newCount, leaves, reissues, adjusted, repeated, sameWatcher, retired;
     // Reissue: prepared begin index. Other leaves: worker receipt field.
@@ -250,6 +253,7 @@ struct alignas(64) ChunkResult {
     MeleeCounts melee;
     Late late;
     U owners, expanded, region, folded, blocked, contactCount, visited, groupSearches, attacks, recovered;
+    U secondary, routes;
     std::vector<EffectGroup> groups;
     std::vector<uint16_t> touched;
     std::vector<U> neighbors;
@@ -275,8 +279,8 @@ struct alignas(64) ChunkResult {
 static_assert(Chunk <= 256);
 std::vector<ChunkResult> byChunk;
 uint64_t rejected[KNTWR_TAIL_REASON_COUNT];
-struct Sample { uint64_t count, ticks; };
 bool orderedTiming;
+Sample gateTotals[4][KNTWR_GATE_COUNT];
 enum : U { NoActive=1, NoAttack=2, NoFormation=4, NoLost=8 };
 U disabled;
 Sample orderedTotals[4][KNTWR_ORDERED_COUNT];
@@ -291,6 +295,7 @@ struct StageWork {
     Participants a, b, effects;
     Sample serial[KNTWR_TAIL_REASON_COUNT + 1]; // last: overlap, append or replacement
     Sample ordered[KNTWR_ORDERED_COUNT];
+    Sample gates[KNTWR_GATE_COUNT];
     Recovery recovery;
 } work;
 
@@ -304,6 +309,10 @@ void RecordWindow(const ModeTotals& row) {
     recovery[window].lostFallbacks += work.recovery.lostFallbacks;
     recovery[window].releaseUses += work.recovery.releaseUses;
     recovery[window].releaseFallbacks += work.recovery.releaseFallbacks;
+    for (U i=0;i<KNTWR_GATE_COUNT;++i) {
+        gateTotals[window][i].count += work.gates[i].count;
+        gateTotals[window][i].ticks += work.gates[i].ticks;
+    }
     for (U i = orderedTiming ? 0u : U(KNTWR_ORDERED_active_uses); i < KNTWR_ORDERED_COUNT; ++i) {
         orderedTotals[window][i].count += work.ordered[i].count;
         orderedTotals[window][i].ticks += work.ordered[i].ticks;
@@ -1647,6 +1656,33 @@ void Material(U a, U delta) {
     D(a + 0x5f8) = Byte(D(grid) + 4 * (x + (z << (Byte(grid + 8) & 31))));
 }
 
+// 80B6E0 for the certified unframed quiet step. 7ED1D0 only decides
+// whether to clear these two latches: when both are zero, even the
+// same-point test is dead. 7F7380 cannot unlink on an admitted commit.
+void QuietDestination(U a, U delta, U flags) {
+    if ((Byte(a+0x13c) || Byte(a+0x1a8)) && ((flags & 0x200) ||
+        !reinterpret_cast<B(__thiscall*)(U,U)>(delta+0x7ed1d0)(a+0x424,a+0x160)))
+        Byte(a+0x13c) = Byte(a+0x1a8) = 0;
+    D(a+0x108) = D(a+0x188) = 0;
+    std::memcpy(reinterpret_cast<void*>(a+0x160),reinterpret_cast<const void*>(a+0x424),20);
+    D(a+0x10c) = D(a+0x40c);
+    D(a+0x110) = flags;
+    // TailInputs certified all thirteen singleton vtables. Inline the
+    // +0C exits at 806510..806580 and state zero's +04 entry, 805AA0.
+    const U initial = delta + 0x1454168;
+    if (const U previous = D(a+0xf8)) {
+        switch ((previous-initial)/4) {
+        case 1: Byte(a+0x119)=0; [[fallthrough]];
+        case 4: Byte(a+0x115)=0; [[fallthrough]];
+        case 5: case 9: Byte(a+0x114)=0; break;
+        case 3: case 7: Byte(a+0x116)=0; break;
+        case 12: Byte(a+0x117)=0; break;
+        }
+    }
+    D(a+0xf8) = initial;
+    if (flags & 0x100) D(a+0x134)=0;
+}
+
 // SplitCandidate proves the quiet 66CE00 -> 658C50 branch. 63C440,
 // 62DFF0 and 6718F0 have no effects. The watcher can only observe this
 // receiver's move node. Its slot +0C returns zero, so only the direct
@@ -1683,7 +1719,7 @@ void DecideAndFinish(U a, U delta, bool clearsTerrain) {
         if (!g::Above(g::Sub(g::Load<float>(a, 0x410), g::Load<float>(a, 0x43c)), 0.f)) {
             const U flags = D(a + 0x438);
             if (!(flags & 1)) Byte(a + 0x440) = 1;
-            reinterpret_cast<void(__thiscall*)(U,U,float,U)>(delta + 0x80b6e0)(a, a + 0x424, g::Load<float>(a, 0x40c), flags);
+            QuietDestination(a,delta,flags);
             D(a + 0x43c) = std::bit_cast<U>(g::Add(g::Load<float>(a, 0x43c), g::Load<float>(delta + 0x131a7b0)));
         } else CommitRoute(a, delta + 0x659a28);
     }
@@ -1832,7 +1868,7 @@ struct Job {
     Streams streams;
     bool cache, search, full, melee;
 };
-enum : B { Refused, Conflict, Quiet, QuietBlocked, Native, Idle, RebuildIdle, StopWithReleases, Death, Follow, Reissue, Melee, Pursue, InstallIdle, InstallPose, Shoving };
+enum : B { Refused, Conflict, Quiet, QuietBlocked, Native, Idle, RebuildIdle, StopWithReleases, Death, Follow, Reissue, Melee, Pursue, InstallIdle, DrawInstall, RebuildInstall, InstallPose, Shoving, Disarm };
 
 bool SoldierEntry(U entry) {
     return entry == 0x66ce00 || entry == 0x6f50f0 || entry == 0x602eb0 || entry == 0x5fceb0;
@@ -1944,20 +1980,87 @@ bool DirectPhase(U phase) {
 // 811870 returns zero for 1348EEC: the pending descriptor replaces the
 // old melee node at 66E7BF, before reaching 66D750 in the same step.
 bool PendingAttack(U a, U delta) {
-    return Byte(a+0x35b)==1 && !Byte(a+0x35c) && !Byte(a+0x2e4) && !D(a+0x224) &&
-        D(a+0x2d4)==delta+0x1348eec && D(D(a)+0x110)==delta+0x6502c0 &&
-        D(a+0x2dc)==a+0x2cc && D(a+0x2cc)==a && D(a+0x2e0)==a+0x228;
+    return Byte(a+0x35b)==1 && !Byte(a+0x35c) && !Byte(a+0x2e4) &&
+        (!D(a+0x224) || D(a+0x224)==0xc) && D(a+0x2d4)==delta+0x1348eec &&
+        D(D(a)+0x110)==delta+0x6502c0 && (D(a+0x2dc)==a+0x2cc || D(a+0x2dc)==a+0x228) &&
+        D(a+0x2cc)==a && D(a+0x2e0)==a+0x228;
 }
 
 // 665860 sets stance zero and issues A (or 8 without the clip). The
-// unchanged-order arm returns at 663217, before 817BB0 can draw.
+// unchanged-order arm returns at 663217. Both 8 and A skip the weight
+// loop at 66323E; a changed order is local only with no transition draw.
 bool LocalAttackBegin(U a, U delta) {
-    if (D(a) != delta+0x1333714 || Byte(a+0xb4) || Byte(a+0x2c4)!=1 ||
+    if (!PendingAttack(a,delta) || D(a) != delta+0x1333714 || Byte(a+0xb4) || Byte(a+0x2c4)!=1 ||
         D(a+0x230)!=a || D(a+0x2c8)!=D(a+0x28) ||
         (Byte(a+0x35d)==1 && D(a+0x2d0)!=a+0x228)) return false;
+    const U node=D(a+0x22c)-delta;
+    if (node!=0x1333e3c && node!=0x1348b44 && node!=0x1347270 && node!=0x133405c) return false;
     const U order = D(a+0x1d8);
-    return order-0x3e <= 2 || (D(a+0x218) &&
-        order == (reinterpret_cast<B(__thiscall*)(U,U)>(delta+0x664b40)(a,10) ? 10u : 8u));
+    if (order-0x3e <= 2) return true;
+    if (!D(a+0x218) || order>=0x49) return false;
+    const U next = reinterpret_cast<B(__thiscall*)(U,U)>(delta+0x664b40)(a,10) ? 10u : 8u;
+    return order==next || (D(a+0x21c) && !D(D(a+0x21c)+(order*0x49+next)*28+24) &&
+                          D(delta+0x1454398)==0x360);
+}
+
+bool StopAttack(U a, U delta, guard::Stage& cache, guard::Result& result) {
+    if (D(a)!=delta+0x1333714 || D(a+0x224) || Byte(a+0x35b)!=1 || Byte(a+0x35c) ||
+        Byte(a+0x2e4) || Byte(a+0x2c4)!=1 || Byte(a+0x234) || !Byte(a+0x23c) ||
+        Byte(a+0x5c0) || Byte(a+0x5ab) || D(a+0x1ec) || D(a+0x5b8) || !Byte(a+0x619)) return false;
+    const U kind = D(a+0x2d4)-delta;
+    if (kind!=0x1349054 && kind!=0x1349250 && kind!=0x1349298) return false;
+    cache.acquired = cache.stoppingAttack = true;
+    result = guard::SplitCandidate(a,delta,cache);
+    cache.acquired = cache.stoppingAttack = false;
+    return result.reason==guard::Reason::LocalQuiet &&
+        (result.flags & ~(guard::DeferSubjects | guard::DeferRequest))==guard::NativeStep;
+}
+
+U AttackGate(U a, U delta, const Search* search) {
+    if ((disabled & NoAttack) || (soldierFlags & KNTWR_NO_SOLDIER_COMPACT)) return KNTWR_GATE_attack_disabled;
+    switch (D(a+0x2d4)-delta) {
+    case 0x1348eec: break;
+    case 0x13493b8: case 0x13472a4: return KNTWR_GATE_attack_move;
+    case 0x1348640: return KNTWR_GATE_attack_fire;
+    case 0x1348f7c: return KNTWR_GATE_attack_follow;
+    case 0x1349054: case 0x1349250: case 0x1349298: return KNTWR_GATE_attack_stop;
+    default: return KNTWR_GATE_attack_other;
+    }
+    if (Byte(a+0x2e4)) return KNTWR_GATE_attack_done;
+    if (D(a+0x224)) return KNTWR_GATE_attack_phase;
+    if (!PendingAttack(a,delta)) return KNTWR_GATE_attack_receiver;
+    if (!search || !search->installing) return KNTWR_GATE_attack_search;
+    if (search->orderedReason == KNTWR_ORDERED_driver_pending)
+        return D(a)!=delta+0x1333714 || Byte(a+0xb4) || Byte(a+0x2c4)!=1 || D(a+0x230)!=a ||
+            D(a+0x2c8)!=D(a+0x28) || (Byte(a+0x35d)==1 && D(a+0x2d0)!=a+0x228)
+            ? KNTWR_GATE_attack_actor : KNTWR_GATE_attack_order;
+    if (search->orderedReason >= KNTWR_ORDERED_tracker_mode && search->orderedReason <= KNTWR_ORDERED_tracker_setup)
+        return KNTWR_GATE_attack_tracker;
+    return search->orderedReason ? KNTWR_GATE_attack_driver : KNTWR_GATE_attack_tail;
+}
+
+U SecondaryGate(U a, U delta) {
+    if (Byte(a+0x5ab)==1 && !Byte(a+0x534)) return KNTWR_GATE_secondary_watcher;
+    if (D(a+0x22c)!=delta+0x1348b44 && D(a+0x22c)!=delta+0x133405c) return KNTWR_GATE_secondary_node;
+    if (D(D(a)+0x138)!=delta+0x650650 || D(a+0x2c8)!=D(a+0x28) || D(a+0x1ec)) return KNTWR_GATE_secondary_actor;
+    if (D(a+0x39c)) return KNTWR_GATE_secondary_request;
+    if (D(a+0x3bc) || D(a+0x3c8)) return KNTWR_GATE_secondary_subjects;
+    if (D(a+0x178)) return KNTWR_GATE_secondary_unlink;
+    if (!D(a+0xf8) || D(a+0x444) || D(a+0x170)) return KNTWR_GATE_secondary_controller;
+    return D(a+0x1d8)==5 ? KNTWR_GATE_secondary_order : KNTWR_GATE_secondary_draw;
+}
+
+U RouteGate(U a) {
+    const U order = D(a+0x1d8), unit = D(a+0x1f0);
+    if (D(a+0x304)) return KNTWR_GATE_route_frame;
+    if (D(a+0x310)>1) return KNTWR_GATE_route_phase;
+    if (Byte(a+0x118)==1 && ((D(a+0x110)&1) || !Byte(a+0x117))) return KNTWR_GATE_route_controller;
+    if (!D(a+0x308)) return KNTWR_GATE_route_kind;
+    if (order==10 || order!=D(a+0x308)) return KNTWR_GATE_route_order;
+    if (order!=D(a+0x30c)) return KNTWR_GATE_route_change;
+    if (!unit || Byte(unit+0xda4)!=1) return KNTWR_GATE_route_unit;
+    if (Byte(a+0x31d)!=1 || Byte(a+0x31a)==1) return KNTWR_GATE_route_heading;
+    return KNTWR_GATE_route_far;
 }
 
 // Admit a complete +08 occurrence, not just a speculative query. A failed
@@ -2039,11 +2142,12 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
         D(a + 0x10) || D(a + 0x18) || D(a + 0x5b8) || Byte(a + 0x5c0) ||
         (Byte(a + 0x5ab) == 1 && !Byte(a + 0x534)) ||
         (Byte(a + 0xb4) ? (D(a + 0x224) != 0x12 && !Byte(a + 0x4b4)) :
-         D(a + 0x224) ? !DirectPhase(D(a+0x224)) :
+         D(a + 0x224) ? !s.installing && !DirectPhase(D(a+0x224)) &&
+             !(D(a+0x224)==1 && D(a+0x2d4)==delta+0x1348eec && Byte(a+0x35b)==1) :
          Byte(a + 0x35b) == 1 ? (!s.installing && !Byte(a + 0x35c)) || Byte(a + 0x2e4) :
                                 Byte(a + 0x619) || !Byte(a + 0x618))) return reject(counts.driver);
     const auto& p = s.approach;
-    m.previous = D(a + 0x284);
+    m.previous = D(a+0x22c)==delta+0x1333e3c ? D(a+0x284) : 0;
     m.region = UINT32_MAX;
     if (p.blocked && !p.resolved) return reject(counts.reach);
     if (p.blocked && !s.mode) {
@@ -2121,10 +2225,11 @@ bool PrepareMelee(Search& s, const Job& job, guard::Stage& cache, guard::Result&
         }
     }
     cache.acquired = true;
+    cache.installingAttack = s.installing;
     cache.clearsHolder = m.lane != Lane::Hold;
     cache.submitting = m.lane == Lane::Request;
     result = guard::SplitCandidate(a, delta, cache);
-    cache.acquired = cache.clearsHolder = cache.submitting = false;
+    cache.installingAttack = cache.acquired = cache.clearsHolder = cache.submitting = false;
     if (result.reason != guard::Reason::LocalQuiet || result.flags != guard::NativeStep) return reject(counts.tail);
     if (m.lane == Lane::Request) {
         auto& b = out.begins.emplace_back();
@@ -2310,8 +2415,9 @@ void __fastcall PrivateMelee(U node) {
 void StepMelee(Search& s, ChunkResult& out, MeleeDispatch& dispatch, B slot) {
     const U a = s.actor;
     const auto& m = s.acquired;
+    const bool fromWatcher = D(a+0x22c)!=nodeDelta+0x1333e3c;
     if (!dispatch.slots[2]) {
-        std::memcpy(dispatch.slots, reinterpret_cast<void*>(D(a + 0x22c)), sizeof(dispatch.slots));
+        std::memcpy(dispatch.slots, reinterpret_cast<void*>(nodeDelta+0x1333e3c), sizeof(dispatch.slots));
         dispatch.slots[2] = reinterpret_cast<U>(&PrivateMelee);
     }
     dispatch.search = &s;
@@ -2330,7 +2436,7 @@ void StepMelee(Search& s, ChunkResult& out, MeleeDispatch& dispatch, B slot) {
     reinterpret_cast<Step>(D(D(a) + 0xc))(a);
     auto& counts = out.melee;
     --counts.overlap;
-    --out.counts[KNTWR_TAIL_node_1333e3c];
+    --out.counts[fromWatcher ? KNTWR_TAIL_watcher_begin : KNTWR_TAIL_node_1333e3c];
     if (dispatch.search) {
         // A watcher can finish without invoking the embedded +08 slot.
         if (D(a + 0x22c) == reinterpret_cast<U>(&dispatch)) D(a + 0x22c) = nodeDelta + 0x1333e3c;
@@ -2592,12 +2698,13 @@ bool QuietBegin(U a, U delta) {
 
 // Recheck the branch before publishing anything. The old node destructor
 // 623A70 and the pre-begin hook only touch this soldier on this arm.
-bool MoveBegin(U a, U delta) {
+bool MoveBegin(U a, U delta, bool descriptor = false) {
     return D(a) == delta + 0x1333714 && Byte(a + 0xec) == 1 && !g::Load<uint16_t>(a, 0xb4) &&
         !D(a + 0x628) && !D(a + 0x1ec) && !D(a + 0x18) && !D(a + 0x10) && !D(a + 0x224) &&
         !Byte(a + 0x5c0) && !(Byte(a + 0x5ab) == 1 && !Byte(a + 0x534)) &&
         Byte(a + 0x35b) == 1 && !Byte(a + 0x35c) && !Byte(a + 0x2e4) &&
-        D(a + 0x2d4) == delta + 0x13493b8 && D(a + 0x2dc) == a + 0x2cc &&
+        D(a + 0x2d4) == delta + (descriptor ? 0x13472a4 : 0x13493b8) &&
+        (D(a + 0x2dc) == a + 0x2cc || (descriptor && D(a + 0x2dc) == a + 0x228)) &&
         D(a + 0x2cc) == a && D(a + 0x2e0) == a + 0x228 && D(a + 0x228) == a &&
         (Byte(a + 0x35d) != 1 || D(a + 0x2d0) == a + 0x228) && QuietBegin(a, delta);
 }
@@ -2775,16 +2882,36 @@ bool PreparePursuit(U a, U target, const Job& job, Begin& b, bool melee) {
     return true;
 }
 
-bool PrepareBegin(U a, U delta, ChunkResult& out) {
+bool PrepareBegin(U a, U delta, ChunkResult& out, bool descriptor = false) {
     const auto refuse = [&](U reason) { ++out.burst[reason]; return false; };
-    if (!MoveBegin(a, delta) || !D(a + 0x44)) return refuse(KNTWR_BURST_prefix_actor);
+    if (!MoveBegin(a, delta, descriptor) || !D(a + 0x44)) return refuse(KNTWR_BURST_prefix_actor);
     const bool extend = !(soldierFlags & KNTWR_NO_SOLDIER_COMPACT);
     const bool replace = D(a+0x22c) != delta + 0x1348b44 || Byte(a+0x2c4) != 1;
     if ((replace && !extend) || !Replaceable(a, delta)) return refuse(KNTWR_BURST_prefix_node);
     const U unit = D(a + 0x1f0), model = D(D(a + 0x28) + 8);
     const U heading = ProjectionHeading(a);
     const bool adjust = heading != UINT32_MAX;
-    U order = D(a + 0x30c);
+    // 7FF680 -> 650860 -> 816080: the first order is +308, not
+    // the completion order at +30C. A close projected destination instead
+    // turns or completes immediately at 816173, before any submission.
+    if (descriptor) {
+        // 818601 would schedule a second, timed route with shared callbacks.
+        if (!extend || D(a+0x300) || D(a+0x304) || D(a+0x328) || D(a+0x2c8)!=D(a+0x28) ||
+            (!Byte(a+0x31c) && D(a+0x1d8)-0x3e<=2)) return false;
+        if (adjust && unit && !(Byte(a+0x118)==1 && ((D(a+0x110)&1) || !Byte(a+0x117)))) {
+            const U root=D(a+0x28), owner=D(root+0x2804c);
+            if (D(unit+0x14)!=root || !owner || !D(owner+0x10) || !D(D(owner+0x10)+0x6bc)) return false;
+            const float radius = reinterpret_cast<float(__thiscall*)(U)>(delta+0x57e1f0)(unit);
+            const float dx=g::Sub(g::Load<float>(a,0x2f4),g::Load<float>(a,0x48));
+            const float dz=g::Sub(g::Load<float>(a,0x2fc),g::Load<float>(a,0x50));
+            float squared;
+            __asm fld radius
+            __asm fmul radius
+            __asm fstp squared
+            if (g::Above(squared,g::Add(g::Mul(dz,dz),g::Mul(dx,dx)))) return false;
+        }
+    }
+    U order = D(a + (descriptor ? 0x308 : 0x30c));
     const bool forced = reinterpret_cast<B(__thiscall*)(U)>(delta + 0x64f8f0)(a) != 0;
     if (forced) order = 5;
     else if (adjust) order = reinterpret_cast<U(__thiscall*)(U,U,U)>(delta + 0x66ae10)(a, order, D(a + 0x310));
@@ -2812,6 +2939,7 @@ bool PrepareBegin(U a, U delta, ChunkResult& out) {
     // 63EFA0: 62A620 -> read-only unit predicates; 659480 -> 5473B0
     // builds the start on unframed terrain. 7EC050 writes only our record.
     b.watcher = D(a + 0x2d8);
+    b.descriptor = descriptor;
     b.extended = replace || order != prior;
     b.change = order != prior;
     b.forced = forced;
@@ -2820,7 +2948,8 @@ bool PrepareBegin(U a, U delta, ChunkResult& out) {
     b.radius = D(a + 0x58);
     b.scale = D(a + 0x5d0);
     b.heading = heading;
-    reinterpret_cast<U(__thiscall*)(U,U*,const U*,U,U)>(delta + 0x63efa0)(a, b.request, point, 0, 3);
+    reinterpret_cast<U(__thiscall*)(U,U*,const U*,U,U)>(delta + 0x63efa0)(
+        a, b.request, point, descriptor ? D(a+0x320) : 0, descriptor && Byte(a+0x31c)==1 ? 4 : 3);
     if (!(soldierFlags & KNTWR_NO_SOLDIER_REUSE)) PrepareReuse(a, model, b);
     return true;
 }
@@ -2908,7 +3037,7 @@ __declspec(naked) void __fastcall FinishBegin(U /*a*/, U /*delta*/) {
 // 7FE270 / 7ED150 / 811D20, transferring the child's parent reference.
 // In a reservation pass the first pending append is the logical successor
 // of the old tail, but does not become visible until after the worker join.
-void UnlinkChild(U paths, U old, U pending = 0) {
+void UnlinkChild(U paths, U old, U successor = 0) {
     D(old + 8) = 0;
     const U prev = D(old + 0x10), next = D(old + 0x14);
     if (D(paths + 0x15c) == old) D(paths + 0x15c) = next;
@@ -2916,7 +3045,7 @@ void UnlinkChild(U paths, U old, U pending = 0) {
     if (next) D(next + 0x10) = prev;
     else {
         D(paths + 0x160) = prev;
-        D(old + 0x14) = pending;
+        D(old + 0x14) = successor;
     }
     const U before = D(old + 0x18), after = D(old + 0x1c);
     if (D(paths + 0x164) == old) D(paths + 0x164) = after;
@@ -2982,6 +3111,27 @@ void InstallBegin(U a, U delta, const Begin& b) {
     D(a + 0x34) |= 0x20;
     Byte(a + 0x4b4) = 0;
     Byte(a + 0x619) = 1;
+    if (b.descriptor) {
+        // Let the native observer perform its pre-begin hook and copy
+        // 7E2040's non-contiguous descriptor. Only 816080 is replaced.
+        reinterpret_cast<Step>(delta + 0x66e780)(a + 0x2cc);
+        Byte(a + 0x364) = 0;
+        D(a + 0x220) = D(a + 0x264);
+        reinterpret_cast<Step>(delta + 0x6543b0)(a);
+        const bool heading = Byte(a + 0x26e) != 0;
+        std::memcpy(reinterpret_cast<void*>(a + 0x3f4), b.request + 6, 20);
+        D(a + 0x408) = heading ? 1 : Byte(a + 0x270);
+        D(a + 0x40c) = D(a + 0x268);
+        D(a + 0x410) = 0;
+        D(a + 0x414) = U(g::Load<uint16_t>(heading ? a + 0x26c : delta + 0x150fb24)) << 16;
+        D(a + 0x418) = heading ? 0x10100 | (U(Byte(a + 0x26f)) << 24) : 0x100;
+        D(a + 0x41c) = D(a + 0x274);
+        D(a + 0x420) = D(a + 0x43c) = 0;
+        D(a + 0x390) = 1;
+        Byte(a + 0x440) = Byte(a + 0x441) = 0;
+        Byte(a + 0xef) = D(a + 0x1c4) != 1;
+        return;
+    }
     // 66E7AF or 650DE4 destroys an installed embedded node exactly once.
     // 7FF9E0 copies the descriptor verbatim; 8056D0 sees the new node
     // unfinished, so the only watcher writes are the latch and first tick.
@@ -3214,7 +3364,7 @@ bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
 U ReissueGuard(U a, Begin& b, const Job& job, guard::Stage& cache, guard::Result& result, ChunkResult& out) {
     if (!job.streams.model || D(D(a + 0x28) + 8) != job.streams.model) return KNTWR_COMMIT_reissue_model;
     const U manager = D(job.streams.model + 0xb4), old = D(a + 0x39c);
-    if (!b.reuse || !ExclusiveChild(b.reuse, manager)) {
+    if (b.descriptor || !b.reuse || !ExclusiveChild(b.reuse, manager)) {
         if (!b.reuse) ++out.paths[old && Byte(old + 0x20) != 1 ? KNTWR_PATH_pending : KNTWR_PATH_reuse];
         else if (D(old + 0x64)) ++out.paths[KNTWR_PATH_complex];
         else if (!D(old + 12)) ++out.paths[KNTWR_PATH_root];
@@ -3504,38 +3654,55 @@ U PrepareFire(U a, const Job& job, ChunkResult& out, bool active = false) {
     return U(out.fire.size());
 }
 
-// 6FEBC3..6FEC84: only the first order not already acknowledged can
-// submit here. A mismatched mask instead cancels the entire pending set.
-U FormationRow(U a, U delta) {
-    const U current = D(a+0x6e0), pending = D(a+0x6ec) & ~D(a+0x6e4);
-    if (!Byte(a+0x6ac) || !pending || current != D(a+0x6e4) || current == D(a+0x6e8) ||
-        (current & 0x1000000) || D(D(a)+0x1bc)!=delta+0x6ca770 ||
-        reinterpret_cast<B(__thiscall*)(U)>(delta+0x6ca770)(a)) return 0;
+// A blocked 6D6577 requeues all four firing bits, including the turn
+// before the query. 6FEC29 acknowledges an aligned turn and falls through
+// to the next row in this very invocation. Do not stop on that first row.
+U FormationRow(U a, U delta, U& gate) {
+    const auto stop = [&](U reason) { gate=reason; return 0u; };
+    const U current = D(a+0x6e0), requested = D(a+0x6ec) & ~D(a+0x6e4);
+    if (!Byte(a+0x6ac)) return stop(KNTWR_GATE_formation_idle);
+    if (D(D(a)+0x1bc)!=delta+0x6ca770 ||
+        reinterpret_cast<B(__thiscall*)(U)>(delta+0x6ca770)(a)) return stop(KNTWR_GATE_formation_wait);
+    if (current & 0x1000000) return stop(KNTWR_GATE_formation_reset);
+    if (current != D(a+0x6e4)) return stop(KNTWR_GATE_formation_active);
+    if (current == D(a+0x6e8)) return stop(KNTWR_GATE_formation_done);
+    if (!requested) return stop(KNTWR_GATE_formation_idle);
     const U table = D(a+0x6dc);
+    U acknowledged = current;
     for (U i = 0; i < D(table+4); ++i) {
         const U row = D(table) + 12*i, mask = D(row);
-        if (current & mask) continue;
-        if (!(pending & mask) || D(row+4)!=0x12 ||
-            ((mask & 0x10004) && reinterpret_cast<B(__thiscall*)(U)>(delta+0x6cfed0)(a))) return 0;
+        if (acknowledged & mask) continue;
+        if (!(requested & mask)) return stop(KNTWR_GATE_formation_cancel);
+        // 6C29E0 can retract bit 1; never speculate through that case.
+        if (mask != 1 && (mask & 0x10004) && reinterpret_cast<B(__thiscall*)(U)>(delta+0x6cfed0)(a)) {
+            acknowledged |= mask;
+            continue;
+        }
+        if (D(row+4)!=0x12) return stop(KNTWR_GATE_formation_other);
         // Leave duplicate orders and 6D63D5 virtual cleanup on the owner.
         for (U j=0; j<D(a+0x690); ++j) {
             const U old = D(D(D(a+0x694)+4*j)+0x18);
-            if (old == mask || (current & old) != old) return 0;
+            if (old == mask) return stop(KNTWR_GATE_formation_duplicate);
+            if ((acknowledged & old) != old) return stop(KNTWR_GATE_formation_cleanup);
         }
+        gate = D(a+0x494) ? KNTWR_GATE_formation_cached : KNTWR_GATE_formation_query;
         return i+1;
     }
-    return 0;
+    return stop(acknowledged == current ? KNTWR_GATE_formation_done : KNTWR_GATE_formation_turn);
 }
 
 U PrepareFormation(U a, const Job& job, ChunkResult& out) {
+    U gate;
     if ((disabled & NoFormation) || soldierFlags & (KNTWR_NO_SOLDIER_COMPACT | KNTWR_NO_SOLDIER_BATCH) ||
-        !stageGuards.fire || !Byte(a+0xec) || D(a+0x494) || !job.streams.model ||
-        D(D(a+0x28)+8)!=job.streams.model || !FormationRow(a,job.delta)) return 0;
+        !stageGuards.fire || !Byte(a+0xec) || !job.streams.model ||
+        D(D(a+0x28)+8)!=job.streams.model || !FormationRow(a,job.delta,gate)) return 0;
     Fire shot{};
     shot.actor = a;
     shot.ray.kind = 3;
     std::memcpy(shot.ray.from,reinterpret_cast<void*>(a+0x48),12);
     reinterpret_cast<U(__thiscall*)(U,float*)>(job.delta+0x817350)(a+0x6b0,shot.ray.to);
+    shot.cached = D(a+0x494);
+    if (shot.cached && (D(shot.cached)!=8 || !ProbeFireCache(shot,job.delta) || shot.blocker)) return 0;
     if (++out.freshRays <= RayBatch && !CastFire(job,out.rays,shot)) return 0;
     out.fire.push_back(shot);
     return U(out.fire.size());
@@ -3861,8 +4028,9 @@ void __fastcall Compute(void* context, U chunk) {
     output.thread[classify ? 0 : 1] = GetCurrentThreadId();
     if constexpr (classify) {
         std::memset(output.burst, 0, sizeof(output.burst));
+        if (orderedTiming) std::memset(output.costs,0,sizeof(output.costs));
         std::memset(output.counts, 0, sizeof(output.counts));
-        output.releaseCount = output.serialCount = 0;
+        output.releaseCount = output.serialCount = output.secondary = output.routes = 0;
         output.melee = {};
         output.late = {};
         output.attacks = output.recovered = output.owners = output.folded = output.blocked = output.contactCount = output.visited = 0;
@@ -3884,6 +4052,7 @@ void __fastcall Compute(void* context, U chunk) {
         output.rays.hits.clear();
         output.freshRays = output.rays.candidates = 0;
         output.pairs.clear();
+        output.disarmed.clear();
         output.expandedMembers.clear();
         output.expanded = output.groupSearches = 0;
         output.visits.clear();
@@ -3909,6 +4078,31 @@ void __fastcall Compute(void* context, U chunk) {
                 if (QueryThreadCycleTime(GetCurrentThread(), &cpuStart)) sample = field;
             }
         }
+        // Time the same rotating slots as the B cycle sample. The scope
+        // also closes on early refusal and fresh allocation.
+        struct Cost {
+            Sample* rows;
+            U kind;
+            uint64_t start;
+            void Finish() {
+                auto& row=rows[kind-KNTWR_GATE_a_guard];
+                const auto end=Qpc();
+                row.ticks+=end-start;
+                ++row.count;
+                start=end;
+            }
+            ~Cost() { if (start) Finish(); }
+        } cost{output.costs,KNTWR_GATE_a_guard,0};
+        if (orderedTiming && !((i+stageId)&127)) {
+            if constexpr (!classify) {
+                const B path = job.admitted[i];
+                cost.kind = path == Quiet || path == QuietBlocked ? KNTWR_GATE_b_quiet :
+                    path == Reissue ? KNTWR_GATE_b_reissue : path == Melee ? KNTWR_GATE_b_melee :
+                    path == Idle || path == RebuildIdle || (path >= InstallIdle && path <= RebuildInstall) ?
+                    KNTWR_GATE_b_idle : KNTWR_GATE_b_other;
+            }
+            cost.start=Qpc();
+        }
         if constexpr (classify) {
             job.admitted[i] = Refused;
             if (Byte(a + 0x30) != 1) {
@@ -3917,11 +4111,18 @@ void __fastcall Compute(void* context, U chunk) {
             }
             item.serial = D(a + 0x2c);
             auto result = guard::SplitCandidate(a, job.delta, cache);
-            bool direct = false, acquired = false, pursuing = false, shoving = false;
+            if (cost.start) { cost.Finish(); cost.kind=KNTWR_GATE_a_other; }
+            bool direct = false, acquired = false, pursuing = false, shoving = false, stopping = false;
             const bool otherModel = (result.flags & (guard::IdleDraw | guard::DeathDraw)) &&
                                     D(D(a + 0x28) + 8) != job.streams.model;
             if (otherModel || result.reason != guard::Reason::LocalQuiet) {
                 item.rejection = otherModel ? KNTWR_TAIL_node_idle : Group(result, a, job.delta);
+                if (cost.start) {
+                    if (item.rejection==KNTWR_TAIL_node_1333e3c) cost.kind=KNTWR_GATE_a_melee;
+                    if (item.rejection==KNTWR_TAIL_watcher_begin_13472a4_route) cost.kind=KNTWR_GATE_a_reissue;
+                    if (item.rejection==KNTWR_TAIL_watcher_begin_13493b8_linked ||
+                        item.rejection==KNTWR_TAIL_watcher_begin_13493b8_allocate) cost.kind=KNTWR_GATE_a_reissue;
+                }
                 ++output.counts[item.rejection];
                 CountRefusal(output.compact, item.rejection, a, job.delta, result.reason);
                 U reason = 0;
@@ -3958,7 +4159,11 @@ void __fastcall Compute(void* context, U chunk) {
                     ++output.Detail(cache.refusal ? cache.refusal : NodeRefusal(D(a + 0x22c) - job.delta, output));
                 const bool installing = item.rejection == KNTWR_TAIL_watcher_begin;
                 if (installing) item.search = 0;
-                if (item.rejection == KNTWR_TAIL_node_other && D(a+0x22c) == job.delta+0x13487b8) {
+                if (item.rejection==KNTWR_TAIL_node_1333e3c && job.melee && !(disabled & NoAttack) &&
+                    StopAttack(a,job.delta,cache,result)) {
+                    direct = stopping = true;
+                    output.slot[i-first] = (result.flags & (guard::DeferSubjects | guard::DeferRequest)) != 0;
+                } else if (item.rejection == KNTWR_TAIL_node_other && D(a+0x22c) == job.delta+0x13487b8) {
                     item.search = uint16_t(PrepareFire(a,job,output,true));
                 } else if (item.rejection == KNTWR_TAIL_node_other &&
                     (D(a+0x22c) == job.delta+0x1334118 || D(a+0x22c) == job.delta+0x13340e4)) {
@@ -3987,7 +4192,7 @@ void __fastcall Compute(void* context, U chunk) {
                             soldierFlags & (KNTWR_NO_SOLDIER_APPROACH | KNTWR_NO_SOLDIER_BATCH) ? nullptr : prior));
                         if (item.timerBytes == KNTWR_COMMIT_COUNT) {
                             item.search = uint16_t(output.searches.size());
-                            if (!installing) {
+                            if (!installing || (job.melee && !(disabled & NoAttack))) {
                                 ++output.compact[KNTWR_COMPACT_melee_workers];
                                 output.late.rider_fallbacks += output.searches.back().rider;
                                 direct = acquired = PrepareMelee(output.searches.back(), job, cache, result, output);
@@ -4024,9 +4229,11 @@ void __fastcall Compute(void* context, U chunk) {
                         }
                     }
                 } else if (item.rejection == KNTWR_TAIL_watcher_begin_13493b8_linked ||
-                           item.rejection == KNTWR_TAIL_watcher_begin_13493b8_allocate) {
+                           item.rejection == KNTWR_TAIL_watcher_begin_13493b8_allocate ||
+                           item.rejection == KNTWR_TAIL_watcher_begin_13472a4_route) {
+                    const bool descriptor = item.rejection == KNTWR_TAIL_watcher_begin_13472a4_route;
                     const bool hasOld = item.rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
-                    item.search = !(nodeFlags & KNTWR_NO_SOLDIER_LINKED_PREFIX) && PrepareBegin(a, job.delta, output)
+                    item.search = !(nodeFlags & KNTWR_NO_SOLDIER_LINKED_PREFIX) && PrepareBegin(a, job.delta, output, descriptor)
                         ? uint16_t(output.begins.size()) : 0;
                     const U refusal = item.search ? ReissueGuard(a, output.begins.back(), job, cache, result, output)
                                                   : KNTWR_COMMIT_reissue_prefix;
@@ -4067,10 +4274,12 @@ void __fastcall Compute(void* context, U chunk) {
                 if (output.facing.empty()) output.facing.resize(end - first);
                 output.facing[i - first] = FollowSerial(a, job.delta);
             }
-            job.admitted[i] = acquired ? Melee : pursuing ? Pursue : shoving ? Shoving : direct ? Reissue :
+            job.admitted[i] = stopping ? Disarm : acquired ? Melee : pursuing ? Pursue : shoving ? Shoving : direct ? Reissue :
                               result.flags & guard::DeathDraw ? Death : result.flags & guard::FollowPose ? Follow :
                               result.flags & (guard::DeferSubjects | guard::DeferRequest) ? StopWithReleases :
-                              result.flags & guard::IdleInstall ? InstallIdle : result.flags & guard::PoseInstall ? InstallPose :
+                              result.flags & guard::IdleInstall ? (result.flags & guard::RebuildIdle ? RebuildInstall :
+                                  result.flags & guard::IdleDraw ? DrawInstall : InstallIdle) :
+                              result.flags & guard::PoseInstall ? InstallPose :
                               result.flags & guard::RebuildIdle ? RebuildIdle : result.flags & guard::IdleDraw ? Idle :
                               result.flags & guard::NativeStep ? Native : cache.clearsTerrain ? Quiet : QuietBlocked;
         } else if (job.admitted[i] == Shoving) {
@@ -4100,6 +4309,12 @@ void __fastcall Compute(void* context, U chunk) {
             const bool retire = DirectRoute(a, job.delta, b);
             FinishBegin(a, job.delta);
             if (retire) output.releases[output.releaseCount++] = {b.fresh ? b.fresh : b.reuse, 0, B(i - first), 0};
+            if (b.descriptor) {
+                ++output.routes;
+                --output.counts[KNTWR_TAIL_watcher_begin_13472a4_route];
+                if (!b.fresh) ++output.paths[KNTWR_PATH_uses];
+                continue;
+            }
             if (b.fresh && !b.old) {
                 ++output.paths[KNTWR_PATH_allocated];
                 --output.counts[KNTWR_TAIL_watcher_begin_13493b8_allocate];
@@ -4117,14 +4332,33 @@ void __fastcall Compute(void* context, U chunk) {
             output.adjusted += b.heading != UINT32_MAX;
             --output.counts[KNTWR_TAIL_watcher_begin_13493b8_linked];
             if (retire && !b.fresh) ++output.retired;
+        } else if (job.admitted[i] == Disarm) {
+            if (D(a+0x284)) {
+                output.disarmed.push_back(D(a+0x284));
+                D(a+0x284)=0; // suppress only 624DD6's reference decrement
+            }
+            if (output.slot[i-first]) output.Detach(a,B(i-first));
+            reinterpret_cast<Step>(D(D(a)+0xc))(a);
+            --output.counts[KNTWR_TAIL_node_1333e3c];
+            ++output.attacks;
         } else if (job.admitted[i] == StopWithReleases) {
             // 8120F0 clears the request; 811970 trims counts, not the
             // pointer storage. Leave the label clear on the worker.
             output.Detach(a, B(i - first));
             reinterpret_cast<Step>(D(D(a) + 0xc))(a);
-        } else if (job.admitted[i] == Idle || job.admitted[i] == RebuildIdle) {
+        } else if (job.admitted[i] == Idle || job.admitted[i] == RebuildIdle ||
+                   job.admitted[i] == DrawInstall || job.admitted[i] == RebuildInstall) {
             ++output.compact[KNTWR_COMPACT_idle_workers];
-            const bool rebuild = job.admitted[i] == RebuildIdle;
+            const bool rebuild = job.admitted[i] == RebuildIdle || job.admitted[i] == RebuildInstall;
+            if (job.admitted[i] >= DrawInstall) {
+                // No target/observer or attached driver reads the old node.
+                // Install before entry so StepIdle can redirect 66DD10, and
+                // +364 makes 658E46 skip this same installation in the step.
+                const U descriptor[]{0,0x49};
+                reinterpret_cast<void(__thiscall*)(U,const U*)>(job.delta + 0x650650)(a,descriptor);
+                if (D(a + 0x39c) || D(a + 0x3bc)) output.Detach(a,B(i-first));
+                ++output.secondary;
+            }
             // An order change clears the old distribution before appending.
             // Keep backing writes ordered even for shared storage.
             const U order = D(a + 0x1d8);
@@ -4156,6 +4390,7 @@ void __fastcall Compute(void* context, U chunk) {
             D(a + 0x5b8) = target;
             D(a + 0x3c) = output.facing[i - first];
         } else if (job.admitted[i] == Native || job.admitted[i] >= InstallIdle) {
+            if (job.admitted[i] == InstallIdle && (D(a+0x39c) || D(a+0x3bc))) output.Detach(a,B(i-first));
             reinterpret_cast<Step>(D(D(a) + 0xc))(a);
             // 818E4F and 61E9C4 set 16-bit headings. 80B742 and
             // 817C4A also copy the next two bytes of stack padding.
@@ -4163,7 +4398,10 @@ void __fastcall Compute(void* context, U chunk) {
                 Byte(a + 0x16e) = Byte(a + 0x16f) = 0;
             // 658E5E fills only the order; 61D92A copies the preceding
             // unused stack word into the idle descriptor as well.
-            if (job.admitted[i] == InstallIdle) D(a + 0x248) = 0;
+            if (job.admitted[i] == InstallIdle) {
+                ++output.secondary;
+                D(a + 0x248) = 0;
+            }
         } else if (job.admitted[i] == Quiet || job.admitted[i] == QuietBlocked) {
             // 807490 reads other actors' +88. Only activity D writes it
             // (66D5D9); none of the admitted orders and stances produces D.
@@ -4363,16 +4601,34 @@ __declspec(naked) void __fastcall NextOrder(U /*actor*/, U /*mask*/, U /*index*/
     }
 }
 
-bool FormationOrder(U a, U delta, const Fire* shot) {
-    if (!shot || !shot->rays || shot->actor!=a || D(a+0x494) || D(delta+0x14deca8) ||
-        std::memcmp(shot->ray.from,reinterpret_cast<void*>(a+0x48),12)) return false;
-    const U index = FormationRow(a,delta);
-    if (!index) return false;
+bool FormationOrder(U a, U delta, const Fire* shot, U& gate) {
+    const U index = FormationRow(a,delta,gate);
+    if (!index || !shot || !shot->rays || shot->actor!=a || D(a+0x494)!=shot->cached) return false;
+    gate = KNTWR_GATE_formation_recheck;
+    if (D(delta+0x14deca8) || std::memcmp(shot->ray.from,reinterpret_cast<void*>(a+0x48),12)) return false;
     float aim[3];
     reinterpret_cast<U(__thiscall*)(U,float*)>(delta+0x817350)(a+0x6b0,aim);
     if (std::memcmp(aim,shot->ray.to,12)) return false;
-    const U current = D(a+0x6e0), mask = D(D(D(a+0x6dc))+12*(index-1));
-    D(a+0x6ec) &= ~(current | mask);
+    if (shot->cached) {
+        // Retesting the old capsule can only suppress the full ray. The
+        // group's additional same-unit exclusion cannot turn a miss into a hit.
+        Fire live{};
+        live.cached=shot->cached; live.actor=a; live.ray=shot->ray;
+        if (D(live.cached)!=8 || !ProbeFireCache(live,delta) || live.blocker) return false;
+    }
+    const U current = D(a+0x6e0), rows = D(D(a+0x6dc)), mask = D(rows+12*(index-1));
+    D(a+0x6ec) &= ~current;
+    gate = KNTWR_GATE_formation_query;
+    for (U j=0; j+1<index; ++j) {
+        const U prior=D(rows+12*j);
+        if (!(D(a+0x6e4)&prior)) {
+            gate = KNTWR_GATE_formation_turn;
+            D(a+0x6e4) |= prior;
+            reinterpret_cast<void(__thiscall*)(U,U)>(delta+0x6c29e0)(a,prior);
+        }
+        D(a+0x6ec) &= ~prior;
+    }
+    D(a+0x6ec) &= ~mask;
     D(a+0x6e4) |= mask;
     U query[10];
     std::memcpy(query,shot->ray.from,24);
@@ -4445,11 +4701,15 @@ void GroupStep(U a, U delta, const Fire* shot) {
             }
         }
         part(KNTWR_ORDERED_group_roster);
-        if (FormationOrder(a,delta,shot)) ++work.ordered[KNTWR_ORDERED_formation_uses].count;
+        U gate;
+        if (FormationOrder(a,delta,shot,gate)) ++work.ordered[KNTWR_ORDERED_formation_uses].count;
         else {
-            ++work.ordered[KNTWR_ORDERED_formation_fallbacks].count;
+            // 6FEABD, 6FEBC9 and 6FEBD7 never request a ray.
+            if (gate >= KNTWR_GATE_formation_cleanup) ++work.ordered[KNTWR_ORDERED_formation_fallbacks].count;
             reinterpret_cast<void(__thiscall*)(U,U)>(delta + 0x6fea90)(a,0);
         }
+        ++work.gates[gate].count;
+        if (orderedTiming) work.gates[gate].ticks += Qpc()-time;
         part(KNTWR_ORDERED_group_orders);
         reinterpret_cast<Step>(delta + 0x6fb740)(a);
         part(KNTWR_ORDERED_group_fire);
@@ -4499,6 +4759,7 @@ void ReservePaths(const Job& job, ModeTotals& row) {
                         ++out.melee.submit;
                     } else if (job.admitted[i] == Pursue)
                         item.rejection = b.installing ? KNTWR_TAIL_watcher_begin : KNTWR_TAIL_node_other;
+                    else if (b.descriptor) item.rejection = KNTWR_TAIL_watcher_begin_13472a4_route;
                     else {
                         item.rejection = b.old ? KNTWR_TAIL_watcher_begin_13493b8_linked : KNTWR_TAIL_watcher_begin_13493b8_allocate;
                         if (b.old) {
@@ -4681,6 +4942,12 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         work.reissues += output.reissues;
         work.ordered[KNTWR_ORDERED_attack_uses].count += output.attacks;
         work.recovery.lostUses += output.recovered;
+        work.gates[KNTWR_GATE_secondary_uses].count += output.secondary;
+        work.gates[KNTWR_GATE_route_uses].count += output.routes;
+        if (orderedTiming) for (U i=KNTWR_GATE_a_guard;i<KNTWR_GATE_COUNT;++i) {
+            work.gates[i].count+=output.costs[i-KNTWR_GATE_a_guard].count;
+            work.gates[i].ticks+=output.costs[i-KNTWR_GATE_a_guard].ticks;
+        }
         work.roster += output.rosterCount;
         work.turnClips += output.turnClips;
         work.mountedQueries += output.mountedQueries;
@@ -4756,6 +5023,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
                 ++stagePaths[KNTWR_PATH_released];
             }
         }
+        for (U target : output.disarmed) --D(target+0x474);
         for (const auto& p : output.pairs) {
             const U engagement = D(job.streams.model + 0xc8);
             using Check = B(__thiscall*)(U,U,U);
@@ -4850,8 +5118,18 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             } else pendingReason = job.items[i].timerBytes;
         }
         const bool linkedBegin = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
+        U gate = KNTWR_GATE_COUNT;
         if (classifiedHere && job.items[i].rejection == KNTWR_TAIL_node_1333e3c &&
-            Byte(a+0x35b)==1 && !Byte(a+0x35c)) ++work.ordered[KNTWR_ORDERED_attack_fallbacks].count;
+            Byte(a+0x35b)==1 && !Byte(a+0x35c)) {
+            ++work.ordered[KNTWR_ORDERED_attack_fallbacks].count;
+            gate = AttackGate(a,delta,pending);
+        } else if (classifiedHere && job.items[i].rejection == KNTWR_TAIL_driver_secondary) {
+            gate = SecondaryGate(a,delta);
+        } else if (classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin_13472a4_route) {
+            gate = RouteGate(a);
+            work.gates[KNTWR_GATE_route_requests].count += D(a+0x39c)!=0;
+            work.gates[KNTWR_GATE_route_subjects].count += D(a+0x3bc)!=0;
+        }
         U ordered = KNTWR_ORDERED_COUNT, transition = KNTWR_ORDERED_COUNT;
         if (orderedTiming && classifiedHere) {
             if (job.items[i].rejection == KNTWR_TAIL_node_1333e3c)
@@ -4890,6 +5168,8 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             const U kind = melee ? KNTWR_PATH_watch_melee : table == 0x1348f7c ? KNTWR_PATH_watch_follow :
                 table == 0x1348640 ? KNTWR_PATH_watch_fire : table == 0x1348e5c ? KNTWR_PATH_watch_move : KNTWR_PATH_watch_other;
             if (kind == KNTWR_PATH_watch_other) stagePaths[KNTWR_PATH_begin_va] = table;
+            gate = melee ? KNTWR_GATE_begin_attack : kind==KNTWR_PATH_watch_fire ? KNTWR_GATE_begin_fire :
+                kind==KNTWR_PATH_watch_follow ? KNTWR_GATE_begin_follow : KNTWR_GATE_begin_other;
             const auto begin = Qpc(), uses = workerTotals.uses;
             if (kind == KNTWR_PATH_watch_fire && fireSafe && job.items[i].search > FireIndex) {
                 const bool consumed = FireWatcher(a,delta,step,byChunk[i/Chunk],job.items[i].search - FireIndex);
@@ -4979,6 +5259,10 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         auto& actual = work.serial[classifiedHere ? job.items[i].rejection : U(KNTWR_TAIL_REASON_COUNT)];
         ++actual.count;
         actual.ticks += end - before;
+        if (gate != KNTWR_GATE_COUNT) {
+            ++work.gates[gate].count;
+            work.gates[gate].ticks += end-before;
+        }
         if (ordered != KNTWR_ORDERED_COUNT) {
             ++work.ordered[ordered].count;
             work.ordered[ordered].ticks += end - before;
@@ -5292,6 +5576,7 @@ void Reset() {
     std::memset(windows, 0, sizeof(windows));
     std::memset(orderedTotals, 0, sizeof(orderedTotals));
     std::memset(recovery, 0, sizeof(recovery));
+    std::memset(gateTotals, 0, sizeof(gateTotals));
     wchar_t timing[2];
     orderedTiming = GetEnvironmentVariableW(L"KNTWR_SOLDIER_ORDERED",timing,2) == 1 && timing[0] == L'1';
     disabled = GetEnvironmentVariableW(L"KNTWR_SOLDIER_DISABLE",timing,2)==1 ? wcstoul(timing,nullptr,16) : 0;
@@ -5315,7 +5600,7 @@ void Reset() {
 }
 void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWords, volatile U* batchWords,
               volatile U* compactWords, volatile U* meleeWords, volatile U* pathWords, volatile U* burstWords,
-              volatile U* windowWords, volatile U* orderedWords, volatile U* recoveryWords) {
+              volatile U* windowWords, volatile U* orderedWords, volatile U* recoveryWords, volatile U* gateWords) {
     AcquireSRWLockShared(&lock);
     const auto write64 = [&](uint64_t value) {
         *words++ = static_cast<U>(value);
@@ -5370,6 +5655,11 @@ void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWord
         *recoveryWords++ = row.lostFallbacks;
         *recoveryWords++ = row.releaseUses;
         *recoveryWords++ = row.releaseFallbacks;
+    }
+    words = gateWords;
+    for (const auto& row : gateTotals) for (const auto& part : row) {
+        write64(part.count);
+        write64(part.ticks ? part.ticks * 1000000 / frequency : 0);
     }
     ReleaseSRWLockShared(&lock);
 }

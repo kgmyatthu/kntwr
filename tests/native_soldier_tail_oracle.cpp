@@ -20,8 +20,9 @@ struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U paths[KNTWR_SOLDIER_PATH_WORDS], bursts[KNTWR_SOLDIER_BURST_WORDS];
     U windows[KNTWR_SOLDIER_WINDOW_WORDS], ordered[KNTWR_SOLDIER_ORDERED_WORDS];
     U recovery[KNTWR_SOLDIER_RECOVERY_WORDS];
+    U gates[KNTWR_SOLDIER_GATE_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery, gates);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -98,6 +99,15 @@ void Run(U count) {
         if (i % 11 == 2) {
             Put(a, 0x43c, 6.f);
             Put(a, 0x438, 0x10u);
+            if (i != count-4) { // reserve the stance-D actor's original controller below
+                Put(a, 0x438, 0x110u | (i&1 ? 0x200u : 0));
+                Put(a, 0xf8, A(At(0x1454168 + 4*(i%13))));
+                Put(a, 0x114, 0x01010101u); a[0x119]=1; Put(a,0x134,7u);
+                if (i%3) {
+                    a[0x13c]=a[0x1a8]=1;
+                    if (i%3==1) std::memcpy(a+0x160,a+0x424,20);
+                }
+            }
             Put(actors[i].timer, 8, 0.f); Put(actors[i].timer, 12, 0.f);
             Put(actors[i].timer, 0x10, .0625f); Put(actors[i].timer, 0x18, .03125f);
         }
@@ -850,6 +860,41 @@ void LinkedBegins() {
         }
         std::memset(lookup,0,sizeof(lookup));
         prior[0] = firstRoot;
+        phase = "13472A4 controller submits a direct route with a live request";
+        const auto route = [&] {
+            prepare();
+            for (U i=0;i<n;++i) {
+                auto* a=actors[i].a;
+                Put(a,0x2d4,A(At(0x13472a4))); Put(a,0x308,4u); Put(a,0x30c,4u);
+                Put(a,0x318,0x3456u); a[0x31a]=i&1; a[0x31b]=(i>>1)&1;
+                a[0x31c]=0; a[0x619]=a[0x118]=1;
+                Put(a,0x110,1u); Put(a,0x328,0u);
+                Put(a,0x39c,A(&prior[0]));
+            }
+            prior[0][2]=n+1;
+        };
+        route();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+        const auto routed = actors;
+        const auto liveRequests = fresh;
+        assert(Get<U>(paths,0x708)==n && Get<U>(paths,0x6f8)==n);
+        for (U workers : {1u,3u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
+            route();
+            StartPool(workers);
+            kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,flags,A(At(0x553420)),nullptr,nullptr,false);
+            kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+            Stats words{}; words.Read();
+            assert(words.gates[4*KNTWR_GATE_route_uses]==(flags?0:n));
+            assert(Get<U>(paths,0x708)==n && Get<U>(paths,0x6f8)==n && fresh==liveRequests);
+            for (U i=0;i<n;++i) {
+                auto* a=actors[i].a;
+                for (U pad : {0x16eu,0x432u,0x409u,0x415u,0x421u})
+                    std::memcpy(a+pad,routed[i].a+pad,pad==0x415?1:pad==0x409||pad==0x421?3:2);
+                CompareBytes(&routed[i],&actors[i],sizeof(Actor),phase);
+            }
+            assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+        }
+        prior[0]=firstRoot;
         phase = "one shared root, alternating children and unlinked first submissions";
         for (U workers : {1u, 3u}) {
             prepare();
@@ -1285,6 +1330,53 @@ void Draws() {
     }
 }
 
+void Secondary() {
+    phase = "simultaneous watcher completion releases shared paths into idle";
+    U entries[DrawCount], request[0x70/4]{}, list[0x268/4]{};
+    U table[7*0x49*5]{}, seed=0x76432501;
+    Put(list,0x260,DrawCount); Put(list,0x264,A(entries));
+    request[1]=A(world->root.data());
+    DWORD old;
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READWRITE,&old));
+    std::vector<U> rows(0x360*6);
+    Put(world->db,0x2c,A(rows.data()));
+    for (U i=0;i<DrawCount;++i) {
+        auto& man=drawing[i];
+        Init(man.actor,i);
+        auto* a=man.actor.a;
+        entries[i]=A(a);
+        a[0x30]=a[0x619]=1;
+        Put(a,0x3bc,0u); Put(a,0x3e0,0u);
+        if (!(i&1)) Put(a,0x39c,A(request));
+        Put(a,0x45c,A(world->root.data())); Put(a,0x21c,A(table));
+        Put(a,0x464,16u); Put(a,0x46c,A(man.weights));
+    }
+    const std::vector<DrawingActor> initial(drawing,drawing+DrawCount);
+    const auto prepare = [&] {
+        request[2]=DrawCount;
+        std::memcpy(drawing,initial.data(),sizeof drawing);
+        Put(world->model.data(),0x50,seed);
+        ResetFp();
+    };
+    prepare();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+    const std::vector<DrawingActor> expected(drawing,drawing+DrawCount);
+    assert(request[2]==DrawCount/2 && Get<U>(drawing[0].actor.a,0x22c)==A(At(0x133405c)));
+    for (U workers : {1u,3u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
+        prepare();
+        StartPool(workers);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,flags,A(At(0x553420)),nullptr,nullptr,false);
+        kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+        Stats stats{}; stats.Read();
+        assert(request[2]==DrawCount/2 && stats.gates[4*KNTWR_GATE_secondary_uses]==(flags?0:DrawCount));
+        for (U i=0;i<DrawCount;++i) {
+            Put(drawing[i].actor.a,0x248,Get<U>(expected[i].actor.a,0x248));
+            CompareBytes(&expected[i],&drawing[i],sizeof(DrawingActor),phase);
+        }
+        assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+    }
+    assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
+}
 void __fastcall FinishCombatInit(void*, void*) {
     // Earlier native row completes a static which was cold at stage entry.
     Put(At(0x14def78),0,0x80000000u);
@@ -1465,7 +1557,7 @@ void FireVolley() {
     phase = "formation submits a clear or obstructed order";
     constexpr U formations = 257;
     std::vector<LargeActor> groups(formations);
-    U rows[]{0x20,0x14,0, 0x20000,0x12,0, 0x40,0x14,0}, table[]{A(rows),3};
+    U rows[]{0x20,0x14,0, 0x10000,0x10,0, 0x20000,0x12,0, 0x40,0x14,0}, table[]{A(rows),4};
     U members[formations+1], army[0x268/4]{};
     Actor infantry{};
     Init(infantry,formations);
@@ -1474,13 +1566,16 @@ void FireVolley() {
     Put(army,0x260,formations+1); Put(army,0x264,A(members));
     for (U i=0;i<formations;++i) {
         Init(groups[i].base,i);
+        // Offsets +700..73F hold the group's mount and frame, not a timer.
+        std::memset(groups[i].base.timer,0,sizeof groups[i].base.timer);
         auto* a=groups[i].base.a;
         members[i]=A(a);
         Put(a,0,A(At(0x13394c0))); Put(a,0x518,0u);
         a[0x30]=a[0xb4]=a[0x6ac]=1;
         Put(a,0x48,10.f); Put(a,0x6b0,10.f); Put(a,0x6b4,4.5f); Put(a,0x6b8,26.f);
         Put(a,0x6dc,A(table)); Put(a,0x6e0,0x20u); Put(a,0x6e4,0x20u);
-        Put(a,0x6e8,0x20060u); Put(a,0x6ec,0x20060u); Put(a,0x6f0,0x20000u);
+        Put<W16>(a,0x64,0); // 6CFED0: already facing the target, then the actual ray
+        Put(a,0x6e8,0x30060u); Put(a,0x6ec,0x30060u); Put(a,0x6f0,0x30000u);
         if (i&1) Put(a,0x44,1u);
         else Put(a,0x1f0,0u);
     }
@@ -1488,8 +1583,8 @@ void FireVolley() {
     ResetFp();
     reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(army);
     const auto submitted = groups;
-    assert(Get<U>(groups[0].base.a,0x494)==A(entry) && Get<U>(groups[0].base.a,0x6ec)==0x20040);
-    assert(!Get<U>(groups[1].base.a,0x494) && Get<U>(groups[1].base.a,0x6e0)==0x20060);
+    assert(Get<U>(groups[0].base.a,0x494)==A(entry) && Get<U>(groups[0].base.a,0x6ec)==0x30040);
+    assert(!Get<U>(groups[1].base.a,0x494) && Get<U>(groups[1].base.a,0x6e0)==0x30060);
     // Neither a retained blocker nor an already acknowledged order is a
     // fresh 6D6577 ray. Both still take the complete native order update.
     reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(army);
@@ -1503,11 +1598,14 @@ void FireVolley() {
         kntwr_soldier_tail::Run(A(army),delta,A(&pool),false);
         Stats stats{}; stats.Read();
         assert(stats.ordered[4*KNTWR_ORDERED_formation_uses]==(flags ? 0 : formations));
+        assert(stats.gates[4*KNTWR_GATE_formation_turn]==(flags ? 0 : formations));
         for (U i=0;i<formations;++i) CompareBytes(&submitted[i],&groups[i],sizeof(LargeActor),phase);
         kntwr_soldier_tail::Run(A(army),delta,A(&pool),false);
         Stats again{}; again.Read();
         assert(again.ordered[4*KNTWR_ORDERED_formation_uses]==stats.ordered[4*KNTWR_ORDERED_formation_uses]);
-        assert(again.ordered[4*KNTWR_ORDERED_formation_fallbacks]==stats.ordered[4*KNTWR_ORDERED_formation_fallbacks]+formations);
+        assert(again.ordered[4*KNTWR_ORDERED_formation_fallbacks]==stats.ordered[4*KNTWR_ORDERED_formation_fallbacks]+(formations+1)/2);
+        assert(again.gates[4*KNTWR_GATE_formation_cached]==(formations+1)/2);
+        assert(again.gates[4*KNTWR_GATE_formation_done]==formations/2);
         for (U i=0;i<formations;++i) CompareBytes(&retained[i],&groups[i],sizeof(LargeActor),"retained formation order");
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
     }
@@ -2184,8 +2282,7 @@ void Combat() {
         Stats stats{};
         stats.Read();
         const U* row = stats.watcher + KNTWR_SOLDIER_COMMIT_BASE;
-        assert(row[2*KNTWR_COMMIT_watcher_melee] == n && row[2*KNTWR_COMMIT_watcher_uses] == n);
-        assert(row[2*KNTWR_COMMIT_tracker_samples] == (n+15)/16 && row[2*KNTWR_COMMIT_approach_empty] == n);
+        assert(stats.ordered[4*KNTWR_ORDERED_attack_uses]==n && !row[2*KNTWR_COMMIT_watcher_melee]);
         for (U i = 0; i < n; ++i) CompareBytes(&installed[i], &actors[i], sizeof(Actor), phase);
         assert(ntw_pool_shutdown(&pool) == NTW_POOL_OK);
     }
@@ -2198,6 +2295,11 @@ void Combat() {
             Put(a,0x22c,A(At(0x1333e3c))); Put(a,0x284,A(targets[1].a));
             Put(a,0x288,22u); Put(a,0x238,77u); Put(a,0x2e8,8u);
             Put(a,0x248,2u); a[0x35d]=B(i&1);
+            if (i&1) Put(a,0x224,0xcu); // 671B21 resets the phase before installation
+            if (i&2) Put(a,0x2dc,A(a+0x228));
+            if (i&4) {
+                Put(a,0x1d8,4u); Put(a,0x21c,A(transitions.data())); Put(a,0x218,A(animations));
+            }
         }
     };
     Put(At(0x1333e44),0,A(At(0x66d750)));
@@ -2214,6 +2316,30 @@ void Combat() {
         assert(stats.ordered[4*KNTWR_ORDERED_attack_uses]==(flags ? 0 : n));
         assert(!Get<U>(targets[1].a,0x474));
         for (U i=0;i<n;++i) CompareBytes(&replaced[i],&actors[i],sizeof(Actor),phase);
+        assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+    }
+    phase="pending stop supersedes an attack and releases its target";
+    const auto disarm=[&] {
+        replace();
+        for (U i=0;i<n;++i) {
+            auto* a=actors[i].a;
+            Put(a,0x2d4,A(At(i&1?0x1349250:0x1349298)));
+            Put(a,0x224,0u); Put(a,0x1d8,9u); Put(a,0x2f4,9u);
+            a[0x619]=1;
+        }
+    };
+    disarm();
+    reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(combatManager);
+    const auto disarmed=actors;
+    assert(!Get<U>(targets[1].a,0x474));
+    for (U workers : {1u,3u}) for (U flags : {0u,KNTWR_NO_SOLDIER_COMPACT}) {
+        disarm(); StartPool(workers);
+        kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,flags,A(At(0x553420)),nullptr,&depth,false);
+        kntwr_soldier_tail::Run(A(combatManager),delta,A(&pool),false);
+        Stats stats{}; stats.Read();
+        assert(stats.ordered[4*KNTWR_ORDERED_attack_uses]==(flags ? 0 : n));
+        assert(!Get<U>(targets[1].a,0x474));
+        for (U i=0;i<n;++i) CompareBytes(&disarmed[i],&actors[i],sizeof(Actor),phase);
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
     }
     links[0][5] = second;
@@ -2314,7 +2440,7 @@ int main(int argc, char** argv) {
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
     if (combat) { Combat(); FireVolley(); std::puts("PASS combat node and fire volley, 1 and 3 workers"); return 0; }
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); SpanChanges(); FormationMembers(); LinkedBegins();
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); Secondary(); SpanChanges(); FormationMembers(); LinkedBegins();
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

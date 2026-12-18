@@ -804,11 +804,21 @@ inline U __cdecl EndOrders(U data) {
 // 584EF4..F8 used to load the generator into ESI and set ECX=EDI.
 // The virtual call still receives its four original stack arguments.
 inline __declspec(naked) void FirstGenerator() {
-    using kntwr_army_queue_slots::FirstSlots;
+    using kntwr_army_settled::FirstSlots;
     __asm {
         mov ecx,edi
         mov edx,[esp+0x100]
         jmp FirstSlots
+    }
+}
+inline U cacheAssignment;
+inline __declspec(naked) void CrossingEntry() {
+    using kntwr_army_settled::Threshold;
+    __asm {
+        lea edx,[esp+4]
+        call Threshold
+        mov ecx,edi
+        jmp dword ptr [cacheAssignment]
     }
 }
 inline void BindOrders(const Body& r2) {
@@ -823,6 +833,10 @@ inline void BindOrders(const Body& r2) {
                    0x58537Fu,0x585482u,0x58551Eu,0x58554Eu,0x585613u,0x58565Au,0x5856A5u,0x5856F2u})
         b.Redirect(site,b.Target(site));
     submit = b.Target(0x585602);
+    if (samples::bursts) {
+        cacheAssignment=b.Target(0x585269);
+        b.Redirect(0x585269,reinterpret_cast<U>(&CrossingEntry));
+    }
     b.copy[0x584EF4-0x584E10]=0xBE;
     const U first=reinterpret_cast<U>(&FirstGenerator);
     memcpy(b.copy+(0x584EF5-0x584E10),&first,4);
@@ -1175,10 +1189,36 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
     using samples::D;
     const auto* j=samples::FindUnit(unit);
     if (j && j->flankSide && samples::CurrentEnemies(j->candidates,unit) &&
-        (!Ally || samples::CurrentAllies(j->candidates)) && samples::CurrentGeometry(j->candidates,Ally)) {
+        (!Ally || samples::CurrentAllies(j->candidates))) {
         const auto& c=j->candidates;
         const U n=Ally ? c.allySize : c.header[0];
         const U* units=Ally ? c.allyRoster : c.original;
+        // Validation previously walked the whole roster, then walked it
+        // again to emit the result (or called the stock scan on any motion).
+        // With enough output space, consume the live distances directly.
+        // No fallback after the first virtual ID read.
+        auto id=[](U u) { return reinterpret_cast<U (__thiscall*)(U)>(D(D(u+0x10)))(u+0x10); };
+        if (samples::bursts && n<=samples::resultCapacity) {
+            float own[3];
+            const auto* center=samples::Center(c.formation,own);
+            const float reach=samples::F(c.formation+0x670)+radius;
+            U count=0;
+            for (U i=0;i<n;++i) {
+                if constexpr (Ally) {
+                    const U mine=id(unit);
+                    if (mine==id(units[i])) continue;
+                }
+                const U form=D(units[i]+0xADC);
+                float peer[3];
+                const auto* p=D(form+0x6EC) ? samples::Center(form,peer) : reinterpret_cast<const float*>(form+0x6DC);
+                const float dx=p[0]-center[0],dz=p[2]-center[2],r=reach+samples::F(form+0x670);
+                if (r*r>dx*dx+dz*dz) out[count++]=units[i];
+            }
+            out[samples::resultCapacity]=count;
+            samples::Note(samples::Decay);
+            return reinterpret_cast<U>(out);
+        }
+        if (!samples::CurrentGeometry(c,Ally)) goto native;
         const float* dist=Ally ? c.allyD2 : c.enemyD2;
         const float* radii=Ally ? c.allyRadius : c.enemyRadius;
         float temp[3];
@@ -1195,7 +1235,6 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
             }
         }
         if (fits && !memcmp(p,&c.x,4) && !memcmp(p+2,&c.z,4)) {
-            auto id=[](U u) { return reinterpret_cast<U (__thiscall*)(U)>(samples::D(samples::D(u+0x10)))(u+0x10); };
             U count=0;
             for (U i=0;i<n;++i) {
                 if constexpr (Ally) {
@@ -1210,6 +1249,7 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
             return reinterpret_cast<U>(out);
         }
     }
+native:
     samples::Note(samples::DecayMiss);
     const U fallback=nativeLists ? nativeLists->entries[Ally ? KNTWR_CLONE_NEIGHBOR_6C9E40 : KNTWR_CLONE_NEIGHBOR_701310]
                                  : imageDelta+(Ally ? 0x6C9E40 : 0x701310);

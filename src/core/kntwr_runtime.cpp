@@ -5228,7 +5228,7 @@ void SnapshotBrainRow() {
                                      kntwr_state.soldier_compact_words,kntwr_state.soldier_melee_words,
                                      kntwr_state.soldier_path_words,kntwr_state.soldier_burst_words,
                                      kntwr_state.soldier_window_words,kntwr_state.soldier_ordered_words,
-                                     kntwr_state.soldier_recovery_words);
+                                     kntwr_state.soldier_recovery_words,kntwr_state.soldier_gate_words);
         kntwr_soldier_tail::NodeSnapshot(kntwr_state.soldier_node_words);
     }
     U* row=const_cast<U*>(kntwr_state.brain_s0_words);
@@ -5287,6 +5287,9 @@ void SnapshotArmySolver() {
     static_assert(_countof(kntwr_army_samples::lazyWords)==KNTWR_ARMY_LAZY_WORDS);
     for (U i=0;i<KNTWR_ARMY_LAZY_WORDS;++i)
         kntwr_state.army_lazy_words[i]=kntwr_army_samples::lazyWords[i].load(std::memory_order_relaxed);
+    static_assert(_countof(kntwr_army_samples::burstWords)==KNTWR_ARMY_BURST_WORDS);
+    for (U i=0;i<KNTWR_ARMY_BURST_WORDS;++i)
+        kntwr_state.army_burst_words[i]=kntwr_army_samples::burstWords[i].load(std::memory_order_relaxed);
     U words[KNTWR_ARMY_SOLVER_WORDS];
     if(config.army_solver_flags&KNTWR_FORMATION_RANK_FLAGS) {
         const U sequence=rankSnapshotSequence.load(std::memory_order_acquire);
@@ -6064,6 +6067,8 @@ bool StartModules() {
     kntwr_army_samples::farMoves=kntwr_army_samples::ringMoves && !(config.army_solver_flags&KNTWR_NO_ARMY_FAR_MOVES);
     kntwr_army_samples::lazyMoves=kntwr_army_samples::ringMoves && kntwr_army_samples::batch &&
         !(config.army_solver_flags&KNTWR_NO_ARMY_LAZY_MOVES);
+    kntwr_army_samples::bursts=samples && slots && (config.va_watch_flags&KNTWR_ARMY_SOLVER_MEMO) &&
+        !(config.army_solver_flags&(KNTWR_NO_ARMY_SETTLED|KNTWR_NO_ARMY_BURSTS));
     kntwr_army_queue_slots::solverRows={samples && !(config.army_solver_flags&KNTWR_NO_ARMY_ROWS) ?
         &ntw_pool_dispatch : nullptr,Address(&pool)};
     if(timed || slots || samples) {
@@ -7307,6 +7312,7 @@ bool Activate(const World& candidate) {
     for (U i=0;i<KNTWR_SOLDIER_WINDOW_WORDS;++i) kntwr_state.soldier_window_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_ORDERED_WORDS;++i) kntwr_state.soldier_ordered_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_RECOVERY_WORDS;++i) kntwr_state.soldier_recovery_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_GATE_WORDS;++i) kntwr_state.soldier_gate_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;
@@ -8314,6 +8320,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_SOLDIER_WINDOW_WORDS;++i) kntwr_state.soldier_window_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_ORDERED_WORDS;++i) kntwr_state.soldier_ordered_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_RECOVERY_WORDS;++i) kntwr_state.soldier_recovery_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_GATE_WORDS;++i) kntwr_state.soldier_gate_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;

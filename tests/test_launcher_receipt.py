@@ -371,6 +371,7 @@ def main():
                 assert receipt['soldier_ordered']['2502-4001']['driver_phase'] == dict(steps=7 << 32, us=91)
                 assert receipt['soldier_ordered']['2502-4001']['lost_uses'] == 43
                 assert receipt['soldier_ordered']['4002+']['release_fallbacks'] == 12
+                assert receipt['soldier_gates']['2502-4001']['attack_order'] == dict(steps=3 << 32, us=73)
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
@@ -442,6 +443,8 @@ def main():
                 assert summaries['terminal_slots']['uses']==20 and summaries['flank_lists']['uses']==18
                 assert summaries['slow_ticks'][0]['forced_ring']==5 and summaries['slow_ticks'][0]['far_published']==2
                 assert summaries['lazy_moves']['uses']==6 and summaries['lazy_moves']['fallbacks']==1
+                burst=summaries['burst_batches']
+                assert burst['uses']==20 and burst['implicit']['uses']==16 and burst['crossing']['stale']==7 and burst['missing']['other']==3
                 assert summaries['slow_ticks'][0]['owner_cache']==2 and summaries['slow_ticks'][0]['published_command']==6
                 assert summaries['destinations']['late']==45 and summaries['destinations']['build_failed']['roles']==39
                 assert summaries['settled_sources']['unit_used']==99 and summaries['settled_sources']['missing_other']==85

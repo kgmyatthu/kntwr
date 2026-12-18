@@ -157,7 +157,46 @@ inline bool Terrain(Job& j,U height) {
     j.input.terrain = &h;
     return true;
 }
-inline bool Project(Job& j, U f, U cmd) {
+// 550A10 installs the ring order's multiplier *before* 584E2D reads
+// 565030. Use the unscaled getter and preserve the x87 product until
+// the final store. The patched type-2 width governor uses the new width.
+inline float InitialSpeed(U f,U type,U ring,U width) {
+    const auto get=reinterpret_cast<float (__thiscall*)(U,U,U)>(delta+0x565030);
+    if (!ring) return get(f,type,0);
+    const U owner=D(f+0x510),info=D(owner+0x2C);
+    const float raw=get(f,type,1),scale=kntwr_army_samples::F(ring+0x5C);
+    const float multiplier=kntwr_army_samples::F(f+0x2780);
+    const float w=info && D(info+0x1C)==2 ? kntwr_army_samples::F(width) : 0.f;
+    const float start=20.f, span=400.f, floorFactor=.65f;
+    float result;
+    const bool primary=D(owner+0xADC)==f;
+    const bool taper=w>20 && w<160, floor=w>=160;
+    __asm {
+        fld raw
+        cmp primary,0
+        je governor
+        fmul scale
+        fmul multiplier
+    governor:
+        cmp floor,0
+        je ramp
+        fmul floorFactor
+        jmp done
+    ramp:
+        cmp taper,0
+        je done
+        fld w
+        fsub start
+        fdiv span
+        fld1
+        fsubrp st(1),st(0)
+        fmulp st(1),st(0)
+    done:
+        fstp result
+    }
+    return result;
+}
+inline bool Project(Job& j, U f, U cmd,U ring=0) {
     const U n = D(f + 0x18), layout = D(f + 0x628), path = D(cmd + 0x18);
     if (!n || n > ntw_solver::kMaxM || !layout || !path || D(cmd + 4) != f || !D(cmd + 0x34)) return false;
     const U gen = D(D(layout) + 0x24);
@@ -197,7 +236,7 @@ inline bool Project(Job& j, U f, U cmd) {
         // 51A8F4 → 584E91. The first request uses index zero directly;
         // 572B00 only clamps the selected index after these slots exist.
         if (!D(j.man+0x1E8)) return false;
-        const float speed=reinterpret_cast<float (__thiscall*)(U,U,U)>(delta+0x565030)(f,copy[9],0);
+        const float speed=InitialSpeed(f,copy[9],ring,path+0x54);
         float distance[2];
         reinterpret_cast<void (__thiscall*)(U*,float*,float)>(delta+0x54C650)(copy,distance,speed);
         reinterpret_cast<void (__thiscall*)(U*,float,U)>(delta+0x7F0790)(j.cursor,distance[0],j.mode || !copy[10]);
@@ -429,12 +468,15 @@ inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U 
 }
 // 51A729..51A8CE: project the destination rectangle onto the final
 // segment. Only an existing, completed action can supply these inputs.
-inline bool InitialCrossing(const Job& j) {
+struct Crossing {
+    U index, man, id, limit, x, z;
+};
+inline bool InitialCrossing(const Job& j,Crossing* proof=nullptr) {
     namespace sm=kntwr_army_samples;
     const U route=D(j.path+0x80);
     if (!j.mode || !route || route!=j.cursor[0] || D(route+8) || D(j.path+0x50) ||
         D(D(j.layout)+8)!=delta+0x63A850 || D(D(j.layout)+0x10)!=delta+0x642D00) return false;
-    if (sm::F(reinterpret_cast<U>(j.cursor+1))>=1.f) return true;
+    if (!proof && sm::F(reinterpret_cast<U>(j.cursor+1))>=1.f) return true;
     const U angle=*reinterpret_cast<const uint16_t*>(j.command+0x42);
     const auto* a=reinterpret_cast<const float*>(delta+0x176CFF8+8*angle);
     const float width=j.input.f;
@@ -446,9 +488,20 @@ inline bool InitialCrossing(const Job& j) {
     reinterpret_cast<void (__thiscall*)(float*,float*,float*,float*)>(delta+0x550EC0)(box,dir,point,extent);
     const float x=sm::F(route+0x8C),z=sm::F(route+0x90);
     const float limit=(point[0]-x)*dir[0]+(point[1]-z)*dir[1];
-    if (limit>reinterpret_cast<float (__thiscall*)(U)>(delta+0x7FE8A0)(route)) return true;
-    for (U i=0;i<j.input.men;++i)
-        if ((j.slots[i].worldZ-z)*dir[1]+(j.slots[i].worldX-x)*dir[0]>=limit) return true;
+    const bool all=sm::F(reinterpret_cast<U>(j.cursor+1))>=1.f ||
+        limit>reinterpret_cast<float (__thiscall*)(U)>(delta+0x7FE8A0)(route);
+    for (U i=0;i<j.input.men;++i) {
+        if (!all && !((j.slots[i].worldZ-z)*dir[1]+(j.slots[i].worldX-x)*dir[0]>=limit)) continue;
+        if (proof) {
+            proof->index=i;
+            proof->man=D(D(j.formation+0x1C)+4*i);
+            proof->id=D(proof->man+0x1F4);
+            memcpy(&proof->limit,&limit,4);
+            memcpy(&proof->x,&j.slots[i].worldX,4);
+            memcpy(&proof->z,&j.slots[i].worldZ,4);
+        }
+        return true;
+    }
     return false;
 }
 // Evaluate the first 585269 branch, not mere proximity. R2's single

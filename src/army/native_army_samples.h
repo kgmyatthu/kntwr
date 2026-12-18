@@ -54,6 +54,12 @@ inline bool destinations;
 inline bool ringMoves;
 inline bool farMoves;
 inline bool lazyMoves;
+inline bool bursts;
+enum Burst : U { Multi, Single, PeakLanes, ImplicitPrepared, ImplicitUsed, ImplicitMiss,
+    ApproachBuilt, ApproachUsed, ApproachMiss, CrossingPrepared, CrossingUsed, CrossingMiss, CrossingUnused,
+    CrossingStale, NativePath, NativeR2, NativeLayout, NativeOther, BurstWords };
+inline std::atomic<U> burstWords[BurstWords];
+inline void CountBurst(Burst k) { burstWords[k].fetch_add(1,std::memory_order_relaxed); }
 enum Lazy : U { LazyDue, LazySelected, LazyReady, LazyPrepared, LazyPublished, LazyReadyPublished,
     LazyMiss, LazyUnused, LazyWords };
 constexpr U originStride=7;
@@ -421,7 +427,8 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     cost={};
     insideUnit=jointSeed=settled=false;
-    destinations=issue=ringMoves=farMoves=lazyMoves=false;
+    destinations=issue=ringMoves=farMoves=lazyMoves=bursts=false;
+    for (auto& w:burstWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:farWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:lazyWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:ringWords) w.store(0,std::memory_order_relaxed);
