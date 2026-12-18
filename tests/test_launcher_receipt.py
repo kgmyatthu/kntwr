@@ -78,6 +78,13 @@ def main():
                 subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
         subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
         probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        solo = json.loads(Path(str(paths[0]) + '.solo').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        assert solo['requested'] == ['effect-erase'] and solo['requested_mask'] == 0x800000
+        assert solo['effect_erase'] == dict(requested=True, have_status=False, installed=None)
+        assert 'effect-erase' not in probe['requested'] and not probe['requested_mask'] & 0x800000
+        assert 'effect_erase_words' not in probe['last_status']
+        assert probe['effect_erase'] == dict(requested=False, have_status=True, version=0, installed=False,
+                                             large_attempts=0, uses=0, refusals=0, shifted_words=0, last_refusal=0)
         clocks = probe['tick_clocks']
         assert clocks['totals']['ticks'] == 65 and clocks['median_cycles_per_us'] == 2000
         assert clocks['off_cpu_excess_us'] == sum(range(33, 65)) * 1000
@@ -166,6 +173,11 @@ def main():
                 cloth_calls=40, reused_uploads=30, native_fill_requests=10, unsupported_calls=2,
                 invalidated_renderers=3, failures=4, bytes_avoided=(2 << 32) + 17, last_refusal=0)
             assert receipt['last_status']['cloth_stream_words'] == [1, 1 - flags, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0]
+            assert 'effect-erase' in receipt['requested'] and receipt['requested_mask'] & 0x800000
+            assert receipt['effect_erase'] == dict(
+                requested=True, have_status=True, version=1, installed=not flags,
+                large_attempts=47, uses=45, refusals=2, shifted_words=(3 << 32) + 13, last_refusal=13)
+            assert receipt['last_status']['effect_erase_words'] == [1, 1 - flags, 47, 45, 2, 13, 3, 13]
             check_brain_stage(receipt, bool(flags), bool(status))
             phases = receipt['collide']['phases']
             assert phases['dense_redistribution'] is (not flags) and phases['validation_workers'] is (not flags)

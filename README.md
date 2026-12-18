@@ -86,6 +86,18 @@ the average frame time went from 31.7 ms to 28.5 ms (p95 39.6 → 35.7 ms, about
 reuse were equal for all 1,283 common records. This is a single fixture, not a cross-machine or battle-wide result, and
 the 13 ms frame target is not reached.
 
+### Frame checkpoint: effect erase
+
+Large effect-list erases avoid repeatedly recalculating the copy boundary. Every erase still shifts its remaining
+pointers immediately, and native callbacks and destruction keep their original order. It applies only when the remaining
+suffix is at least 1,024 pointers; shorter suffixes use the stock path. It is on by default with `--features all`;
+`--no-effect-erase` turns it off, and the receipt counts large-shift attempts, uses and refusals. On one
+matched pair of runs (one machine, one view, ticks 1002–1250, measured separately from the cloth pair) the average frame
+time went from 28.6 ms to 27.7 ms (p95 35.8 → 34.7 ms, p99 39.2 → 37.7 ms, about 3.1% lower). Tick digests with and
+without it were equal for all 1,284 common records of that fixture; this is not proof for every battle. The two
+checkpoints were measured in separate captures, so their gains are not added into a combined figure, and the 13 ms
+frame target is still not reached.
+
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
 required release hook resident, including after an interrupted world load. Even a refused Stop disables new private

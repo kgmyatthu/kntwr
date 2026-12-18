@@ -49,7 +49,7 @@ int wmain(int argc, wchar_t **argv)
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_NARROW_STORES) || (loco_flags_from(&g_run.opt) & KNTWR_LOCO_GRID_FUSION) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
-    if (!(control_mask & KNTWR_CLOTH_STREAM_REUSE)) return 1;
+    if (!(control_mask & KNTWR_CLOTH_STREAM_REUSE) || !(control_mask & KNTWR_EFFECT_ERASE)) return 1;
     if (!(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE)) return 1;
     wchar_t *cloth[] = {L"kntwr", L"--features", L"all", L"--no-cloth-stream-reuse"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
@@ -58,6 +58,16 @@ int wmain(int argc, wchar_t **argv)
     cloth[2] = L"cloth-stream-reuse";
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args(3, cloth, &g_run.opt) || g_run.opt.mask != KNTWR_CLOTH_STREAM_REUSE) return 1;
+    wchar_t *erase[] = {L"kntwr", L"--features", L"effect-erase", L"--no-effect-erase"};
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(1, erase, &g_run.opt) || g_run.opt.mask != (control_mask | KNTWR_SOLDIER_TAIL)) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args((int)_countof(erase), erase, &g_run.opt) != -1) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(3, erase, &g_run.opt) || g_run.opt.mask != KNTWR_EFFECT_ERASE) return 1;
+    g_run.cfg.enabled_mask = g_run.opt.mask;
+    if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.solo", argv[1]) < 0 ||
+        !write_receipt(&g_run, 0)) return 1;
     wchar_t *fixed_inline[] = {L"kntwr", L"--features", L"all", L"--ai-planner-inline"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args((int)_countof(fixed_inline), fixed_inline, &g_run.opt) ||
@@ -74,7 +84,7 @@ int wmain(int argc, wchar_t **argv)
                         L"--unit-order-trace",L"--receipt",argv[2]};
     ZeroMemory(&g_run.opt,sizeof(g_run.opt));
     if (parse_args((int)_countof(trace),trace,&g_run.opt) || !g_run.opt.unit_order_trace ||
-        g_run.opt.army_samples || g_run.opt.army_solver_memo || (g_run.opt.mask & KNTWR_CLOTH_STREAM_REUSE)) return 1;
+        g_run.opt.army_samples || g_run.opt.army_solver_memo || g_run.opt.mask != KNTWR_PROFILE) return 1;
     trace[6] = L"--tick-digest=end";
     ZeroMemory(&g_run.opt,sizeof(g_run.opt));
     if (parse_args((int)_countof(trace),trace,&g_run.opt) || !g_run.opt.tick_digest || !g_run.opt.tick_digest_end) return 1;
@@ -416,6 +426,9 @@ int wmain(int argc, wchar_t **argv)
             s->written=_countof(events);
             if (!order_drain(&g_run.orders)) return 1;
         }
+        g_run.cfg.enabled_mask = g_run.opt.mask;
+        const uint32_t erase_words[] = {1, i == 1, 47, 45, 2, 13, 3, ERROR_INVALID_DATA};
+        memcpy(g_run.last.effect_erase_words, erase_words, sizeof erase_words);
         const uint32_t cloth_words[] = {1, i == 1, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0};
         memcpy(g_run.last.cloth_stream_words, cloth_words, sizeof(cloth_words));
         if (!write_receipt(&g_run, 0)) return 1;
@@ -423,7 +436,7 @@ int wmain(int argc, wchar_t **argv)
             wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe", L"--no-soldier-node", L"--soldier-node-phases",
                                 L"--no-soldier-search-workers", L"--no-soldier-span-cache", L"--no-soldier-linked-prefix",
                                 L"--no-soldier-approach", L"--no-soldier-reuse", L"--no-soldier-leaves", L"--no-soldier-batch",
-                                L"--no-soldier-compact", L"--no-soldier-links"};
+                                L"--no-soldier-compact", L"--no-soldier-links", L"--no-effect-erase"};
             LARGE_INTEGER frequency;
             ZeroMemory(&g_run.opt, sizeof(g_run.opt));
             if (parse_args((int)_countof(probe), probe, &g_run.opt) || !g_run.opt.soldier_tail_probe ||
@@ -457,6 +470,9 @@ int wmain(int argc, wchar_t **argv)
                     append_tick_log(&g_run, &copy);
                 }
             }
+            if (g_run.opt.mask != ((control_mask | KNTWR_SOLDIER_TAIL) & ~KNTWR_EFFECT_ERASE)) return 1;
+            g_run.cfg.enabled_mask = g_run.opt.mask;
+            ZeroMemory(g_run.last.effect_erase_words, sizeof(g_run.last.effect_erase_words));
             if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.probe", argv[i]) < 0 ||
                 !write_receipt(&g_run, 0)) return 1;
         }

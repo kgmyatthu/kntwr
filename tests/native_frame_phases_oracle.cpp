@@ -241,6 +241,41 @@ __declspec(naked) void __cdecl RenderParent(U, U) {
         ret
     }
 }
+void EffectCountFixture() {
+    U owners[3][12]{}, nodes[3], children[17]{};
+    const U sizes[] = {5,17,0};
+    self[0x54/4] = reinterpret_cast<U>(manager);
+    manager[0xc4/4] = 3;
+    manager[0xcc/4] = reinterpret_cast<U>(nodes);
+    for (U i=0; i<3; ++i) {
+        nodes[i] = reinterpret_cast<U>(owners[i]);
+        owners[i][0] = At(0x1426eac);
+        owners[i][0x10/4] = reinterpret_cast<U>(manager);
+        owners[i][0x24/4] = owners[i][0x28/4] = sizes[i];
+        owners[i][0x2c/4] = sizes[i] ? reinterpret_cast<U>(children) : 0;
+    }
+    const auto census = [](U count,U sum=unknown,U largest=unknown) {
+        manager[0xc8/4] = count;
+        reinterpret_cast<Effects>(Slot(p::BulkEffects))(self,manager,0x3f000000,77);
+        Last(p::BulkEffects,count,sum,largest,sum == unknown ? 1 : 0);
+        Check(manager[0xc8/4] == count+1,"effect node count sampled before the unmodified parent call");
+    };
+    census(3,22,17);
+    census(0,0,0);
+    owners[2][0] = At(0x1426f18);
+    census(3); // Never publish a prefix sum for a different owner type.
+    owners[2][0] = At(0x1426eac);
+    owners[1][0x28/4] = 18;
+    census(3); // Exceeds capacity.
+    owners[1][0x28/4] = 17;
+    owners[2][0x10/4] = 0;
+    census(3); // Foreign manager.
+    nodes[2] = 0;
+    census(3);
+    manager[0xc4/4] = 4097;
+    census(4097);
+    manager[0xcc/4] = 0;
+}
 void Shapes() {
     Fixture publish(originals[1],reinterpret_cast<U>(&One)), update(originals[4],reinterpret_cast<U>(&One));
     Fixture display(originals[5],reinterpret_cast<U>(&One)), effects(originals[3],reinterpret_cast<U>(&Two));
@@ -251,9 +286,7 @@ void Shapes() {
         Last(phase,phase == p::EntityPublication ? 106 : unknown);
     }
     Check(self[0x18/4] == 109,"all three bodies executed once");
-    self[0x54/4] = reinterpret_cast<U>(manager); manager[0xc8/4] = 211;
-    reinterpret_cast<Effects>(Slot(p::BulkEffects))(self,manager,0x3f000000,77);
-    Last(p::BulkEffects,211); Check(manager[0xc8/4] == 212,"manager node domain at entry");
+    EffectCountFixture();
     self[0x54/4] = 1;
     reinterpret_cast<Effects>(Slot(p::BulkEffects))(self,manager,0x3f000000,77);
     Last(p::BulkEffects,unknown,unknown,unknown,1);

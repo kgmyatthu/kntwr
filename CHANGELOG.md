@@ -7,6 +7,12 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 - Cloth uploads repeated across render passes in a frame are now reused instead of re-sent; native draws are unchanged.
   On by default with a `--no-cloth-stream-reuse` opt-out and receipt counters. One matched fixture measured about 10%
   lower average frame time (31.7 → 28.5 ms); other scenes and machines are not measured.
+- Large effect-list erases avoid repeatedly recalculating the copy boundary. Every erase still shifts its remaining
+  pointers immediately, and native callbacks and destruction keep their original order. Applies to remaining suffixes
+  of at least 1,024 pointers; shorter suffixes use the stock path. On by default (`--features all`) with a
+  `--no-effect-erase` opt-out and receipt large-shift attempt/use/refusal counters. One separate matched fixture
+  measured about 3.1% lower average frame time (28.6 → 27.7 ms) with equal tick digests over 1,284 common records;
+  the 13 ms target is still not met.
 - 120,000-man large battles: soldier, unit, collision, locomotion and AI stages now do most of their work on the
   worker pool with ordered owner publication. On a 120,253-man replay the tick measured median 62.8 ms, p95 75.8,
   p99 81.8, max 113.5 on efficiency cores (was median 148 ms). Each feature is default-on with a `--no-…` opt-out

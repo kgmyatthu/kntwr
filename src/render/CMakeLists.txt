@@ -10,5 +10,6 @@ kntwr_runtime_sources(
   native_render_diagnostics.cpp
   native_frame_phases.cpp
   native_cloth_stream.cpp
+  native_effect_erase.cpp
   native_snapshot_workers.cpp
 )

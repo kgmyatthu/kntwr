@@ -339,6 +339,7 @@ typedef struct Options {
     BOOL brain_stage_census;
     BOOL no_soldier_tail;
     BOOL no_cloth_stream_reuse;
+    BOOL no_effect_erase;
     BOOL soldier_tail_probe;
     BOOL no_soldier_node;
     BOOL no_soldier_search_workers;
@@ -661,6 +662,7 @@ static const struct { uint32_t bit; const wchar_t *name; const char *jname; } k_
     { KNTWR_CAVALRY_ORBIT, L"cavalry_orbit", "cavalry_orbit" },
     { KNTWR_SOLDIER_TAIL, L"soldier_tail", "soldier_tail" },
     { KNTWR_CLOTH_STREAM_REUSE, L"cloth-stream-reuse", "cloth-stream-reuse" },
+    { KNTWR_EFFECT_ERASE, L"effect-erase", "effect-erase" },
 };
 #define NFEATURES (sizeof k_features / sizeof k_features[0])
 
@@ -7259,6 +7261,15 @@ static BOOL write_receipt(Run *r, int exit_code)
                ((uint64_t)w[10] << 32) | w[9], w[11]);
     } else sb_fmt(&b, ",\"installed\":null");
     sb_fmt(&b, "},\n");
+    sb_fmt(&b, "  \"effect_erase\": {\"requested\":%s,\"have_status\":%s",
+           r->opt.mask & KNTWR_EFFECT_ERASE ? "true" : "false", r->have_status ? "true" : "false");
+    if (r->have_status) {
+        const uint32_t *w = r->last.effect_erase_words;
+        sb_fmt(&b, ",\"version\":%u,\"installed\":%s,\"large_attempts\":%u,\"uses\":%u,"
+               "\"refusals\":%u,\"shifted_words\":%I64u,\"last_refusal\":%u",
+               w[0], w[1] ? "true" : "false", w[2], w[3], w[4], ((uint64_t)w[6] << 32) | w[5], w[7]);
+    } else sb_fmt(&b, ",\"installed\":null");
+    sb_fmt(&b, "},\n");
     sb_brain_stage_census(&b, r);
     if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
         const uint32_t *tail = r->last.soldier_tail_words;
@@ -7881,6 +7892,10 @@ static BOOL write_receipt(Run *r, int exit_code)
             if (r->opt.mask & KNTWR_CLOTH_STREAM_REUSE) {
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "cloth_stream_words", s->cloth_stream_words, KNTWR_CLOTH_STREAM_WORDS);
+            }
+            if (r->opt.mask & KNTWR_EFFECT_ERASE) {
+                sb_fmt(&b, ",\n    ");
+                sb_u32_array(&b, "effect_erase_words", s->effect_erase_words, KNTWR_EFFECT_ERASE_WORDS);
             }
             sb_fmt(&b, "\n  }");
         }
@@ -9686,6 +9701,7 @@ static void usage(void)
         L"                        and implies cavalry_orbit unless --no-cavalry-orbit or the exclusive ai_async2/brain2 are listed)\n"
         L"                        all also implies soldier_tail unless --no-soldier-tail or an alternate brain/formation/ai_async2 route\n"
         L"                        all implies cloth-stream-reuse unless --no-cloth-stream-reuse\n"
+        L"                        all implies effect-erase unless --no-effect-erase\n"
         L"                        all = batch64,ai,visual,loco,collide plus their default switches (--loco-clone --loco-parallel\n"
         L"                        --loco-owned-services --loco-quiet --loco-grid --loco-grid-incremental --loco-cw-workers\n"
         L"                        --collide-contact-workers --ai-poly --ai-record-test --ai-claim-once --brain-target-cull --tick-pcore\n"
@@ -9926,6 +9942,7 @@ static void usage(void)
         L"                        (including serial cloned-driver diagnostics); replays desync vs vanilla\n"
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
         L"  --no-cloth-stream-reuse  keep native cloth uploads for every view\n"
+        L"  --no-effect-erase     keep native pointer shifts when removing effects\n"
         L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
         L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
         L"  --no-soldier-node     keep native melee neighbor checks in soldier_tail\n"
@@ -10165,7 +10182,7 @@ static BOOL parse_features(const wchar_t *s, uint32_t *mask)
         for (i = 0; i < NFEATURES; ++i)
             if (_wcsicmp(tok, k_features[i].name) == 0) { bit = k_features[i].bit; break; }
         if (!bit) {
-            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail,cloth-stream-reuse.\n", tok);
+            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail,cloth-stream-reuse,effect-erase.\n", tok);
             return FALSE;
         }
         if (m & bit) {
@@ -10274,6 +10291,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
         else if (!wcscmp(name, L"--no-soldier-tail")) o->no_soldier_tail = TRUE;
         else if (!wcscmp(name, L"--no-cloth-stream-reuse")) o->no_cloth_stream_reuse = TRUE;
+        else if (!wcscmp(name, L"--no-effect-erase")) o->no_effect_erase = TRUE;
         else if (!wcscmp(name, L"--soldier-tail-probe")) o->soldier_tail_probe = TRUE;
         else if (!wcscmp(name, L"--no-soldier-node")) o->no_soldier_node = TRUE;
         else if (!wcscmp(name, L"--no-soldier-search-workers")) o->no_soldier_search_workers = TRUE;
@@ -10778,12 +10796,12 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         errsay(L"--cavalry-orbit and --no-cavalry-orbit are exclusive.\n");
         return -1;
     }
-    if (o->no_cloth_stream_reuse)
-        o->mask &= ~KNTWR_CLOTH_STREAM_REUSE;
-    else if ((o->mask & KNTWR_ALL) == KNTWR_ALL)
-        o->mask |= KNTWR_CLOTH_STREAM_REUSE;
+    if ((o->mask & KNTWR_ALL) == KNTWR_ALL)
+        o->mask |= KNTWR_CLOTH_STREAM_REUSE | KNTWR_EFFECT_ERASE;
+    if (o->no_cloth_stream_reuse) o->mask &= ~KNTWR_CLOTH_STREAM_REUSE;
+    if (o->no_effect_erase) o->mask &= ~KNTWR_EFFECT_ERASE;
     if (!o->mask) {
-        errsay(L"--no-cloth-stream-reuse leaves no enabled features.\n");
+        errsay(L"Feature opt-outs leave no enabled features.\n");
         return -1;
     }
     if (o->no_soldier_tail || o->brain_stage_census || o->brain_hot || o->battle_dod ||

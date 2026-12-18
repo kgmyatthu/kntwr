@@ -105,6 +105,7 @@ namespace remainderTiming=kntwr_tick_remainder;
 #include "render/native_render_diagnostics.h"
 #include "render/native_frame_phases.h"
 #include "render/native_cloth_stream.h"
+#include "render/native_effect_erase.h"
 #include "render/native_snapshot_workers.h"
 #include "brain2/native_brain_hot.h"
 #include "brain2/native_brain_hot_step.h"
@@ -7789,6 +7790,10 @@ void PublishClothStream() {
     static_assert(kntwr_cloth_stream::Words==KNTWR_CLOTH_STREAM_WORDS);
     StateBegin(); kntwr_cloth_stream::Snapshot(kntwr_state.cloth_stream_words); StateEnd();
 }
+void PublishEffectErase() {
+    static_assert(kntwr_effect_erase::Words==KNTWR_EFFECT_ERASE_WORDS);
+    StateBegin(); kntwr_effect_erase::Snapshot(kntwr_state.effect_erase_words); StateEnd();
+}
 void PublishRenderDiagnostics() {
     if (!(config.scheduling_flags & KNTWR_RENDER_DIAGNOSTICS)) return;
     StateBegin(); kntwr_render_diagnostics::Snapshot(kntwr_state.render_diagnostic_words); StateEnd();
@@ -7934,6 +7939,12 @@ DWORD WINAPI Monitor(void*) {
         if (refused) RecordError(SlotConflict,refused);
         PublishClothStream();
     }
+    const bool eraseAttempted=!failure && (config.enabled_mask&KNTWR_EFFECT_ERASE);
+    if (eraseAttempted) {
+        const U refused=kntwr_effect_erase::Install(imageBase,imageSize);
+        if (refused) RecordError(SlotConflict,refused);
+        PublishEffectErase();
+    }
     U previousTick=0;
     bool tickSpinAttempted=false;
     if (!failure) Phase(KNTWR_WAITING_BATTLE);
@@ -7966,6 +7977,7 @@ DWORD WINAPI Monitor(void*) {
         PublishSnapshotWorkers();
         PublishRenderDiagnostics();
         if (clothAttempted) PublishClothStream();
+        if (eraseAttempted) PublishEffectErase();
         if (Load(&enabled)) {
             // Preserve native 5F9440/5EE050 joins, scheduling and mode writes unless the explicit
             // --deferred-tick-join module is active; that module alone owns its guarded skip/flush path.
@@ -8008,6 +8020,9 @@ DWORD WINAPI Monitor(void*) {
         SampleCounters();
     }
     _InterlockedAnd(&bitmapMode,kBitmapHooks); // also closes issuance on asynchronous failure
+    const U eraseRefusal=eraseAttempted ? kntwr_effect_erase::Remove() : 0;
+    if (eraseRefusal) RecordError(eraseRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,eraseRefusal);
+    if (eraseAttempted) PublishEffectErase();
     const U clothRefusal=clothAttempted ? kntwr_cloth_stream::Remove() : 0;
     if (clothRefusal) RecordError(clothRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,clothRefusal);
     if (clothAttempted) PublishClothStream();
@@ -8160,7 +8175,7 @@ DWORD WINAPI Monitor(void*) {
         if(!RemoveTickRoute()) clean=false;
         _InterlockedExchange(&tickAdmissionClosed,0);
     }
-    _InterlockedExchange(&quiesced,clean && !clothRefusal && !phaseRefusal ? 1 : 0);
+    _InterlockedExchange(&quiesced,clean && !eraseRefusal && !clothRefusal && !phaseRefusal ? 1 : 0);
     Phase(failure ? KNTWR_FAILED : KNTWR_STOPPED);
     _InterlockedExchange(&life,failure ? Failed : Stopped);
     return 0;
@@ -8424,7 +8439,7 @@ static U StartImpl(void* raw) {
     }
     framePhasesRequested=kntwr_frame_phases::Requested();
     if (framePhasesRequested && !next.main_thread_id) { _InterlockedExchange(&life,before); return BadConfig; }
-    if ((framePhasesRequested || (next.enabled_mask&KNTWR_CLOTH_STREAM_REUSE) || (next.gameplay_flags&KNTWR_LARGE_BATTLE) ||
+    if ((framePhasesRequested || (next.enabled_mask&(KNTWR_CLOTH_STREAM_REUSE|KNTWR_EFFECT_ERASE)) || (next.gameplay_flags&KNTWR_LARGE_BATTLE) ||
          (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD|KNTWR_RECORD_ARENA|KNTWR_RENDER_DIAGNOSTICS)) ||
          (next.brain_flags&KNTWR_BRAIN_HOT_MASK)) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
@@ -8577,6 +8592,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_AI_CTRL_SCORE_WORDS;++i) kntwr_state.ai_ctrl_score_words[i]=0;
     for (U i=0;i<KNTWR_RENDER_DIAGNOSTIC_WORDS;++i) kntwr_state.render_diagnostic_words[i]=0;
     for (U i=0;i<KNTWR_CLOTH_STREAM_WORDS;++i) kntwr_state.cloth_stream_words[i]=0;
+    for (U i=0;i<KNTWR_EFFECT_ERASE_WORDS;++i) kntwr_state.effect_erase_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_STAGE_WORDS;++i) kntwr_state.brain_stage_words[i]=0;
     if(config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::Reset();
     for (U i=0;i<KNTWR_AI_PREPASS_CENSUS_WORDS;++i) kntwr_state.ai_prepass_census_words[i]=0;

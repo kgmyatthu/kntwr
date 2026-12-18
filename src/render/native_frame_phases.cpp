@@ -233,6 +233,37 @@ U DescriptorSum(U self, U count, U phase) {
     }
     return sum;
 }
+// 124AC47 walks manager+C8/CC; 124B1E0 consumes each owner's primary
+// vector at +28/+2C. Census at entry only: no child reads or expiry inference.
+bool EffectCounts(Record& r, U self) {
+    if (!Range(self,0x58)) return false;
+    const U manager = Word(self+0x54);
+    if (!manager) return true;
+    if (!Range(manager,0xd0)) return false;
+    const U count = r.count0 = Word(manager+0xc8);
+    if (count > 4096 || count > Word(manager+0xc4)) return false;
+    const U nodes = Word(manager+0xcc);
+    if (count && !Range(nodes,count*4)) return false;
+    const U ownerTable = image+0x1426eac-Base;
+    U sum = 0, largest = 0;
+    for (U i=0; i<count; ++i) {
+        const U slot = nodes+4*i, owner = Word(slot);
+        if (!Range(owner,0x30) || Word(owner) != ownerTable || Word(owner+0x10) != manager)
+            return false;
+        const U n = Word(owner+0x28);
+        if (n > Word(owner+0x24) || n > UINT32_MAX/4 || n >= Unknown-sum ||
+            (n && !Range(Word(owner+0x2c),n*4)) || Word(owner+0x28) != n ||
+            Word(owner) != ownerTable || Word(slot) != owner)
+            return false;
+        sum += n;
+        if (n > largest) largest = n;
+    }
+    if (Word(manager+0xc8) != count || Word(manager+0xcc) != nodes || Word(self+0x54) != manager)
+        return false;
+    r.count1 = sum;
+    r.count2 = largest;
+    return true;
+}
 void Counts(Record& r, U self, const U* args) {
     r.count0 = r.count1 = r.count2 = UINT32_MAX;
     __try {
@@ -243,7 +274,7 @@ void Counts(Record& r, U self, const U* args) {
         case Verlet:
             r.count0 = Word(self+0xf8); r.count1 = *reinterpret_cast<const volatile uint8_t*>(self+0x130); break;
         case BulkEffects:
-            if (const U manager = Word(self+0x54)) r.count0 = Word(manager+0xc8);
+            if (!EffectCounts(r,self)) r.flags = CountFault;
             break;
         case RegisteredSweep:
         case ShadowSweep: {
@@ -296,8 +327,9 @@ void Counts(Record& r, U self, const U* args) {
         }
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        r.count0 = r.count1 = r.count2 = UINT32_MAX;
-        r.flags = 1;
+        if (r.phase != BulkEffects) r.count0 = UINT32_MAX;
+        r.count1 = r.count2 = UINT32_MAX;
+        r.flags = CountFault;
     }
 }
 
