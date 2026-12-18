@@ -620,8 +620,9 @@ kntwr_harness(native_weighted_render_list_oracle STD 20 FP strict
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_pose_scratch_oracle STD 20 FP strict
   SOURCES native_pose_scratch_oracle.cpp "${KNTWR_SRC}/render/kntwr_arena_release.cpp"
+          "${KNTWR_SRC}/render/native_frame_phases.cpp"
           "${KNTWR_SRC}/render/native_view_lifetime.cpp" "${KNTWR_SRC}/core/kntwr_record_arena.cpp"
-  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt advapi32)
 kntwr_harness(native_render_diagnostics_oracle STD 20 FP strict
   SOURCES native_render_diagnostics_oracle.cpp "${KNTWR_SRC}/render/native_render_diagnostics.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
@@ -871,6 +872,23 @@ kntwr_harness(native_env_oracle STD 20 FP strict
 add_test(NAME kntwr_sweep_oracle COMMAND native_sweep_oracle)
 set_tests_properties(kntwr_sweep_oracle PROPERTIES LABELS "synthetic;shadow" TIMEOUT 60)
 kntwr_note_registered(kntwr_sweep_oracle)
+kntwr_harness(native_frame_phases_oracle STD 20 FP strict
+  SOURCES native_frame_phases_oracle.cpp "${KNTWR_SRC}/render/native_frame_phases.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" DEFINES KNTWR_FRAME_PHASE_ORACLE LIBS bcrypt advapi32)
+kntwr_harness(native_cloth_stream_oracle STD 20 FP strict
+  SOURCES native_cloth_stream_oracle.cpp "${KNTWR_SRC}/render/native_cloth_stream.cpp" "${KNTWR_SRC}/render/native_frame_phases.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" DEFINES KNTWR_FRAME_PHASE_ORACLE LIBS bcrypt d3d9 user32 advapi32)
+if(KNTWR_STOCK_IMAGE AND EXISTS "${KNTWR_STOCK_IMAGE}")
+  add_test(NAME kntwr_frame_phases_stock COMMAND native_frame_phases_oracle "${KNTWR_STOCK_IMAGE}")
+  set_tests_properties(kntwr_frame_phases_stock PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+  kntwr_note_registered(kntwr_frame_phases_stock)
+  add_test(NAME kntwr_cloth_stream_stock COMMAND native_cloth_stream_oracle "${KNTWR_STOCK_IMAGE}")
+  set_tests_properties(kntwr_cloth_stream_stock PROPERTIES LABELS "image;render;d3d9" TIMEOUT 30)
+  kntwr_note_registered(kntwr_cloth_stream_stock)
+else()
+  kntwr_note_skipped(kntwr_frame_phases_stock "missing stock image")
+  kntwr_note_skipped(kntwr_cloth_stream_stock "missing stock image")
+endif()
 if(TARGET kntwr_runtime)
   kntwr_harness(native_runtime_lifecycle STD 20 FP strict SOURCES native_runtime_lifecycle.cpp
     "${KNTWR_SRC}/army/native_formation_queue.cpp"
@@ -1235,6 +1253,10 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --weighted-render-list)
     set_tests_properties(kntwr_weighted_render_list_lifecycle PROPERTIES LABELS "image;render" TIMEOUT 30)
     kntwr_note_registered(kntwr_weighted_render_list_lifecycle)
+    add_test(NAME kntwr_cloth_stream_reuse_lifecycle
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --cloth-stream-reuse)
+    set_tests_properties(kntwr_cloth_stream_reuse_lifecycle PROPERTIES LABELS "image;render" TIMEOUT 30)
+    kntwr_note_registered(kntwr_cloth_stream_reuse_lifecycle)
     add_test(NAME kntwr_render_diagnostics_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --render-diagnostics)
     set_tests_properties(kntwr_render_diagnostics_lifecycle PROPERTIES LABELS "image;render;diagnostic" TIMEOUT 30)
@@ -1339,6 +1361,7 @@ else()
   kntwr_note_skipped(kntwr_loco_spatial_publication "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   if(TARGET native_runtime_lifecycle)
     kntwr_note_skipped(kntwr_weighted_render_list_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+    kntwr_note_skipped(kntwr_cloth_stream_reuse_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_render_diagnostics_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_runtime_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_army_bounds_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")

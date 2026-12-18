@@ -73,9 +73,18 @@ Two 600 s runs of the same build produced identical end-of-tick state digests fo
 `--tick-digest=end` and compare with `python tools/compare_tick_digests.py A.csv B.csv` (exit 0 or 2 with "Equal
 prefix" means no divergence; exit 1 names the first diverging tick and field). This is one machine and one replay.
 
-Every optimization is on by default and has its own `--no-…` opt-out listed by `KNTWR.exe --help`; the receipt records
-uses and fallbacks per feature. Opt-outs change the order of evaluation, so compare digests only between runs with the
-same flags.
+Accepted optimizations are on by default and each has its own `--no-…` opt-out listed by `KNTWR.exe --help`;
+experimental features stay opt-in. The receipt records uses and fallbacks per feature. Opt-outs change the order of
+evaluation, so compare digests only between runs with the same flags.
+
+### Frame checkpoint: cloth upload reuse
+
+When the same cloth data is uploaded again in a later render pass of a frame, KNTWR reuses the identical upload instead
+of repeating it. The native draws and their order are unchanged. It is on by default; `--no-cloth-stream-reuse` turns it
+off, and the receipt counts reuses and fallbacks. On one matched pair of runs (one machine, one view, ticks 1002–1250)
+the average frame time went from 31.7 ms to 28.5 ms (p95 39.6 → 35.7 ms, about 10% lower). Tick digests with and without
+reuse were equal for all 1,283 common records. This is a single fixture, not a cross-machine or battle-wide result, and
+the 13 ms frame target is not reached.
 
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the

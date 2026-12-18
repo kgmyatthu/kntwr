@@ -103,6 +103,8 @@ namespace remainderTiming=kntwr_tick_remainder;
 #include "render/native_variant_identity.h"
 #include "render/native_weighted_render_list.h"
 #include "render/native_render_diagnostics.h"
+#include "render/native_frame_phases.h"
+#include "render/native_cloth_stream.h"
 #include "render/native_snapshot_workers.h"
 #include "brain2/native_brain_hot.h"
 #include "brain2/native_brain_hot_step.h"
@@ -163,6 +165,7 @@ U failure, failureDetail;
 // with the builder's unmodified detail, not a foreign-enum reinterpretation.
 volatile U g_last_clone_builder_failure[2]={0,0};
 kntwr_config config;
+bool framePhasesRequested;
 kntwr_clone_set clones;
 U cloneBindings[KNTWR_BIND_COUNT]; // the exact table the primary clone set was built with (BRAIN2 Stage 2 rebuilds its worker family from it)
 World world;
@@ -4049,7 +4052,7 @@ U __fastcall VisualLoop(void* self) {
     visualWords[VwChunks]+=chunks;
     return job->lastByte;
 }
-void __fastcall VisualApplyThunk(void* self, void* edx, U argument) {
+void __fastcall VisualApplyBody(void* self, void* edx, U argument) {
     const VisualApply original=reinterpret_cast<VisualApply>(V(0x779e60));
     if (!(Load(&enabled)&KNTWR_VISUAL) ||
         (config.main_thread_id && config.main_thread_id!=GetCurrentThreadId()) ||
@@ -4087,6 +4090,11 @@ void __fastcall VisualApplyThunk(void* self, void* edx, U argument) {
         visualJob=nullptr;
         _InterlockedExchange(&visualOwner,0);
     }
+}
+void __fastcall VisualApplyThunk(void* self, void* edx, U argument) {
+    if (kntwr_frame_phases::Active())
+        kntwr_frame_phases::InvokeOwner(self,edx,argument,kntwr_frame_phases::Verlet,&VisualApplyBody);
+    else VisualApplyBody(self,edx,argument);
 }
 // Exactly the three whole displaced instructions at 57DF40. The resume address
 // remains valid after stop: the DLL is pinned and the primary clones (including
@@ -6569,9 +6577,12 @@ bool BuildSlots() {
     // Site 6 timing and owned phase/row receipts remain the selected observers.
     if (!BattleDod() && (config.enabled_mask & KNTWR_BRAIN) && !(config.enabled_mask & KNTWR_BRAIN2))
         for (const BrainTable& t:kBrainTables) AddSlot(t.table+kBrainSlotOffset,t.original,BrainEntryThunk(t.site));
-    if (config.enabled_mask & KNTWR_VISUAL) {
+    if ((config.enabled_mask & KNTWR_VISUAL) || kntwr_frame_phases::Active()) {
         U address=0;
         if (!FindVisualSlot(address)) return false;
+        if (kntwr_frame_phases::Active() && address!=V(0x1341178)) {
+            RecordError(SlotConflict,address); return false;
+        }
         slots[slotCount++]={address,V(0x779e60),FnAddress(&VisualApplyThunk),0,false,false};
         visualWords[VwSlot]=address;
     }
@@ -7774,6 +7785,10 @@ void PublishSnapshotWorkers() {
     static_assert(kntwr_snapshot_workers::kWords==KNTWR_SNAPSHOT_WORKERS_WORDS, "snapshot words fill snapshot_words");
     StateBegin(); kntwr_snapshot_workers::Snapshot(kntwr_state.snapshot_words); StateEnd();
 }
+void PublishClothStream() {
+    static_assert(kntwr_cloth_stream::Words==KNTWR_CLOTH_STREAM_WORDS);
+    StateBegin(); kntwr_cloth_stream::Snapshot(kntwr_state.cloth_stream_words); StateEnd();
+}
 void PublishRenderDiagnostics() {
     if (!(config.scheduling_flags & KNTWR_RENDER_DIAGNOSTICS)) return;
     StateBegin(); kntwr_render_diagnostics::Snapshot(kntwr_state.render_diagnostic_words); StateEnd();
@@ -7909,6 +7924,16 @@ DWORD WINAPI Monitor(void*) {
         if (refused) RecordError(SlotConflict,refused);
         PublishRenderDiagnostics();
     }
+    if (!failure && framePhasesRequested) {
+        const U refused=kntwr_frame_phases::Start(imageBase,imageSize,config.main_thread_id);
+        if (refused) RecordError(SlotConflict,refused);
+    }
+    const bool clothAttempted=!failure && (config.enabled_mask&KNTWR_CLOTH_STREAM_REUSE);
+    if (clothAttempted) {
+        const U refused=kntwr_cloth_stream::Install(imageBase,imageSize,config.main_thread_id);
+        if (refused) RecordError(SlotConflict,refused);
+        PublishClothStream();
+    }
     U previousTick=0;
     bool tickSpinAttempted=false;
     if (!failure) Phase(KNTWR_WAITING_BATTLE);
@@ -7940,6 +7965,7 @@ DWORD WINAPI Monitor(void*) {
         PublishPoolCensus();
         PublishSnapshotWorkers();
         PublishRenderDiagnostics();
+        if (clothAttempted) PublishClothStream();
         if (Load(&enabled)) {
             // Preserve native 5F9440/5EE050 joins, scheduling and mode writes unless the explicit
             // --deferred-tick-join module is active; that module alone owns its guarded skip/flush path.
@@ -7982,6 +8008,11 @@ DWORD WINAPI Monitor(void*) {
         SampleCounters();
     }
     _InterlockedAnd(&bitmapMode,kBitmapHooks); // also closes issuance on asynchronous failure
+    const U clothRefusal=clothAttempted ? kntwr_cloth_stream::Remove() : 0;
+    if (clothRefusal) RecordError(clothRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,clothRefusal);
+    if (clothAttempted) PublishClothStream();
+    const U phaseRefusal=framePhasesRequested ? kntwr_frame_phases::Stop() : 0;
+    if (phaseRefusal) RecordError(phaseRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,phaseRefusal);
     if (config.scheduling_flags & KNTWR_RENDER_DIAGNOSTICS) {
         const U refused=kntwr_render_diagnostics::Remove();
         if (refused) RecordError(SlotConflict,refused);
@@ -8129,7 +8160,7 @@ DWORD WINAPI Monitor(void*) {
         if(!RemoveTickRoute()) clean=false;
         _InterlockedExchange(&tickAdmissionClosed,0);
     }
-    _InterlockedExchange(&quiesced,clean ? 1 : 0);
+    _InterlockedExchange(&quiesced,clean && !clothRefusal && !phaseRefusal ? 1 : 0);
     Phase(failure ? KNTWR_FAILED : KNTWR_STOPPED);
     _InterlockedExchange(&life,failure ? Failed : Stopped);
     return 0;
@@ -8367,7 +8398,7 @@ static U StartImpl(void* raw) {
         // --army-solver-memo / --army-solver-shadow: like the census, a routed tick behind the MANAGER clone and main_thread_id; the two modes are exclusive.
         ((next.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) && (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id ||
             (next.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))==(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) ||
-        ((next.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS)) && !next.main_thread_id) || next.profile_site>KNTWR_TIMED_SITES) return BadConfig;
+        ((next.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS|KNTWR_CLOTH_STREAM_REUSE)) && !next.main_thread_id) || next.profile_site>KNTWR_TIMED_SITES) return BadConfig;
     const LONG before=Load(&life);
     if (before!=Never && before!=Stopped) return BadConfig;
     if (_InterlockedCompareExchange(&life,Running,before)!=before) return BadConfig;
@@ -8391,7 +8422,10 @@ static U StartImpl(void* raw) {
         (large && (weightedImageBase!=imageBase || !WeightedSourcesMatch(true)))) {
         _InterlockedExchange(&life,before); return CapacityError;
     }
-    if (((next.gameplay_flags&KNTWR_LARGE_BATTLE) || (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD|KNTWR_RECORD_ARENA|KNTWR_RENDER_DIAGNOSTICS)) ||
+    framePhasesRequested=kntwr_frame_phases::Requested();
+    if (framePhasesRequested && !next.main_thread_id) { _InterlockedExchange(&life,before); return BadConfig; }
+    if ((framePhasesRequested || (next.enabled_mask&KNTWR_CLOTH_STREAM_REUSE) || (next.gameplay_flags&KNTWR_LARGE_BATTLE) ||
+         (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD|KNTWR_RECORD_ARENA|KNTWR_RENDER_DIAGNOSTICS)) ||
          (next.brain_flags&KNTWR_BRAIN_HOT_MASK)) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
     }
@@ -8542,6 +8576,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_AI_CTRL_GEOMETRY_WORDS;++i) kntwr_state.ai_ctrl_geometry_words[i]=0;
     for (U i=0;i<KNTWR_AI_CTRL_SCORE_WORDS;++i) kntwr_state.ai_ctrl_score_words[i]=0;
     for (U i=0;i<KNTWR_RENDER_DIAGNOSTIC_WORDS;++i) kntwr_state.render_diagnostic_words[i]=0;
+    for (U i=0;i<KNTWR_CLOTH_STREAM_WORDS;++i) kntwr_state.cloth_stream_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_STAGE_WORDS;++i) kntwr_state.brain_stage_words[i]=0;
     if(config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::Reset();
     for (U i=0;i<KNTWR_AI_PREPASS_CENSUS_WORDS;++i) kntwr_state.ai_prepass_census_words[i]=0;

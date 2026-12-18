@@ -8,5 +8,7 @@ kntwr_runtime_sources(
   native_variant_identity.cpp
   native_weighted_render_list.cpp
   native_render_diagnostics.cpp
+  native_frame_phases.cpp
+  native_cloth_stream.cpp
   native_snapshot_workers.cpp
 )

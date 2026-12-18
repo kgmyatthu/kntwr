@@ -245,6 +245,8 @@ if(KNTWR_BUILD_RUNTIME)
     render/native_variant_identity.cpp
     render/native_weighted_render_list.cpp
     render/native_render_diagnostics.cpp
+    render/native_frame_phases.cpp
+    render/native_cloth_stream.cpp
     render/native_view_lifetime.cpp
     render/native_snapshot_workers.cpp
     core/kntwr_record_arena.cpp

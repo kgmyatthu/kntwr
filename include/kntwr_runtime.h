@@ -564,8 +564,10 @@ enum kntwr_memory_word {
    Profiling/sampling, PATH, FORMATION, BALLISTICS, BRAIN2, COLLIDE_LOD, AI_CTRL and BRAIN remain opt-in. */
 #define KNTWR_ALL (KNTWR_AI_ASYNC | KNTWR_BATCH64 | KNTWR_VISUAL | KNTWR_LOCO | KNTWR_COLLIDE)
 #define KNTWR_SOLDIER_TAIL 0x200000u /* Launcher all: two-phase quiet soldier steps, unless --no-soldier-tail. */
+#define KNTWR_CLOTH_STREAM_REUSE 0x400000u
+#define KNTWR_CLOTH_STREAM_WORDS 12u
 /* Every feature bit the runtime accepts in kntwr_config::enabled_mask. */
-#define KNTWR_VALID_MASK (KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BATCH64 | KNTWR_BRAIN2 | KNTWR_VISUAL | KNTWR_PROFILE | KNTWR_BRAIN | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_AI_CTRL | KNTWR_LOCO | KNTWR_GRID_CENSUS | KNTWR_AI_CENSUS | KNTWR_AI_ASYNC2 | KNTWR_ARMY_UNIT_SHADOW | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL)
+#define KNTWR_VALID_MASK (KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BATCH64 | KNTWR_BRAIN2 | KNTWR_VISUAL | KNTWR_PROFILE | KNTWR_BRAIN | KNTWR_COLLIDE | KNTWR_COLLIDE_LOD | KNTWR_AI_CTRL | KNTWR_LOCO | KNTWR_GRID_CENSUS | KNTWR_AI_CENSUS | KNTWR_AI_ASYNC2 | KNTWR_ARMY_UNIT_SHADOW | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL | KNTWR_CLOTH_STREAM_REUSE)
 /* ai_async2_words labels, word order (histogram buckets: <=125us, <=250us, ... <=128ms, >128ms; gate kinds: site 34
    admission (capacity drain, lease wait, fallback join), site 33 controller, TICK 57DFDF quadtree update, tick end
    (start seam, abort drain), delegate replacement 6EA520/6B3010, delegate destructor 69D710/69D750, command callback
@@ -1899,6 +1901,7 @@ typedef struct kntwr_status {
     uint32_t soldier_link_words[KNTWR_SOLDIER_LINK_WORDS];
     uint32_t pool_join_words[KNTWR_POOL_JOIN_WORDS];
     uint32_t army_compact_words[KNTWR_ARMY_COMPACT_WORDS];
+    uint32_t cloth_stream_words[KNTWR_CLOTH_STREAM_WORDS];
 } kntwr_status;
 
 /* DATA export "kntwr_profile", separate from the sequence-locked lifecycle status.
@@ -2508,7 +2511,8 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,pool_stall_words)+KNTWR_POOL_STALL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,soldier_link_words) &&
               offsetof(kntwr_status,soldier_link_words)+KNTWR_SOLDIER_LINK_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,pool_join_words) &&
               offsetof(kntwr_status,pool_join_words)+KNTWR_POOL_JOIN_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_compact_words) &&
-              offsetof(kntwr_status,army_compact_words)+KNTWR_ARMY_COMPACT_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,army_compact_words)+KNTWR_ARMY_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,cloth_stream_words) &&
+              offsetof(kntwr_status,cloth_stream_words)+KNTWR_CLOTH_STREAM_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u && KNTWR_LOCO_SPATIAL_CENSUS == 0x2000u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&

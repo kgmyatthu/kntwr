@@ -338,6 +338,7 @@ typedef struct Options {
     BOOL render_diagnostics; /* Explicit non-image renderer counters, never implied by --features all. */
     BOOL brain_stage_census;
     BOOL no_soldier_tail;
+    BOOL no_cloth_stream_reuse;
     BOOL soldier_tail_probe;
     BOOL no_soldier_node;
     BOOL no_soldier_search_workers;
@@ -659,6 +660,7 @@ static const struct { uint32_t bit; const wchar_t *name; const char *jname; } k_
     { KNTWR_ARMY_UNIT_SHADOW, L"army_unit_shadow", "army_unit_shadow" },
     { KNTWR_CAVALRY_ORBIT, L"cavalry_orbit", "cavalry_orbit" },
     { KNTWR_SOLDIER_TAIL, L"soldier_tail", "soldier_tail" },
+    { KNTWR_CLOTH_STREAM_REUSE, L"cloth-stream-reuse", "cloth-stream-reuse" },
 };
 #define NFEATURES (sizeof k_features / sizeof k_features[0])
 
@@ -7246,6 +7248,17 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_pool_census(&b, r);
     sb_snapshot_workers(&b, r);
     sb_render_diagnostics(&b, r);
+    sb_fmt(&b, "  \"cloth_stream_reuse\": {\"requested\":%s,\"have_status\":%s",
+           r->opt.mask & KNTWR_CLOTH_STREAM_REUSE ? "true" : "false", r->have_status ? "true" : "false");
+    if (r->have_status) {
+        const uint32_t *w = r->last.cloth_stream_words;
+        sb_fmt(&b, ",\"version\":%u,\"installed\":%s,\"renderers\":%u,\"cloth_calls\":%u,\"reused_uploads\":%u,"
+               "\"native_fill_requests\":%u,\"unsupported_calls\":%u,\"invalidated_renderers\":%u,"
+               "\"failures\":%u,\"bytes_avoided\":%I64u,\"last_refusal\":%u",
+               w[0], w[1] ? "true" : "false", w[2], w[3], w[4], w[5], w[6], w[7], w[8],
+               ((uint64_t)w[10] << 32) | w[9], w[11]);
+    } else sb_fmt(&b, ",\"installed\":null");
+    sb_fmt(&b, "},\n");
     sb_brain_stage_census(&b, r);
     if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
         const uint32_t *tail = r->last.soldier_tail_words;
@@ -7864,6 +7877,10 @@ static BOOL write_receipt(Run *r, int exit_code)
             if (r->opt.render_diagnostics) {
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "render_diagnostic_words", s->render_diagnostic_words, KNTWR_RENDER_DIAGNOSTIC_WORDS);
+            }
+            if (r->opt.mask & KNTWR_CLOTH_STREAM_REUSE) {
+                sb_fmt(&b, ",\n    ");
+                sb_u32_array(&b, "cloth_stream_words", s->cloth_stream_words, KNTWR_CLOTH_STREAM_WORDS);
             }
             sb_fmt(&b, "\n  }");
         }
@@ -9668,6 +9685,7 @@ static void usage(void)
         L"  --features LIST       default: all,cavalry_orbit; an explicit list replaces it (all selects accepted optimizations only,\n"
         L"                        and implies cavalry_orbit unless --no-cavalry-orbit or the exclusive ai_async2/brain2 are listed)\n"
         L"                        all also implies soldier_tail unless --no-soldier-tail or an alternate brain/formation/ai_async2 route\n"
+        L"                        all implies cloth-stream-reuse unless --no-cloth-stream-reuse\n"
         L"                        all = batch64,ai,visual,loco,collide plus their default switches (--loco-clone --loco-parallel\n"
         L"                        --loco-owned-services --loco-quiet --loco-grid --loco-grid-incremental --loco-cw-workers\n"
         L"                        --collide-contact-workers --ai-poly --ai-record-test --ai-claim-once --brain-target-cull --tick-pcore\n"
@@ -9907,6 +9925,7 @@ static void usage(void)
         L"                        0x100000; no status row, no logging). Routes its own tick; excludes ai_async2 and brain2\n"
         L"                        (including serial cloned-driver diagnostics); replays desync vs vanilla\n"
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
+        L"  --no-cloth-stream-reuse  keep native cloth uploads for every view\n"
         L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
         L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
         L"  --no-soldier-node     keep native melee neighbor checks in soldier_tail\n"
@@ -10146,7 +10165,7 @@ static BOOL parse_features(const wchar_t *s, uint32_t *mask)
         for (i = 0; i < NFEATURES; ++i)
             if (_wcsicmp(tok, k_features[i].name) == 0) { bit = k_features[i].bit; break; }
         if (!bit) {
-            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail.\n", tok);
+            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail,cloth-stream-reuse.\n", tok);
             return FALSE;
         }
         if (m & bit) {
@@ -10254,6 +10273,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--brain-census")) o->brain_census = TRUE;
         else if (!wcscmp(name, L"--brain-stage-census")) o->brain_stage_census = TRUE;
         else if (!wcscmp(name, L"--no-soldier-tail")) o->no_soldier_tail = TRUE;
+        else if (!wcscmp(name, L"--no-cloth-stream-reuse")) o->no_cloth_stream_reuse = TRUE;
         else if (!wcscmp(name, L"--soldier-tail-probe")) o->soldier_tail_probe = TRUE;
         else if (!wcscmp(name, L"--no-soldier-node")) o->no_soldier_node = TRUE;
         else if (!wcscmp(name, L"--no-soldier-search-workers")) o->no_soldier_search_workers = TRUE;
@@ -10756,6 +10776,14 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
        --features all,ai_async2 keeps working. An explicit --cavalry-orbit still errors against them below. */
     if ((feature_options & KNTWR_CAVALRY_ORBIT) && o->no_cavalry_orbit) {
         errsay(L"--cavalry-orbit and --no-cavalry-orbit are exclusive.\n");
+        return -1;
+    }
+    if (o->no_cloth_stream_reuse)
+        o->mask &= ~KNTWR_CLOTH_STREAM_REUSE;
+    else if ((o->mask & KNTWR_ALL) == KNTWR_ALL)
+        o->mask |= KNTWR_CLOTH_STREAM_REUSE;
+    if (!o->mask) {
+        errsay(L"--no-cloth-stream-reuse leaves no enabled features.\n");
         return -1;
     }
     if (o->no_soldier_tail || o->brain_stage_census || o->brain_hot || o->battle_dod ||

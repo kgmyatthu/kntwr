@@ -4,6 +4,9 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- Cloth uploads repeated across render passes in a frame are now reused instead of re-sent; native draws are unchanged.
+  On by default with a `--no-cloth-stream-reuse` opt-out and receipt counters. One matched fixture measured about 10%
+  lower average frame time (31.7 → 28.5 ms); other scenes and machines are not measured.
 - 120,000-man large battles: soldier, unit, collision, locomotion and AI stages now do most of their work on the
   worker pool with ordered owner publication. On a 120,253-man replay the tick measured median 62.8 ms, p95 75.8,
   p99 81.8, max 113.5 on efficiency cores (was median 148 ms). Each feature is default-on with a `--no-…` opt-out

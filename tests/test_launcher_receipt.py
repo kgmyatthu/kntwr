@@ -161,6 +161,11 @@ def main():
             else:
                 assert 'abi' not in receipt['tick_log']
             check_render(receipt, bool(flags))
+            assert receipt['cloth_stream_reuse'] == dict(
+                requested=True, have_status=True, version=1, installed=not flags, renderers=9,
+                cloth_calls=40, reused_uploads=30, native_fill_requests=10, unsupported_calls=2,
+                invalidated_renderers=3, failures=4, bytes_avoided=(2 << 32) + 17, last_refusal=0)
+            assert receipt['last_status']['cloth_stream_words'] == [1, 1 - flags, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0]
             check_brain_stage(receipt, bool(flags), bool(status))
             phases = receipt['collide']['phases']
             assert phases['dense_redistribution'] is (not flags) and phases['validation_workers'] is (not flags)

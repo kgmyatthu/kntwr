@@ -49,7 +49,15 @@ int wmain(int argc, wchar_t **argv)
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_NARROW_STORES) || (loco_flags_from(&g_run.opt) & KNTWR_LOCO_GRID_FUSION) ||
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
+    if (!(control_mask & KNTWR_CLOTH_STREAM_REUSE)) return 1;
     if (!(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE)) return 1;
+    wchar_t *cloth[] = {L"kntwr", L"--features", L"all", L"--no-cloth-stream-reuse"};
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args((int)_countof(cloth), cloth, &g_run.opt) ||
+        g_run.opt.mask != ((control_mask | KNTWR_SOLDIER_TAIL) & ~KNTWR_CLOTH_STREAM_REUSE)) return 1;
+    cloth[2] = L"cloth-stream-reuse";
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(3, cloth, &g_run.opt) || g_run.opt.mask != KNTWR_CLOTH_STREAM_REUSE) return 1;
     wchar_t *fixed_inline[] = {L"kntwr", L"--features", L"all", L"--ai-planner-inline"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args((int)_countof(fixed_inline), fixed_inline, &g_run.opt) ||
@@ -66,7 +74,7 @@ int wmain(int argc, wchar_t **argv)
                         L"--unit-order-trace",L"--receipt",argv[2]};
     ZeroMemory(&g_run.opt,sizeof(g_run.opt));
     if (parse_args((int)_countof(trace),trace,&g_run.opt) || !g_run.opt.unit_order_trace ||
-        g_run.opt.army_samples || g_run.opt.army_solver_memo) return 1;
+        g_run.opt.army_samples || g_run.opt.army_solver_memo || (g_run.opt.mask & KNTWR_CLOTH_STREAM_REUSE)) return 1;
     trace[6] = L"--tick-digest=end";
     ZeroMemory(&g_run.opt,sizeof(g_run.opt));
     if (parse_args((int)_countof(trace),trace,&g_run.opt) || !g_run.opt.tick_digest || !g_run.opt.tick_digest_end) return 1;
@@ -408,6 +416,8 @@ int wmain(int argc, wchar_t **argv)
             s->written=_countof(events);
             if (!order_drain(&g_run.orders)) return 1;
         }
+        const uint32_t cloth_words[] = {1, i == 1, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0};
+        memcpy(g_run.last.cloth_stream_words, cloth_words, sizeof(cloth_words));
         if (!write_receipt(&g_run, 0)) return 1;
         if (i == 1) {
             wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe", L"--no-soldier-node", L"--soldier-node-phases",

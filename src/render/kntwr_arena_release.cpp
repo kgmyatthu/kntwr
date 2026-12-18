@@ -8,6 +8,7 @@
 #include <string.h>
 #include <algorithm>
 #include "render/kntwr_arena_release.h"
+#include "render/native_frame_phases.h"
 #include "core/kntwr_entry_patch.h"
 #include "core/kntwr_root_join.h"
 #include "core/kntwr_record_arena.h"
@@ -1124,7 +1125,8 @@ void RunHeapOptimize(bool is_watermark) {
 }
 
 void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
-    const U ctx = static_cast<U>(reinterpret_cast<uintptr_t>(ctx_ptr));
+    // The diagnostic-only owner must not resolve scenes or run any arena policy.
+    const U ctx = g_flags ? static_cast<U>(reinterpret_cast<uintptr_t>(ctx_ptr)) : 0;
     const U owner=ctx ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx+4u)) : 0;
     if (ctx) {
         g_last_ctx = ctx;
@@ -1136,7 +1138,9 @@ void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
     }
 
     const CtxPassFn orig = reinterpret_cast<CtxPassFn>(static_cast<uintptr_t>(V(kCtxPassOrigVa)));
-    orig(ctx_ptr, edx, arg);
+    if (kntwr_frame_phases::Active())
+        kntwr_frame_phases::InvokeOwner(ctx_ptr, edx, arg, kntwr_frame_phases::EntityDisplay, orig);
+    else orig(ctx_ptr, edx, arg);
 
     if (_InterlockedCompareExchange(&g_teardown_req, 0, 0) != 0) {
         ExecuteTeardown(GetGlobalScene(), ctx ? ctx : ValidateLiveCtx());
@@ -1477,7 +1481,7 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
 
     if (!g_flags) {
         _InterlockedExchange(&g_active, 0);
-        return true;
+        if (!kntwr_frame_phases::Active()) return true;
     }
 
     g_words[kWFlagsActive] = g_flags;
@@ -1488,11 +1492,17 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
         { V(kSceneResetSlotVa),     V(kSceneResetOrigVa),     static_cast<U>(reinterpret_cast<uintptr_t>(&SceneResetGate)),     0, false, false },
         { V(kRenderRootDtorSlotVa), V(kRenderRootDtorOrigVa), static_cast<U>(reinterpret_cast<uintptr_t>(&RenderRootDtorGate)), 0, false, false },
     };
-    for (U i = 0u; i < 3u; ++i)
+    const U count = g_flags ? 3u : 1u;
+    for (U i = 0u; i < count; ++i)
         if (!g_slots[i].owned) g_slots[i] = fresh[i];
 
-    for (U i = 0u; i < 3u; ++i) {
-        if (g_slots[i].owned) continue;
+    for (U i = 0u; i < count; ++i) {
+        if (g_slots[i].owned) {
+            U current;
+            if (!i && kntwr_frame_phases::Active() &&
+                (!ReadWordSafe(g_slots[i].address, current) || current != fresh[i].replacement)) return false;
+            continue;
+        }
         if (!SwapArenaSlot(g_slots[i], true)) {
             for (U j = i; j > 0u; --j)
                 if(j-1u!=2u || !ObserversInstalled()) (void)SwapArenaSlot(g_slots[j - 1u], false);
@@ -1501,7 +1511,7 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
         }
     }
 
-    _InterlockedExchange(&g_active, 1);
+    _InterlockedExchange(&g_active, g_flags ? 1 : 0);
     return true;
 }
 
@@ -1514,7 +1524,7 @@ bool HooksInstalled() {
 void Stop(StopMode mode) {
     if (mode == StopMode::Release) kntwr_record_arena::ReleaseDestroyed();
     _InterlockedExchange(&g_active, 0);
-    if (!g_flags) return; // the independent session observer still owns its slot
+    if (!g_flags && !g_slots[0].owned && !g_slots[0].protection_dirty) return;
     if (mode == StopMode::KeepHooks) return;
 
     if (mode == StopMode::Release && (g_flags & KNTWR_ARENA_RELEASE) && _InterlockedCompareExchange(&g_teardown_done, 0, 0) == 0) {
