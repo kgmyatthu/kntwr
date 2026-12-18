@@ -9,6 +9,7 @@
 #include "native_formation_queue.h"
 #include "native_army_samples.h"
 #include "native_army_queue_slots.h"
+#include "native_unit_order_trace.h"
 
 namespace kntwr_unit_phases {
 using U = uint32_t;
@@ -530,14 +531,26 @@ inline U __fastcall FindOrder(void* command) {
     if (j) {
         const auto& c=j->candidates;
         if (c.order==cmd && c.formation==f && D(cmd+0x30)==c.prior && samples::CurrentEnemies(c,unit) &&
-            D(f+0x670)==c.radius && !memcmp(c.box,reinterpret_cast<void*>(f+0x644),sizeof c.box)) {
+            D(f+0x670)==c.radius && !memcmp(c.box,reinterpret_cast<void*>(f+0x644),sizeof c.box) &&
+            samples::CurrentGeometry(c,false,true)) {
+            unit_orders::Target(unit,c.prior,c.chosen,true);
             *reinterpret_cast<U*>(cmd+0x30)=c.chosen;
             samples::Note(samples::Orders);
             return CommandTick(command);
         }
     }
     samples::Note(samples::OrdersMiss);
-    return reinterpret_cast<Native>(imageDelta+0x5819D0)(command);
+    const U before=D(cmd+0x30);
+    const U result=reinterpret_cast<Native>(imageDelta+0x5819D0)(command);
+    unit_orders::Target(unit,before,D(cmd+0x30),false);
+    return result;
+}
+inline U __fastcall ObserveOrder(void* command) {
+    const U cmd=reinterpret_cast<U>(command);
+    const U before=samples::D(cmd+0x30), unit=samples::D(samples::D(cmd+4)+0x510);
+    const U result=reinterpret_cast<Native>(unit_orders::delta+0x5819D0)(command);
+    unit_orders::Target(unit,before,samples::D(cmd+0x30),false);
+    return result;
 }
 inline U TimedEntry(U callback) {
     queueStart = solves;
@@ -545,7 +558,7 @@ inline U TimedEntry(U callback) {
     child = {};
     membersBegin = 0;
     queueMen = samples::D(queueFormation + 0x18);
-    queueType = callback - imageDelta;
+    queueType = callback==reinterpret_cast<U>(&ObserveOrder) ? 0x5819D0 : callback-imageDelta;
     if (queueType == 0x564870) return reinterpret_cast<U>(&CommandTick);
     if (queueType == 0x5819D0 && samples::projected) return reinterpret_cast<U>(&FindOrder);
     if (queueType == 0x581200) {
@@ -602,6 +615,8 @@ inline U __fastcall RelayoutGenerate(void* layout, void* edx, U out, U container
     const auto start = Clock();
     const U result = fn(layout, edx, out, container, width, men);
     thresholdUnit=0;
+    if (unit_orders::stream && men && queueFormation)
+        unit_orders::Issue(queueFormation,0x13239F0,OrderRelayout,0x581353);
     membersBegin = Clock();
     child.Note(reinterpret_cast<U>(fn)-imageDelta, membersBegin-start);
     return result;
@@ -694,6 +709,7 @@ inline U __fastcall SubmitEntry(U man,U edx,U order) {
 // or command+20 assignment path. Keep the selected cursor move in order.
 inline U __fastcall StraightOrders(U command,U* frame) {
     const U n=frame[0x8C/4];
+    unit_orders::Path(command,frame);
     BeginOrders(n);
     const auto* c=reinterpret_cast<const uint8_t*>(command);
     if (!samples::settled || samples::D(command+0x20) ||
@@ -762,6 +778,16 @@ inline U __cdecl EndOrders(U data) {
     }
     return reinterpret_cast<U(__cdecl*)(U)>(0xFF7EF0+imageDelta)(data);
 }
+// 584EF4..F8 used to load the generator into ESI and set ECX=EDI.
+// The virtual call still receives its four original stack arguments.
+inline __declspec(naked) void FirstGenerator() {
+    using kntwr_army_queue_slots::FirstSlots;
+    __asm {
+        mov ecx,edi
+        mov edx,[esp+0x100]
+        jmp FirstSlots
+    }
+}
 inline void BindOrders(const Body& r2) {
     // Authenticated SOLVER_584E10. Keep its native virtual calls and its
     // private 585269 cache-assignment target. Never time individual men.
@@ -774,6 +800,9 @@ inline void BindOrders(const Body& r2) {
                    0x58537Fu,0x585482u,0x58551Eu,0x58554Eu,0x585613u,0x58565Au,0x5856A5u,0x5856F2u})
         b.Redirect(site,b.Target(site));
     submit = b.Target(0x585602);
+    b.copy[0x584EF4-0x584E10]=0xBE;
+    const U first=reinterpret_cast<U>(&FirstGenerator);
+    memcpy(b.copy+(0x584EF5-0x584E10),&first,4);
     orderDone=reinterpret_cast<U>(b.copy)+0x58571B-0x584E10;
     orderBegin = 0;
     memcpy(b.copy+0x2D3,"\xE8\0\0\0\0\x90\x90",7);
@@ -1110,7 +1139,7 @@ template<bool Ally> U __fastcall ControllerList(U self,U unused,U* out,U unit,fl
     using samples::D;
     const auto* j=samples::FindUnit(unit);
     if (j && j->flankSide && samples::CurrentEnemies(j->candidates,unit) &&
-        (!Ally || samples::CurrentAllies(j->candidates))) {
+        (!Ally || samples::CurrentAllies(j->candidates)) && samples::CurrentGeometry(j->candidates,Ally)) {
         const auto& c=j->candidates;
         const U n=Ally ? c.allySize : c.header[0];
         const U* units=Ally ? c.allyRoster : c.original;

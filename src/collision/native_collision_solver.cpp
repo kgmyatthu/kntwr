@@ -39,6 +39,15 @@ static_assert(kNoPacket+kChunks<0x7fffffffu,"contact count must not wrap a signe
 U kRecords,kPrimary,kCells,kMembers,kPairs,kHash,kContacts,kLanes;
 struct Limits { U records,primary,cells,members,pairs,hash,contacts,lanes; };
 struct Packet { U other, flags; float px,pz,nx,nz,dx,dz; };
+// Geometry, duplicate elimination, rank and mask in one record. First shared
+// cell needs only 10 bits per axis (Prepare checks maximum <= 1023).
+constexpr U kAdjusted=1u<<23,kDone=1u<<24;
+struct PacketRow {
+    float x,z,radius;
+    U cell,rank,team;
+    bool adjusted() const { return (cell&kAdjusted)!=0; }
+};
+static_assert(sizeof(PacketRow)==6*sizeof(U));
 enum Phase : U { GatherPhase, AuditPhase, CachePhase,
     NativeClassifyPhase, PacketPhase, IncomingFillPhase, ReducePhase,
     CommitPhase, LabelCommitPhase, ContactPlanPhase, TrackerPhase, ValidationPhase, RunPhase };
@@ -99,12 +108,14 @@ ULONGLONG Layout(Arena& a,B* base,const Limits& limits) {
     BUFFER(nativeRecord,limits.records);
     RECORD(incomingFirst); RECORD(incomingCount); RECORD(incomingCursor); RECORD(labels);
     RECORD(sum70); RECORD(sum74); RECORD(sum78); RECORD(sum7c);
+    // In owned mode the sum columns are dead until Reduce and the native
+    // query stamps are unused. PacketRows borrow the first six columns.
+    BUFFER(stamps,limits.lanes*limits.records); BUFFER(epochs,limits.lanes);
     BUFFER(cellX,limits.members); BUFFER(cellZ,limits.members); BUFFER(cellRadius,limits.members);
     RECORD(auditX); RECORD(auditY); RECORD(auditZ); RECORD(auditExtent); RECORD(auditRadius);
     RECORD(auditLeft); RECORD(auditRight); RECORD(auditTop); RECORD(auditBottom);
     a.x=a.auditX; a.y=a.auditY; a.z=a.auditZ; a.extent=a.auditExtent; a.radius=a.auditRadius;
     a.left=a.auditLeft; a.right=a.auditRight; a.top=a.auditTop; a.bottom=a.auditBottom;
-    BUFFER(stamps,limits.lanes*limits.records); BUFFER(epochs,limits.lanes);
     U dense=(std::min)(limits.cells,limits.members);
     BUFFER(counts,dense); BUFFER(starts,dense); BUFFER(firstRecord,dense);
     BUFFER(cellDense,limits.cells); BUFFER(csr,limits.members);
@@ -168,6 +179,7 @@ struct Job {
     volatile LONG auditVisits,changes;
     const U* inserted;
     bool repair,partition,balanced;
+    PacketRow* rows;
     U packetStart[kChunks+1];
     // The combined dispatch adds one serial redistribution chunk before the plan chunks.
     ULONGLONG workerCpu,chunkCpu[kChunks+1];
@@ -284,6 +296,7 @@ U tailWords[TailWordCount];
 U orderWords[OrderWordCount];
 U stallWords[StallWordCount],stageStalls[StallWordCount/2];
 U worstWords[WorstWordCount],stageRecord[WorstStride],stageInline[13],stageTick;
+U packetWords[PacketWordCount];
 // Cost hints only. Packet lengths and stable outgoing prefixes are always
 // measured afresh. No remembered count can admit, skip or duplicate a row.
 constexpr U kBlock=64;
@@ -440,14 +453,19 @@ void Gather(Job& j,U i) {
     a.incomingCount[i]=0; a.rank[i]=0xffffffffu;
     // Owned CSR slots are positional: the merged registry slot must still hold the published record.
     if (j.owned && j.view->record[i]!=Address(r)) { Diagnose(OwnOwner,i,nullptr,0xffffffffu); Fail(j,LayoutFallbacks); return; }
-    if (!r) { a.active[i]=0; return; }
+    if (!r) {
+        a.active[i]=0;
+        if (j.rows) j.rows[i]={};
+        return;
+    }
     a.serial[i]=At<U>(r,0x2c); a.exclusion[i]=At<U>(r,0x3c);
     if (a.serial[i]>=kntwr_contact::kAvoidSerialCap) {
         _InterlockedExchange(&j.terminal,1);
         RefuseCapacity(j,CapacityRecordSerial,a.serial[i],kntwr_contact::kAvoidSerialCap-1,i); return;
     }
     a.flags[i]=At<U>(r,0x38); a.active[i]=At<B>(r,0x30);
-    a.done[i]=At<B>(r,0x40);
+    const B done=At<B>(r,0x40);
+    if (!j.rows) a.done[i]=done;
     a.labels[i]=At<U>(r,0x88); a.labelDirty[i]=0;
     U count=At<U>(r,0xac);
     // Identity/membership are validated; eligibility and numerics below are captured live.
@@ -456,12 +474,16 @@ void Gather(Job& j,U i) {
         Diagnose(j.view->serial[i]!=a.serial[i]?OwnId:OwnCoverage,i,nullptr,0xffffffffu);
         Fail(j,LayoutFallbacks); return;
     }
+    if (j.rows && !count) j.rows[i]={};
     if (!count) {
         if (changed) a.incomingFirst[_InterlockedIncrement(&j.changes)-1]=i;
         return;
     }
-    a.team[i]=At<U>(r,0x44); a.shape[i]=At<U>(r,0x60);
-    a.adjust[i]=At<B>(r,0x5c); a.fixed[i]=At<B>(r,0x66); a.heading[i]=At<uint16_t>(r,0x64);
+    const U team=At<U>(r,0x44);
+    const B adjust=At<B>(r,0x5c);
+    if (!j.rows) { a.team[i]=team; a.adjust[i]=adjust; }
+    a.shape[i]=At<U>(r,0x60);
+    a.fixed[i]=At<B>(r,0x66); a.heading[i]=At<uint16_t>(r,0x64);
     float x=At<float>(r,0x48), y=At<float>(r,0x4c), z=At<float>(r,0x50);
     float extent=At<float>(r,0x54), baseRadius=At<float>(r,0x58);
     a.mass[i]=At<float>(r,0x68); a.inverse[i]=At<float>(r,0x6c);
@@ -480,7 +502,7 @@ void Gather(Job& j,U i) {
         a.auditX[i]=x; a.auditY[i]=y; a.auditZ[i]=z;
         a.auditExtent[i]=extent; a.auditRadius[i]=baseRadius;
     }
-    float radius=a.adjust[i]==1 ? Add(baseRadius,j.bump) : baseRadius;
+    float radius=adjust==1 ? Add(baseRadius,j.bump) : baseRadius;
     U l=Cell(Sub(x,radius),j), rgt=Cell(Add(x,radius),j);
     U t=Cell(Sub(z,radius),j), b=Cell(Add(radius,z),j);
     B* nodes=At<B*>(r,0xa8);
@@ -491,6 +513,11 @@ void Gather(Job& j,U i) {
         // A lagging/mismatched geometry snapshot must not hide contacts in its actual native cells.
         for (U n=0;n<count;++n) MarkCell(j,NodeCell(j,nodes+n*0x1c));
         return;
+    }
+    if (j.rows) {
+        const U mask=a.active[i]==1 ? a.flags[i]&7 : 0;
+        const U packed=l|(t<<10)|(mask<<20)|(adjust==1?kAdjusted:0)|(done?kDone:0);
+        j.rows[i]={x,z,baseRadius,packed,0xffffffffu,team};
     }
     // The published inclusive bounds must equal the live geometry, or the borrowed CSR is stale.
     if (j.owned && (j.view->left[i]!=l || j.view->right[i]!=rgt || j.view->top[i]!=t || j.view->bottom[i]!=b)) {
@@ -544,25 +571,31 @@ struct Input {
 #undef COLLIDE_INPUT
 };
 struct PacketCursor { U next,end,rejected; };
-__forceinline U MakePacket(Job& j,PacketCursor& cursor,U i,U s,U cell,U querySerial) {
+template<bool Compact> __forceinline U MakePacket(Job& j,PacketCursor& cursor,U i,U s,U cell,U querySerial) {
     Arena& a=*arena; Input r={i}, n={s};
-    if ((n.active()!=1) | (r.exclusion()==a.serial[s]) | (n.exclusion()==querySerial)) return 0xffffffffu;
-    U rt=r.team(),st=j.owned?n.team():a.cellTeam[cell];
+    if (!Compact && ((n.active()!=1) | (r.exclusion()==a.serial[s]) | (n.exclusion()==querySerial))) return 0xffffffffu;
+    U rt=Compact?j.rows[i].team:r.team(),st=Compact?j.rows[s].team:j.owned?n.team():a.cellTeam[cell];
     bool both=(rt!=0)&(st!=0),different=both&(rt!=st);
     U mask=both?(different?2u:1u):4u;
-    if (!(r.flags()&(j.owned?n.flags():a.cellFlags[cell])&mask)) return 0xffffffffu;
-    // Reject on the already cached cell plane before pulling height and
-    // extent from two other columns. Neither predicate publishes anything.
-    float rr=r.radius(), rs=a.cellRadius[cell];
-    if (different) { if (r.adjust()==1) rr=Add(rr,j.bump); if (n.adjust()==1) rs=Add(rs,j.bump); }
-    float dx=Sub(a.cellX[cell],r.x()), dz=Sub(a.cellZ[cell],r.z());
+    const U otherFlags=Compact?j.rows[s].cell>>20:j.owned?n.flags():a.cellFlags[cell];
+    if (!(r.flags()&otherFlags&mask)) return 0xffffffffu;
+    float rr=Compact?j.rows[i].radius:r.radius(), rs=Compact?j.rows[s].radius:a.cellRadius[cell];
+    if (different) {
+        if (Compact?j.rows[i].adjusted():r.adjust()==1) rr=Add(rr,j.bump);
+        if (Compact?j.rows[s].adjusted():n.adjust()==1) rs=Add(rs,j.bump);
+    }
+    float dx=Sub(Compact?j.rows[s].x:a.cellX[cell],Compact?j.rows[i].x:r.x());
+    float dz=Sub(Compact?j.rows[s].z:a.cellZ[cell],Compact?j.rows[i].z:r.z());
     float sum=Add(rs,rr), threshold=Mul(sum,sum);
     // Squared-axis AABB rejection is conservative even for negative radii, overflow,
     // subnormals and unordered values. Keep the native MUL/ADD order for admitted pairs.
     float dx2=Mul(dx,dx),dz2=Mul(dz,dz);
-    if (Greater(dx2,threshold) || Greater(dz2,threshold)) return 0xffffffffu;
+    if (!Compact && (Greater(dx2,threshold) || Greater(dz2,threshold))) return 0xffffffffu;
     float distance=Add(dz2,dx2);
     if (!Greater(threshold,distance)) return 0xffffffffu;
+    // Masked MXCSR and per-chunk restoration make these speculative plane
+    // tests unobservable. Pull the cold serial columns only on an overlap.
+    if (Compact && ((r.exclusion()==a.serial[s]) | (n.exclusion()==querySerial))) return 0xffffffffu;
     float dy=Sub(r.y(),n.y());
     if (!Greater(Greater(0,dy)?r.extent():n.extent(),Abs(dy))) return 0xffffffffu;
     // With two null shapes the original leaf returns zero without touching the threshold.
@@ -590,8 +623,8 @@ __forceinline U MakePacket(Job& j,PacketCursor& cursor,U i,U s,U cell,U querySer
     float weight=Mul(r.inverse(),n.mass());
     if (n.fixed()==1) weight=j.one;
     else if (different) {
-        if (r.adjust()==1) weight=Mul(weight,j.weightR);
-        if (n.adjust()==1) weight=Mul(weight,j.weightS);
+        if (Compact?j.rows[i].adjusted():r.adjust()==1) weight=Mul(weight,j.weightR);
+        if (Compact?j.rows[s].adjusted():n.adjust()==1) weight=Mul(weight,j.weightS);
     }
     float q=Sub(Greater(distance,j.crossover)?Div(threshold,distance):Mul(threshold,j.farScale),j.one);
     float minimum=_mm_cvtss_f32(_mm_min_ss(_mm_set_ss(weight),_mm_set_ss(j.one)));
@@ -623,7 +656,7 @@ bool AccountCandidates(Job& j,U& total,U count,U reason,U record,U detail) {
 // streams each query once in parallel. Compile-time selection adds no per-pair indirect call.
 // `tally`: rebuild = BFS queue length; packet = candidate total of the calling chunk only (its sole writer),
 // bounded by kPairs; every owner addition is checked before it can wrap.
-template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* cursor=nullptr) {
+template<bool Rebuild,bool Compact=false> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* cursor=nullptr) {
     Arena& a=*arena;
     if (!Rebuild) a.first[i]=kNoPacket;
     if (!a.rec[i] || !a.active[i] || !(a.flags[i]&3) || a.nativeRecord[i] ||
@@ -649,11 +682,18 @@ template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* 
             const U dense=a.cellDense[cell]-1;
             first=a.starts[dense]; last=first+a.counts[dense]; occupant=a.csr;
         }
+        // In the first column (row), every occupant qualifies along x (y).
+        // In later cells only a neighbour beginning at this coordinate can
+        // first meet us. Test the two packed fields with one masked compare.
+        const U axes=Compact ? ((x==a.left[i]?0u:1023u)|(y==a.top[i]?0u:1023u<<10)) : 0;
+        const U key=x|(y<<10);
         for (U n=first;n<last;++n) {
             U s=occupant[n];
             if (s>=j.count) { Fail(j,LayoutFallbacks); a.span[i]=0; return false; }
             if (s==i) continue;
-            if (j.owned) {
+            if (Compact) {
+                if ((key^j.rows[s].cell)&axes) continue;
+            } else if (j.owned) {
                 // Validated memberships are rectangles. Their first shared cell in row-major
                 // query order is max(left),max(top): exactly the old first-seen dedup, without
                 // a random epoch-table write for every visited neighbor.
@@ -667,8 +707,10 @@ template<bool Rebuild> bool Enumerate(Job& j,U chunk,U i,U& tally,PacketCursor* 
                 if (!Enqueue(j,j.fullIdentity?s:(a.serial[s]&0xffff),tally)) return false;
             } else {
                 // Count even ineligible/rejected candidates, but never allocate storage for them.
-                if (a.rank[i]==0xffffffffu || a.done[s] || a.rank[s]<a.rank[i]) { ++cursor->rejected; continue; }
-                U index=MakePacket(j,*cursor,i,s,n,a.serial[i]);
+                const bool reject=Compact?((j.rows[s].cell&kDone)!=0 || j.rows[s].rank<a.rank[i]):
+                    (a.done[s] || a.rank[s]<a.rank[i]);
+                if (a.rank[i]==0xffffffffu || reject) { ++cursor->rejected; continue; }
+                U index=MakePacket<Compact>(j,*cursor,i,s,n,a.serial[i]);
                 if (j.failure) return false;
                 if (index==0xffffffffu) continue;
                 if (previous==kNoPacket) a.first[i]=index;
@@ -702,9 +744,17 @@ void Reduce(Job& j,U i) {
     if (j.dense) { a.auditX[i]=At<float>(r,0x80); a.auditZ[i]=At<float>(r,0x84); }
 }
 void RedistributeAll(Job& j);
+// Leave smaller ranges for late claims without paying for extra dispatches.
+// The cumulative fraction t*(3-t)/2 ends at exactly 1. Only the boundaries
+// change, never packet visitation, plan indexing or publication order.
+ULONGLONG ChunkPrefix(const Job& j,U chunk,U chunks,ULONGLONG total) {
+    if (j.rows && !binding.no_tail && chunks>=3*kLanes)
+        return total*chunk*(3*chunks-chunk)/(2*chunks*chunks);
+    return total*chunk/chunks;
+}
 // Split the dense record-order prefix sum by contacts, not records: melee runs cluster.
 U PlanStart(const Job& j,U chunk) {
-    return static_cast<U>(static_cast<ULONGLONG>(chunk)*j.acceptedTotal/j.planChunks);
+    return static_cast<U>(ChunkPrefix(j,chunk,j.planChunks,j.acceptedTotal));
 }
 void PlanRange(Job& j,U chunk) {
     Arena& a=*arena;
@@ -844,7 +894,7 @@ void Body(Job& j,U chunk) {
         for (U n=first;n<last;++n) {
             U s=j.view->occupants[n];
             if (s>=j.count) { Fail(j,LayoutFallbacks); return; }
-            a.cellX[n]=a.x[s]; a.cellZ[n]=a.z[s]; a.cellRadius[n]=a.radius[s];
+            if (!j.rows) { a.cellX[n]=a.x[s]; a.cellZ[n]=a.z[s]; a.cellRadius[n]=a.radius[s]; }
         }
         if (j.phase==CachePhase) return;
     }
@@ -905,10 +955,12 @@ void Body(Job& j,U chunk) {
                     if (a.active[i] && (a.flags[i]&3)) a.rank[i]=n;
                 }
             }
+            if (j.rows) j.rows[i].rank=a.rank[i];
         }
         else if (j.phase==PacketPhase) {
             if (a.nativeRecord[i]) continue;
-            Enumerate<false>(j,chunk,i,pairs,&cursor);
+            if (j.rows) Enumerate<false,true>(j,chunk,i,pairs,&cursor);
+            else Enumerate<false>(j,chunk,i,pairs,&cursor);
             if (j.balanced) {
                 cost+=2+a.span[i]+4*a.accepted[i];
                 if ((i+1)%kBlock==0 || i+1==j.primaryCount) {
@@ -1091,8 +1143,10 @@ void AuditCell(Job& j,U cell) {
         else if (found<=expected) {
             U at=a.starts[dense-1]+found-1;
             a.csr[at]=slot;
-            a.cellX[at]=a.x[slot]; a.cellZ[at]=a.z[slot]; a.cellRadius[at]=a.radius[slot];
-            a.cellTeam[at]=a.team[slot]; a.cellFlags[at]=a.flags[slot];
+            if (!j.rows) {
+                a.cellX[at]=a.x[slot]; a.cellZ[at]=a.z[slot]; a.cellRadius[at]=a.radius[slot];
+                a.cellTeam[at]=a.team[slot]; a.cellFlags[at]=a.flags[slot];
+            }
         }
         previous=node;
     }
@@ -1324,8 +1378,9 @@ void BalancePackets(Job& j) {
     for (U c=1;c<j.chunks;++c) {
         if (total) {
             const U stop=blocks-(j.chunks-c);
-            do { sum+=blockCost[first++]; } while (first<stop && sum*j.chunks<total*c);
-        } else first=blocks*c/j.chunks;
+            const ULONGLONG target=ChunkPrefix(j,c,j.chunks,total);
+            do { sum+=blockCost[first++]; } while (first<stop && sum<target);
+        } else first=static_cast<U>(ChunkPrefix(j,c,j.chunks,blocks));
         j.packetStart[c]=first*kBlock;
     }
     j.packetStart[j.chunks]=j.primaryCount;
@@ -1417,6 +1472,11 @@ bool Prepare(Job& j,void* manager) {
     phaseWords[RegistryUs]+=Micros(registryStart);
     ownerClock.Next(OwnerOther);
     j.fusedGather=j.owned && !binding.no_fused_gather;
+    if (j.fusedGather && !binding.no_packet_rows && kLanes>=2 && (j.mxcsr&0x1f80)==0x1f80) {
+        j.rows=reinterpret_cast<PacketRow*>(arena->sum70);
+        // A native retry lazily clears both borrowed stamp lanes on first use.
+        arena->epochs[0]=arena->epochs[1]=0xffffffffu;
+    }
     Timing start=Begin(j); Dispatch(j,GatherPhase); End(j,start,GatherUs,GatherThreadUs);
     if (j.failure) return false;
     start=Begin(j);
@@ -1498,6 +1558,7 @@ bool Prepare(Job& j,void* manager) {
             See(slot);
             if (arena->active[slot] && (arena->flags[slot]&3)) {
                 arena->rank[slot]=n;
+                if (j.rows) j.rows[slot].rank=n;
                 if (arena->nativeRecord[slot]) ++j.nativeQueries;
             }
         }
@@ -2204,6 +2265,7 @@ U GuardedStage(void* manager,U stageFn,U queryFn,U freeFn,volatile U* guardCount
     return reinterpret_cast<StageFn>(stageFn)(manager);
 }
 U RebuildGuards() { return static_cast<U>(rebuildGuards); }
+void SamplePacket(U out[PacketWordCount]) { memcpy(out,packetWords,sizeof packetWords); }
 bool Start(const Binding& value) {
     Stop(); binding=value; memset(words,0,sizeof(words)); memset(sourceWords,0,sizeof(sourceWords));
     memset(phaseWords,0,sizeof(phaseWords));
@@ -2213,6 +2275,7 @@ bool Start(const Binding& value) {
     memset(orderWords,0,sizeof(orderWords));
     memset(stallWords,0,sizeof stallWords);
     memset(worstWords,0,sizeof worstWords);
+    memset(packetWords,0,sizeof packetWords);
     stageTick=0;
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
@@ -2370,6 +2433,12 @@ U StageImpl(void* manager,bool nativeOnly) {
     ownerClock.Finish(elapsed);
     pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
     U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
+    ++packetWords[job.rows && !job.failure?RowUses:RowFallbacks];
+    if (stageTick>=2502 && stageTick<=4001) {
+        ++packetWords[MiddleStages];
+        for (U i=0;i<13;++i) for (U field=0;field<3;++field)
+            packetWords[MiddleDispatch+3*i+field]+=stageStalls[StallStride*i+field];
+    }
     for (U i=0;i<13;++i) worstWords[(elapsed>18000?13:0)+i]+=stageInline[i];
     U* worst=worstWords+WorstCounts;
     if (elapsed>worst[(WorstRows-1)*WorstStride+1]) {

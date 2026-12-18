@@ -119,6 +119,19 @@ def main():
         assert old['last_status']['brain_stage_words'][0] == 1
         for path, flags in zip(paths, (0, 1)):
             receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+            if flags:
+                import csv
+                trace = receipt['unit_order_trace']
+                assert trace['events'] == 13 and not trace['io_failed']
+                assert trace['ai_units'] == [dict(battle=1, unit=1234, alliance=3, orders=5, actions=0, moves=5,
+                    transitions=6, target_changes=1, reissues=1, stutters=1, min_move_ticks=1, median_move_ticks=5)]
+                with Path(trace['path']).open(newline='') as sidecar:
+                    rows = list(csv.DictReader(sidecar))
+                assert rows[0]['issuer_class'] == 'ai_controller'
+                assert (rows[-2]['previous_target'], rows[-2]['target'], rows[-2]['projected']) == ('24','37','1')
+                assert rows[-1]['trigger'] == 'periodic_path' and rows[-1]['members'] == '750'
+            else:
+                assert 'unit_order_trace' not in receipt
             raw = Path(str(path) + '.bin').read_bytes()
             stride = 972 if flags else 944
             assert struct.unpack_from('<8sIII', raw) == (b'NTW2TLOG', 9 if flags else 8, stride, 2)
@@ -195,6 +208,11 @@ def main():
                     for key in names]
             assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
             assert stalls['slow']['packet']['helperless'] == 7
+            packet = receipt['collide']['packet_rows']
+            assert packet['enabled'] is (not flags)
+            assert (packet['uses'], packet['fallbacks'], packet['middle_stages']) == (400, 401, 402)
+            assert packet['packet'] == dict(dispatches=415, wall_us=416, cpu_us=417)
+            assert packet['run'] == dict(dispatches=439, wall_us=440, cpu_us=441)
             assert stalls['worst'][0]['prefix'] == [dict(phase='packet', helpers=0, wall_us=16000, chunks=32)]
             ai = receipt['ai_planner_inline']
             assert (ai['uses'], ai['fallbacks'], ai['inline_us'], ai['max_us']) == (10, 3, 2700, 800)
@@ -246,6 +264,10 @@ def main():
                 enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327, identity=328)
             assert loco['owned']['batch_heads'] == dict(enabled=not flags, uses=333, fallbacks=334, changed=335)
             assert loco['owned']['batch_tiles'] == dict(enabled=not flags, uses=411, fallbacks=412, crossings=413)
+            assert loco['owned']['empty_geometry'] == dict(enabled=not flags, uses=1506, fallbacks=504,
+                                                          sweeps=501, resolves=502, environments=503)
+            assert loco['owned']['compact_walk'] == dict(enabled=not flags, uses=505, fallbacks=506,
+                                                        skipped_committed=507, rescans=508, wide_rows=509)
             stalls = loco['owned']['stalls']
             ranked = stalls['worst_stages']
             assert [row['stage'] for row in ranked] == [5029, 412]
@@ -334,6 +356,9 @@ def main():
                 assert routes['enabled'] and routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
                 bursts = receipt['soldier_bursts']
                 assert bursts['light']['fire_uses'] == 5 << 32
+                windows = receipt['soldier_windows']
+                assert windows['enabled'] and windows['2502-4001']['cache_refreshed'] == 6 << 32
+                assert windows['4002+']['melee_us'] == 71
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
@@ -396,6 +421,8 @@ def main():
                     sum_us=(22<<32)+21,solve_us=(24<<32)+23,men=25)]
                 slow,=summaries['slow_ticks']
                 assert summaries['settled']['uses']==7 and summaries['settled']['fallbacks']==13
+                assert summaries['first_slots']['uses']==94 and summaries['first_slots']['fallbacks']==93
+                assert summaries['settled_sources']['unit_used']==99 and summaries['settled_sources']['missing_other']==85
                 assert slow['dispatches']==[dict(kind='samples',helpers=0),dict(kind='exchange',helpers=2),
                                              dict(kind='settled',helpers=3)]
                 assert (slow['published'],slow['solve_batch_us'],slow['higher_owner_us'])==(7,408,45)
@@ -429,6 +456,7 @@ def main():
             phases = receipt['ai_ctrl_phases']
             if not flags:
                 assert receipt['ai_ctrl_score'] == dict(enabled=True, uses=2, fallbacks=3)
+                assert receipt['ai_score_run'] == dict(enabled=False, uses=27, fallbacks=11)
                 assert phases['enabled'] and phases['ticks'] == 6 and phases['moved_pairs'] == 10
                 for j, name in enumerate(('rebuild', 'greedy', 'scorer', 'top_two', 'assignment')):
                     base = 13 + 4*j

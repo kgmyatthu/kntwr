@@ -2070,12 +2070,12 @@ static unsigned long long ExpectedGridBytes(const kntwr_workload::Capacity& c, U
     U hash = 16; while (hash < c.records + c.records / 2 + 1) hash <<= 1;
     const U rows = std::min(c.cells, c.memberships);
     // identity 2*4R | registry 2*(R+H) | rawSecondary R | view 12R | committed R | dense C | cellIds Q | offsets Q+1 |
-    // occupants M | fill Q | stripMembers chunks*64 | stripRows chunks*64 | bucketSingle+bucketMulti 2*chunks*ceil(R/chunks) |
+    // occupants M | fill Q | stripMembers chunks*64 | stripRows chunks*64 | buckets 2*chunks*ceil(R/chunks) |
     // bucketStart chunks*65 | stats chunks*64B
     const unsigned long long bucket = (c.records + chunks - 1ull) / chunks;
     return 2 * (5 * GridPad(c.records) + GridPad(hash)) + GridPad(c.records) + 12 * GridPad(c.records) + GridPad(c.records) +
         GridPad(c.cells) + GridPad(rows) + GridPad(rows + 1ull) + GridPad(c.memberships) + GridPad(rows) +
-        2 * GridPad(static_cast<unsigned long long>(chunks) * 64) + 2 * GridPad(chunks * bucket) +
+        2 * GridPad(static_cast<unsigned long long>(chunks) * 64) + GridPad(2 * chunks * bucket) +
         GridPad(static_cast<unsigned long long>(chunks) * 65) + chunks * 64ull;
 }
 static void GridCapacityCases() {
@@ -4672,7 +4672,7 @@ static void WorldMixBench() {
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {3085u, 2061u, 13u, 13u, 2061u, 3085u, 781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4687,6 +4687,8 @@ static void WorldMixBench() {
         binding.no_batch_heads = (mode & 32) != 0;
         binding.no_batch_tiles = (mode & 64) != 0;
         binding.no_stall_sampling = (mode & 128) != 0;
+        binding.no_empty_geometry = (mode & 1024) != 0;
+        binding.no_compact_walk = (mode & 2048) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4730,6 +4732,7 @@ static void WorldMixBench() {
             EqU("mapped blanket exclusion share", rows(loco::GridWorldCandidates) + rows(loco::GridLateInactive), count * 15 / 16);
         }
         const auto part = [&](U index) { return ns(tick[1][index] - tick[0][index]); };
+        std::printf("relinks %.2f owner %.2f; ", part(loco::TickWorkerRelinksUs), part(loco::TickOwnerRelinksUs));
         std::printf("World mix %u rows, ns/row mode=%u fusion=%u repeat=%u: pool %.2f busy %.2f capture %.2f plan %.2f build %.2f stage %.2f; "
                     "fused %u world %u child %u inactive %u uncommitted %u invalid %u, changed %u memberships %u hits %u closed %u %.2f opaque %.2f\n",
             count, mode, (mode >> 1) & 1, binding.use_repeat, value(loco::RepeatPoolUs), value(loco::PumpCapacityUs) - value(loco::PumpIdleUs),
@@ -4849,6 +4852,7 @@ static void WorkerStoreCases() {
             binding.use_grid = binding.grid_incremental = binding.verify_grid = true;
             binding.no_batch_heads = disabled;
             binding.no_stall_sampling = disabled;
+            binding.no_compact_walk = binding.no_empty_geometry = disabled;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "aligned grid starts");
             for (U stage = 0; stage < 3; ++stage) {
@@ -4873,6 +4877,14 @@ static void WorkerStoreCases() {
             U phase[loco::OwnedPhaseWordCount]{}, map[loco::GridMapWordCount]{}, tail[loco::TailWordCount]{};
             loco::SampleOwnedPhase(phase, nullptr, nullptr, nullptr, nullptr, nullptr, map);
             loco::SampleTail(tail);
+            U steady[loco::SteadyWordCount]{};
+            loco::SampleSteady(steady);
+            EqU("two warm unique worklists", steady[loco::CompactLists], disabled ? 0 : 2);
+            EqU("cold worklist rebuild", steady[loco::CompactFallbacks], disabled ? 0 : 1);
+            EqU("empty sweep retains its policy call", steady[loco::EmptySweeps], steady[loco::EmptyResolves]);
+            Require(disabled ? !steady[loco::EmptySweeps] && !steady[loco::EmptyEnvironments] :
+                    steady[loco::EmptySweeps] && steady[loco::EmptyEnvironments],
+                    "only the enabled empty scene bypasses the general service ports");
             EqU("identity publication uses no reverse lookups", tail[loco::TailIdentity], 3);
             EqU("identity is a successful ordinal map", map[loco::GridMapUses], 3);
             EqU("identity never rebuilds a reverse map", map[loco::GridMapFallbacks], 0);

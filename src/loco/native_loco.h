@@ -310,6 +310,11 @@ enum WorstWord : uint32_t {
     WorstSticky, WorstComputed, WorstPhases,
     WorstStride = WorstPhases + 3 * (ClockPhaseCount - 1), WorstCount = 16, WorstWordCount = WorstStride * WorstCount
 };
+enum SteadyWord : uint32_t {
+    EmptySweeps, EmptyResolves, EmptyEnvironments, GeometryFallbacks,
+    CompactLists, CompactFallbacks, CompactSkipped, CompactRescans, CompactWideRows,
+    SteadyWordCount
+};
 enum ReplayPhase : uint32_t {
     ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
     ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
@@ -424,6 +429,8 @@ struct Binding {
     bool no_batch_heads;
     bool no_batch_tiles;
     bool no_stall_sampling;
+    bool no_empty_geometry;
+    bool no_compact_walk;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -459,6 +466,7 @@ void SampleTail(uint32_t words[TailWordCount]);
 void SampleStalls(uint32_t words[StallWordCount]);
 void SampleClocks(uint32_t words[ClockWordCount]);
 void SampleWorst(uint32_t words[WorstWordCount]);
+void SampleSteady(uint32_t words[SteadyWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

@@ -1742,6 +1742,67 @@ static void RepairViewCases(bool benchmark=false) {
         ++cases;
     }
 }
+static void PacketRowCases(bool benchmark=false) {
+    namespace S=kntwr_collide;
+    currentCase="mixed unaligned packet cells with sparse numeric overlaps";
+    Spec spec=ClusterWorld(12);
+    spec.reverseInsertion=true;
+    spec.nodeCapacity=4;
+    for (U i=0;i<spec.input.size();++i) {
+        Input& in=spec.input[i];
+        const U k=i%12;
+        in.x=-60.f+float(i/12%16)*8.f+float(k%4)*0.75f;
+        in.z+=float(k/4)*1.5f;
+        in.flags=0x27;
+        in.team=(i%23==0)?0:1+(i/7)%2;
+        in.processed=i%19==0;
+        in.exclusion=i%13==0?i+1:0xffffffffu;
+        in.bump=i%11==0;
+        in.radius=i%17==0?0.2f:0.45f;
+        in.vx=float(int(i%7)-3);
+        in.label=i+1;
+    }
+    Fixture reference(spec);
+    Put(reference.manager.data(),0x1f0,U(65538)); // owner-only solver instead of low-ID original callback visibility
+    Require(S::Start(Binding(0)),"serial sparse packet reference starts");
+    ActivateFixture(reference); Execute(reference,false);
+    U referenceState[S::WordCount]; S::Sample(referenceState);
+    Require(referenceState[S::SolverTicks]==1,"serial sparse solver admits reference");
+    S::Stop();
+    Require(!reference.calls.empty(),"sparse fixture reaches real contact callbacks");
+    for (U workers:{1u,3u}) for (bool compact:{false,true}) {
+        StartPool(workers);
+        Fixture actual(spec);
+        Put(actual.manager.data(),0x1f0,U(65538));
+        auto binding=Binding(workers); binding.no_packet_rows=!compact; binding.read_grid=&ReadView;
+        OwnedView view; BuildView(actual,spec.tick,view,true); gView=&view.view;
+        Require(S::Start(binding),"sparse packet solver starts");
+        ActivateFixture(actual);
+        const auto initial=actual.records;
+        const U runs=benchmark?32u:1u;
+        for (U n=0;n<runs;++n) {
+            std::copy(initial.begin(),initial.end(),actual.records.begin());
+            Execute(actual,false);
+            U sample[S::WordCount]; S::Sample(sample);
+            Require(sample[S::SolverTicks]==n+1 && !sample[S::FallbackTicks],"sparse packet path admits every stage");
+            Require(sample[S::Pairs]==referenceState[S::Pairs]*(n+1),"deduplicated candidate counts match the owner");
+            CompareExact(reference,actual,"mixed masks, teams, weights, exclusions and duplicate-cell removal match");
+        }
+        U packets[S::PacketWordCount]; S::SamplePacket(packets);
+        Require(packets[compact?S::RowUses:S::RowFallbacks]==runs,"sparse packet route selected");
+        if (benchmark) {
+            U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
+            U words[S::WordCount]; S::Sample(words);
+            printf("mixed records=%u pairs=%u contacts=%u workers=%u compact=%u gather_us=%.2f packet_us=%.2f stage_us=%.2f\n",
+                U(initial.size()),words[S::Pairs]/runs,words[S::Contacts]/runs,workers,compact,
+                double(pipeline[S::DispatchDetail+1])/runs,double(pipeline[S::DispatchDetail+4*3+1])/runs,
+                double(words[S::StageUs])/runs);
+        }
+        S::Stop(); gView=nullptr;
+        Require(ntw_pool_shutdown(&pool)==NTW_POOL_OK,"sparse packet pool drains");
+        ++cases;
+    }
+}
 static void SlotOrderCases(bool benchmark=false) {
     namespace S=kntwr_collide;
     currentCase="full-ID registry ranks on requested and periodic rebuilds";
@@ -1766,13 +1827,14 @@ static void SlotOrderCases(bool benchmark=false) {
     }
     Require(slots.Order()!=bfs.Order() && PairSet(slots.calls,"slots")==PairSet(bfs.calls,"BFS"),
             "the two orders cover the same contacts exactly once");
-    for (U workers:{0u,1u,3u}) for (bool legacy:{false,true}) {
-        if (benchmark && workers!=3) continue;
+    for (U workers:{0u,1u,3u}) for (bool legacy:{false,true}) for (bool compact:{true,false}) {
+        if ((benchmark && workers!=3) || (!workers && !compact)) continue;
         if (workers) StartPool(workers);
         Fixture actual(spec);
         Put(actual.manager.data(),0x1f0,U(65538));
         OwnedView view; BuildView(actual,spec.tick,view,true); gView=&view.view;
         auto binding=Binding(workers); binding.read_grid=&ReadView; binding.no_slot_order=legacy;
+        binding.no_packet_rows=!compact;
         binding.contact_mode=kntwr_contact::ModeWorkers;
         Require(S::Start(binding),"owned rank path starts");
         ActivateFixture(actual);
@@ -1783,9 +1845,15 @@ static void SlotOrderCases(bool benchmark=false) {
             const bool rebuild=benchmark || n!=1;
             if (rebuild) std::fill(actual.worklist.begin(),actual.worklist.end(),0u);
             Put(actual.model.data(),0x58,U(rebuild && n?100:1));
+            S::BeginTick(2501+n);
             Execute(actual,false);
             CompareExact(legacy?bfs:slots,actual,"ranks, callbacks and numeric state match the serial traversal");
         }
+        U packets[S::PacketWordCount]; S::SamplePacket(packets);
+        Require(packets[S::RowUses]==(workers && compact?runs:0) &&
+                packets[S::RowUses]+packets[S::RowFallbacks]==runs &&
+                packets[S::MiddleStages]==runs-1 && packets[S::MiddleDispatch+4*3]==runs-1,
+                "only compact stages use packed rows, middle window counts one packet pass per tick");
         U order[S::OrderWordCount],source[S::SourceWordCount];
         S::SampleOrder(order); S::SampleSource(source);
         const U rebuilds=benchmark?runs:2;
@@ -1794,8 +1862,8 @@ static void SlotOrderCases(bool benchmark=false) {
                 "only complete owned rebuilds assign slot ranks; reuse consumes the committed permutation");
         if (benchmark) {
             U pipeline[S::PipelineWordCount]; S::SamplePipeline(pipeline);
-            std::printf("slot_order=%u records=%u workers=%u repeats=%u order_us=%.2f stage_us=%.2f\n",
-                !legacy,U(input.size()),workers,runs,double(pipeline[S::OwnerOrder])/runs,
+            std::printf("slot_order=%u records=%u workers=%u repeats=%u compact=%u packet_us=%.2f order_us=%.2f stage_us=%.2f\n",
+                !legacy,U(input.size()),workers,runs,compact,double(pipeline[S::DispatchDetail+4*3+1])/runs,double(pipeline[S::OwnerOrder])/runs,
                 double(pipeline[S::DispatchUs]+pipeline[S::BetweenUs])/runs);
         }
         S::Stop(); gView=nullptr;
@@ -3161,7 +3229,7 @@ int main(int argc, char** argv) {
     if (argc != 2 && !benchmark && !tail && !order) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
     if (benchmark || tail || order) {
-        if (order) SlotOrderCases(true);
+        if (order) { SlotOrderCases(true); PacketRowCases(true); }
         else if (tail) RepairViewCases(true);
         else NativeAuditBenchmark();
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
@@ -3177,6 +3245,7 @@ int main(int argc, char** argv) {
     GuardedStageCases();
     FullIdentityCases();
     SlotOrderCases();
+    PacketRowCases();
     RepairViewCases();
     DenseContactGrowthCases();
     for (U workers : {0u,3u}) {

@@ -2,8 +2,8 @@
 #include "native_army_queue_slots.h"
 #include <float.h>
 
-// The owner already has a move FSM (621670), a path with its initial
-// cursor (51A5AC), or an explicit queued layout. No speculative commands,
+// The owner already has a unit move, formation FSM, ready path with its
+// initial cursor (51A5AC), or an explicit queued layout. No speculative commands,
 // native allocation, request publication or list growth run in this pass.
 namespace kntwr_army_settled {
 namespace qs=kntwr_army_queue_slots;
@@ -17,13 +17,14 @@ struct Slot { U flag,x,y,z,cell,frame,angle,a,b; };
 static_assert(sizeof(Slot)==36);
 struct Job {
     U f, layout, owner, command, serial, type, source, width, cursor[2], query;
+    U issuer, progress;
     sm::StageWord kind;
     sm::Roster roster;
     U x[ns::kMaxM],z[ns::kMaxM],angle[ns::kMaxM];
     Slot slots[ns::kMaxM];
     ns::Entry12 before[ns::kMaxM],after[ns::kMaxM];
     U first, n, eax;
-    bool ready, consumed;
+    bool ready, consumed, pending, surfaces;
     ns::Counters counters;
 };
 struct Batch {
@@ -45,17 +46,38 @@ inline U Current(U f) {
     const U n=D(f+0x460);
     return n && n<=8 ? D(f+0x420+(n-1)*8) : 0;
 }
+inline bool Path(Job& j,U path) {
+    if (!Byte(path+0x8C) || !D(path+0x84) || !D(path+0x54)) return false;
+    j.kind=sm::PathHit; j.source=path; j.width=D(path+0x54);
+    memcpy(j.cursor,reinterpret_cast<void*>(path+0x84),8);
+    return true;
+}
 inline bool Select(Job& j,U f) {
     const U n=D(f+0x18);
     if (n<128 || n>ns::kMaxM) return false;
     j.f=f; j.owner=D(f+0x510); j.layout=D(f+0x628);
     if (!j.owner || !j.layout) return false;
     const U state=f+0x488;
+    j.issuer=0;
+    j.pending=j.surfaces=false;
+    // 582081 invokes 582DD0 before it visits this unit's formation list.
+    // A ready movement order replaces even an active FSM at 582F18. Never
+    // follow the cancelled path that 582DEA releases and requests afresh.
+    if (const U move=qs::ReadyMove(j.owner,f)) {
+        j.issuer=move; j.progress=D(move+0x10);
+        j.command=state; j.query=0; j.type=qs::delta+0x1333D6C;
+        return Path(j,D(move+0x50));
+    }
     if (Byte(f+0x508) && D(state)==qs::delta+0x1333D6C && !Byte(state+0x10)) {
         j.command=state; j.type=D(state); j.serial=D(state+4); j.query=0;
-        // For an already entered state only 617490/6174D0 can advance
-        // directly to publication. 6649F0 requires a completed query.
         const U phase=Byte(f+0x509) ? D(state+0x20)-qs::delta : 0;
+        // 617430 can now drain to 617490 and 617510 in this very
+        // 10FC370 call, provided 617470 won't need to issue a layout query.
+        if (phase==0x14523F8) {
+            const U path=D(state+0x50);
+            j.pending=true;
+            return D(state+0x44) && qs::Complete(path) && Path(j,path);
+        }
         if (phase && phase!=0x14523FC && phase!=0x1452400) return false;
         if (phase && !D(state+0x44)) {
             j.query=D(state+0x54);
@@ -65,9 +87,7 @@ inline bool Select(Job& j,U f) {
         const U path=D(state+0x28) ? D(state+0x28) : phase==0x14523FC ? D(state+0x50) : 0;
         if (phase==0x14523FC && !path) return false;
         if (path && phase!=0x1452400) {
-            if (!Byte(path+0x8C) || !D(path+0x84)) return false;
-            j.kind=sm::PathHit; j.source=path; j.width=D(path+0x54);
-            memcpy(j.cursor,reinterpret_cast<void*>(path+0x84),8);
+            return Path(j,path);
         } else {
             // 649B30 and 655BC0. Do not follow a path search whose
             // completion would construct the container later in the tick.
@@ -93,8 +113,13 @@ inline bool CurrentCommand(const Job& j) {
         const U off=j.type==qs::delta+0x13239F0 ? 0x18 : 0x28;
         return D(cmd+off)==j.source && D(cmd+off+4)==j.width;
     }
-    if (!Byte(j.f+0x508) || D(cmd)!=j.type || D(cmd+4)!=j.serial || D(cmd+8)!=j.f+0x480 ||
-        D(j.f+0x480)!=j.f) return false;
+    if (!Byte(j.f+0x508) || D(cmd)!=j.type || D(cmd+8)!=j.f+0x480 || D(j.f+0x480)!=j.f) return false;
+    if (j.issuer) {
+        const U move=qs::UnitCommand(j.owner);
+        if (move!=j.issuer || D(move)!=qs::delta+0x1323BB0 || D(move+4)!=j.owner ||
+            D(move+0x50)!=j.source || !Byte(move+0x54) || D(move+0x10)!=j.progress+1 ||
+            D(j.owner+0xADC)!=j.f || D(cmd+0x28)!=j.source) return false;
+    } else if (D(cmd+4)!=j.serial) return false;
     if (j.query && (D(cmd+0x54)!=j.query || !Byte(j.query+8) || D(cmd+0x44))) return false;
     if (j.kind==sm::PathHit)
         return D(cmd+0x20)==qs::delta+0x1452404 && (D(cmd+0x28) ? D(cmd+0x28) : D(cmd+0x50))==j.source &&
@@ -116,22 +141,32 @@ inline bool Geometry(Job& j) {
     in.origin.frame=-1;
     if (j.kind==sm::PathHit) {
         for (U node=j.cursor[0];node;node=D(node+4)) {
-            if (in.pieceCount==qs::maxPieces || D(node+0x50) || D(node+0x5C)) return false;
-            U child[0xA4/4];
-            const U ctor=D(node+0xC) ? 0x61DEC0 : 0x61DEA0;
-            reinterpret_cast<void (__thiscall*)(void*,U)>(qs::delta+ctor)(child,node+0xC);
+            if (in.pieceCount==qs::maxPieces) return false;
+            // 61E0A0 copies the node's surface list at 624030. Neither its
+            // allocation nor any height/region lookup belongs on a worker.
+            U child[0xA4/4],piece[0x94/4];
+            memcpy(piece,reinterpret_cast<const void*>(node+0xC),sizeof piece);
+            j.surfaces|=piece[0x44/4] || piece[0x50/4];
+            piece[0x44/4]=piece[0x50/4]=0;
+            const U ctor=piece[0] ? 0x61DEC0 : 0x61DEA0;
+            reinterpret_cast<void (__thiscall*)(void*,U*)>(qs::delta+ctor)(child,piece);
             if (!qs::ReadPiece(reinterpret_cast<U>(child),pieces[in.pieceCount++])) return false;
         }
-        U origin[5];
-        reinterpret_cast<void (__thiscall*)(void*,U*)>(qs::delta+0x80AEA0)(j.cursor,origin);
-        if (origin[4]) return false;
-        memcpy(&in.origin.x,origin,12);
+        // 80AEA0 projects XZ before the final 80DE00 terrain query.
+        // Validate rejects any parent frame or changed world coordinates.
+        const U p=j.cursor[0];
+        const float t=sm::F(reinterpret_cast<U>(j.cursor+1)),x=sm::F(p+0x8C),z=sm::F(p+0x90);
+        in.origin.x=x+(sm::F(p+0x84)-x)*t;
+        in.origin.z=z+(sm::F(p+0x88)-z)*t;
     } else {
         const U source=j.source;
         in.pieceCount=D(source+0x10);
         if (!in.pieceCount || in.pieceCount>qs::maxPieces || D(source+0x28)) return false;
-        for (U i=0;i<in.pieceCount;++i)
-            if (!qs::ReadPiece(D(D(source+0x14)+4*i),pieces[i])) return false;
+        for (U i=0;i<in.pieceCount;++i) {
+            const U child=D(D(source+0x14)+4*i);
+            if (!qs::ReadPiece(child,pieces[i],true)) return false;
+            j.surfaces|=D(child+0x48) || D(child+0x54);
+        }
         memcpy(&in.origin.x,reinterpret_cast<void*>(source+0x18),12);
     }
     // Only world X/Z and the overlay angle enter the solve; do not sample
@@ -246,9 +281,16 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         for (U i=0;i<m;++i) { begin[i].man=j.after[i].man; begin[i].cost=j.after[i].cost; }
         c=j.counters; eax=j.eax;
         sm::Accumulate(j.kind); ++sm::cost.published;
+        if (j.issuer) sm::NoteIssue(sm::UnitPublished);
+        if (j.pending) sm::NoteIssue(sm::PendingPublished);
+        if (j.surfaces) sm::NoteIssue(sm::SurfacePublished);
         return true;
     }
     sm::Accumulate(sm::Missing);
+    if (f && Byte(f+0x508) && D(f+0x488)==qs::delta+0x1333D6C) {
+        const U phase=D(f+0x4A8)-qs::delta;
+        sm::NoteIssue(phase==0x1452404 ? sm::MissingPath : phase==0x1452408 ? sm::MissingLayout : sm::MissingQueue);
+    } else sm::NoteIssue(sm::MissingQueue);
     return false;
 }
 } // namespace kntwr_army_settled

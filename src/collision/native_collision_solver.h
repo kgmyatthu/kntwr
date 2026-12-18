@@ -83,6 +83,7 @@ struct Binding {
     bool no_stream;
     bool no_tail;
     bool no_slot_order;
+    bool no_packet_rows;
 };
 // Separate append-only status block; never extends Word/WordCount.
 enum SourceKind : uint32_t { SourceNone, SourceNativeAudit, SourceOwned };
@@ -139,6 +140,8 @@ enum WorstWord : uint32_t {
 };
 void BeginTick(uint32_t tick);
 void SampleWorst(uint32_t out[WorstWordCount]);
+enum PacketWord : uint32_t { RowUses, RowFallbacks, MiddleStages, MiddleDispatch, PacketWordCount=MiddleDispatch+13*3 };
+void SamplePacket(uint32_t out[PacketWordCount]);
 // Resets counters and binds callbacks; no workload storage is reserved.
 bool Start(const Binding& binding);
 // Exact planned reservation (base + contact seed) after Start, without allocation;

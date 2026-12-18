@@ -49,6 +49,16 @@ inline uint64_t current[Parts], ordinary[Parts], reissueTicks;
 inline bool batch, reads, stageRows, bidCache, steep;
 inline bool projected, jointSeed;
 inline bool settled;
+inline bool issue;
+enum IssueWord : U { UnitPaths, UnitPublished, SurfacePaths, SurfacePublished,
+    SlotJobs, SlotReady, SlotUsed, SlotMiss, PendingPaths, PendingPublished,
+    StageFsm, StageMove, StageOther, MissingPath, MissingLayout, MissingQueue, IssueWords };
+inline std::atomic<U> issueWords[IssueWords];
+inline void NoteIssue(IssueWord w) {
+    auto& a=issueWords[w];
+    const auto n=a.load(std::memory_order_relaxed);
+    if (n!=UINT32_MAX) a.store(n+1,std::memory_order_relaxed);
+}
 enum StageWord : U { Prepared, Published, Missing, Replaced, Membership, PoseChanged, SlotsChanged,
     PolicyChanged, BuildFailed, Unused, PathHit, LayoutHit, QueueHit, OrderFast, OrderNative,
     FormationHigher, FormationHigherUs, RangedFew, RangedFewUs, Overflow, StageWords };
@@ -311,7 +321,7 @@ struct Candidates {
     U header[0x44/4], count, data, nearby[maxJobs];
     U enemies[maxJobs], allies[maxJobs], enemyCount, allyCount, allyRoster[maxJobs], allySize;
     float enemyD2[maxJobs], enemyRadius[maxJobs], allyD2[maxJobs], allyRadius[maxJobs];
-    U order, prior, chosen, box[9];
+    U order, prior, chosen, box[9], enemyBoxes[maxJobs][9];
     Projection reason;
 };
 struct Unit {
@@ -357,6 +367,8 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     cost={};
     insideUnit=jointSeed=settled=false;
+    issue=false;
+    for (auto& w:issueWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:stageWords) w.store(0,std::memory_order_relaxed);
     smallest=0;
     memset(ranks,0,sizeof ranks);
@@ -452,14 +464,16 @@ inline void Filter(Candidates& c, U unit) {
         const float dx=p[0]-q[0], dz=p[2]-q[2], r=F(other+0x670)+radius;
         const float d=dx*dx+dz*dz;
         if (r*r>d) c.nearby[c.count++]=c.original[i];
-        if (!projected) continue;
         c.enemyD2[i]=d;
         c.enemyRadius[i]=F(other+0x670);
+        if (!projected) continue;
         if (d<10000.f) c.enemies[c.enemyCount++]=c.original[i];
         // 5819D0 uses 701310's circle test before its exact box distance.
-        if (c.order && best>0) {
+        if (c.order) {
             const float reach=F(f+0x670)+(c.prior ? 35.f : 25.f)+c.enemyRadius[i];
             if (reach*reach>d) {
+                memcpy(c.enemyBoxes[i],reinterpret_cast<void*>(other+0x644),sizeof c.box);
+                if (best<=0) continue;
                 const float sep=reinterpret_cast<float (__thiscall*)(U,U)>(delta+0x5774A0)(other+0x644,f+0x644);
                 if (best>sep) { best=sep; c.chosen=c.original[i]; }
             }
@@ -686,6 +700,35 @@ inline Unit* FindUnit(U u) {
     for (U i = 0; i < unitCount; ++i) if (unitKeys[i] == u) return &storage->units[i];
     return nullptr;
 }
+// Earlier formations in the same stage can change size or position without
+// changing either roster. D2 and radius suffice for circle/side queries;
+// 5819D0 also ranks oriented boxes, so a rotation alone can change its winner.
+inline bool CurrentGeometry(const Candidates& c,bool allies,bool target=false) {
+    const auto n=allies ? c.allySize : c.header[0];
+    const auto* roster=allies ? c.allyRoster : c.original;
+    const auto* radii=allies ? c.allyRadius : c.enemyRadius;
+    const auto* distances=allies ? c.allyD2 : c.enemyD2;
+    float x,z;
+    memcpy(&x,&c.x,4); memcpy(&z,&c.z,4);
+    if (target) {
+        float tmp[3];
+        const auto* p=Center(c.formation,tmp);
+        if (x!=p[0] || z!=p[2]) return false;
+    }
+    for (U i=0;i<n;++i) {
+        const U f=D(roster[i]+0xADC);
+        if (!f || F(f+0x670)!=radii[i]) return false;
+        float tmp[3];
+        const auto* p=D(f+0x6EC) ? Center(f,tmp) : reinterpret_cast<const float*>(f+0x6DC);
+        const float dx=x-p[0],dz=z-p[2], d=dx*dx+dz*dz;
+        if (d!=distances[i]) return false;
+        if (target) {
+            const float r=F(c.formation+0x670)+(c.prior ? 35.f : 25.f)+radii[i];
+            if (r*r>d && memcmp(c.enemyBoxes[i],reinterpret_cast<void*>(f+0x644),sizeof c.box)) return false;
+        }
+    }
+    return true;
+}
 inline bool CurrentEnemies(const Candidates& c,U unit) {
     return c.side && D(unit+0x1EC) && D(D(unit+0x1EC)+0xD8)==c.side && D(unit+0xADC)==c.formation &&
         D(c.side+0x44)==c.header[0] && !memcmp(c.original,reinterpret_cast<void*>(D(c.side+0x48)),4*c.header[0]) &&
@@ -713,7 +756,8 @@ template<bool Allies> U __fastcall FlankList(U,U,U* out,U,U,U) {
 inline void __fastcall PublishFlanks(U unit) {
     auto* j=FindUnit(unit);
     if (projected && classifier) {
-        if (j && j->flankSide && CurrentEnemies(j->candidates,unit) && CurrentAllies(j->candidates)) {
+        if (j && j->flankSide && CurrentEnemies(j->candidates,unit) && CurrentAllies(j->candidates) &&
+            CurrentGeometry(j->candidates,false) && CurrentGeometry(j->candidates,true)) {
             auto* out=reinterpret_cast<U*>(unit+0xD5C);
             const U f=j->candidates.formation;
             float temp[3];
@@ -805,7 +849,8 @@ inline U __fastcall SelectCandidates(U unit, const U* frame) {
         // 582275 still has the owner's unexpanded radius and world center.
         if (c.side && c.side==frame[0x24/4] && D(unit+0xADC)==c.formation &&
             c.radius==frame[3] && c.x==frame[7] && c.z==frame[8] && Environment() &&
-            D(c.side+0x44)==c.header[0] && !memcmp(c.original,reinterpret_cast<void*>(D(c.side+0x48)),4*c.header[0])) {
+            D(c.side+0x44)==c.header[0] && !memcmp(c.original,reinterpret_cast<void*>(D(c.side+0x48)),4*c.header[0]) &&
+            CurrentGeometry(c,false)) {
             Add(Nearby);
             return reinterpret_cast<U>(c.header);
         }

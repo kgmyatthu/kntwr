@@ -1009,15 +1009,24 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
     auto* b=staged::batch;
     if (!b || !sm::settled) return;
     b->count=0;
-    for (U k=0;k<sm::formCount && b->count<staged::maxBatch;++k)
-        if (staged::Select(b->jobs[b->count],sm::formKeys[k]-0x62C)) ++b->count;
+    for (U k=0;k<sm::formCount && b->count<staged::maxBatch;++k) {
+        const U f=sm::formKeys[k]-0x62C;
+        auto& j=b->jobs[b->count];
+        if (!staged::Select(j,f)) continue;
+        sm::NoteIssue(j.issuer ? sm::StageMove : j.kind==sm::QueueHit ? sm::StageOther : sm::StageFsm);
+        ++b->count;
+    }
     if (!b->count) return;
     const auto start=Now();
     b->active=b->count<b->lanes ? b->count : b->lanes;
     sm::DispatchMeasured(dispatch,pool,&staged::Execute,b->active,b,sm::SettledTeam);
     sm::cost.solveBatch+=Now()-start;
     for (U k=0;k<b->count;++k) {
-        if (b->jobs[k].ready) { sm::Accumulate(sm::Prepared); ++sm::cost.prepared; }
+        const auto& j=b->jobs[k];
+        if (j.issuer) sm::NoteIssue(sm::UnitPaths);
+        if (j.pending) sm::NoteIssue(sm::PendingPaths);
+        if (j.surfaces) sm::NoteIssue(sm::SurfacePaths);
+        if (j.ready) { sm::Accumulate(sm::Prepared); ++sm::cost.prepared; }
         else sm::Accumulate(sm::BuildFailed);
     }
 }

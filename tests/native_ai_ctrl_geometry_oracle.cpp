@@ -700,11 +700,14 @@ static void TestRebuild(bool bench) {
     Require(!status[3] && status[4] == 1 && P::Rebuild(clone) == clone, "unmatched greedy target installs nothing");
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    for (bool clocks : {true, false}) for (bool reuse : {false, true}) {
+    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u}) {
+        const bool reuse = route != 0, run = route == 2;
+        if (run && clocks) continue;
         P::Reset();
         if (clocks) P::Build(ranked, delta);
         G::Reset();
-        const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse);
+        const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse,
+                                   run ? ranked.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] : 0);
         AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, P::Scorer(scorer));
         G::Configure(false, true, false);
         const U target = P::Rebuild(clone);
@@ -729,9 +732,13 @@ static void TestRebuild(bool bench) {
             Require(status[12] == passes && status[16] == passes && status[20] == scores * passes &&
                     status[24] == scores * passes && status[28] == n * passes, "all five native phase counts");
         } else Require(!status[3] && !status[12] && target == clone, "diagnostic-free clone restored");
+        U runs[2];
+        G::ScoreRunCounts(runs);
+        Require((runs[0] != 0) == run && runs[0] + runs[1] == status[1] + status[2],
+                "only an uninterrupted assignment hit run reuses the floating-point proof");
         if (bench) {
-            std::printf("stage n=%u ticks=%u clocks=%u reuse=%u ms/tick=%.4f hits=%u misses=%u pairs=%u retained=%u changed=%u moved=%u\n",
-                        n, passes, clocks, reuse, 1000. * elapsed / freq.QuadPart / passes, status[1], status[2], status[6], status[7], status[8], status[9]);
+            std::printf("stage n=%u ticks=%u clocks=%u reuse=%u run=%u ms/tick=%.4f hits=%u misses=%u pairs=%u retained=%u changed=%u moved=%u\n",
+                        n, passes, clocks, reuse, runs[0], 1000. * elapsed / freq.QuadPart / passes, status[1], status[2], status[6], status[7], status[8], status[9]);
             if (clocks) for (U i = 12; i < 32; i += 4) {
                 const double ns = 1.e9 * (status[i+2] + 4294967296. * status[i+3]) / freq.QuadPart / status[i+1];
                 std::printf("  phase=%u calls=%u samples=%u ns/call=%.2f ms/tick=%.4f\n", (i - 12) / 4, status[i], status[i+1], ns, ns * status[i] / passes / 1.e6);

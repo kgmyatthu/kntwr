@@ -65,7 +65,7 @@ struct Job {
     ntw_solver::StepRow rows[ntw_solver::kMaxM];
     ntw_solver::StepResult swap;
     U included, vector, prefix, active, requested;
-    bool tail, mounted;
+    bool tail, mounted, initial;
     U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
@@ -105,9 +105,10 @@ inline uint16_t Control() {
 inline U Height(U piece) {
     return D(D(D(D(D(piece + 0x1C) + 0xB4)) + 8) + 0x9C);
 }
-inline bool ReadPiece(U child, nf::Piece& p) {
+inline bool ReadPiece(U child, nf::Piece& p, bool geometryOnly=false) {
     const U vt = D(child) - delta;
-    if ((vt != va::kChildClassA && vt != va::kChildClassB) || D(child + 0x48) || D(child + 0x54)) return false;
+    if ((vt != va::kChildClassA && vt != va::kChildClassB) ||
+        (!geometryOnly && (D(child + 0x48) || D(child + 0x54)))) return false;
     memset(&p, 0, sizeof p);
     p.isArc = vt == va::kChildClassB;
     p.mode = D(child + 4);
@@ -123,6 +124,23 @@ inline bool ReadPiece(U child, nf::Piece& p) {
         memcpy(&p.arcWidth, reinterpret_cast<void*>(child + 0xA0), sizeof p.arcWidth);
     }
     return true;
+}
+// 582081 processes the unit queue before 5820DE visits formations.
+inline U UnitCommand(U owner) {
+    const U n=D(owner+0xA60);
+    return n && n<=4 ? D(owner+0xA40+(n-1)*8) : 0;
+}
+inline bool Complete(U path) {
+    return path && D(path+0x14)==3 && *reinterpret_cast<uint8_t*>(path+0x18) &&
+           !*reinterpret_cast<uint8_t*>(path+0x19);
+}
+inline U ReadyMove(U owner,U f) {
+    if (!owner || D(owner+0xADC)!=f) return 0;
+    const U move=UnitCommand(owner);
+    if (!move || D(move)!=delta+0x1323BB0 || D(move+4)!=owner ||
+        *reinterpret_cast<uint8_t*>(move+0xC) || *reinterpret_cast<uint8_t*>(move+0x54) ||
+        !Complete(D(move+0x50))) return 0;
+    return move;
 }
 inline bool Project(Job& j, U f, U cmd) {
     const U n = D(f + 0x18), layout = D(f + 0x628), path = D(cmd + 0x18);
@@ -152,7 +170,7 @@ inline bool Project(Job& j, U f, U cmd) {
     j.path=path;
     j.mode=copy[0x20/4];
     memcpy(j.prior,copy+0x34/4,sizeof j.prior);
-    reinterpret_cast<Projector>(delta + 0x572B00)(copy);
+    if (!j.initial) reinterpret_cast<Projector>(delta + 0x572B00)(copy);
     reinterpret_cast<Projector>(delta + 0x531A70)(copy);
     j.selected = copy[0x30 / 4];
     j.man = D(D(f + 0x1C) + 4 * j.selected);
@@ -160,6 +178,15 @@ inline bool Project(Job& j, U f, U cmd) {
     j.z = D(j.man + 0x50);
     memcpy(j.cursor, copy + 0x34 / 4, sizeof j.cursor);
     if (!j.cursor[0]) return false;
+    if (j.initial) {
+        // 51A8F4 → 584E91. The first request uses index zero directly;
+        // 572B00 only clamps the selected index after these slots exist.
+        if (!D(j.man+0x1E8)) return false;
+        const float speed=reinterpret_cast<float (__thiscall*)(U,U,U)>(delta+0x565030)(f,copy[9],0);
+        float distance[2];
+        reinterpret_cast<void (__thiscall*)(U*,float*,float)>(delta+0x54C650)(copy,distance,speed);
+        reinterpret_cast<void (__thiscall*)(U*,float,U)>(delta+0x7F0790)(j.cursor,distance[0],j.mode || !copy[10]);
+    }
 
     // 576B3D passes zero: 7F2DA0 walks node+4 predecessors, constructing
     // 63EC00's child from node+C. Empty rings make 624030 allocation-free.
@@ -214,11 +241,24 @@ inline void __fastcall ProjectCursor(U cmd) {
 }
 inline void Gather(U f) {
     if (!f || D(f) != delta + va::kFormationVtable || count == maxJobs) return;
+    namespace sm=kntwr_army_samples;
+    if (sm::issue && sm::batch) {
+        const U move=ReadyMove(D(f+0x510),f);
+        if (move) {
+            // A unit can replace an existing R2. Do not conflate the two
+            // jobs or make the earlier projection depend on this one.
+            auto& j=jobs[count++];
+            j.initial=true; j.formation=f; j.command=move;
+            sm::NoteIssue(sm::SlotJobs);
+            if (count==maxJobs) return;
+        }
+    }
     const U n = D(f + 0x460);
     if (!n || n > 8) return; // 8-byte active rows between F+420 and F+460
     const U cmd = D(f + 0x420 + 8 * (n - 1));
     if (!cmd || D(cmd) != delta + 0x1325470) return;
     for (U i = 0; i < count; ++i) if (jobs[i].command == cmd) return;
+    jobs[count].initial=false;
     if (kntwr_army_samples::batch) {
         auto& j = jobs[count++];
         j.formation = f; j.command = cmd;
@@ -292,7 +332,9 @@ inline void Predict(Job& j) {
 // to rebuild the same member list. Do not reuse the earlier projection.
 inline void Invalidate(U f) {
     if (!kntwr_army_samples::stageRows) return;
-    for (U i=0;i<count;++i) if (jobs[i].formation==f) {
+    // The first issue job contains only geometry, not assignment rows.
+    // It is checked against the actual container after the new assignment.
+    for (U i=0;i<count;++i) if (jobs[i].formation==f && !jobs[i].initial) {
         jobs[i].ready=false;
         jobs[i].vector=jobs[i].active=0;
     }
@@ -387,11 +429,26 @@ inline void __fastcall Compute(void* context, U index) {
     j.vector = j.active = 0;
     if (kntwr_army_samples::batch) {
         j.ready = false;
-        if (!Project(j,j.formation,j.command)) return;
+        if (j.initial) {
+            // Same path/mode as 65D740 → 51A530. No native constructor,
+            // reference acquisition, or command queue mutation on workers.
+            const U path=D(j.command+0x50);
+            U prefix[0x3C/4]{};
+            prefix[1]=j.formation;
+            prefix[6]=path;
+            prefix[8]=*reinterpret_cast<const uint8_t*>(j.command+0x44);
+            prefix[9]=*reinterpret_cast<const uint8_t*>(j.command+0x4C);
+            prefix[10]=1;
+            memcpy(prefix+13,reinterpret_cast<void*>(path+0x84),8);
+            const U move=j.command;
+            const bool ok=Project(j,j.formation,reinterpret_cast<U>(prefix));
+            j.command=move;
+            if (!ok) return;
+        } else if (!Project(j,j.formation,j.command)) return;
     }
     _mm_setcsr(j.mxcsr);
     j.ready = nf::Generate(j.input, j.slots, j.input.men, &j.result) == nf::kOk;
-    if (j.ready && kntwr_army_samples::storage && j.result.count == j.input.men && j.roster.Read(j.formation + 0x18)) {
+    if (!j.initial && j.ready && kntwr_army_samples::storage && j.result.count == j.input.men && j.roster.Read(j.formation + 0x18)) {
         if (limited) Predict(j);
         __m128 total = _mm_setzero_ps();
         j.included = 0;
@@ -441,7 +498,10 @@ inline void BeginBatch(U army, Dispatch dispatch, U pool) {
     }
     sm::DispatchMeasured(dispatch,pool,&Combined,sm::unitCount,jobs,sm::SamplesTeam);
     U ready=0;
-    for (U i=0; i<count; ++i) ready+=jobs[i].ready;
+    for (U i=0; i<count; ++i) if (jobs[i].ready) {
+        if (jobs[i].initial) sm::NoteIssue(sm::SlotReady);
+        else ++ready;
+    }
     Add(Precomputed,ready);
     sm::Add(sm::Batch);
 }
@@ -465,17 +525,19 @@ inline void Begin(U army, Dispatch dispatch, U pool) {
 }
 inline void End() {
     U unused = 0;
-    for (U i = 0; i < count; ++i) unused += jobs[i].ready;
+    for (U i = 0; i < count; ++i) unused += jobs[i].ready && !jobs[i].initial;
     Add(Unused, unused);
     count = 0;
 }
 inline bool Matches(const Job& j, U layout, U container, U width, U men) {
     const auto& in = j.input;
-    const U f = D(j.command + 4);
-    if (f != j.formation || D(j.command + 0x30) != j.selected || men != in.men ||
-        D(D(f + 0x1C) + 4 * j.selected) != j.man || D(j.man + 0x48) != j.x || D(j.man + 0x50) != j.z ||
-        memcmp(j.cursor, reinterpret_cast<void*>(j.command + 0x34), sizeof j.cursor) ||
-        layout != j.layout || D(D(layout) + 0x24) != j.generator || memcmp(&width, &in.f, 4) ||
+    if (!j.initial) {
+        const U f=D(j.command+4);
+        if (f!=j.formation || D(j.command+0x30)!=j.selected || men!=in.men ||
+            D(D(f+0x1C)+4*j.selected)!=j.man || D(j.man+0x48)!=j.x || D(j.man+0x50)!=j.z ||
+            memcmp(j.cursor,reinterpret_cast<void*>(j.command+0x34),sizeof j.cursor)) return false;
+    }
+    if (men!=in.men || layout != j.layout || D(D(layout) + 0x24) != j.generator || memcmp(&width, &in.f, 4) ||
         memcmp(&in.layout8, reinterpret_cast<void*>(layout + 8), 16) || Control() != in.fpuControlWord ||
         (_mm_getcsr() & ~0x3Fu) != j.mxcsr || D(container + 0x10) != in.pieceCount || D(container + 0x28) ||
         memcmp(&in.origin.x, reinterpret_cast<void*>(container + 0x18), 12)) return false;
@@ -489,28 +551,47 @@ inline bool Matches(const Job& j, U layout, U container, U width, U men) {
     // in this stage is visible next step. Never reuse a replaced/resized field.
     return !memcmp(j.header, reinterpret_cast<void*>(j.height), sizeof j.header);
 }
+inline void EmitSlots(const Job& j,U out,U men) {
+    // Allocate at the original point (621090); preserve 65D150's padding,
+    // data pointer identity and the caller's original FF7EF0 release.
+    reinterpret_cast<void (__thiscall*)(U,U)>(delta+0x621090)(out,men);
+    auto* vector=reinterpret_cast<U*>(out);
+    auto* p=reinterpret_cast<uint8_t*>(vector[3]);
+    for (U k=0;k<j.result.count;++k,p+=36) {
+        const auto& s=j.slots[k];
+        *p=s.flag;
+        memcpy(p+4,&s.x,12);
+        memset(p+16,0,8);
+        memcpy(p+24,&s.angle,2);
+        memset(p+28,0,8);
+    }
+    vector[2]=j.result.count;
+    vector[4]=j.result.mark;
+}
+inline U __fastcall FirstSlots(U layout,U cmd,U out,U container,U width,U men) {
+    namespace sm=kntwr_army_samples;
+    if (sm::issue && !D(cmd+0x10)) {
+        for (U i=0;i<count;++i) {
+            auto& j=jobs[i];
+            if (!j.initial || j.formation!=D(cmd+4)) continue;
+            const bool ok=j.ready && j.path==D(cmd+0x18) && j.command==UnitCommand(j.owner) &&
+                Matches(j,layout,container,width,men);
+            j.ready=false;
+            sm::NoteIssue(ok ? sm::SlotUsed : sm::SlotMiss);
+            if (ok) { EmitSlots(j,out,men); return out; }
+            break;
+        }
+    }
+    return reinterpret_cast<decltype(&FirstSlots)>(D(D(layout)+0x24))(layout,cmd,out,container,width,men);
+}
 inline U __fastcall Generate(void* layout, void* edx, U out, U container, U width, U men) {
     const U l = reinterpret_cast<U>(layout);
     for (U i = 0; i < count; ++i) {
         auto& j = jobs[i];
-        if (!j.ready || j.command != command) continue;
+        if (j.initial || !j.ready || j.command != command) continue;
         j.ready = false;
         if (!Matches(j, l, container, width, men)) { Add(Mismatched); break; }
-        // Allocate at the original point (621090); preserve 65D150's padding,
-        // data pointer identity and the caller's original FF7EF0 release.
-        reinterpret_cast<void (__thiscall*)(U, U)>(delta + 0x621090)(out, men);
-        auto* vector = reinterpret_cast<U*>(out);
-        auto* p = reinterpret_cast<uint8_t*>(vector[3]);
-        for (U k = 0; k < j.result.count; ++k, p += 36) {
-            const auto& s = j.slots[k];
-            *p = s.flag;
-            memcpy(p + 4, &s.x, 12);
-            memset(p + 16, 0, 8);
-            memcpy(p + 24, &s.angle, 2);
-            memset(p + 28, 0, 8);
-        }
-        vector[2] = j.result.count;
-        vector[4] = j.result.mark;
+        EmitSlots(j,out,men);
         if (j.vector) j.vector = out;
         Add(Consumed);
         return out;

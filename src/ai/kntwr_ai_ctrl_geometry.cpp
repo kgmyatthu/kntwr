@@ -38,6 +38,7 @@ struct RoundRank {
 };
 RoundRank g_rounds[kRoundRegions];
 U g_scorer, g_ordinal, g_hits, g_misses;
+U g_assignmentReturn, g_runHits;
 bool g_memo;
 struct Rank {
     U list, count, cw, mxControl, sticky, gathered, expected;
@@ -46,6 +47,7 @@ struct Rank {
     RoundRank* scoreRow;
     U excluded;
     bool tried, deferred;
+    bool integerRun;
 };
 constexpr U kScan = ~0u;
 Rank g_rank;
@@ -334,26 +336,43 @@ U __fastcall MemoScore(U n, U ordinal, U u, U c) {
     const RoundRank* row = g_rank.scoreRow;
     if (row && !g_rank.deferred && !g_rank.rejected && !g_off && ordinal < row->count &&
         row->addend[ordinal] && row->inputs[ordinal].v == u && ai_ctrl_batch_current()->N == reinterpret_cast<void*>(n)) {
-        Fx fx;
-        _fxsave(reinterpret_cast<unsigned char*>(&fx));
-        if (!fx.tags && !(fx.sw & 0x3a40u) && fx.cw == row->cw && (fx.mx & ~0x3fu) == row->mxControl &&
-            !((row->sticky | row->scoreSticky) & ~Sticky(fx.sw, fx.mx))) {
+        // The cloned 7491AE call returns to assignment+120. Until the next
+        // scorer its only calls are integer top-two 7CDFC0 and filter 55CBD0.
+        // Score's only callee is the integer eligibility test 55ABF0. Thus
+        // x87 stack, masks and sticky bits survive an uninterrupted hit run.
+        const bool assignment = reinterpret_cast<U>(_ReturnAddress()) == g_assignmentReturn;
+        bool valid = assignment && g_rank.integerRun;
+        if (!valid) {
+            Fx fx;
+            _fxsave(reinterpret_cast<unsigned char*>(&fx));
+            valid = !fx.tags && !(fx.sw & 0x3a40u) && fx.cw == row->cw &&
+                (fx.mx & ~0x3fu) == row->mxControl && !((row->sticky | row->scoreSticky) & ~Sticky(fx.sw, fx.mx));
+        }
+        if (valid) {
             if (const U* hist = kntwr_ai_ctrl::CurrentHistogram(c)) {
+                if (assignment && g_rank.integerRun) ++g_runHits;
+                g_rank.integerRun = assignment;
                 ++g_hits;
                 return Score(n, u, hist, row->addend[ordinal]);
             }
         }
     }
+    g_rank.integerRun = false;
     ++g_misses;
     g_ordinal = ordinal;
     return reinterpret_cast<U(__thiscall*)(U,U,U)>(g_scorer)(n, u, c);
 }
 }  // namespace
 
-uint32_t Scorer(U clone, bool memo) {
+uint32_t Scorer(U clone, bool memo, U assignment) {
+    g_assignmentReturn = memo && assignment ? assignment + 0x120 : 0;
     g_scorer = clone;
     g_memo = memo;
     return memo ? reinterpret_cast<U>(&MemoScore) : clone;
+}
+void ScoreRunCounts(volatile U* row) {
+    row[0] = g_runHits;
+    row[1] = g_hits - g_runHits + g_misses;
 }
 void ScoreCounts(volatile U* row) {
     row[0] = g_memo;
@@ -544,7 +563,7 @@ void Configure(bool census, bool live, bool verify) {
     if (g_mode) ai_ctrl_batch_register_retire(&Retire);
 }
 void Reset() {
-    g_hits = g_misses = 0; g_memo = false;
+    g_hits = g_misses = g_assignmentReturn = g_runHits = 0; g_memo = false;
     std::memset(&g_st, 0, sizeof g_st); std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs);
     g_off = 0; g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
     for (auto& row : g_rounds) row.count = 0;
