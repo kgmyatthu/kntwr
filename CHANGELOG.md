@@ -4,6 +4,18 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- 120,000-man large battles: soldier, unit, collision, locomotion and AI stages now do most of their work on the
+  worker pool with ordered owner publication. On a 120,253-man replay the tick measured median 62.8 ms, p95 75.8,
+  p99 81.8, max 113.5 on efficiency cores (was median 148 ms). Each feature is default-on with a `--no-…` opt-out
+  and receipt uses/fallbacks counters. Results are identical between runs of the same build and flags and between
+  `--workers 4` and `--workers 8`; they can differ from the stock game. New `--tick-digest[=end]` and
+  `tools/compare_tick_digests.py` check this. KNTWR issues no software prefetches and sets no affinity or priority.
+- Fixed: a stall at about tick 1046 and a crash at tick 1100 in 120,000-man battles (cavalry pursuit requests were
+  handled on workers for 1.0 s where the game stops at 0.5 s); address-space exhaustion from retained soldier link
+  buffers; a crash at tick 1018 when an army queue slot was recycled.
+- Large battles: pose scratch requests larger than one 1,000,000-byte block (20,834 or more actors sharing a pose
+  group) now get a block of their own instead of overrunning it.
+
 
 - P1 storage ownership: explicit `--arena` reserves 136 MiB early and places
   load-only soldier-family records in a 16-byte-aligned bump arena, committing

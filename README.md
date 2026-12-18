@@ -56,6 +56,27 @@ lifetime-created IDs count toward that ceiling. This is not an unlimited-army cl
 Optimized simulation may produce different outcomes from the stock game. Determinism targets matching KNTWR
 builds, settings and inputs; multiplayer compatibility and cross-machine determinism still require qualification.
 
+### 120,000-man tick latency (2026-12-18)
+
+Same command as above on a 120,253-man replay, 600 s, about 5,400 simulation ticks, measured from tick 1002 on, with
+the tick running on efficiency cores (the slower case) and no affinity or priority changes by KNTWR:
+
+| Tick time | median | p95 | p99 | max | ticks over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| ms | 62.8 | 75.8 | 81.8 | 113.5 | 1 of 2,717 |
+
+Occasional ticks over 100 ms remain. The stock game restricts its task threads to one or two logical CPUs, and a tick
+that lands on a one-CPU thread can wait for that CPU; KNTWR leaves this stock behaviour unchanged.
+
+Two 600 s runs of the same build produced identical end-of-tick state digests for all 5,233 common ticks, and a run with
+`--workers 4` matched the `--workers 8` runs for all 4,870 common ticks. To check a build yourself, run twice with
+`--tick-digest=end` and compare with `python tools/compare_tick_digests.py A.csv B.csv` (exit 0 or 2 with "Equal
+prefix" means no divergence; exit 1 names the first diverging tick and field). This is one machine and one replay.
+
+Every optimization is on by default and has its own `--no-…` opt-out listed by `KNTWR.exe --help`; the receipt records
+uses and fallbacks per feature. Opt-outs change the order of evaluation, so compare digests only between runs with the
+same flags.
+
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
 required release hook resident, including after an interrupted world load. Even a refused Stop disables new private
