@@ -78,6 +78,7 @@ struct Stage {
     float two, one, angleScale, minDistance, headingFactor, half, dominance, lead;
     // Selected battle ownership only; legacy BeginStage retains stock arithmetic.
     bool ownedArithmetic;
+    bool fold; // Ordered solver only: reuse decisions within the read-only prediction.
     // Internal Replay owner continuation only. Predict stages never grant virtual execution.
     bool ownerCapabilities;
     // Borrowed only by a synchronous Replay continuation; never set on Predict stages.

@@ -4584,6 +4584,10 @@ static Scenario WorldMix(U count, bool wide) {
     sc.wideSoftGrid = wide;
     for (U i = 0; i < count; ++i) {
         Spec s = OwnedActive(i & 15, true);
+        // Shared unit/order graphs exercise the live 62A620 policy walk;
+        // capture 51 also sets the inner bounds gate on 87% of rows.
+        s.unit = B(1 + i / 750);
+        s.f0 = B((i & 7) != 0);
         // Three of sixteen alternate across a cell edge (~19% changed);
         // the other straddling records bring occupancy to ~2 cells/row.
         const float offset = i % 16 >= 3 && i % 16 <= 5 ? .375f : i % 4 == 2 ? 0.f : .25f;
@@ -4672,7 +4676,7 @@ static void WorldMixBench() {
     const Scenario sc = WorldMix(count, true);
     Pool pool(false, 8);
     // Pair each variant with the reference in both orders to limit frequency drift.
-    for (U mode : {3085u, 2061u, 13u, 13u, 2061u, 3085u, 781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
+    for (U mode : {4109u, 13u, 13u, 4109u, 3085u, 2061u, 781u, 269u, 269u, 781u, 13u, 77u, 45u, 21u, 29u, 9u, 12u, 15u}) {
         World world(sc);
         GridRegistry registry(world);
         // Live publication uses identity ordinals. Also exercise stable permutations.
@@ -4689,6 +4693,7 @@ static void WorldMixBench() {
         binding.no_stall_sampling = (mode & 128) != 0;
         binding.no_empty_geometry = (mode & 1024) != 0;
         binding.no_compact_walk = (mode & 2048) != 0;
+        binding.no_ground_step = (mode & 4096) != 0;
         binding.no_ordinal_map = !(mode & 8);
         binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 8;
         auto capacity = FixtureCapacity(world, count);
@@ -4717,6 +4722,10 @@ static void WorldMixBench() {
         U tail[loco::TailWordCount]{};
         loco::SampleTail(tail);
         const auto heads = [&](U index) { return (tail[index] - prior[index]) / stages; };
+        U ground[loco::GroundWordCount]{};
+        loco::SampleGround(ground);
+        std::printf("ground moving %u still %u fallback %u; ", ground[0] / (stages + 4),
+            ground[1] / (stages + 4), ground[2] / (stages + 4));
         std::printf("Heads used %u fallback %u same-count changes %u; ", heads(loco::TailHeadUses),
             heads(loco::TailHeadFallbacks), heads(loco::TailHeadChanges));
         if (mode == 77)
@@ -4747,6 +4756,49 @@ static void WorldMixBench() {
 }
 static void WorkerStoreCases() {
     StageGatherPatch gather;
+    currentCase = "closed World impulses, target heading and countdown match clone under owner rounding";
+    {
+        Scenario sc = OwnedScenario(128, true);
+        for (U i = 0; i < 128; ++i) {
+            Spec& s = sc.agents[i];
+            s.pos[0] = 10.f + (i % 16) * 2.f; s.pos[2] = 8.f + (i / 16) * 3.f;
+            s.cd = i % 4; s.d0 = B((i >> 2) & 1);
+            s.unit = B((i / 11) % 4);
+            s.push[2] = i % 3 ? .1234567f : 13.1f;
+            s.disp[1] = i % 2 ? -.375f : .25f;
+            s.e0 = static_cast<uint16_t>(i * 0x400u);
+            s.flags110 = (i & 1) ? 0x40 : 0; s.b116 = B(i % 5 == 0);
+            s.b13d = B(i % 11 == 0); s.b18c = B(i % 13 == 0);
+            s.f12c = .875f; s.f1 = B(i % 7 == 1); s.f2 = B(i % 7 == 2); s.f3 = B(i % 7 == 3);
+            s.target[0] = 25.375f; s.target[2] = 14.625f;
+            if (i == 1) s.e4 = .125f; // pivot rotation stays on the clone
+        }
+        for (U rounding = 0; rounding != 4; ++rounding) {
+            std::vector<U> reference;
+            for (U workers : {1u, 3u}) for (bool disabled : {true, false}) {
+                Pool pool(false, workers);
+                World world(sc);
+                GridRegistry registry(world); Register(registry, world);
+                auto binding = MakeBinding();
+                binding.use_parallel = binding.use_owned_services = binding.use_quiet = true;
+                binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
+                binding.no_ground_step = disabled;
+                Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "grounded World starts");
+                PrepareStagingFixture(); cur = &world; vlog = &world.log;
+                const U precision = rounding & 1 ? 0 : 2;
+                SetOwnerFp(rounding, precision, rounding != 0);
+                CallStageModule(world.mgr.p());
+                FpOkRounded(rounding, precision, rounding != 0); ResetFp();
+                U ground[loco::GroundWordCount]{};
+                loco::SampleGround(ground);
+                EqU("only the pivot invokes the general wrapper", ground[loco::GroundMoving], disabled ? 0 : 127);
+                auto bytes = Canon(world);
+                if (reference.empty()) reference = bytes;
+                else Require(reference == bytes, "grounded World preserves every byte and native grid link");
+                CallStop(); ++cases;
+            }
+        }
+    }
     currentCase = "stationary MOVE and WRAP preserve every byte and ordered grid across repeat hits and misses";
     {
         Scenario stationary = OwnedScenario(128, true);
@@ -4853,6 +4905,7 @@ static void WorkerStoreCases() {
             binding.no_batch_heads = disabled;
             binding.no_stall_sampling = disabled;
             binding.no_compact_walk = binding.no_empty_geometry = disabled;
+            binding.no_ground_step = disabled;
             binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = workers;
             Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)), "aligned grid starts");
             for (U stage = 0; stage < 3; ++stage) {
@@ -4879,6 +4932,10 @@ static void WorkerStoreCases() {
             loco::SampleTail(tail);
             U steady[loco::SteadyWordCount]{};
             loco::SampleSteady(steady);
+            U ground[loco::GroundWordCount]{};
+            loco::SampleGround(ground);
+            Require(disabled ? !ground[0] && !ground[1] : ground[0] && ground[1],
+                    "both stationary and marching World routes enter the single-step kernel");
             EqU("two warm unique worklists", steady[loco::CompactLists], disabled ? 0 : 2);
             EqU("cold worklist rebuild", steady[loco::CompactFallbacks], disabled ? 0 : 1);
             EqU("empty sweep retains its policy call", steady[loco::EmptySweeps], steady[loco::EmptyResolves]);

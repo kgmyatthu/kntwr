@@ -1827,14 +1827,16 @@ static void SlotOrderCases(bool benchmark=false) {
     }
     Require(slots.Order()!=bfs.Order() && PairSet(slots.calls,"slots")==PairSet(bfs.calls,"BFS"),
             "the two orders cover the same contacts exactly once");
-    for (U workers:{0u,1u,3u}) for (bool legacy:{false,true}) for (bool compact:{true,false}) {
-        if ((benchmark && workers!=3) || (!workers && !compact)) continue;
+    for (U workers:{0u,1u,3u}) for (bool legacy:{false,true}) for (U route:{0u,1u,2u}) {
+        const bool compact=route!=0,folded=workers && route==2;
+        if ((benchmark && workers!=3) || (!workers && route!=1)) continue;
         if (workers) StartPool(workers);
         Fixture actual(spec);
         Put(actual.manager.data(),0x1f0,U(65538));
         OwnedView view; BuildView(actual,spec.tick,view,true); gView=&view.view;
         auto binding=Binding(workers); binding.read_grid=&ReadView; binding.no_slot_order=legacy;
         binding.no_packet_rows=!compact;
+        binding.no_fold=route==1;
         binding.contact_mode=kntwr_contact::ModeWorkers;
         Require(S::Start(binding),"owned rank path starts");
         ActivateFixture(actual);
@@ -1854,6 +1856,9 @@ static void SlotOrderCases(bool benchmark=false) {
                 packets[S::RowUses]+packets[S::RowFallbacks]==runs &&
                 packets[S::MiddleStages]==runs-1 && packets[S::MiddleDispatch+4*3]==runs-1,
                 "only compact stages use packed rows, middle window counts one packet pass per tick");
+        U folds[S::FoldWordCount]; S::SampleFold(folds);
+        Require(folds[S::FoldUses]==(folded?runs:0) && folds[S::FoldFallbacks]==(folded?0:runs) &&
+                folds[S::FoldContacts]==(folded?1280u*runs:0),"only compact dense workers fold reduction into committed stores");
         U order[S::OrderWordCount],source[S::SourceWordCount];
         S::SampleOrder(order); S::SampleSource(source);
         const U rebuilds=benchmark?runs:2;

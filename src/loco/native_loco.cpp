@@ -421,6 +421,7 @@ struct OwnedParticipant {
     U computed = 0, refused = 0, chunks = 0, inlineChunks = 0, chunkTimeUs = 0, histogram[8] = {};
     U hits = 0, misses = 0, narrow = 0;
     U emptySweeps = 0, emptyResolves = 0, emptyEnv = 0, geometryFallbacks = 0;
+    U groundMoving = 0, groundStill = 0;
     bool emptyGeometry = false;
     LONGLONG started = 0, finished = 0;
     ULONGLONG firstCpu = 0, runCpu = 0;
@@ -445,6 +446,7 @@ struct OwnedArena {
     OwnedParticipant* participants[kParallelChunks]{}; // only participantsCount entries are ever allocated
     U virtualTables[kOwnedClasses][kOwnedVirtualWords];
     bool classRoute[kOwnedClasses]{}, predicate67C[kOwnedClasses]{}, predicateLinkByte[kOwnedClasses]{};
+    bool groundRoute = false, groundRects = false;
     unsigned char* movement = nullptr; // one block: slots | worklist | states [| cwInfo | cwEvents], all sized by capacity.primary
     U movementBytes = 0;
     OwnedSlot* slots = nullptr;
@@ -501,6 +503,7 @@ U g_repeat[RepeatWordCount];
 U g_gridReasons[GridReasonWordCount];
 U g_gridMap[GridMapWordCount];
 U g_steady[SteadyWordCount];
+U g_ground[GroundWordCount];
 U g_tail[TailWordCount];
 U g_stalls[StallWordCount];
 U g_ownedLoad[OwnedLoadWordCount];
@@ -551,7 +554,7 @@ struct GridJob {
     U stable, stripBits; // stable: registry shared with the previous publication; stripBits: log2(stripHeight), 32 if not a power of two
     CoverGeometry geometry;
     U incremental, shadow; // incremental: patch the previous publication's counts; shadow: diagnostic rebuild, no global accounting
-    bool alignedList, fused, map, mapped;
+    bool alignedList, fused, map, mapped, ground;
     U reasons[GridReasonWordCount], late;
     unsigned short cw;
     volatile LONG failure, mismatches, unsupported, nativeMembers;
@@ -1033,6 +1036,26 @@ void GridDeltaRect(const GridJob& job, GridStore& s, U chunk, const GridRect& r,
 }
 inline void GridStoreChanged(U& word, U value) { if (word != value) word = value; }
 inline void GridStoreBitsChanged(float& word, U bits) { U current; memcpy(&current, &word, sizeof(U)); if (current != bits) memcpy(&word, &bits, sizeof(U)); }
+// Ground rows occupy the same slot, but need only an undo journal and a
+// compact publication proof, not a full read set. On revocation reconstruct
+// the normal guard before the first native replay can change any inputs.
+constexpr unsigned char kGroundRow = 3;
+struct GroundPose {
+    U x, y, z, extent, serial, radius, horizontal, vertical;
+};
+static_assert(offsetof(GroundPose, serial) == PackedOffset(kGuardSpans, 0x2C)); // ReplayRescan
+constexpr Span kGroundUndo[] = {{0x38, 100}, {0xB4, 64}, {0x14C, 8}, {0x174, 4}, {0x18C, 28}, {0x5EC, 2}};
+static_assert(sizeof(GroundPose) + SpanTotal(kGroundUndo) <= kGuardBytes);
+constexpr auto kGroundStart = SpanStarts(kGroundUndo);
+inline bool StoredPose(U i, U serial, const U pose[5]) {
+    const auto& slot = g_owned->slots[i];
+    if (g_owned->repeat[i] == kGroundRow) {
+        const GroundPose p = Raw<GroundPose>(slot.guard);
+        return p.serial == serial && p.x == pose[0] && p.y == pose[1] && p.z == pose[2] && p.extent == pose[3] && p.radius == pose[4];
+    }
+    return GuardWord<0x2C>(slot) == serial && OutputWord<0x48>(slot) == pose[0] && OutputWord<0x4C>(slot) == pose[1] &&
+        OutputWord<0x50>(slot) == pose[2] && OutputWord<0x54>(slot) == pose[3] && GuardWord<0x58>(slot) == pose[4];
+}
 // Dispatch 1, incremental form (registry shared with the previous publication, same geometry): every record is re-read, but
 // only a record whose rectangle inputs changed pays for coverage, node validation and the delta tally. A record whose
 // coverage inputs (identity, +AC, x/z/radius, +5C, +A8, +B0) equal the ones its rectangle was built from keeps rectangle,
@@ -1078,6 +1101,13 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     GridStoreBitsChanged(s.extent[i], pose[3]); GridStoreBitsChanged(s.radius[i], pose[4]);
     const U nodes = D(record + 0xA8), cap = D(record + 0xB0);
     const bool bump = B(record + 0x5C) == 1;
+    bool hinted = false;
+    if (job.ground) {
+        if (g_owned->states[i] == OwnedCommitted && StoredPose(i, serial, pose)) {
+            ++stat.committed;
+            hinted = g_owned->repeat[i] == kGroundRow && (g_owned->slots[i].inputPredicate != 0) == bump;
+        } else ++stat.fromRecord;
+    }
     if (!inserted) { // AC, not activity/A1, owns grid absence
         if (oldInserted) {
             const GridRect prior = {s.left[i], s.right[i], s.top[i], s.bottom[i]};
@@ -1090,7 +1120,13 @@ void GridCaptureRecordDelta(GridJob& job, U i, U chunk) {
     if (!projected && sameIdentity && inserted == oldInserted && pose[0] == was[0] && pose[2] == was[1] && pose[4] == was[2] &&
         bump == (s.sigBump[i] != 0) && nodes == s.sigNodes[i] && cap == s.sigCap[i]) return;
     ++stat.changed;
-    const CoverRect rect = CoverRecord(s.x[i], s.z[i], s.radius[i], bump, job.geometry);
+    CoverRect rect;
+    if (hinted) {
+        const auto p = Raw<GroundPose>(g_owned->slots[i].guard);
+        const U x = p.horizontal, z = p.vertical;
+        rect = {x & 65535u, x >> 16, z & 65535u, z >> 16};
+        ++stat.world;
+    } else rect = CoverRecord(s.x[i], s.z[i], s.radius[i], bump, job.geometry);
     const U left = rect.left, right = rect.right, top = rect.top, bottom = rect.bottom;
     // As in GridCaptureRecord, the admitted U cell count bounds this product.
     if (!nodes || left > right || top > bottom || inserted > cap ||
@@ -1400,6 +1436,11 @@ void GridFinishPhase(GridJob& job, U chunk) {
     U begin, end;
     GridRange(b.count, job.chunks, chunk, begin, end);
     U incarnation = job.incarnationBase + stat.birthBase;
+    if (job.ground) {
+        if (stat.births) for (U i = begin; i < end; ++i)
+            if (b.record[i] && !b.incarnation[i]) b.incarnation[i] = ++incarnation;
+        return;
+    }
     // Births take incarnations in record order. Result-buffer vs live-record read accounting rides the same pass: pose
     // values published by capture always come from the live record, and a committed result counts as "direct" only
     // while the record still equals the worker's stored pose (and serial).
@@ -1415,12 +1456,10 @@ void GridFinishPhase(GridJob& job, U chunk) {
         const U committed = ordinal && (job.fused || job.alignedList || job.map) && g_owned->states[ordinal - 1] != OwnedCommitted ? 0 : ordinal;
         bool direct = false;
         if (committed && g_owned) {
-            const OwnedSlot& slot = g_owned->slots[committed - 1];
             U pose[5];
             memcpy(&pose[0], &s.x[i], sizeof(U)); memcpy(&pose[1], &s.y[i], sizeof(U)); memcpy(&pose[2], &s.z[i], sizeof(U));
             memcpy(&pose[3], &s.extent[i], sizeof(U)); memcpy(&pose[4], &s.radius[i], sizeof(U));
-            direct = GuardWord<0x2C>(slot) == b.serial[i] && OutputWord<0x48>(slot) == pose[0] && OutputWord<0x4C>(slot) == pose[1] &&
-                OutputWord<0x50>(slot) == pose[2] && OutputWord<0x54>(slot) == pose[3] && GuardWord<0x58>(slot) == pose[4];
+            direct = StoredPose(committed - 1, b.serial[i], pose);
         }
         if (direct) ++stat.committed; else ++stat.fromRecord;
     }
@@ -1675,6 +1714,7 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
         else if (memcmp(&geometry, &s.geometry, sizeof(geometry)) != 0) reason = FallbackGeometry;
         else if (s.hold) { --s.hold; reason = FallbackShare; }
         job.incremental = reason == FallbackNone;
+        job.ground = job.incremental && job.alignedList && !job.fused && g_owned->groundRects;
     }
     s.incValid = false; // restored only by a completed publication
     // Dense-map invariant: words outside the previous publication's live strips are zero. An interrupted build or a
@@ -1698,7 +1738,7 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
         if (!GridPlan(job)) GridFail(job); // fixed capacity: refuse, publish nothing
         else {
             next.memberships = job.members;
-            GridDispatch(job, GridPhaseBuild, job.tasks + job.chunks);
+            GridDispatch(job, GridPhaseBuild, job.tasks + (job.ground && !births && job.tasks ? 0 : job.chunks));
             if (!job.failure) { s.offsets[job.rows] = job.members; next.occupied = job.rows; }
         }
     }
@@ -1730,7 +1770,12 @@ bool GridBuild(GridStore& s, U manager, bool shadow, U incarnationBase, GridBuil
         const GridChunkStat& stat = s.stats[c];
         report.committed += stat.committed; report.fromRecord += stat.fromRecord; report.births += stat.births;
         report.reused += stat.reused; report.deactivations += stat.deactivations; report.removals += stat.removals;
-        report.removed += stat.removed; report.changed += stat.changed; report.tallied += stat.tallied;
+        report.removed += job.ground ? stat.reused : stat.removed;
+        report.changed += stat.changed; report.tallied += stat.tallied;
+        if (job.ground) {
+            g_ground[GroundRects] += stat.world;
+            g_ground[GroundRectMisses] += stat.changed - stat.world;
+        }
         if (!shadow) g_repeat[RepeatGrid] += stat.reusedGrid;
         if (!shadow && !job.failure && g_binding.use_owned_services && !g_binding.no_compact_walk)
             g_steady[CompactWideRows] += stat.multis;
@@ -2716,6 +2761,10 @@ bool CreateOwned() {
     for (U i = 0; i < kOwnedClasses; ++i) {
         const U table = V(kTables[i]);
         g_owned->classRoute[i] = ClassSlotsOk(table);
+        if (table == V(kCwChildTable))
+            g_owned->groundRoute = g_owned->classRoute[i] && D(table + 0x5C) == V(0x808570) &&
+                D(table + 0x60) == V(0x7FFE30) && D(table + 0x3C) == V(0x62A620) &&
+                D(table + 0xE8) == V(0x462CB0) && D(table + 0xEC) == V(0x462CB0) && D(table + 0xF0) == V(0x462CB0);
         g_owned->predicate67C[i] = D(table + 0xE8) == V(0x5DB820) ||
             D(table + 0xEC) == V(0x5DB820) || D(table + 0xF0) == V(0x5DB820);
         g_owned->predicateLinkByte[i] = D(table + 0x3C) == V(0x54E920) || D(table + 0x50) == V(0x54E920);
@@ -2806,6 +2855,8 @@ __declspec(noinline) void OwnedRaiseFault(OwnedCurrent& current) {
 }
 bool CwStillMatches(const OwnedArena& arena, U a, U info);
 void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned char* work = nullptr);
+void SaveGroundInputs(OwnedSlot& slot, const unsigned char* live);
+void StoreGround(OwnedArena& arena, U i, OwnedParticipant& p);
 void CheckStoredHeads(OwnedArena& arena, OwnedParticipant& p);
 // Only cache the path that bypassed 7F0FCE (sweep/resolve). With no owner, B4=0 and
 // empty scratch, 81AE40 returns before consulting geometry or any live predicate.
@@ -2820,6 +2871,176 @@ bool RepeatMatches(const OwnedArena& arena, const OwnedSlot& slot, U a) {
     const float y = reinterpret_cast<Height>(V(0x64C5F0))(P(D(arena.activationModel + 0x9C)), xz);
     return std::bit_cast<U>(y) == OutputWord<0x4C>(slot);
 }
+// 7F03B8..7F03E2 rounds twice to single before converting the target angle with
+// the caller's x87 control word. The table index, not a libm approximation, is observable.
+unsigned short TargetHeading(float x, float z) {
+    float radians;
+    __asm {
+        fld x
+        fld z
+        fpatan
+        fstp radians
+    }
+    const float scaled = radians * Float(V(0x1325DAC));
+    int heading;
+    __asm {
+        fld scaled
+        fistp heading
+    }
+    return static_cast<unsigned short>(heading);
+}
+template<class T> inline void WriteField(unsigned char* work, U offset, T value) {
+    memcpy(work + offset, &value, sizeof(value));
+}
+// sqrtf can select the x87 library path under non-default control words;
+// MOVE and WRAP round each magnitude with SQRTSS.
+inline float GroundRoot(float square) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(square))); }
+// Exact closed WRAP -> MOVE for an active, grounded World receiver on an empty
+// obstacle scene. Compute from this step's orders, impulses and terrain, never a
+// previous row or tick. No scratch list, sweep bounds or private port dispatch.
+#pragma float_control(precise, on, push)
+bool GroundStep(OwnedParticipant& p, OwnedArena& arena, U i, U& provenUnit) {
+    OwnedSlot& slot = arena.slots[i];
+    const U a = slot.entity;
+    unsigned char* const work = static_cast<unsigned char*>(P(a));
+    const unsigned short turn = Raw<unsigned short>(work + 0xE0);
+    if (turn && (D(a + 0xE4) || D(a + 0xE8))) return false; // pivot rotation (7F0CEF)
+    const U model = D(D(a + 0x28) + 8);
+    const float zeroX = Float(V(0x150FCA0)), zeroZ = Float(V(0x150FCA4));
+    const U countdown = D(a + 0x88);
+    float previousX = Float(a + 0x80), previousZ = Float(a + 0x84);
+    float correctionX = countdown ? previousX - Float(a + 0xC0) : zeroX;
+    float correctionZ = countdown ? previousZ - Float(a + 0xC4) : zeroZ;
+    const float stepX = Float(a + 0xD4), stepZ = Float(a + 0xDC);
+    const float pushX = Float(a + 0x70), pushZ = Float(a + 0x74);
+    float dx = pushX * .1f + stepX, dy = Float(a + 0xD8), dz = pushZ * .1f + stepZ;
+    bool damped = false;
+    const float push = pushZ * pushZ + pushX * pushX;
+    if (push > 0) {
+        const float absoluteX = Float(a + 0x78), absoluteZ = Float(a + 0x7C);
+        const float ratio = GroundRoot(absoluteX * absoluteX + absoluteZ * absoluteZ) * (1.f / GroundRoot(push));
+        if (ratio > 3.f) {
+            if (B(a + 0xD0) == 1) {
+                const float factor = (std::max)(3.f / ratio, .1f);
+                dx *= factor; dz *= factor;
+            }
+            previousX = correctionX = zeroX; previousZ = correctionZ = zeroZ;
+            damped = true;
+        }
+    }
+    const float inverse = Float(a + 0x6C) * .1f;
+    dx = (inverse * correctionX) * .7f + dx;
+    dz += (inverse * correctionZ) * .7f;
+    float x = Float(a + 0x48), z = Float(a + 0x50);
+    const bool moving = dx * dx + dy * dy + dz * dz > 0;
+    if (moving) {
+        const float planar = dx * dx + dz * dz;
+        if (planar > 4.f) {
+            const float reciprocal = 1.f / GroundRoot(planar);
+            const float factor = reciprocal + reciprocal;
+            dx *= factor; dy *= factor; dz *= factor;
+        }
+        x = dx + x; z = dz + z;
+    }
+    const float radius = Float(a + 0x58);
+    if (!(x + radius <= Float(model + 0x7C) && Float(model + 0x74) <= x - radius &&
+          z + radius <= Float(model + 0x80) && Float(model + 0x78) <= z - radius)) return false;
+    if (B(a + 0xF0) == 1 && (Float(model + 0x84) > x || x > Float(model + 0x8C) ||
+        Float(model + 0x88) > z || z > Float(model + 0x90))) return false;
+    // ClassSlotsOk proves vf+74. Keep the native x87 multiply, including
+    // non-default extent categories and the caller's precision/rounding.
+    const float extent = reinterpret_cast<float (__thiscall*)(void*)>(V(0x64C780))(P(a));
+    const float scaleFactor = Float(a + 0xA4);
+    float scaled;
+    __asm {
+        fld extent
+        fmul scaleFactor
+        fstp scaled
+    }
+    const float xz[] = {x, z};
+    if (moving) {
+        // The three World predicates are constant false. 62A620 then
+        // either returns true or tail-calls 532320 on +1F0: it only reads
+        // the unit and its ability list (57ACA0). With no contacts the
+        // result is unused. Preserve the first read/fault per unit run.
+        const U unit = D(a + 0x1F0);
+        if (unit && unit != provenUnit) {
+            reinterpret_cast<uint8_t (__thiscall*)(void*)>(V(0x62A620))(P(a));
+            provenUnit = unit;
+        }
+    }
+    using Height = float (__thiscall*)(void*, const float*);
+    const float height = reinterpret_cast<Height>(V(0x64C5F0))(P(D(model + 0x9C)), xz);
+    const unsigned short heading = static_cast<unsigned short>(Raw<unsigned short>(work + 0x64) + turn);
+    const float vx = dx * 10.f, vz = dz * 10.f;
+    const auto project = [&](unsigned short direction) {
+        const U entry = V(0x176CFF8) + direction * 8;
+        return Float(entry + 4) * vz + Float(entry) * vx;
+    };
+    const bool query = !work[0x13D] && !work[0x18C];
+    float speed, forward;
+    if (work[0x13D]) speed = forward = Float(a + 0x12C);
+    else {
+        forward = project(heading);
+        if (work[0x18C]) speed = GroundRoot(vx * vx + vz * vz);
+        else if (B(V(0x150FBA4)) || (work[0x110] & 0x40) || work[0x116] == 1) {
+            const float tx = Float(a + 0x160) - x, tz = Float(a + 0x168) - z;
+            speed = tx * tx + tz * tz > 0 ? project(TargetHeading(tx, tz)) : GroundRoot(vx * vx + vz * vz);
+        } else speed = forward;
+    }
+    // 7F090B..7F09E4 and 7F12A2..7F13F7: feedback is based on the
+    // uncorrected order, velocity on the corrected (possibly limited) step.
+    U flags = D(a + 0x34);
+    if (work[0xB5] == 1) flags &= ~3u;
+    if (work[0xF1] == 1) flags &= ~1u;
+    if (work[0xF2] == 1) flags &= ~2u;
+    if (work[0xF3] == 1) flags &= ~4u;
+    // No refusal point remains. A child relocation or a later worker fault
+    // can still revoke this store, so retain the live inputs before mutation.
+    SaveGroundInputs(slot, work);
+    arena.repeat[i] = kGroundRow;
+    arena.states[i] = OwnedCommitted; // also revocable if a later FP instruction faults
+    work[0x5ED] = work[0x5EC];
+    work[0x5EC] = 0;
+    WriteField(work, 0x98, 0u);
+    if (moving) { ++p.emptySweeps; ++p.emptyResolves; ++p.groundMoving; }
+    else ++p.groundStill;
+    ++p.emptyEnv;
+    WriteField(work, 0x38, flags);
+    work[0x40] = 0;
+    WriteField(work, 0x48, x); WriteField(work, 0x4C, height); WriteField(work, 0x50, z);
+    WriteField(work, 0x54, scaled); WriteField(work, 0x64, heading);
+    memset(work + 0x70, 0, 16);
+    const float mass = Float(a + 0x68) * 10.f;
+    WriteField(work, 0x80, stepX * mass); WriteField(work, 0x84, stepZ * mass);
+    WriteField(work, 0x88, countdown ? countdown - 1 : 0);
+    WriteField(work, 0x8C, vx); WriteField(work, 0x90, dy * 10.f); WriteField(work, 0x94, vz);
+    work[0xB6] = damped;
+    WriteField(work, 0xB8, previousX); WriteField(work, 0xBC, previousZ);
+    memcpy(work + 0xC0, work + 0x80, 8);
+    WriteField(work, 0xC8, correctionX); WriteField(work, 0xCC, correctionZ);
+    work[0xD0] = 1;
+    memcpy(work + 0xD4, P(V(0x150FCA8)), 12);
+    memcpy(work + 0xE0, P(V(0x150FB24)), 2);
+    memcpy(work + 0xE4, P(V(0x150FCA0)), 8);
+    memset(work + 0xF0, 0, 4);
+    WriteField(work, 0x14C, forward > 0 ? forward : 0.f);
+    const int signedTurn = turn > 0x8000 ? int(turn) - 65536 : int(turn);
+    WriteField(work, 0x150, signedTurn * Float(V(0x1349564)));
+    memset(work + 0x174, 0, 3);
+    work[0x18C] = 0; work[0x199] = 0;
+    WriteField(work, 0x190, D(a + 0x194));
+    WriteField(work, 0x194, speed > 0 ? speed : 0.f);
+    WriteField(work, 0x1A4, 1.f);
+    slot.services = UnlinkGrid | (UnlinkOwner << 4);
+    slot.serviceCount = 2;
+    if (moving) { slot.services |= (Sweep << 8) | (Resolve << 12); slot.serviceCount += 2; }
+    slot.services |= (HeightOwner | (InsertOwner << 4) | (InsertGrid << 8)) << (4 * slot.serviceCount);
+    slot.serviceCount += 3;
+    if (query) { slot.services |= WrapperQuery << (4 * slot.serviceCount); ++slot.serviceCount; }
+    return true;
+}
+#pragma float_control(pop)
 // One worklist ordinal. Returns false only after a REAL fault (sticky is set; the chunk stops, the entity stays
 // Unprocessed and every later one runs natively). Refusals are per entity and never touch siblings.
 bool OwnedRunEntity(OwnedArena& arena, OwnedParticipant& participant, U index) {
@@ -2969,6 +3190,7 @@ void __fastcall OwnedChunk(void* context, U chunk) {
             acquired.maximum = acquired.longestStart = 0;
             acquired.hits = acquired.misses = acquired.narrow = 0;
             acquired.emptySweeps = acquired.emptyResolves = acquired.emptyEnv = acquired.geometryFallbacks = 0;
+            acquired.groundMoving = acquired.groundStill = 0;
             acquired.cpu100ns = acquired.cpuAtMaximum100ns = 0;
             acquired.computed = acquired.refused = acquired.chunks = acquired.inlineChunks = acquired.chunkTimeUs = 0;
             memset(acquired.histogram, 0, sizeof(acquired.histogram));
@@ -2994,7 +3216,13 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     unsigned short savedCw, installedCw, ownerCw = arena.cw;
     __asm { fnstcw savedCw }
     g_ownedOccurrence = &participant->current;
-    U computed = 0, refused = 0;
+    U computed = 0, refused = 0, provenUnit = 0;
+    const bool ground = arena.narrow && arena.groundRoute && participant->emptyGeometry && !g_binding.no_ground_step &&
+        g_quiet && !g_binding.use_spatial_census && !g_nextGrid.store && !arena.reuse && !g_binding.no_parked_workers
+#ifdef KNTWR_LOCO_ORACLE
+        && !g_ownedObserver
+#endif
+        ;
     const bool timed = !g_quiet;
     const bool track = timed || !g_binding.no_stall_sampling;
     const LONGLONG start = track || arena.fused ? Now() : 0;
@@ -3022,6 +3250,31 @@ void __fastcall OwnedChunk(void* context, U chunk) {
                     _mm_prefetch(reinterpret_cast<const char*>(ahead + 0x5EC), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(ahead + 0x67C), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(ahead + 0x628), _MM_HINT_T0);
+                }
+                if (ground) {
+                    const U a = arena.worklist[i];
+                    if (D(a) == V(kCwChildTable) && B(a + 0x30) == 1 && B(a + 0xEC) == 1 &&
+                        B(a + 0xA1) && B(a + 0xA3) && !B(a + 0xB4) && !D(a + 0x10) && !D(a + 0x18) &&
+                        !D(a + 0x170) && (arena.unique || !arena.Excluded(a)) &&
+                        ContextModel(a) == arena.activationModel &&
+                        D(arena.activationModel + 0xA4) && D(arena.activationModel + 0xA8) &&
+                        D(a + 0xA8) && D(a + 0xB0) && D(a + 0xAC) <= D(a + 0xB0)) {
+                        OwnedSlot& slot = arena.slots[i];
+                        slot.entity = a; slot.active = slot.wrapper = 1; slot.classWrapper = 0;
+                        auto& current = participant->current;
+                        current.entity = a; current.ordinal = i; current.serial = D(a + 0x2C); current.reason = 0;
+                        __try {
+                            if (GroundStep(*participant, arena, i, provenUnit)) {
+                                StoreGround(arena, i, *participant);
+                                ++computed;
+                                continue;
+                            }
+                        } __except(OwnedFilter(current, GetExceptionInformation())) {
+                            __asm { fninit }
+                            __asm { fldcw ownerCw }
+                            break;
+                        }
+                    }
                 }
                 if (!OwnedRunEntity(arena, *participant, i)) break;
                 const unsigned char state = arena.states[i];
@@ -3184,15 +3437,16 @@ void WarmOwnedClones(U model) {
 // +18 head pointers, not a rectangle inferred from the input pose (which can be stale).
 U StoredGridState(const OwnedArena& arena, const OwnedSlot& slot, StoredCells& cells, CoverRect& r, HeadBatch* batch, U ordinal) {
     constexpr U serial = OwnedStoredRelink + kTileTasks;
-    const U grid = D(D(GuardWord<0x28>(slot) + 8) + 0xA4);
+    const bool direct = arena.repeat[ordinal] == kGroundRow;
+    const U grid = direct ? D(arena.activationModel + 0xA4) : D(D(GuardWord<0x28>(slot) + 8) + 0xA4);
     const U heads = D(grid), shift = D(grid + 8);
     const CoverGeometry geometry{Float(grid + 0x24), Float(V(0x1318038)), D(grid + 0x10), D(grid + 0x14)};
-    const U nodes = GuardWord<0xA8>(slot);
+    const U nodes = D(slot.entity + 0xA8);
     cells.oldCount = D(slot.entity + 0xAC);
     if (shift >= 32 || geometry.maximum >= (1u << shift)) return serial;
-    r = CoverRecord(std::bit_cast<float>(OutputWord<0x48>(slot)),
-        std::bit_cast<float>(OutputWord<0x50>(slot)), std::bit_cast<float>(GuardWord<0x58>(slot)),
-        GuardByte<0x5C>(slot) == 1, geometry);
+    r = CoverRecord(direct ? Float(slot.entity + 0x48) : std::bit_cast<float>(OutputWord<0x48>(slot)),
+        direct ? Float(slot.entity + 0x50) : std::bit_cast<float>(OutputWord<0x50>(slot)),
+        Float(slot.entity + 0x58), B(slot.entity + 0x5C) == 1, geometry);
     if (r.top > r.bottom || r.left > r.right) return cells.oldCount ? serial : OwnedStored;
     const uint64_t count = uint64_t(r.right - r.left + 1) * (r.bottom - r.top + 1);
     if (count == cells.oldCount) {
@@ -3213,7 +3467,7 @@ changed:
     // Only a single 8x8 tile can own BOTH native calls. Check every real old head:
     // a stale footprint must not let a task splice another task's chain.
     if (g_binding.no_tile_relinks || g_relinkMode || g_binding.grid_window ||
-        grid != D(arena.activationModel + 0xA4) || count > GuardWord<0xB0>(slot) ||
+        grid != D(arena.activationModel + 0xA4) || count > D(slot.entity + 0xB0) ||
         ((r.left ^ r.right) | (r.top ^ r.bottom)) >> kTileShift) return serial;
     const U xMask = (1u << shift) - 1;
     const U task = OwnedStoredRelink + (((r.left >> kTileShift) + 7 * (r.top >> kTileShift)) % kTileTasks);
@@ -3287,8 +3541,29 @@ StoreUndo SaveUndo(const OwnedSlot& slot) {
     undo.latch = live[0x5ED];
     return undo;
 }
-void RestoreStore(OwnedSlot& slot) {
+void SaveGroundInputs(OwnedSlot& slot, const unsigned char* live) {
+    EachSpanOf<std::size(kGroundUndo)>([&](auto i) {
+        constexpr U j = decltype(i)::value;
+        memcpy(slot.guard + sizeof(GroundPose) + kGroundStart[j], live + kGroundUndo[j].offset, kGroundUndo[j].bytes);
+    });
+}
+void RestoreStore(OwnedArena& arena, U i) {
+    OwnedSlot& slot = arena.slots[i];
     unsigned char* const live = static_cast<unsigned char*>(P(slot.entity));
+    const bool direct = arena.repeat[i] == kGroundRow;
+    arena.repeat[i] = 0;
+    if (direct) {
+        GatherOutput(slot, live);
+        EachSpanOf<std::size(kGroundUndo)>([&](auto span) {
+            constexpr U j = decltype(span)::value;
+            memcpy(live + kGroundUndo[j].offset, slot.guard + sizeof(GroundPose) + kGroundStart[j], kGroundUndo[j].bytes);
+        });
+        slot.inputLatch = live[0x5EC];
+        slot.resultLatches[0] = 0; slot.resultLatches[1] = slot.inputLatch;
+        slot.readsPredicate = slot.readsLinkByte = 0;
+        GatherGuard(slot, live);
+        return;
+    }
     const StoreUndo undo = Raw<StoreUndo>(slot.output + kUndoOffset);
     GatherOutput(slot, live); // a late child can still pass its guard and need this result
     EachSpanOf<kOutputSpanCount>([&](auto i) {
@@ -3306,7 +3581,7 @@ void RestoreStore(OwnedSlot& slot) {
     live[0x5EC] = slot.inputLatch; live[0x5ED] = undo.latch;
     memcpy(slot.guard, live, 4); // StoredCells replaced the vptr
 }
-template<bool undo> void CountStore(const OwnedSlot& slot, U state, StoreTotals& totals) {
+template<bool undo, bool ground = false> void CountStore(const OwnedSlot& slot, U state, StoreTotals& totals) {
     constexpr U n = undo ? ~0u : 1u;
     if (!g_quiet) {
         if constexpr (undo) {
@@ -3319,11 +3594,46 @@ template<bool undo> void CountStore(const OwnedSlot& slot, U state, StoreTotals&
     totals.active += n * slot.active;
     totals.wrapper += n * slot.wrapper;
     totals.battle += n * (slot.active && slot.wrapper);
-    totals.f0 += n * (GuardByte<0xF0>(slot) != 0);
-    totals.initialA3 += n * !GuardByte<0xA3>(slot);
     totals.services += n * slot.serviceCount;
-    if (GuardWord<0x628>(slot)) (slot.wrapper ? totals.parkedWrap : totals.parkedDirect) += n;
+    if constexpr (ground) {
+        totals.f0 += slot.guard[sizeof(GroundPose) + PackedOffset(kGroundUndo, 0xF0)] != 0;
+        totals.parkedWrap += D(slot.entity + 0x628) != 0;
+    } else {
+        totals.f0 += n * (GuardByte<0xF0>(slot) != 0);
+        totals.initialA3 += n * !GuardByte<0xA3>(slot);
+        if (GuardWord<0x628>(slot)) (slot.wrapper ? totals.parkedWrap : totals.parkedDirect) += n;
+    }
     totals.skipped += n * (slot.active && (state == OwnedStored || state == OwnedCommitted));
+}
+U CheckGridPair(OwnedArena& arena, U i, StoreTotals& totals, StoredCells& cells, CoverRect& rect) {
+    HeadBatch* batch = arena.fused && !g_binding.no_batch_heads ? &g_ownedParticipant->heads : nullptr;
+    const U before = batch ? batch->size : 0, tiles = batch ? batch->tiles : 0;
+    const U state = StoredGridState(arena, arena.slots[i], cells, rect, batch, i);
+    if (batch) {
+        if (before != batch->size) ++totals.headUses;
+        else if (tiles != batch->tiles) { ++totals.headUses; ++totals.tileUses; }
+        else {
+            ++totals.headFallbacks;
+            if (!g_binding.no_batch_tiles && state != OwnedStored) ++totals.tileFallbacks;
+        }
+    }
+    return state;
+}
+void StoreGround(OwnedArena& arena, U i, OwnedParticipant& p) {
+    OwnedSlot& slot = arena.slots[i];
+    slot.reason = static_cast<unsigned char>(p.lane); slot.detail = 0;
+    StoredCells cells{};
+    CoverRect rect{};
+    U state = CheckGridPair(arena, i, p.stores, cells, rect);
+    const U a = slot.entity;
+    const GroundPose pose{D(a + 0x48), D(a + 0x4C), D(a + 0x50), D(a + 0x54), D(a + 0x2C), D(a + 0x58),
+                          rect.left | (rect.right << 16), rect.top | (rect.bottom << 16)};
+    memcpy(slot.guard, &pose, sizeof(pose));
+    slot.inputPredicate = B(a + 0x5C) == 1;
+    CountStore<false, true>(slot, state, p.stores);
+    if (state == OwnedStored) state = OwnedCommitted;
+    arena.states[i] = static_cast<unsigned char>(state | (arena.cwInfo ? kWorld : 0));
+    ++p.narrow;
 }
 void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned char* work) {
     if (arena.states[i] != OwnedVerified) return;
@@ -3339,17 +3649,7 @@ void StoreVerified(OwnedArena& arena, U i, StoreTotals& totals, const unsigned c
         if (n < 4 || (slot.services & 0xFF) != (UnlinkGrid | (UnlinkOwner << 4))) return;
         const U last = n - ((slot.services >> (4 * (n - 1))) == WrapperQuery);
         if (((slot.services >> (4 * (last - 2))) & 0xFF) != (InsertOwner | (InsertGrid << 4))) return;
-        HeadBatch* batch = arena.fused && !g_binding.no_batch_heads ? &g_ownedParticipant->heads : nullptr;
-        const U before = batch ? batch->size : 0, tiles = batch ? batch->tiles : 0;
-        state = StoredGridState(arena, slot, cells, rect, batch, i);
-        if (batch) {
-            if (before != batch->size) ++totals.headUses;
-            else if (tiles != batch->tiles) { ++totals.headUses; ++totals.tileUses; }
-            else {
-                ++totals.headFallbacks;
-                if (!g_binding.no_batch_tiles && state != OwnedStored) ++totals.tileFallbacks;
-            }
-        }
+        state = CheckGridPair(arena, i, totals, cells, rect);
     } else if (slot.serviceCount && (slot.serviceCount != 1 || slot.services != WrapperQuery)) return;
 
     CountStore<false>(slot, state, totals);
@@ -3472,7 +3772,7 @@ void JoinFused(OwnedArena& arena) {
         for (U i = 0; i < arena.count; ++i) {
             const U state = arena.states[i] & ~(kWorld | kParent);
             if (state != OwnedCommitted && state < OwnedStored) continue;
-            RestoreStore(arena.slots[i]);
+            RestoreStore(arena, i);
             ++g_fusion[FusionRestored];
         }
         return;
@@ -3516,8 +3816,7 @@ void JoinFused(OwnedArena& arena) {
             }
             if (!overflow) { ++g_fusion[FusionParents]; continue; }
         }
-        arena.repeat[i] = 0;
-        RestoreStore(slot);
+        RestoreStore(arena, i);
         CountStore<true>(slot, state & ~(kWorld | kParent), arena.participants[slot.reason]->stores);
         slot.reason = 0;
         arena.states[i] = OwnedVerified;
@@ -3568,6 +3867,15 @@ void PrepareOwned(U manager) {
     arena.cw = cw; arena.owner = GetCurrentThreadId();
     arena.reuse = arena.fused && g_binding.use_repeat && !g_binding.use_spatial_census;
     arena.narrow = arena.fused && !g_binding.no_narrow_stores;
+    arena.groundRects = false;
+    if (arena.narrow && !arena.reuse && !g_binding.no_ground_step && !g_binding.use_grid_fusion &&
+        g_grid && g_grid->incValid && g_grid->geometry.maximum < 65536u) {
+        const GridGeometry& prior = g_grid->geometry;
+        const U grid = D(model + 0xA4);
+        arena.groundRects = grid && D(grid + 0x10) == prior.origin && D(grid + 0x14) == prior.maximum &&
+            D(grid + 8) == prior.shift && D(grid + 0x24) == prior.scaleBits && D(V(0x1318038)) == prior.bumpBits &&
+            (arena.mxcsr & 0xFFC0u) == prior.mxcsr && cw == prior.cw;
+    }
     const U participants = arena.participantsCount;
     U size = arena.count / (participants * 32);
     // Cached runs and sweep-heavy runs have different costs; bound the last
@@ -3643,6 +3951,9 @@ void PrepareOwned(U manager) {
         computed += p.computed; refused += p.refused; chunkTimeUs += p.chunkTimeUs;
         g_repeat[RepeatHits] += p.hits;
         g_repeat[RepeatMisses] += p.misses;
+        g_ground[GroundMoving] += p.groundMoving;
+        g_ground[GroundStill] += p.groundStill;
+        g_ground[GroundFallbacks] += p.computed + p.refused - p.groundMoving - p.groundStill;
         g_steady[EmptySweeps] += p.emptySweeps;
         g_steady[EmptyResolves] += p.emptyResolves;
         g_steady[EmptyEnvironments] += p.emptyEnv;
@@ -4015,6 +4326,35 @@ struct TileBatch {
     U head[kTileTasks + 1], tail[kTileTasks + 1];
     U workers, owner;
 };
+// GroundStep already computed 7EFA80's exact footprint under the owner's
+// rounding. No callback runs between that proof and the closed relinks.
+// Preserve 6E8400's unlink order and 69E680's row-major head prepends.
+inline void RelinkGround(U entity, const GroundPose& pose, U heads, U shift) {
+    const U nodes = D(entity + 0xA8), old = D(entity + 0xAC);
+    auto link = [](U p) -> U& { return *static_cast<U*>(P(p)); };
+    U node = nodes;
+    for (U i = 0; i < old; ++i, node += 0x1C) {
+        const U head = D(node + 0x18);
+        if (!head) continue;
+        const U prev = D(node + 0x10), next = D(node + 0x14);
+        link(prev ? prev + 0x14 : head) = next;
+        if (next) link(next + 0x10) = prev;
+        memset(P(node + 0x10), 0, 12);
+    }
+    node = nodes;
+    U inserted = 0;
+    for (U z = pose.vertical & 65535u; z <= (pose.vertical >> 16); ++z)
+        for (U x = pose.horizontal & 65535u; x <= (pose.horizontal >> 16); ++x) {
+            const U head = heads + 4 * ((z << shift) + x), next = D(head);
+            link(node + 0x14) = next;
+            if (next) link(next + 0x10) = node;
+            link(node + 0x18) = head;
+            link(head) = node;
+            node += 0x1C;
+            ++inserted;
+        }
+    link(entity + 0xAC) = inserted;
+}
 // A tile owns each head and every prev/next word in its chains. Each receiver's entire
 // old and new footprint is in that tile; cross-tile pairs run after the join.
 void __fastcall RelinkTiles(void* context, U task) {
@@ -4026,10 +4366,15 @@ void __fastcall RelinkTiles(void* context, U task) {
     _mm_setcsr(arena.mxcsr);
     __asm { fnclex }
     __asm { fldcw cw }
+    const U grid = arena.groundRects ? D(arena.activationModel + 0xA4) : 0;
     for (U link = batch.head[task]; link; link = arena.touched[link - 1]) {
         const U entity = arena.worklist[link - 1];
-        Call(g_relinkNative[0], entity);
-        Call(g_relinkNative[1], entity);
+        if (grid && arena.repeat[link - 1] == kGroundRow)
+            RelinkGround(entity, Raw<GroundPose>(arena.slots[link - 1].guard), D(grid), D(grid + 8));
+        else {
+            Call(g_relinkNative[0], entity);
+            Call(g_relinkNative[1], entity);
+        }
     }
     __asm { fnclex }
     __asm { fldcw savedCw }
@@ -4417,6 +4762,7 @@ bool Start(const Binding& binding) {
     memset(g_clockSnapshot, 0, sizeof(g_clockSnapshot));
     memset(g_worst, 0, sizeof(g_worst));
     memset(g_steady, 0, sizeof(g_steady));
+    memset(g_ground, 0, sizeof(g_ground));
     memset(g_replayPhases, 0, sizeof(g_replayPhases));
     g_ownedPhase[OwnedPhaseVersion] = binding.use_owned_services ? 1 : 0;
     memset(g_ownedLoad, 0, sizeof(g_ownedLoad));
@@ -5103,6 +5449,7 @@ void SampleOwnedPhase(U words[OwnedPhaseWordCount], U stores[StoreWordCount], U 
 void SampleOwnedLoad(U words[OwnedLoadWordCount]) { memcpy(words, g_ownedLoad, sizeof(g_ownedLoad)); }
 void SampleTail(U words[TailWordCount]) { memcpy(words, g_tail, sizeof(g_tail)); }
 void SampleSteady(U words[SteadyWordCount]) { memcpy(words, g_steady, sizeof(g_steady)); }
+void SampleGround(U words[GroundWordCount]) { memcpy(words, g_ground, sizeof(g_ground)); }
  void SampleStalls(U words[StallWordCount]) { memcpy(words, g_stalls, sizeof(g_stalls)); }
 void SampleClocks(U words[ClockWordCount]) {
     for (;;) {

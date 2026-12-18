@@ -22,6 +22,7 @@ struct Frame {
     LONGLONG start, covered, ticks[Count];
     U seen;
     kntwr_tick_clock* clock;
+    U tick;
     void Add(Part part,LONGLONG elapsed) {
         ticks[part]=elapsed;
         seen|=1u<<part;
@@ -75,8 +76,10 @@ template<Part part> void __fastcall Gate(void* self) {
     // not a target learned at installation. All receiver return values are dead.
     if constexpr(part==model_cc) {
         if(frame && frame->clock) kntwr_tick_clocks::Edge(*frame->clock,KNTWR_CLOCK_AVOIDANCE,true);
-        if(!frame || !kntwr_avoidance::Run(reinterpret_cast<U>(self))) (*static_cast<Receiver**>(self))[1](self);
-    } else if constexpr(part==model_c8) (*static_cast<Receiver**>(self))[1](self);
+        if(!frame || !kntwr_avoidance::Run(reinterpret_cast<U>(self),frame->tick)) (*static_cast<Receiver**>(self))[1](self);
+    } else if constexpr(part==model_c8) {
+        if(!frame || !kntwr_avoidance::Combat(reinterpret_cast<U>(self),frame->tick)) (*static_cast<Receiver**>(self))[1](self);
+    }
     else reinterpret_cast<Receiver>(targets[part])(self);
     const LONGLONG end=Now();
     if(!frame) return;

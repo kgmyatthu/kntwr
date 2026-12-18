@@ -498,6 +498,12 @@ static void CompareHelpers(World& w, const C::Stage& st) {
         bool supported = true;
         U kind = C::port::Classify(st, A(r), A(s), supported);
         U original = OClassify(r, s);
+        auto folded=st;
+        folded.fold=true;
+        bool admitted=true;
+        U fast=C::port::Classify(folded,A(r),A(s),admitted);
+        Require(admitted==supported && (!admitted || fast==original),
+                "gate-first classification preserves native heading, dominance and fallback");
         if (supported) {
             Require(kind == original, "0x62F1A0 classification");
             if (original < 5) ++classified[original];
@@ -653,6 +659,9 @@ static void SplitEffects(World& w) {
     for (U workers:{1u,3u}) {
         Reset(w); InstallFp(); C::Start(delta,C::ModeWorkers);
         Require(C::BeginStage(st,w.model),"effect stage admits");
+        st.fold=true;
+        Plan(st,w,plans);
+        for (U n=0;n<rows.size();++n) rows[n].plan=&plans[n];
         const auto before=State(w);
         std::array<C::EffectLog,3> logs{};
         std::vector<std::thread> threads;

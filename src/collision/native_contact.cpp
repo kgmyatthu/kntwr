@@ -320,10 +320,12 @@ void Facings(const Stage& st, U r, U s, float out[4]) {
     if (!gr && !gs) return;
     float sx = L<float>(s, 0x48), sz = L<float>(s, 0x50), rx = L<float>(r, 0x48), rz = L<float>(r, 0x50);
     float dx = Sub(sx, rx), dz = Sub(sz, rz);
+    const bool useR=gr && (gs || !Far(r,sx,sz)), useS=gs && (gr || !Far(s,rx,rz));
+    if (st.fold && !useR && !useS) return;
     U angle = ContactAngle(st, dx, dz);
-    U hr = Heading(st, r), hs = Heading(st, s);
-    if (gr && (gs || !Far(r, sx, sz))) out[2] = FacingImpl(st, hr - angle);
-    if (gs && (gr || !Far(s, rx, rz))) out[3] = FacingImpl(st, hs - static_cast<uint16_t>(angle + st.headingBias));
+    U hr = useR || !st.fold ? Heading(st, r) : 0, hs = useS || !st.fold ? Heading(st, s) : 0;
+    if (useR) out[2] = FacingImpl(st, hr - angle);
+    if (useS) out[3] = FacingImpl(st, hs - static_cast<uint16_t>(angle + st.headingBias));
     if (gr && gs) {
         float v = FacingImpl(st, hr - hs);
         out[0] = _mm_cvtss_f32(_mm_xor_ps(_mm_set_ss(v), _mm_castsi128_ps(_mm_cvtsi32_si128(static_cast<int>(0x80000000u)))));
@@ -333,7 +335,7 @@ void Facings(const Stage& st, U r, U s, float out[4]) {
     } else if (gr) out[0] = out[1] = out[2];
     else out[0] = out[1] = out[3];
 }
-U Classify(const Stage& st, U r, U s, bool& supported) {
+static U ClassifyPair(const Stage& st, U r, U s, bool& supported, bool known, bool bl, bool bh) {
     if (L<U>(r, 0x3c) == L<U>(s, 0x2c) || L<U>(s, 0x3c) == L<U>(r, 0x2c)) return 4;
     bool skipToR117 = false, skipToR458 = false;
     if (L<B>(r, 0x118) == 1) {
@@ -350,12 +352,31 @@ U Classify(const Stage& st, U r, U s, bool& supported) {
     if (L<B>(s, 0x117) == 0 && L<B>(s, 0x458) == 1) return 4;
     if (L<U>(r, 0x1ec) == s && (Gate(s) || L<U>(s, 0x444) != 0)) return 4;
     if (L<U>(s, 0x1ec) == r && (Gate(r) || L<U>(r, 0x444) != 0)) return 4;
-    bool bl = BlocksUnlessLinked(st, r, s), bh = BlocksUnlessLinked(st, s, r);
+    if (!known) {
+        bl = BlocksUnlessLinked(st, r, s);
+        bh = BlocksUnlessLinked(st, s, r);
+    }
     if (bl) { if (!Gate(s) || bh) return 4; }
     else if (bh && !Gate(r)) return 4;
-    float o[4]; Facings(st, r, s, o);
-    if (Greater(o[0], 0)) return Greater(o[1], 0) ? 1 : 4;
-    if (!Gate(r) || !Gate(s)) return 4;
+    float o[4];
+    U hr=0,hs=0;
+    const bool dual=st.fold && Gate(r) && Gate(s);
+    if (dual) {
+        // Heading separation, the angular gate and speed dominance do
+        // not need FPATAN of the contact vector. For opposing headings
+        // the native mean/product is positive only for two positive facings.
+        hr=Heading(st,r); hs=Heading(st,s);
+        if (Greater(0,FacingImpl(st,hr-hs))) {
+            const U angle=ContactAngle(st,Sub(L<float>(s,0x48),L<float>(r,0x48)),
+                                          Sub(L<float>(s,0x50),L<float>(r,0x50)));
+            return Greater(FacingImpl(st,hr-angle),0) &&
+                   Greater(FacingImpl(st,hs-angle-st.headingBias),0) ? 1 : 4;
+        }
+    } else {
+        Facings(st, r, s, o);
+        if (Greater(o[0], 0)) return Greater(o[1], 0) ? 1 : 4;
+        if (!Gate(r) || !Gate(s)) return 4;
+    }
     uint16_t d = static_cast<uint16_t>(L<uint16_t>(r, 0x64) - L<uint16_t>(s, 0x64));
     if (static_cast<int16_t>(d) < 0) d = static_cast<uint16_t>(0u - d);
     int diff = d == 0x8000 ? 0x8000 : static_cast<int>(static_cast<int16_t>(d));
@@ -365,6 +386,14 @@ U Classify(const Stage& st, U r, U s, bool& supported) {
     U unit = L<U>(r, 0x1f0);
     bool flag = true;
     if (unit && unit == L<U>(s, 0x1f0)) flag = StubResult(st, L<U>(L<U>(r, 0), 0xf0), r, supported) != 1;
+    if (dual) {
+        const float rv=L<float>(r,0x10c),sv=L<float>(s,0x10c);
+        if (!Greater(rv,Mul(sv,st.dominance)) && !Greater(sv,Mul(rv,st.dominance))) return 4;
+        const U angle=ContactAngle(st,Sub(L<float>(s,0x48),L<float>(r,0x48)),
+                                      Sub(L<float>(s,0x50),L<float>(r,0x50)));
+        o[2]=FacingImpl(st,hr-angle);
+        o[3]=FacingImpl(st,hs-angle-st.headingBias);
+    }
     if (Greater(o[2], 0)) {
         float rv = L<float>(r, 0x10c);
         if (!Greater(rv, Mul(L<float>(s, 0x10c), st.dominance))) return 4;
@@ -382,6 +411,9 @@ U Classify(const Stage& st, U r, U s, bool& supported) {
     float lead = L<float>(s, 0x144);
     if (Greater(lead, L<float>(r, 0x144))) return 3;
     return Greater(lead, Mul(sv, st.lead)) ? 3 : 4;
+}
+U Classify(const Stage& st, U r, U s, bool& supported) {
+    return ClassifyPair(st,r,s,supported,false,false,false);
 }
 bool Available(U manager, U a, U serialCap) {
     if (L<B>(a, 0xec) != 1 || L<B>(a, 0xb4) != 0 || L<U>(a, 0x18) != 0) return false;
@@ -410,7 +442,8 @@ bool Overlap(const Stage& st, U r, U s) {
     float extent = Greater(0, dy) ? L<float>(r, 0x54) : L<float>(s, 0x54);
     return Greater(extent, AbsX87(dy));
 }
-bool Avoid(const Stage& st, U manager, U r, U s, bool& supported, U serialCap) {
+static bool AvoidPair(const Stage& st, U manager, U r, U s, bool& supported, U serialCap,
+                      bool known, bool blockR, bool blockS) {
     if (!Available(manager, r, serialCap) || !Available(manager, s, serialCap)) return false;
     if (L<U>(r, 0x1b8) == 0xd || L<U>(s, 0x1b8) == 0xd) return false;
     U group = L<U>(r, 0x178);
@@ -420,8 +453,11 @@ bool Avoid(const Stage& st, U manager, U r, U s, bool& supported, U serialCap) {
         if (StubResult(st, L<U>(L<U>(r, 0x22c), 0x20), r + 0x22c, supported) == 1) return false;
         if (StubResult(st, L<U>(L<U>(s, 0x22c), 0x20), s + 0x22c, supported) == 1) return false;
     }
-    if (Classify(st, r, s, supported) == 4) return false;
+    if (ClassifyPair(st,r,s,supported,known,blockR,blockS)==4) return false;
     return Overlap(st, r, s);
+}
+bool Avoid(const Stage& st, U manager, U r, U s, bool& supported, U serialCap) {
+    return AvoidPair(st,manager,r,s,supported,serialCap,false,false,false);
 }
 bool TrackerDistance(const Stage& st, U a, U b) {
     float radius = Add(Add(L<float>(a, 0x58), L<float>(b, 0x58)), st.two);
@@ -452,7 +488,9 @@ void PredictDecisions(const Stage& st, Plan& p, U r, U s, uint16_t flags) {
     }
     if (avoid) {
         flags |= FlagUsedAvail;
-        if (Avoid(st, st.avoid, r, s, supported, cap)) {
+        // 64CAD0 already ran both 667260 tests. The worker prediction has no
+        // intervening writes or virtual calls, unlike an owner continuation.
+        if (AvoidPair(st,st.avoid,r,s,supported,cap,st.fold,bh,al)) {
             U fr = L<U>(r, 0x110), fs = L<U>(s, 0x110);
             bool writeS = false;
             if (!(fr & 1) && (fr & 0x800)) { flags |= FlagWriteR; bl = false; }
@@ -1168,8 +1206,18 @@ void PredictEnemyArm(const Stage& st, Plan& p, void* rp, void* sp) {
         if (arm.kind==KindPort) p.flags=arm.flags|FlagEnemyArm;
     } __except (EXCEPTION_EXECUTE_HANDLER) {} // No effects; retain the original owner callback.
 }
+// The initial, fence-free stream is still inside the same read epoch. BeginStage
+// pinned the queue slot, resident allocation and serial ceiling; Predict checked
+// both keys and R's model, and sampled the unchanged availability bits. Only
+// S's model remains to be proved for a resident bitmap. Never reuse this proof
+// after a single owner callback (including an opaque prefix).
+static bool OtherModel(const Stage& st, void* other) {
+    __try { return L<U>(L<U>(reinterpret_cast<U>(other),0x28),8)==st.model; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 EffectLog LogEffects(const Stage& st,const EffectRow* rows,U count,EffectRun* runs) {
     if (!CanValidateOnWorkers(st)) return {};
+    const bool resident=ResidentAddress(st.avoidBits);
     EffectLog log{};
     for (U n=0;n<count;++n) {
         const auto& row=rows[n];
@@ -1183,6 +1231,8 @@ EffectLog LogEffects(const Stage& st,const EffectRow* rows,U count,EffectRun* ru
             if (memcmp(&live,&p,sizeof(p))) return {};
             live.kind=KindPort;
             if (!CanBatch(st,live,row.r,row.s)) return {};
+        } else if (st.fold && p.kind==KindPort) {
+            if (resident && !OtherModel(st,row.s)) return {};
         } else if (!CanBatch(st,p,row.r,row.s)) return {};
         log.writeR+=(p.flags&FlagWriteR)!=0;
         log.writeS+=(p.flags&FlagWriteS)!=0;

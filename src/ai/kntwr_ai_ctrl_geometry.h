@@ -35,6 +35,8 @@ bool Bind(uint32_t imageBase, uint32_t* bindings);
 void Configure(bool census, bool live, bool verify);
 void Reset();                                     // zero counters, clear latch and caches
 uint32_t Scorer(uint32_t clone, bool memo, uint32_t assignment = 0);
+void ScoreTerms(bool enabled);
+void ScoreTermCounts(volatile uint32_t* row);
 void ScoreRunCounts(volatile uint32_t* row);
 void ScoreCounts(volatile uint32_t* row);
 void FillStatus(uint32_t words[kStatusWords]);

@@ -30,8 +30,29 @@ using TryJoin=Byte (__thiscall*)(U,U,U);
 // These are the translated spans and the numerical closure dispatched below, not
 // the owner's allocator or its routing patches. Both supported PE files agree.
 // Normalize HIGHLOW operands before checking the loaded bytes at activation.
+struct Span { U va,size; };
+inline bool Verify(const Span* spans,U count,const U* reloc,U expected) {
+    U hash=2166136261u,index=0;
+    for(U i=0;i<count;++i) for(U p=spans[i].va;p<spans[i].va+spans[i].size;) {
+        if(p==reloc[index]) {
+            const U word=At(V(p))-delta;
+            for(U n=0;n<32;n+=8) hash=(hash^Byte(word>>n))*16777619u;
+            ++index; p+=4;
+        } else hash=(hash^At<Byte>(V(p++)))*16777619u;
+    }
+    return hash==expected && !reloc[index];
+}
+inline bool PairImageMatches() {
+    static constexpr Span spans[]={
+        {0x63EB20,0x61},{0x61A8C0,0x7E},{0x61DBC0,0x44},{0x664BE0,0x296},
+        {0x6666C0,0x20},{0x629150,0x2E},{0x6438A0,0x56},{0x8113C0,0x1E}
+    };
+    static constexpr U reloc[]={0x63EB30,0x61A8DE,0x61A8FE,0x61A906,0x61A90E,
+        0x61DBD7,0x664C27,0x664C3D,0x664C45,0};
+    return Verify(spans,_countof(spans),reloc,0x2edd8332u);
+}
 inline bool ImageMatches() {
-    static constexpr struct { U va,size; } spans[]={
+    static constexpr Span spans[]={
         {0x66E770,0x10},{0x6602D0,0x54E},{0x6291E0,0x55},{0x6792B0,0x47},
         {0x66C250,0x9F},{0x66E680,0xE7},{0x672580,0x5C2},{0x662E90,0xCC},
         {0x654140,0x57},{0x62F1A0,0x3F5},{0x808C30,0x9C},{0x638E10,0x1F8},
@@ -50,19 +71,11 @@ inline bool ImageMatches() {
         0x664BC4,0x817201,0x81721E,0x7E4C5A,0x7E4D69,0x7E4DE6,0x7E4E1C,0x7E4F15,
         0x80B619,0x80B637,0x7FA6BC,0x7FA6CB,0
     };
-    U hash=2166136261u,index=0;
-    for(const auto& span:spans) for(U p=span.va;p<span.va+span.size;) {
-        if(p==reloc[index]) {
-            const U word=At(V(p))-delta;
-            for(U n=0;n<32;n+=8) hash=(hash^Byte(word>>n))*16777619u;
-            ++index; p+=4;
-        } else hash=(hash^At<Byte>(V(p++)))*16777619u;
-    }
     // Full-schema installation changes the PUSH NONE at 672AFF from
     // 00010000 to FFFFFFFF before activation. Pin the complete installed
     // variant rather than accepting a stock producer in a large world.
     const U expected=kntwr_exclusion_identity::FullSchema() ? 0x2f5809c5u : 0x3554181au;
-    return hash==expected && !reloc[index];
+    return Verify(spans,_countof(spans),reloc,expected);
 }
 #define KNTWR_NAME(name) name,
 enum Phase : U { KNTWR_AVOIDANCE_PHASES(KNTWR_NAME) PhaseCount };
@@ -89,6 +102,20 @@ struct TrackerStats {
 };
 static_assert(sizeof(TrackerStats)==4*KNTWR_AVOIDANCE_TRACKER_WORDS,"avoidance tracker layout");
 static TrackerStats trackerStats;
+struct GroupWindow {
+    Q c8Calls,c8Ticks,c8Pairs,c8Groups,c8ActiveTicks,ccCalls,ccTicks,ccPairs,ccGroups,ccActiveTicks;
+};
+struct GroupStats {
+    Q uses,fallbacks,prepared,combatUses,combatFallbacks,combatSkipped,combatSerial;
+    GroupWindow windows[3];
+};
+static GroupStats groupStats;
+static GroupWindow warmup;
+static bool fastGroups;
+static void __fastcall PreparePairs(void*,U);
+inline GroupWindow& Window(U tick) {
+    return tick<1002 ? warmup : groupStats.windows[tick>=4002 ? 2 : tick>=2502 ? 1 : 0];
+}
 static bool batchTrackers;
 static volatile U sequence;
 inline Q Now() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
@@ -110,19 +137,29 @@ inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWo
     memset(&totals,0,sizeof totals);
     refused={};
     trackerStats={};
+    groupStats={};
+    warmup={};
+    fastGroups=false;
 }
-inline void Snapshot(volatile U* dst,volatile U* reasons,volatile U* trackers) {
+inline void EnableGroups(bool selected) {
+    fastGroups=selected && authenticated && PairImageMatches();
+    if(fastGroups) kntwr_pool_census::Name(&PreparePairs,"avbirth");
+}
+inline void Snapshot(volatile U* dst,volatile U* reasons,volatile U* trackers,volatile U* groups) {
+    static_assert(sizeof(GroupStats)==4*KNTWR_GROUP_WORDS);
     const U before=sequence;
     if(before&1) return;
     _ReadWriteBarrier();
     const Totals copy=totals;
     const Refusals failures=refused;
     const TrackerStats hostStats=trackerStats;
+    const GroupStats births=groupStats;
     _ReadWriteBarrier();
     if(before==sequence) {
         memcpy(const_cast<U*>(dst),&copy,sizeof copy);
         memcpy(const_cast<U*>(reasons),&failures,sizeof failures);
         memcpy(const_cast<U*>(trackers),&hostStats,sizeof hostStats);
+        memcpy(const_cast<U*>(groups),&births,sizeof births);
     }
 }
 
@@ -155,7 +192,34 @@ inline bool Busy(const U* bits,U member) {
     const U id=At(member,0x2C);
     return (bits[id>>5]&(1u<<(id&31)))!=0;
 }
-inline void Match(U manager) {
+constexpr U MaxGroups=65536,Grain=64;
+inline bool KnownMember(U member);
+static Byte deferred[MaxGroups];
+// 6438A0 delegates to 8113C0. Its only virtual arm is deliberately
+// outside the index: preserve every probe and its possible side effects.
+inline bool Opaque(U member) {
+    return At<Byte>(member,0x35B)==1 && !At<Byte>(member,0x2E4);
+}
+inline bool PairBatch(U manager) {
+    const U count=At(manager,0x14);
+    if(!fastGroups || !workers || count<2*Grain || count>MaxGroups || At(V(0x1334218),8)!=V(0x664BE0)) return false;
+    for(U i=0;i<count;++i) {
+        const U pair=At<U*>(manager,0x18)[i];
+        if(!KnownMember(At(pair)) || !KnownMember(At(pair,4))) return false;
+    }
+    return true;
+}
+// Split 63EB67/61A8C0 at the numerical classifier. The pool pop and
+// native 61DBC0 (including both guarded bitmap writes) stay on the owner.
+// Subsequent matching reads only the vtable and +10..28, never +2C..4C.
+inline U NewPair(U manager,U a,U b) {
+    const U group=At(manager,0xF4);
+    At(manager,0xF4)=At(group);
+    Native<U (__thiscall*)(U,U,U,U,U)>(0x61DBC0)(group,manager,a,b,2);
+    At(group)=V(0x1334218);
+    return group;
+}
+template<bool combat=false> inline void Match(U manager,bool prepare=false) {
     using Available=Byte (__thiscall*)(U,U);
     using Create=U (__thiscall*)(U,U,U);
     // 6291E0 calls the separately authenticated 629180 capacity guard only
@@ -171,27 +235,38 @@ inline void Match(U manager) {
         if(left && right) continue;
         if(left || right) {
             const U occupant=left ? a : b,id=At(occupant,0x2C),n=At(manager,0x88);
+            if(combat && indexed && (Opaque(a) || Opaque(b))) indexed=false;
             if(indexed && id<_countof(pending)) {
-                ++totals.skipped_scans;
-                totals.skipped_probes+=n;
+                U skipped=n;
                 if(pending[id]<n) {
                     const U group=At<U*>(manager,0x8C)[pending[id]];
-                    if(At(group,0x10)==occupant || At(group,0x14)==occupant) {
-                        At<TryJoin>(At(group),0x10)(group,a,b);
-                        --totals.skipped_probes;
+                    for(U m=0;m<At(group,0x24);++m) if(At(group,0x10+4*m)==occupant) {
+                        if(At<TryJoin>(At(group),0x10)(group,a,b)==1 && combat) {
+                            const U added=At(left?b:a,0x2C);
+                            if(added<_countof(pending)) pending[added]=pending[id];
+                            else indexed=false;
+                            skipped=pending[id]+1;
+                        }
+                        --skipped;
+                        break;
                     }
                 }
+                if(combat) groupStats.combatSkipped+=skipped;
+                else { ++totals.skipped_scans; totals.skipped_probes+=skipped; }
             } else for(U k=0;k<At(manager,0x88);++k) {
                 const U group=At<U*>(manager,0x8C)[k];
-                ++totals.serial_probes;
+                if(combat) ++groupStats.combatSerial;
+                else ++totals.serial_probes;
                 if(At<TryJoin>(At(group),0x10)(group,a,b)==1) break;
             }
         } else if(Native<Available>(0x6795D0)(manager,a)==1 && Native<Available>(0x6795D0)(manager,b)==1) {
-            const U group=Native<Create>(0x63EB20)(manager,a,b);
+            const bool split=prepare && At(manager,0xF4) && At(a,0x2C)!=At(b,0x2C);
+            if(prepare) deferred[At(manager,0x88)]=split;
+            const U group=split ? NewPair(manager,a,b) : Native<Create>(combat?0x63EB90:0x63EB20)(manager,a,b);
             Native<WithMember>(0x62DF40)(group,manager+0x80);
             if(indexed) {
                 const U x=At(a,0x2C),y=At(b,0x2C);
-                if(At(group)!=V(0x1334218) || At(group,0x24)!=2 || At(group,0x28)!=2 ||
+                if(At(group)!=V(combat?0x1334250:0x1334218) || At(group,0x24)!=2 || At(group,0x28)!=(combat?5u:2u) ||
                    x>=_countof(pending) || y>=_countof(pending)) indexed=false;
                 else pending[x]=pending[y]=At(manager,0x88)-1;
             }
@@ -206,10 +281,34 @@ struct Plan {
     kntwr_contact::Visit visit[2];
     bool retire;
 };
-constexpr U NoMember=~0u,InvalidGroup=~1u,InvalidMember=~2u,MaxGroups=65536,Grain=64;
+constexpr U NoMember=~0u,InvalidGroup=~1u,InvalidMember=~2u;
 static Plan plans[MaxGroups];
 static U claimed[kntwr_contact::kAvoidBitsetBytes/4];
 struct Batch { const U* groups; U count,csr,hosts; unsigned short cw; };
+// Every prepared pair has acquired both distinct serials before the join.
+// 664BE0 writes only group private data and (via 672580) its two members.
+// 66072B still consumes pending slots in sorted order. Its vt+8 immediately
+// returns false on +C==1 or true on +2C==4; it never repeats a transform.
+static void __fastcall PreparePairs(void* context,U chunk) {
+    const Batch& job=*static_cast<Batch*>(context);
+    const U saved=_mm_getcsr();
+    unsigned short before,desired=job.cw;
+    __asm fnstcw before
+    __asm fldcw desired
+    _mm_setcsr(job.csr);
+    const U begin=chunk*Grain,end=begin+Grain<job.count ? begin+Grain : job.count;
+    for(U i=begin;i<end;++i) if(deferred[i]) {
+        const U group=job.groups[i];
+        At(group,0x2C)=Native<Eligibility>(0x62F1A0)(At(group,0x10),At(group,0x14),0);
+        At(group,0x30)=0;
+        memcpy(reinterpret_cast<void*>(group+0x34),reinterpret_cast<void*>(V(0x14D0850)),12);
+        At<Byte>(group,0x40)=1;
+        At(group,0x44)=At(group,0x48)=At(group,0x4C)=0;
+        Native<Predicate>(0x664BE0)(group);
+    }
+    _mm_setcsr(saved);
+    __asm fldcw before
+}
 constexpr U MaxHosts=16384;
 struct Host { kntwr_contact::Tracker tracker; U first; bool growth; };
 static Host hosts[MaxHosts];
@@ -398,7 +497,38 @@ inline Q* Refusal(U manager,U table) {
        At(group,0x14)!=V(0x624670) || At(group,0x18)!=V(0x672580)) return &refused.group_slots;
     return At(manager,0x88) ? &refused.pending : nullptr;
 }
-inline bool Run(U manager) {
+inline bool Combat(U manager,U tick) {
+    if(!fastGroups) return false;
+    ++sequence;
+    _ReadWriteBarrier();
+    const Q start=Now();
+    const U table=At(manager);
+    if(table!=V(0x1334274) || At(table,4)!=V(0x66E770) || At(table,8)!=V(0x63EB90) ||
+       At(table,0xC)!=V(0x643240) || At(table,0x10)!=V(0x660560) ||
+       At(V(0x1334250),0x10)!=V(0x629150) || At(manager,0x88)) {
+        ++groupStats.combatFallbacks;
+        _ReadWriteBarrier();
+        ++sequence;
+        return false;
+    }
+    ++groupStats.combatUses;
+    auto& window=Window(tick);
+    const U count=At(manager,0x14),pairs=At(manager,0x18);
+    if(count>1) Native<void (__cdecl*)(U,U,U,U)>(0x6196D0)(pairs,pairs+4*count,count,0);
+    Match<true>(manager);
+    Publish(manager,V(0x66072B));
+    ++window.c8Calls;
+    window.c8Pairs+=count;
+    window.c8Groups+=At(manager,0x74);
+    const Q active=Now();
+    Native<Method>(0x6792B0)(manager);
+    const Q end=Now();
+    window.c8Ticks+=end-start; window.c8ActiveTicks+=end-active;
+    _ReadWriteBarrier();
+    ++sequence;
+    return true;
+}
+inline bool Run(U manager,U tick) {
     if(!enabled) return false;
     ++sequence;
     _ReadWriteBarrier();
@@ -418,18 +548,35 @@ inline bool Run(U manager) {
         return true;
     }
     ++totals.uses;
+    const Q begin=start;
     const U count=At(manager,0x14),pairs=At(manager,0x18);
     if(count>1) Native<void (__cdecl*)(U,U,U,U)>(0x6196D0)(pairs,pairs+4*count,count,0);
     Charge(pair_sort,count,start);
-    Match(manager);
+    const bool prepare=PairBatch(manager);
+    Match(manager,prepare);
     Charge(pair_match,count,start);
     const U pending=At(manager,0x88);
+    if(prepare && pending) {
+        Batch job{At<U*>(manager,0x8C),pending,_mm_getcsr(),0,0};
+        unsigned short cw;
+        __asm fnstcw cw
+        job.cw=cw;
+        ntw_pool_dispatch(pool,reinterpret_cast<U>(&PreparePairs),(pending+Grain-1)/Grain,&job);
+        ++groupStats.uses;
+        for(U i=0;i<pending;++i) groupStats.prepared+=deferred[i];
+    } else ++groupStats.fallbacks;
     Publish(manager,V(0x66072B));
     Charge(pair_publish,pending,start);
     const U secondaryCount=At(manager,0xA0);
     Secondary(manager,V(0x6602DC));
     Charge(secondary_queue,secondaryCount,start);
+    auto& window=Window(tick);
+    ++window.ccCalls;
+    window.ccPairs+=count;
+    window.ccGroups+=At(manager,0x74);
+    const Q active=start;
     Active(manager,start);
+    window.ccTicks+=start-begin; window.ccActiveTicks+=start-active;
     _ReadWriteBarrier();
     ++sequence;
     return true;

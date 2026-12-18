@@ -431,6 +431,7 @@ struct Binding {
     bool no_stall_sampling;
     bool no_empty_geometry;
     bool no_compact_walk;
+    bool no_ground_step;
 };
 // Bind before clone emission. Scratch headers have stable addresses across starts.
 void Bind(uint32_t image_delta, uint32_t* bindings);
@@ -467,6 +468,8 @@ void SampleStalls(uint32_t words[StallWordCount]);
 void SampleClocks(uint32_t words[ClockWordCount]);
 void SampleWorst(uint32_t words[WorstWordCount]);
 void SampleSteady(uint32_t words[SteadyWordCount]);
+enum GroundWord { GroundMoving, GroundStill, GroundFallbacks, GroundRects, GroundRectMisses, GroundWordCount };
+void SampleGround(uint32_t words[GroundWordCount]);
 // Allocation breakdown refreshed at Start/ActivateOwned/Stop only; O(1) copy, all zero when stopped.
 void SampleStorage(uint32_t words[StorageWordCount]);
 // Cached catalog geometry accounting (same refresh points and O(1) copy, all zero when stopped), in

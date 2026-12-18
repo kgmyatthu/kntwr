@@ -50,6 +50,18 @@ inline bool batch, reads, stageRows, bidCache, steep;
 inline bool projected, jointSeed;
 inline bool settled;
 inline bool issue;
+inline bool destinations;
+enum DestinationWord : U {
+    DestSelected, DestPrepared, DestGate, DestPath, DestLayout, DestLate, DestChanged,
+    DestContainer, DestUnused, DestRows, DestGeometry, DestRole, DestSmall, DestSolve,
+    CachedVector, CachedPublished, QueueReady, QueuePublished, ExistingPublished, DestWords
+};
+inline std::atomic<U> destinationWords[DestWords];
+inline void Destination(DestinationWord w) {
+    auto& a=destinationWords[w];
+    const auto n=a.load(std::memory_order_relaxed);
+    if (n!=UINT32_MAX) a.store(n+1,std::memory_order_relaxed);
+}
 enum IssueWord : U { UnitPaths, UnitPublished, SurfacePaths, SurfacePublished,
     SlotJobs, SlotReady, SlotUsed, SlotMiss, PendingPaths, PendingPublished,
     StageFsm, StageMove, StageOther, MissingPath, MissingLayout, MissingQueue, IssueWords };
@@ -367,8 +379,9 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     cost={};
     insideUnit=jointSeed=settled=false;
-    issue=false;
+    destinations=issue=false;
     for (auto& w:issueWords) w.store(0,std::memory_order_relaxed);
+    for (auto& w:destinationWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:stageWords) w.store(0,std::memory_order_relaxed);
     smallest=0;
     memset(ranks,0,sizeof ranks);

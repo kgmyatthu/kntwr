@@ -1008,9 +1008,16 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
     namespace sm=kntwr_army_samples;
     auto* b=staged::batch;
     if (!b || !sm::settled) return;
-    b->count=0;
-    for (U k=0;k<sm::formCount && b->count<staged::maxBatch;++k) {
+    b->count=b->moveCount=0;
+    for (U k=0;k<sm::formCount;++k) {
         const U f=sm::formKeys[k]-0x62C;
+        if (sm::destinations) {
+            const U owner=sm::D(f+0x510);
+            const U move=owner && sm::D(owner+0xADC)==f ? kntwr_army_queue_slots::UnitCommand(owner) : 0;
+            if (move && sm::D(move)==V(0x1323BB0))
+                b->moves[b->moveCount++]={move,sm::D(move+0x50)};
+        }
+        if (b->count==staged::maxBatch) continue;
         auto& j=b->jobs[b->count];
         if (!staged::Select(j,f)) continue;
         sm::NoteIssue(j.issuer ? sm::StageMove : j.kind==sm::QueueHit ? sm::StageOther : sm::StageFsm);
@@ -1026,15 +1033,26 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
         if (j.issuer) sm::NoteIssue(sm::UnitPaths);
         if (j.pending) sm::NoteIssue(sm::PendingPaths);
         if (j.surfaces) sm::NoteIssue(sm::SurfacePaths);
-        if (j.ready) { sm::Accumulate(sm::Prepared); ++sm::cost.prepared; }
-        else sm::Accumulate(sm::BuildFailed);
+        if (j.cached) sm::Destination(sm::CachedVector);
+        if (j.queued) sm::Destination(sm::QueueReady);
+        if (j.ready) {
+            sm::Accumulate(sm::Prepared); ++sm::cost.prepared;
+            if (j.oriented) sm::Destination(sm::DestPrepared);
+        } else {
+            sm::Accumulate(sm::BuildFailed);
+            sm::Destination(j.failure);
+        }
     }
 }
 void EndSettled() {
     auto* b=staged::batch;
     if (!b) return;
-    for (U k=0;k<b->count;++k)
-        if (b->jobs[k].ready && !b->jobs[k].consumed) kntwr_army_samples::Accumulate(kntwr_army_samples::Unused);
+    for (U k=0;k<b->count;++k) {
+        const auto& j=b->jobs[k];
+        if (!j.ready || j.consumed) continue;
+        kntwr_army_samples::Accumulate(kntwr_army_samples::Unused);
+        if (j.oriented) kntwr_army_samples::Destination(kntwr_army_samples::DestUnused);
+    }
     b->count=0;
 }
 bool Stop() {

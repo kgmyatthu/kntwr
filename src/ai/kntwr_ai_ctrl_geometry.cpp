@@ -38,7 +38,8 @@ struct RoundRank {
 };
 RoundRank g_rounds[kRoundRegions];
 U g_scorer, g_ordinal, g_hits, g_misses;
-U g_assignmentReturn, g_runHits;
+U g_assignmentReturn, g_runHits, g_termHits;
+bool g_terms;
 bool g_memo;
 struct Rank {
     U list, count, cw, mxControl, sticky, gathered, expected;
@@ -48,6 +49,10 @@ struct Rank {
     U excluded;
     bool tried, deferred;
     bool integerRun;
+    // Assignment's candidate loop mutates only the top-two result. These
+    // node terms and membership entries cannot change until the next retire.
+    U base, memberCount, members;
+    bool eligible, cavalry, shift;
 };
 constexpr U kScan = ~0u;
 Rank g_rank;
@@ -314,18 +319,24 @@ U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
 
 // 7B12CA..7B13E6 and 7B1514..7B154C. Match the native modular additions (including
 // duplicate members), signed comparisons and logical shifts, not a signed C++ sum.
-U Score(U n, U u, const U* hist, U addend) {
-    U score = Rd(n + 0x138) + addend;
-    const U count = Rd(n + 0x28);
-    for (U i = 0; i < count; ++i)
-        score += Rd(Rd(n + 0x2C) + 4 * i) == u ? 60u : 0u;
-    const U a = Rd(n + 0x144), b = Rd(n + 0x140), x = Rd(n + 0x12C), y = Rd(n + 0x130);
+U Score(U n, U u, const U* hist, U addend, bool reuse) {
+    if (!reuse) {
+        const U a = Rd(n + 0x144), b = Rd(n + 0x140), x = Rd(n + 0x12C), y = Rd(n + 0x130);
+        g_rank.base = Rd(n + 0x138);
+        g_rank.memberCount = Rd(n + 0x28);
+        g_rank.members = Rd(n + 0x2C);
+        g_rank.eligible = int32_t(a) > int32_t(x) && (hist[4] || hist[5]);
+        g_rank.cavalry = int32_t(b) > int32_t(y) && (hist[6] || hist[2]);
+        g_rank.shift = int32_t(x + y) > int32_t(2 * (a + b));
+    } else ++g_termHits;
+    U score = g_rank.base + addend;
+    for (U i = 0; i < g_rank.memberCount; ++i)
+        score += Rd(g_rank.members + 4 * i) == u ? 60u : 0u;
     using Eligible = unsigned char(__thiscall*)(U);
-    if (int32_t(a) > int32_t(x) && (hist[4] || hist[5]) &&
-        reinterpret_cast<Eligible>(g_imageBase + 0x15ABF0)(u)) score += 40;
-    if (int32_t(b) > int32_t(y) && (hist[6] || hist[2]) && Rd(Rd(u + 0x2C) + 0x20) == 8) score += 40;
+    if (g_rank.eligible && reinterpret_cast<Eligible>(g_imageBase + 0x15ABF0)(u)) score += 40;
+    if (g_rank.cavalry && Rd(Rd(u + 0x2C) + 0x20) == 8) score += 40;
     if (*reinterpret_cast<const unsigned char*>(Rd(u + 0xADC) + 0x278D)) score >>= 2;
-    if (int32_t(x + y) > int32_t(2 * (a + b))) score >>= 2;
+    if (g_rank.shift) score >>= 2;
     return score;
 }
 
@@ -350,10 +361,11 @@ U __fastcall MemoScore(U n, U ordinal, U u, U c) {
         }
         if (valid) {
             if (const U* hist = kntwr_ai_ctrl::CurrentHistogram(c)) {
-                if (assignment && g_rank.integerRun) ++g_runHits;
+                const bool continued=assignment && g_rank.integerRun;
+                if (continued) ++g_runHits;
                 g_rank.integerRun = assignment;
                 ++g_hits;
-                return Score(n, u, hist, row->addend[ordinal]);
+                return Score(n, u, hist, row->addend[ordinal], continued && g_terms);
             }
         }
     }
@@ -369,6 +381,11 @@ uint32_t Scorer(U clone, bool memo, U assignment) {
     g_scorer = clone;
     g_memo = memo;
     return memo ? reinterpret_cast<U>(&MemoScore) : clone;
+}
+void ScoreTerms(bool enabled) { g_terms=enabled; g_termHits=0; }
+void ScoreTermCounts(volatile U* row) {
+    row[0]=g_termHits;
+    row[1]=g_hits+g_misses-g_termHits;
 }
 void ScoreRunCounts(volatile U* row) {
     row[0] = g_runHits;

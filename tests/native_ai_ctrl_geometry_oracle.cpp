@@ -700,12 +700,13 @@ static void TestRebuild(bool bench) {
     Require(!status[3] && status[4] == 1 && P::Rebuild(clone) == clone, "unmatched greedy target installs nothing");
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u}) {
-        const bool reuse = route != 0, run = route == 2;
+    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u, 3u}) {
+        const bool reuse = route != 0, run = route >= 2;
         if (run && clocks) continue;
         P::Reset();
         if (clocks) P::Build(ranked, delta);
         G::Reset();
+        G::ScoreTerms(route==3);
         const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse,
                                    run ? ranked.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] : 0);
         AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, P::Scorer(scorer));
@@ -734,6 +735,9 @@ static void TestRebuild(bool bench) {
         } else Require(!status[3] && !status[12] && target == clone, "diagnostic-free clone restored");
         U runs[2];
         G::ScoreRunCounts(runs);
+        U terms[2]; G::ScoreTermCounts(terms);
+        Require(terms[0]==(route==3 ? runs[0] : 0) && terms[0]+terms[1]==status[1]+status[2],
+                "only uninterrupted assignment hits can reuse node terms");
         Require((runs[0] != 0) == run && runs[0] + runs[1] == status[1] + status[2],
                 "only an uninterrupted assignment hit run reuses the floating-point proof");
         if (bench) {

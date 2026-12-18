@@ -249,7 +249,7 @@ bool LocalNode(U a, U node, U delta, Stage& stage) noexcept {
     }
     case 0x1333f74: return d(0x250) || b(0x24d); // 66DCA8 countdown
     case 0x13340e4: return !playing; // 66E060
-    case 0x1334118: return !playing && d(0x240) == d(0x28); // 66E220
+    case 0x1334118: return (!playing || stage.acquired) && d(0x240) == d(0x28); // 66E220 or private radial query
     case 0x133414c: return b(0x260) && d(0x240) == d(0x28); // 66E5B5
     case 0x1334180: return d(0x248) && !Load<B>(d(0x248), 0xec); // 6758E2
     case 0x13472ec: return d(0x248) && d(0x390) != 6; // 818832, 81884E
@@ -975,7 +975,10 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 (phase == 1 && Load<U>(wt, 0x24) != delta + 0x462cb0 && Load<U>(wt, 0x24) != delta + 0x8058f0))
                 return Reason::Watcher;
         }
-        if ((!running || node != 0x1348b44 || route - 6 <= 1) && (phase == 0xe || phase == 0x11 || phase == 0x12)) {
+        // 650799 installs phase 11. At 64DF13 an already playing
+        // 66E210 takes the radial arm and cannot complete the node.
+        const bool shoving = stage->acquired && running && node == 0x1334118 && phase == 0x11 && d(0x444);
+        if (!shoving && (!running || node != 0x1348b44 || route - 6 <= 1) && (phase == 0xe || phase == 0x11 || phase == 0x12)) {
             stage->refusal = KNTWR_COMMIT_node_phase;
             return Reason::WrongNode; // 64DFA7 can replace a newly completed node.
         }
@@ -987,6 +990,10 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
     const U stance = reissue ? (stage->acquired ? 2 : d(0x310)) : d(0x220);
     // 654658 can select D and write +88. A pursued actor with no +98
     // table cannot be a label subject: 69FBB0 requires it on every attach.
+    // A mounted D reaches 5CB830 at 602F2E, or the group scan
+    // at 5B7B9B. Never transfer that shared event to a private lane.
+    if constexpr (live) if (extended && stage->acquired && stance == 2 && order <= 5)
+        return Reason::Order;
     if (order > (live ? 0x48u : 5u) || (stance > 1 && (!live || stage->noCompact ||
         stance > 3 || (stance == 2 && order <= 5 && (!stage->acquired || d(0x98) || d(0x9c)))))) return Reason::Order;
     if constexpr (live) if (order > 5) out.flags = NativeStep;

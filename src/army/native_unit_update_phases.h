@@ -9,6 +9,7 @@
 #include "native_formation_queue.h"
 #include "native_army_samples.h"
 #include "native_army_queue_slots.h"
+#include "native_army_settled.h"
 #include "native_unit_order_trace.h"
 
 namespace kntwr_unit_phases {
@@ -1236,13 +1237,59 @@ inline void BindProjections(uint8_t* base) {
     nearScan.Redirect(0x53B9AB,reinterpret_cast<U>(&ControllerList<false>));
     controller=reinterpret_cast<U>(prefix.copy);
 }
+// Only the owner reaches the oriented-move constructor. Keep all native
+// terrain, allocation and reference effects; associate the completed result
+// with the pre-existing command before 538000 takes possession of it.
+inline U moveEntry, moveType;
+inline U __stdcall BuildDestination(U move,U manager,U request) {
+    const U container=reinterpret_cast<U (__thiscall*)(U,U)>(imageDelta+0x7F2680)(manager,request);
+    kntwr_army_settled::Admit(move,request,container);
+    return container;
+}
+__declspec(naked) inline void DestinationGate() {
+    __asm {
+        push dword ptr [esp+4]
+        push ecx
+        push esi
+        call BuildDestination
+        ret 4
+    }
+}
+__declspec(naked) inline void ActionGate() {
+    __asm {
+        cmp edx, dword ptr [moveType]
+        jne ordinary
+        call dword ptr [moveEntry]
+        jmp resume
+    ordinary:
+        call dword ptr [edx+4]
+    resume:
+        cmp byte ptr [edi+131h], 0
+        ret
+    }
+}
+inline bool BindDestination(const Body& unit,uint8_t* target) {
+    const Body action{0x582DD0,0x582DD0+imageDelta,target};
+    if (!action.Pin(0x18E,0xCA9625658145F947ull) ||
+        memcmp(unit.copy+0x151,"\xFF\x52\x04\x80\xBF\x31\x01\x00\x00\x00",10)) return false;
+    for (U s:{0x582DEAu,0x582E1Au,0x582E30u,0x582E41u,0x582EB4u,0x582ED4u,0x582EE7u,
+             0x582EEEu,0x582F05u,0x582F18u,0x582F3Au,0x582F4Eu}) action.Redirect(s,action.Target(s));
+    action.Redirect(0x582ECD,reinterpret_cast<U>(&DestinationGate));
+    moveType=0x1323BB0+imageDelta;
+    moveEntry=reinterpret_cast<U>(target);
+    unit.copy[0x151]=0xE8;
+    memset(unit.copy+0x156,0x90,5);
+    unit.Redirect(0x582081,reinterpret_cast<U>(&ActionGate));
+    return true;
+}
 inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0,
                U enter=0) {
     const U geometryOffset = enterOffset+(enter ? 0x490 : 0);
     const U extra=geometryOffset+samples::geometrySize;
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
     const U projection=planner+(samples::bidCache ? bids::bytes : 0);
-    const U size=projection+(samples::projected ? 0x1110 : 0);
+    const U moveOffset=projection+(samples::projected ? 0x1110 : 0);
+    const U size=moveOffset+(samples::destinations ? 0x18E : 0);
     controller=samples::classifier=0;
     samples::resultCapacity=nativeLists ? KNTWR_NEIGHBOR_CAPACITY : 100;
     code = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -1368,15 +1415,17 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
                    0x53C365u,0x53C37Du,0x53C399u,0x53C3B3u,0x53C3BDu}) agg.Redirect(site, agg.Target(site));
 
     const bool flanks=samples::reads && samples::stageRows;
-    if (flanks && !timed) {
+    if ((flanks || samples::destinations) && !timed) {
         memcpy(unit.copy,reinterpret_cast<const void*>(resident),0x277);
         for (U site : {0x581F67u,0x581F9Bu,0x581FBFu,0x581FCBu,0x581FD6u,0x581FFBu,0x58203Au,
                        0x5820A0u,0x5820DEu,0x582112u,0x582125u,0x582134u,0x582143u,0x582187u})
             unit.Redirect(site,unit.Target(site));
+        if (!flanks) unit.Redirect(0x582002,unit.Target(0x582002));
         Call<0x58202E,KNTWR_UNIT_PHASE_fsm>::Bind(unit);
         Call<0x58214A,KNTWR_UNIT_PHASE_engagement>::Bind(unit);
     }
     if (flanks) Call<0x582002,KNTWR_UNIT_PHASE_post_preparation>::Bind(unit,reinterpret_cast<U>(&samples::PublishFlanks));
+    if (samples::destinations && !BindDestination(unit,code+moveOffset)) { Stop(); return 0; }
     if (samples::bidCache) bids::Bind(code+planner);
     if (samples::projected && flanks) BindProjections(code+projection);
     if (!timed) {
@@ -1393,6 +1442,6 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     memset(totals, 0, sizeof totals);
     Publish();
     timingEnabled = timed;
-    return timed || flanks ? reinterpret_cast<U>(code) : resident;
+    return timed || flanks || samples::destinations ? reinterpret_cast<U>(code) : resident;
 }
 } // namespace kntwr_unit_phases

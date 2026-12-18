@@ -208,6 +208,7 @@ def main():
                     for key in names]
             assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
             assert stalls['slow']['packet']['helperless'] == 7
+            assert receipt['collide']['fold'] == dict(enabled=not flags, uses=19, fallbacks=20, contacts=21, scatter_us=22)
             packet = receipt['collide']['packet_rows']
             assert packet['enabled'] is (not flags)
             assert (packet['uses'], packet['fallbacks'], packet['middle_stages']) == (400, 401, 402)
@@ -225,6 +226,9 @@ def main():
                 for j, part in enumerate(parts)}
             assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
             avoidance = receipt['avoidance']
+            groups = avoidance['groups']
+            assert groups['enabled'] is (not flags) and groups['prepared'] == 10 and groups['combat_serial'] == 14
+            assert groups['windows'][2]['first_tick'] == 4002 and groups['windows'][2]['model_cc']['sum_us'] == 1000000
             assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
             names = 'uses fallbacks hosts worker_rows owner_rows unit_pairs growth_stops'.split()
             assert avoidance['trackers'] == dict(enabled=not flags, **{key: (2 << 32)+j for j, key in enumerate(names)})
@@ -268,6 +272,8 @@ def main():
                                                           sweeps=501, resolves=502, environments=503)
             assert loco['owned']['compact_walk'] == dict(enabled=not flags, uses=505, fallbacks=506,
                                                         skipped_committed=507, rescans=508, wide_rows=509)
+            assert loco['owned']['ground_step'] == dict(enabled=not flags, uses=1043, fallbacks=523,
+                                                       moving=521, stationary=522, reused_rects=524, recomputed_rects=525)
             stalls = loco['owned']['stalls']
             ranked = stalls['worst_stages']
             assert [row['stage'] for row in ranked] == [5029, 412]
@@ -359,6 +365,8 @@ def main():
                 windows = receipt['soldier_windows']
                 assert windows['enabled'] and windows['2502-4001']['cache_refreshed'] == 6 << 32
                 assert windows['4002+']['melee_us'] == 71
+                assert windows['4002+']['rider_uses'] == 3 << 32 and windows['4002+']['fire_turns'] == 53
+                assert windows['4002+']['fire_reject_ray'] == 7
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
@@ -422,6 +430,8 @@ def main():
                 slow,=summaries['slow_ticks']
                 assert summaries['settled']['uses']==7 and summaries['settled']['fallbacks']==13
                 assert summaries['first_slots']['uses']==94 and summaries['first_slots']['fallbacks']==93
+                assert summaries['destinations']['uses']==93 and summaries['destinations']['existing_uses']==32
+                assert summaries['destinations']['late']==45 and summaries['destinations']['build_failed']['roles']==39
                 assert summaries['settled_sources']['unit_used']==99 and summaries['settled_sources']['missing_other']==85
                 assert slow['dispatches']==[dict(kind='samples',helpers=0),dict(kind='exchange',helpers=2),
                                              dict(kind='settled',helpers=3)]
@@ -457,6 +467,7 @@ def main():
             if not flags:
                 assert receipt['ai_ctrl_score'] == dict(enabled=True, uses=2, fallbacks=3)
                 assert receipt['ai_score_run'] == dict(enabled=False, uses=27, fallbacks=11)
+                assert receipt['ai_score_terms'] == dict(enabled=False, uses=22, fallbacks=16)
                 assert phases['enabled'] and phases['ticks'] == 6 and phases['moved_pairs'] == 10
                 for j, name in enumerate(('rebuild', 'greedy', 'scorer', 'top_two', 'assignment')):
                     base = 13 + 4*j
