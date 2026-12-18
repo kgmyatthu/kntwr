@@ -894,7 +894,12 @@ __forceinline Reason Observe(U a, U delta, Result& out, Stage* stage, Readable c
                 }
             } else if (primary) {
                 const U kind = wt - delta;
-                if (!b(0x35c) && !b(0x2e4) && (kind == 0x1349054 || kind == 0x1349250 ||
+                if (stage->acquired && node == 0x1333e3c && kind == 0x1348eec && !b(0x35c) && !b(0x2e4)) {
+                    // PrepareMelee proved the old destructor, replacement
+                    // descriptor and unchanged 665860 order before entry.
+                    if (leader || !running) return Reason::Driver;
+                    out.flags = NativeStep;
+                } else if (!b(0x35c) && !b(0x2e4) && (kind == 0x1349054 || kind == 0x1349250 ||
                     kind == 0x1349298 || kind == 0x13472a4)) {
                     const auto refuse = [&](U flag) { out.flags = flag; return Reason::Watcher; };
                     // 63CDD0 and the installer can both destroy the old embedded node.

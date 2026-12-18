@@ -302,12 +302,12 @@ static __declspec(naked) void __stdcall CallBuildSite(U /*site*/,U /*table*/) {
 }
 
 // Run one commit through the (possibly hooked) site; verify register contract and return the committed state.
-static U Commit(U cat) {
+static U Commit(U cat,B* man=M) {
     for(U i=0;i<112;++i) g_xin[i]=static_cast<B>(0xA5^(i*37));
     std::memset(g_xout,0,sizeof g_xout);
-    Wr(M,0x1B8,0xFFFFFFFFu);
-    CallSite(kSite+delta,cat,A(M));
-    U stored; std::memcpy(&stored,M+0x1B8,4);
+    Wr(man,0x1B8,0xFFFFFFFFu);
+    CallSite(kSite+delta,cat,A(man));
+    U stored; std::memcpy(&stored,man+0x1B8,4);
     Require(stored==g_state,"state store through EBP == EAX at the store");
     Require(g_edx==0x32Au,"EDX == [0x14521C8] (range lo) at the resume point");
     Require(g_ecx==cat,"ECX (category) untouched");
@@ -469,9 +469,25 @@ int main(int argc,char** argv) {
     // ---- roll parity: host policy == gate at the pct boundary ----
     Require(h::Remove(),"Remove to change pct");
     Require(!std::memcmp(image,pristine.data(),imageSize),"Remove restores the whole image bit-exactly");
+    // A relocated copy of the same man must enter the same FSM state.
+    alignas(16) B moved[sizeof M];
+    Require(h::Install(base,33),"install relocated volley");
+    for(U serial=65530;serial<65594;++serial) {
+        Wr(M,0x2C,serial);
+        SetRnd(4*serial+1); // tagged FACE_DOWN clip
+        std::memcpy(moved,M,sizeof M);
+        const U first=Commit(kCat);
+        Require(Commit(kCat,moved)==first,"actor relocation changes the wounded decision");
+        expCalls+=2; expStatic+=2; expEligible+=2;
+        (first==w::kStateWounded ? expFlipped : expDenied)+=2;
+        expLastCat=kCat;
+    }
+    Require(h::Remove(),"remove relocated volley");
+    constexpr U serial=65537;
+    Wr(M,0x2C,serial);
     U rollRnd=0,roll=0;
     for(U rnd=1;rnd<4096;++rnd)
-        if(rnd%4u==1u) { const U r=w::Roll(rnd,A(M)); if(r>=10u && r<=99u) { rollRnd=rnd; roll=r; break; } }
+        if(rnd%4u==1u) { const U r=w::Roll(rnd,serial); if(r>=10u && r<=99u) { rollRnd=rnd; roll=r; break; } }
     Require(rollRnd!=0,"found a tagged-clip random with roll in 10..99");
     Require(h::Install(base,roll),"Install pct == roll");
     SetRnd(rollRnd); Require(Commit(kCat)==0x2Au,"pct == roll denies"); ++expCalls; ++expStatic; ++expEligible; ++expDenied; expLastCat=kCat;

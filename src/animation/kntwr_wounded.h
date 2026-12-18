@@ -9,8 +9,8 @@
 // probability pct%, decided by a deterministic per-death roll.
 //
 // The roll mixes the man's clip-variant random [M+0x1E0] (the same value the stepper reuses to re-pick the clip, so the
-// inspected clip IS the clip that will play) with the man object address, so a volley sharing one random still varies
-// per man. Knuth multiplicative hash; bits 8..31 taken modulo 100.
+// inspected clip IS the clip that will play) with the full creation serial, so a volley sharing one random still varies
+// per man without depending on allocation order in the heap.
 #ifndef KNTWR_WOUNDED_H
 #define KNTWR_WOUNDED_H
 #include <stdint.h>
@@ -34,13 +34,13 @@ inline bool ClipEligible(U faceDownPresent, U faceDownParam, U faceUpParam) {
 }
 
 // Deterministic per-death roll in 0..99.
-inline U Roll(U rnd, U manKey) {
-    U h = (rnd ^ (manKey >> 4)) * 2654435761u;
+inline U Roll(U rnd, U serial) {
+    U h = (rnd ^ serial) * 2654435761u;
     h ^= h >> 15;
     return (h >> 8) % 100u;
 }
 
-inline bool Flip(U rnd, U manKey, U pct) { return Roll(rnd, manKey) < pct; }
+inline bool Flip(U rnd, U serial, U pct) { return Roll(rnd, serial) < pct; }
 
 // FNV-1a 32 over the UTF-16LE bytes of s[0..len), ASCII A-Z lowered per code unit first
 // (offset 0x811C9DC5, prime 0x01000193). Matches tools/gen_wounded_orient.py and kntwr_wounded_orient.h.

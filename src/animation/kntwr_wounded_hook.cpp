@@ -184,7 +184,9 @@ U DecideBody(U cat, U m) {
         return kntwr_wounded::kStateStatic;
     }
     ++g_words[WEligible];
-    if (!kntwr_wounded::Flip(rnd, m, pct)) { ++g_words[WDeniedRoll]; return kntwr_wounded::kStateStatic; }
+    // 7EB673..685 copies the battle manager's next creation serial before incrementing it.
+    const U serial = *reinterpret_cast<const U*>(static_cast<uintptr_t>(m + 0x2C));
+    if (!kntwr_wounded::Flip(rnd, serial, pct)) { ++g_words[WDeniedRoll]; return kntwr_wounded::kStateStatic; }
     ++g_words[WFlipped];
     return kntwr_wounded::kStateWounded;
 }

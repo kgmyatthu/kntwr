@@ -89,6 +89,8 @@ inline Index* index;
 inline HANDLE file=INVALID_HANDLE_VALUE;
 inline U relocation;
 inline bool failed, endOnly;
+inline U sitesFrom;
+inline bool Sites(U tick) { return !endOnly || (sitesFrom && tick>=sitesFrom); }
 inline bool Detailed() { return index && !endOnly; }
 // The first differing roster ordinal in capture 56. Keep the expensive
 // controller inputs and cumulative-counter deltas local to this unit.
@@ -301,6 +303,9 @@ inline bool Start(U delta) {
     relocation=delta; failed=false;
     wchar_t mode[2];
     endOnly=GetEnvironmentVariableW(L"KNTWR_TICK_DIGEST_END",mode,_countof(mode))==1 && mode[0]==L'1';
+    wchar_t start[16];
+    const auto length=GetEnvironmentVariableW(L"KNTWR_TICK_DIGEST_SITES",start,_countof(start));
+    sitesFrom=length && length<_countof(start) ? wcstoul(start,nullptr,10) : 0;
     if (!endOnly) {
         kntwr_soldier_tail::observeIdle=&Idle;
         tick_draws::probe=&Probe;
@@ -347,6 +352,23 @@ inline void Avoidance(Hash& h,U a) {
     h.Add(D(a+0x62c)); h.Add(D(a+0x630)); h.Add(D(a+0x634)); h.Add(D(a+0x638));
     h.XYZ(a+0x63c); h.Add(W(a+0x648)); h.XYZ(a+0x64c); h.Add(D(a+0x658));
     h.Add(W(a+0x65c)|(B(a+0x65e)<<16));
+}
+// 629240 appends these rows in simulation order. The next tick's 6196D0
+// sorts by distance, so preserve both the original order and exact priority.
+inline void CombatQueue(Hash& h,U manager) {
+    if (!manager || D(manager)!=relocation+0x1334274) return;
+    const U count=D(manager+0x14), rows=D(manager+0x18);
+    h.Add(count);
+    for (U i=0;i<count;++i) {
+        const U pair=D(rows+4*i);
+        for (U offset:{0u,4u}) {
+            const U a=D(pair+offset);
+            const auto& id=index->Lookup(a);
+            h.Add(id.actor ? id.unit : UnknownUnit);
+            h.Add(id.actor ? id.slot : a ? D(a+0x2c) : UINT32_MAX);
+        }
+        h.Add(D(pair+8));
+    }
 }
 // 5821B0 refreshes 16-byte unit relationships from the previous formation
 // tracker snapshot. 580B85 publishes the next snapshot later in the same
@@ -401,7 +423,7 @@ inline void Contacts(U i,U unit,Trigger& t,Record& r,tick_draws::Table& out) {
     }
 }
 inline bool Capture(U model,Record& r,tick_draws::Table& out) {
-    bool gathered;
+    bool gathered=false;
     AcquireSRWLockExclusive(&tick_draws::lock);
     __try { gathered=index->Gather(D(model+0xb0)); }
     __finally { ReleaseSRWLockExclusive(&tick_draws::lock); }
@@ -513,10 +535,13 @@ inline void Observe(U model,U tick,U site) {
     auto& draws=endOnly ? tick_draws::tables[0] : tick_draws::Boundary();
     Record r;
     bool ok;
-    __try { ok=Capture(model,r,draws); }
+    __try {
+        ok=Capture(model,r,draws);
+        if (ok && !site) CombatQueue(r.pending,D(model+0xc8));
+    }
     __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { ok=false; }
     char line[224];
-    if (!endOnly) ok=ok && WriteDraws(draws);
+    if (Sites(tick)) ok=ok && WriteDraws(draws);
     const int n=ok ? snprintf(line,sizeof(line),"%u,%u,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx,%016llx\n",
         tick,site,r.poses.Value(),r.state.Value(),r.targets.Value(),r.commands.Value(),r.rng.Value(),
         r.predicate.Value(),r.orders.Value(),r.avoidance.Value(),r.contacts.Value(),r.pending.Value(),r.published.Value()) :

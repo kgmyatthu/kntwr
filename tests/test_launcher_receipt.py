@@ -367,6 +367,10 @@ def main():
                 assert windows['4002+']['melee_us'] == 71
                 assert windows['4002+']['rider_uses'] == 3 << 32 and windows['4002+']['fire_turns'] == 53
                 assert windows['4002+']['fire_reject_ray'] == 7
+                assert not receipt['soldier_ordered']['diagnostic']
+                assert receipt['soldier_ordered']['2502-4001']['driver_phase'] == dict(steps=7 << 32, us=91)
+                assert receipt['soldier_ordered']['2502-4001']['lost_uses'] == 43
+                assert receipt['soldier_ordered']['4002+']['release_fallbacks'] == 12
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
@@ -433,6 +437,12 @@ def main():
                 assert summaries['destinations']['uses']==93 and summaries['destinations']['existing_uses']==32
                 assert summaries['ring_moves']['uses']==42 and summaries['ring_moves']['fallbacks']==3
                 assert summaries['ring_moves']['cancelled']==41 and summaries['ring_moves']['unused']==30
+                assert summaries['far_forced']['uses']==31 and summaries['far_forced']['fallbacks']==4
+                assert summaries['far_forced']['seam']==29 and summaries['far_forced']['rows']==16
+                assert summaries['terminal_slots']['uses']==20 and summaries['flank_lists']['uses']==18
+                assert summaries['slow_ticks'][0]['forced_ring']==5 and summaries['slow_ticks'][0]['far_published']==2
+                assert summaries['lazy_moves']['uses']==6 and summaries['lazy_moves']['fallbacks']==1
+                assert summaries['slow_ticks'][0]['owner_cache']==2 and summaries['slow_ticks'][0]['published_command']==6
                 assert summaries['destinations']['late']==45 and summaries['destinations']['build_failed']['roles']==39
                 assert summaries['settled_sources']['unit_used']==99 and summaries['settled_sources']['missing_other']==85
                 assert slow['dispatches']==[dict(kind='samples',helpers=0),dict(kind='exchange',helpers=2),

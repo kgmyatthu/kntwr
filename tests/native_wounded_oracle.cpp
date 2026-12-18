@@ -49,7 +49,7 @@ int main() {
 
     // ---- Roll: range and determinism ----
     for (U rnd = 0; rnd < 4096; ++rnd)
-        for (U key = 0x4000000; key < 0x4000000 + 8 * 0x660; key += 0x660) {
+        for (U key = 65532; key < 65540; ++key) {
             const U roll = w::Roll(rnd, key);
             Require(roll < 100u, "roll in 0..99");
             Require(roll == w::Roll(rnd, key), "roll deterministic");
@@ -60,7 +60,7 @@ int main() {
         U seen[100] = {};
         U distinct = 0;
         for (U i = 0; i < 1000; ++i) {
-            const U roll = w::Roll(0x1234u, 0x8000000u + i * 0x660u);
+            const U roll = w::Roll(0x1234u, i);
             if (!seen[roll]++) ++distinct;
         }
         Require(distinct > 60u, "shared volley random still spreads rolls across men");
@@ -72,7 +72,7 @@ int main() {
         U flips = 0;
         const U kMen = 100000;
         for (U i = 0; i < kMen; ++i)
-            if (w::Flip(0xBEEFu, 0x9000000u + i * 0x660u, pct)) ++flips;
+            if (w::Flip(0xBEEFu, i, pct)) ++flips;
         const U lo = pct > 3 ? (pct - 3) * kMen / 100 : 0, hi = (pct + 3) * kMen / 100;
         Require(flips >= lo && flips <= hi, "flip rate within 3% of pct (fixed volley random)");
         flips = 0;

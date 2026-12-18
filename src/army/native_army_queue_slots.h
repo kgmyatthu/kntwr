@@ -55,7 +55,7 @@ struct RowDispatch {
 inline RowDispatch solverRows;
 struct Job {
     U command, formation, layout, generator, selected, man, x, z, cursor[2], mxcsr;
-    U height, header[10], path, mode, prior[2], owner;
+    U height, header[10], path, mode, prior[2], owner, ringSerial;
     nf::HeightField terrain;
     nf::Input input;
     nf::Piece pieces[maxPieces];
@@ -65,7 +65,7 @@ struct Job {
     ntw_solver::StepRow rows[ntw_solver::kMaxM];
     ntw_solver::StepResult swap;
     U included, vector, prefix, active, requested;
-    bool tail, mounted, initial;
+    bool tail, mounted, initial, due, lazy;
     U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
@@ -142,6 +142,21 @@ inline U ReadyMove(U owner,U f) {
         !Complete(D(move+0x50))) return 0;
     return move;
 }
+inline bool Terrain(Job& j,U height) {
+    j.height=height;
+    memcpy(j.header, reinterpret_cast<void*>(j.height), sizeof j.header);
+    auto& h = j.terrain;
+    h.samples = reinterpret_cast<const float*>(j.header[0]);
+    h.sampleCount = j.header[1];
+    h.shift = j.header[2];
+    h.base = j.header[4];
+    h.limit = j.header[5];
+    memcpy(&h.half, j.header + 7, 12);
+    if (!h.samples || h.shift >= 31 || h.limit < 0 || static_cast<U>(h.limit) >= j.header[3] ||
+        (static_cast<uint64_t>(h.limit) << h.shift) + h.limit >= h.sampleCount) return false;
+    j.input.terrain = &h;
+    return true;
+}
 inline bool Project(Job& j, U f, U cmd) {
     const U n = D(f + 0x18), layout = D(f + 0x628), path = D(cmd + 0x18);
     if (!n || n > ntw_solver::kMaxM || !layout || !path || D(cmd + 4) != f || !D(cmd + 0x34)) return false;
@@ -207,18 +222,7 @@ inline bool Project(Job& j, U f, U cmd) {
     if (origin[4]) return false;
     memcpy(&in.origin.x, origin, 12);
     in.origin.frame = -1;
-    memcpy(j.header, reinterpret_cast<void*>(j.height), sizeof j.header);
-    auto& h = j.terrain;
-    h.samples = reinterpret_cast<const float*>(j.header[0]);
-    h.sampleCount = j.header[1];
-    h.shift = j.header[2];
-    h.base = j.header[4];
-    h.limit = j.header[5];
-    memcpy(&h.half, j.header + 7, 12);
-    if (!h.samples || h.shift >= 31 || h.limit < 0 || static_cast<U>(h.limit) >= j.header[3] ||
-        (static_cast<uint64_t>(h.limit) << h.shift) + h.limit >= h.sampleCount) return false;
-    in.terrain = &h;
-    return true;
+    return Terrain(j,j.height);
 }
 // 531A70 projects just the selected soldier onto the command's path.
 // 572B00 has already clamped the index on the owner. The path nodes are
@@ -423,10 +427,86 @@ inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U 
     }
     return false;
 }
+// 51A729..51A8CE: project the destination rectangle onto the final
+// segment. Only an existing, completed action can supply these inputs.
+inline bool InitialCrossing(const Job& j) {
+    namespace sm=kntwr_army_samples;
+    const U route=D(j.path+0x80);
+    if (!j.mode || !route || route!=j.cursor[0] || D(route+8) || D(j.path+0x50) ||
+        D(D(j.layout)+8)!=delta+0x63A850 || D(D(j.layout)+0x10)!=delta+0x642D00) return false;
+    if (sm::F(reinterpret_cast<U>(j.cursor+1))>=1.f) return true;
+    const U angle=*reinterpret_cast<const uint16_t*>(j.command+0x42);
+    const auto* a=reinterpret_cast<const float*>(delta+0x176CFF8+8*angle);
+    const float width=j.input.f;
+    const float depth=reinterpret_cast<float (__thiscall*)(U,float,U)>(delta+0x63A850)(j.layout,width,j.input.men);
+    float box[9]={sm::F(j.path+0x40)-a[0]*depth*.5f,sm::F(j.path+0x48)-a[1]*depth*.5f,
+                  0,width,depth,a[1],-a[0],a[0],a[1]};
+    *reinterpret_cast<U*>(box+2)=angle;
+    float dir[2]={-sm::F(route+0x94),-sm::F(route+0x98)},point[2],extent[2];
+    reinterpret_cast<void (__thiscall*)(float*,float*,float*,float*)>(delta+0x550EC0)(box,dir,point,extent);
+    const float x=sm::F(route+0x8C),z=sm::F(route+0x90);
+    const float limit=(point[0]-x)*dir[0]+(point[1]-z)*dir[1];
+    if (limit>reinterpret_cast<float (__thiscall*)(U)>(delta+0x7FE8A0)(route)) return true;
+    for (U i=0;i<j.input.men;++i)
+        if ((j.slots[i].worldZ-z)*dir[1]+(j.slots[i].worldX-x)*dir[0]>=limit) return true;
+    return false;
+}
+// Evaluate the first 585269 branch, not mere proximity. R2's single
+// exchange precedes the periodic order loop, so use its projected roster.
+inline bool PeriodicCrossing(Job& j) {
+    namespace sm=kntwr_army_samples;
+    const U cmd=j.command, f=j.formation;
+    if (!j.mode || *reinterpret_cast<uint8_t*>(cmd+0x44) || !D(cmd+0x78) || !j.active ||
+        D(cmd+0x50)!=j.roster.n || !D(cmd+0x54) ||
+        (*reinterpret_cast<uint8_t*>(f+0x278C) && !D(f+0x2788))) return false;
+    const U model=D(D(cmd+0x14)+8);
+    if (!(float(D(model+0x58))*.1f>sm::F(cmd+0x2C)+1.f)) return false;
+    j.due=true;
+    const bool finished=*reinterpret_cast<uint8_t*>(cmd+0x3C)!=0;
+    const bool reorder=!finished && (!*reinterpret_cast<uint8_t*>(cmd+0x7C) || !*reinterpret_cast<uint8_t*>(f+0x734));
+    const auto* men=reorder ? j.roster.men : j.original;
+    if (!D(men[0]+0x1E8)) return false;
+    const U speedClass=D(cmd+0x24);
+    if (speedClass<=3 && D(j.original[0]+0x1E8)!=D(men[0]+0x1E8)) return false;
+    const float speed=reinterpret_cast<float (__thiscall*)(U,U,U)>(delta+0x565030)(f,speedClass,0);
+    float distance[2];
+    reinterpret_cast<void (__thiscall*)(U,float*,float)>(delta+0x54C650)(cmd,distance,speed);
+    U cursor[]={j.cursor[0],j.cursor[1]};
+    reinterpret_cast<void (__thiscall*)(U*,float,U)>(delta+0x7F0790)(cursor,distance[0],1);
+    const U node=cursor[0];
+    if (D(node+8)) return false;
+    const float t=sm::F(reinterpret_cast<U>(cursor+1));
+    const bool terminal=t>=1.f;
+    const bool whole=terminal || sm::F(cmd+0x40)>reinterpret_cast<float (__thiscall*)(U)>(delta+0x7FE8A0)(node);
+    nf::Slot advanced[ntw_solver::kMaxM];
+    if (!whole) {
+        if (node!=j.cursor[0]) return false;
+        auto in=j.input;
+        in.terrain=nullptr;
+        const float x=sm::F(node+0x8C),z=sm::F(node+0x90);
+        in.origin.x=x+(sm::F(node+0x84)-x)*t;
+        in.origin.z=z+(sm::F(node+0x88)-z)*t;
+        nf::Result result;
+        if (nf::Generate(in,advanced,in.men,&result)!=nf::kOk || result.count!=in.men) return false;
+    }
+    for (U i=0;i<j.roster.n;++i) {
+        const U m=men[i];
+        // 63E290 may dispatch a request predicate for a non-null target.
+        // Its result isn't needed when another known row crosses first.
+        const auto active=*reinterpret_cast<uint8_t*>(m+0x35B);
+        if (!(active==1 && *reinterpret_cast<uint8_t*>(m+0x2E4)!=1 && !D(m+0x224)) &&
+            !(!terminal && !finished && active && D(m+0x2F0)==1)) continue;
+        if (whole) return true;
+        const float xz[]={advanced[i].worldX,advanced[i].worldZ};
+        if (reinterpret_cast<bool (__thiscall*)(U,U*,U,const float*)>(delta+0x5516D0)(cmd,cursor,m,xz)) return true;
+    }
+    return false;
+}
 inline void __fastcall Compute(void* context, U index) {
     auto& j = static_cast<Job*>(context)[index];
     const U saved = _mm_getcsr();
     j.vector = j.active = 0;
+    j.lazy=j.due=false;
     if (kntwr_army_samples::batch) {
         j.ready = false;
         if (j.initial) {
@@ -464,6 +544,11 @@ inline void __fastcall Compute(void* context, U index) {
         j.distance = _mm_cvtss_f32(total);
         j.vector = UINT32_MAX;
     }
+    if (kntwr_army_samples::lazyMoves && kntwr_army_samples::batch && j.ready &&
+        j.result.count==j.input.men && j.input.men>=128) {
+        if (j.initial) j.lazy=InitialCrossing(j);
+        else if (limited) j.lazy=PeriodicCrossing(j);
+    }
     _mm_setcsr(saved);
 }
 // One work list at the first 581F30, after 580390 has prepared the army.
@@ -499,6 +584,7 @@ inline void BeginBatch(U army, Dispatch dispatch, U pool) {
     sm::DispatchMeasured(dispatch,pool,&Combined,sm::unitCount,jobs,sm::SamplesTeam);
     U ready=0;
     for (U i=0; i<count; ++i) if (jobs[i].ready) {
+        if (jobs[i].due) sm::LazyCount(sm::LazyDue);
         if (jobs[i].initial) sm::NoteIssue(sm::SlotReady);
         else ++ready;
     }

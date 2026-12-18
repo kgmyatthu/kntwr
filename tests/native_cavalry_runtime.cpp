@@ -424,9 +424,9 @@ void CollisionAndRiderIdentity() {
     ClearAll(); seq = 1;
     const U a = 0x100000, b = a + kKnownSlots * 16;
     Check(Hash(a, kKnownSlots) == Hash(b, kKnownSlots), "fixture contains a collision");
-    KnownAdd(a); KnownAdd(b);
-    Check(KnownHas(a) && KnownHas(b), "collision does not hide a live unit");
-    ++seq; KnownAdd(b);
+    KnownAdd(a,1); KnownAdd(b,2);
+    Check(KnownId(a)==1 && KnownId(b)==2, "collision preserves both roster identities");
+    ++seq; KnownAdd(b,1);
     Check(KnownHas(b) && !KnownHas(a), "old generation cannot resurrect an absent unit");
     records[0].mount = a; records[0].unit = b; records[0].flags = rProbe;
     ProbeAdd(a + 16, 0);
@@ -1367,7 +1367,8 @@ struct Charge {
         add(reinterpret_cast<void*>(w.unit), 0x1000);
         if (Record* r = rec()) {
             add(&r->mount, sizeof(r->mount)); add(&r->unit, sizeof(r->unit)); add(&r->flags, sizeof(r->flags));
-            add(&r->probeUntil, sizeof(r->probeUntil)); add(&r->foreign, sizeof(r->foreign)); add(&r->lastTick, sizeof(r->lastTick));
+            const long authority=orbitKeys[r-records];
+            add(&r->probeUntil, sizeof(r->probeUntil)); add(&authority, sizeof(authority)); add(&r->lastTick, sizeof(r->lastTick));
             add(&r->wx, sizeof(r->wx)); add(&r->wz, sizeof(r->wz)); add(&r->ux, sizeof(r->ux)); add(&r->uz, sizeof(r->uz));
             add(r->desc, kDescBytes);
         }
@@ -1527,8 +1528,12 @@ void ForeignOrderVoidsAuthority() {
             c.Call(s);
             c.ExpectOneInstall(c.mount(), "the owned call after an off-epoch command replaces", s.name);
         }
-        {   // explicit foreign-order notification
+        {   // A whole wave of other mounts, including old counter aliases,
+            // cannot invalidate the installed node on this one.
             Charge c(Charge::Installed);
+            for (U j=1;j<=1024;++j) NoteForeignOrder(c.mount()+16*j);
+            c.Call(s);
+            Check2(c.Silent(), "unrelated foreign installs preserve orbit authority", s.name);
             NoteForeignOrder(c.mount());
             c.Call(s);
             c.ExpectOneInstall(c.mount(), "a foreign order notification voids keep", s.name);
@@ -1722,6 +1727,24 @@ float PolicyWp(float px, float pz, const UnitEntry& e, float radius, int directi
     Check(kntwr_cavalry_orbit::ComputeWaypoint(px, pz, e.tx, e.tz, radius, direction, mount, settings, wx, wz),
           "reference policy waypoint is computable");
     return wx;
+}
+void RelocatedCenterEscape() {
+    const U savedTerrain = terrainQuery;
+    terrainQuery = Address(reinterpret_cast<void*>(&FlatTerrain));
+    Flow first(2), moved(2);
+    float wx=0, wz=0;
+    for (Flow* f : {&first,&moved}) {
+        ClearAll();
+        f->Target(0,0,3);
+        f->Place(0,0,0); f->Place(1,0,-50);
+        Put(f->members[0]+0x2c,0x10021);
+        f->w.Tick(1);
+        MovePlan p;
+        Check(PlanRider(*f,0,p),"coincident rider gets an escape waypoint");
+        if (f==&first) { wx=RdDescF(p.desc,0); wz=RdDescF(p.desc,8); }
+        else Check(wx==RdDescF(p.desc,0) && wz==RdDescF(p.desc,8),"relocated center escape preserves its bearing");
+    }
+    terrainQuery = savedTerrain;
 }
 void WiderSquareGap() {
     const U savedTerrain = terrainQuery;
@@ -2084,6 +2107,7 @@ void SplitFlowReservationSurvivesClassificationChange() {
 
 }
 int main() {
+    RelocatedCenterEscape();
     SplitFlowOppositeSides(); SplitFlowAxisFrozen(); SplitFlowStickyThroughProbeAndController();
     SplitFlowReservesAllLiveMembers(); SplitFlowFlexibleRidersCannotStarveFixedSide();
     SplitFlowOuterEnvelopeHandsBackWholeOrder(); SplitFlowSmallGroupNotForcedToHundred();

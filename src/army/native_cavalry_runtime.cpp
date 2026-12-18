@@ -95,7 +95,7 @@ constexpr U kMaxFaults = 8;            // guarded faults before the adapter disa
 constexpr float kCoordLimit = 1000000.0f;  // the policy's own max_coordinate: mod map sizes must not be excluded
 constexpr U kStampEmpty = 0xFFFFFFFFu;
 constexpr double kOuterLimit = 100.0; // user-permitted hard cap (game units) on the OUTER waypoint/mount envelope from the target centre
-constexpr U kClassSlots = 65536, kClassProbe = 64;  // frozen per-member side classification table (power of two; bounded probe)
+constexpr U kClassSlots = 65536;  // frozen per-member side classification table
 
 // native VAs (preferred base 0x400000)
 constexpr U kMoveInstall = 0x5DD450, kCombatInstall = 0x5DCDE0, kCombatRet = 0x64DED6;
@@ -158,7 +158,6 @@ inline bool Good(float v) { return v == v && fabsf(v) < kCoordLimit; }  // fabsf
 struct Record {
     U mount, unit, memberIdx, lastTick;   // memberIdx is a cache; MemberOf re-proves it every use
     U flags, probeUntil;                  // flags: bit0 descriptor captured, bit1 probe, bit2 restore now
-    U foreign;                            // foreignMark[mount] snapshot taken when the orbit node was last installed
     float wx, wz;                         // the waypoint currently installed for THIS mount
     float ux, uz;                         // square centre when this rider's waypoint was installed
     B desc[kDescBytes];                   // the captured native movement descriptor (verbatim)
@@ -187,10 +186,9 @@ struct Stage { U mount, combat, unit, serial, target, memberIdx, orbit; B desc[k
 
 U delta, imageLo, imageSize, moveInstall, combatInstall, combatRet, trackerClear, mountedCall, terrainQuery, orderAdjust;
 U goRetEntity, goRetPoint, combatRetCmd;
-// per-mount (hashed) counter bumped by every native order install this adapter could not observe in scope (any thread):
-// a record's orbit authority is void when its snapshot no longer matches.  Collisions only void authority (fail to replace).
-volatile long foreignMark[256];
-inline U ForeignIdx(U mount) { return (mount >> 4) * 2654435761u >> 24; }
+// Publish only exact mount keys. Foreign threads can revoke authority without reading
+// native memory or observing the tick owner's mutable record index during a rebuild.
+volatile long orbitKeys[kMaxRecords], orbitLimit;
 U ownerTid, curTick, curModel, seq, targetCursor, allocCursor, faults, staged;
 U recordLimit; // high-water mark: empty capacity is never traversed on the tick path
 U renewalCursor; // round-robin service; early arrivals cannot monopolize the native-install budget
@@ -201,7 +199,7 @@ Record records[kMaxRecords];
 U mountHash[kMountHash];
 struct ProbeSlot { U key, idx1; } probeHash[kProbeHash];   // keyed by AGENT; tombstone idx1 = kStampEmpty
 U probeCount;
-struct { U unit, stamp; } known[kKnownSlots];
+struct { U unit, stamp, ordinal; } known[kKnownSlots];
 struct { U target, tick; float cx, cz, r; } targetCache[kTargetCache];
 Stage stage[kStageMax];
 Settings settings;
@@ -284,8 +282,10 @@ U classEpoch;
 ClassSlot* ClassSlotFor(U ei, U epoch, U mount, bool create) {
     if (!epoch || ei >= kMaxUnitEntries) return nullptr;
     ClassSlot* stale = nullptr;
-    const U i = ((mount >> 4) * 2654435761u) >> 16;
-    for (U p = 0; p < kClassProbe; ++p) {
+    // Class-table admission must not change when the game heap moves. 7EB685
+    // stores the full creation serial; a collision is not a capacity refusal.
+    const U i = (Rd(mount + 0x2C) * 2654435761u) >> 16;
+    for (U p = 0; p < kClassSlots; ++p) {
         ClassSlot& s = classSlots[(i + p) & (kClassSlots - 1)];
         if (!s.key) { if (!create) return nullptr; ClassSlot& t = stale ? *stale : s; t.key = mount; t.ei = ei; t.epoch = epoch; t.cls = -2; t.assigned = 0; return &t; }
         if (s.key == mount && s.ei == ei && s.epoch == epoch) return &s;
@@ -477,19 +477,20 @@ U ProbeFind(U agent) {
 }
 
 // per-tick known-set of every live unit pointer (stamp == seq); stale slots are reusable, never matching
-void KnownAdd(U unit) {
+void KnownAdd(U unit, U ordinal) {
     for (U p = 0, i = Hash(unit, kKnownSlots); p < kKnownSlots; ++p, i = (i + 1) & (kKnownSlots - 1)) {
         if (known[i].stamp == seq && known[i].unit == unit) return;
-        if (known[i].unit == 0 || known[i].stamp != seq) { known[i].unit = unit; known[i].stamp = seq; return; }
+        if (known[i].unit == 0 || known[i].stamp != seq) { known[i] = {unit, seq, ordinal}; return; }
     }
 }
-bool KnownHas(U unit) {
+U KnownId(U unit) {
     for (U p = 0, i = Hash(unit, kKnownSlots); p < kKnownSlots; ++p, i = (i + 1) & (kKnownSlots - 1)) {
-        if (known[i].stamp == seq && known[i].unit == unit) return true;  // collision: keep probing
-        if (known[i].stamp != seq) return false;
+        if (known[i].stamp != seq) break;
+        if (known[i].unit == unit) return known[i].ordinal;
     }
-    return false;
+    return 0;
 }
+bool KnownHas(U unit) { return KnownId(unit) != 0; }
 
 // exactly one entry per tracked unit; liveness for this tick is the stamp
 UnitEntry* EntryByUnit(U unit) {
@@ -730,6 +731,7 @@ void DropRecord(U r) {
             }
         }
     }
+    _InterlockedExchange(&orbitKeys[r], 0);
     rec.mount = rec.unit = rec.flags = rec.probeUntil = 0;
     rec.lane1 = 0;
 }
@@ -813,7 +815,7 @@ struct Cand {
 void Scan(U model) {
     ++seq;
     ReadBoundary(model);
-    U nCand = 0;
+    U nCand = 0, ordinal = 0;
     Cand cands[kCandidateMax];
     // pass 1: graph walk - fill the known-set for the WHOLE graph and collect cheap candidates (row
     // vtable, class).  No target is consulted yet: an enemy later in the walk must not be rejected.
@@ -832,9 +834,12 @@ void Scan(U model) {
             const U units = Rd(army + 0xF0), unitArr = Rd(army + 0xF4);
             if (units > kMaxUnitsPerWalk || (units && !unitArr)) continue;
             for (U ui = 0; ui < units; ++ui) {
+                // Same side/army/unit walk as the tick digest, counting empty
+                // slots too. Policy ID zero means absent, so use ordinal + 1.
+                ++ordinal;
                 const U unit = Rd(unitArr + 4 * ui);
                 if (!Sane(unit)) continue;
-                KnownAdd(unit);
+                KnownAdd(unit, ordinal);
                 const U cnt = Rd(unit + kURowCnt), idx = Rd(unit + kURowIdx);
                 if (!cnt || idx >= 10) continue;
                 const U row = unit + kURowBase + kURowStride * idx;
@@ -925,8 +930,12 @@ void Scan(U model) {
             if (e->blockedSerial == c.serial && e->blockedTarget == c.target) { e->stamp = seq; continue; }
             Input in;
             in.now_ms = static_cast<uint64_t>(curTick) * 100ull;
-            in.model_token = curModel;
-            in.unit_id = c.unit; in.order_serial = c.serial; in.target_id = c.target;
+            // Keep the acquisition identities until the order ends. An earlier
+            // unit leaving the roster cannot cancel or reschedule an active wave.
+            in.model_token = 1; // BeginTick resets the adapter on model replacement.
+            in.unit_id = e->policy.active ? e->policy.unit_id : KnownId(c.unit);
+            in.order_serial = c.serial;
+            in.target_id = e->policy.active ? e->policy.target_id : KnownId(c.target);
             in.own_x = c.ox; in.own_z = c.oz; in.target_x = c.tx; in.target_z = c.tz;
             in.target_radius = c.tR;
             if (!MemberRadius(c.unit, in.own_radius)) {
@@ -1039,7 +1048,7 @@ bool MountWaypoint(Record& rec, UnitEntry& e, float& wx, float& wz) {
     if (rec.lane1 > band.laneCount) return false;
     const int direction = (rec.lane1 & 1) ? -1 : 1;  // odd lane = "+" approach side = native direction -1
     return ComputeWaypoint(mx, mz, e.tx, e.tz, band.radius[rec.lane1 - 1], direction,
-                           rec.mount, settings, wx, wz) && BoundaryPoint(wx, wz, memberRadius);
+                           Rd(rec.mount + 0x2C), settings, wx, wz) && BoundaryPoint(wx, wz, memberRadius);
 }
 bool InstallY(U, float wx, float wz, float& y) {
     return TerrainY(wx, wz, y);
@@ -1048,7 +1057,9 @@ bool InstallY(U, float wx, float wz, float& y) {
 // orbit authority helpers (pure table access)
 void StampOrbit(Record& rec) {
     rec.flags |= rOrbit;
-    rec.foreign = static_cast<U>(foreignMark[ForeignIdx(rec.mount)]);
+    const long i = static_cast<long>(&rec - records);
+    _InterlockedExchange(&orbitKeys[i], static_cast<long>(rec.mount));
+    if (i >= orbitLimit) _InterlockedExchange(&orbitLimit, i + 1);
 }
 void ClearOrbit(U mount) {  // a native descriptor may be about to replace the node
     const U r = RecordFind(mount);
@@ -1058,7 +1069,7 @@ void ClearOrbit(U mount) {  // a native descriptor may be about to replace the n
 // nothing foreign installed since, still a present (undone) movement node on an enabled holder.  Reads only.
 bool KeepOrbit(U mount, const Record& rec) {
     return (rec.flags & rOrbit) && !(rec.flags & (rProbe | rRenew | rActivate)) && rec.mount == mount &&
-           rec.foreign == static_cast<U>(foreignMark[ForeignIdx(mount)]) &&
+           static_cast<U>(orbitKeys[&rec - records]) == mount &&
            RdB(mount + kAHolderFlag) == 1 && Rd(mount + kANode) == V(kOrbitNodeVt) && RdB(mount + kANodeDone) == 0;
 }
 
@@ -1344,6 +1355,7 @@ void Fire() {  // no guard, no epoch interposition: one plain native install per
 }
 
 void ClearAll() {  // no native dereference
+    _InterlockedExchange(&orbitLimit, 0);
     for (U i = 0; i < kMaxUnitEntries; ++i) UnpublishKey(i);  // before the entries may be reclaimed;
     // flushCancel and the begin/end generation are deliberately left alone (monotonic protocol state)
     memset(entries, 0, sizeof(entries));
@@ -1461,6 +1473,7 @@ void ObserveFlush(U ring) {
 
 void BeginTick(U model, U tick) {
     if (!bound || disabled || !Sane(model)) return;
+    if (curModel && model != curModel) ClearAll();
     ownerTid = __readfsdword(0x24);
     curTick = tick; curModel = model;
     staged = 0;
@@ -1488,7 +1501,11 @@ void EndTick() {
     if (staged) Fire();
 }
 
-void NoteForeignOrder(U mount) { _InterlockedIncrement(&foreignMark[ForeignIdx(mount)]); }
+void NoteForeignOrder(U mount) {
+    const long key = static_cast<long>(mount), limit = orbitLimit;
+    for (long i = 0; i < limit; ++i)
+        if (orbitKeys[i] == key) _InterlockedCompareExchange(&orbitKeys[i], 0, key);
+}
 
 void Move(U mount, const void* descriptor, NativeOrder original) {
     if (!original) return;

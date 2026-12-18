@@ -52,6 +52,27 @@ inline bool settled;
 inline bool issue;
 inline bool destinations;
 inline bool ringMoves;
+inline bool farMoves;
+inline bool lazyMoves;
+enum Lazy : U { LazyDue, LazySelected, LazyReady, LazyPrepared, LazyPublished, LazyReadyPublished,
+    LazyMiss, LazyUnused, LazyWords };
+constexpr U originStride=7;
+inline std::atomic<U> lazyWords[LazyWords+32*originStride];
+inline void LazyCount(Lazy k) {
+    auto& w=lazyWords[k];
+    const U n=w.load(std::memory_order_relaxed);
+    if (n!=UINT32_MAX) w.store(n+1,std::memory_order_relaxed);
+}
+enum FarWord : U { FarSelected, FarPrepared, FarIssued, FarAdmitted, FarPublished, FarUnused,
+    FarSeam, FarForward, FarOrigin, FarDeferred, FarNotForced, FarGeometry, FarCursor, FarChanged,
+    FarBuilt, FarSlots, FarSlotMiss, FlankLists, FlankListMiss, FarRows, FarWords };
+constexpr U farStride=6;
+inline std::atomic<U> farWords[FarWords+32*farStride];
+inline void Far(FarWord k) {
+    auto& w=farWords[k];
+    const U n=w.load(std::memory_order_relaxed);
+    if (n!=UINT32_MAX) w.store(n+1,std::memory_order_relaxed);
+}
 enum RingWord : U { RingSelected, RingIssued, RingGate, RingPublished, RingCancelled,
     RingReordered, RingReplaced, RingWaiting, RingMismatch, RingFar, ReadyFar,
     CachePast, CacheBusy, StraightUnits, StraightMen, RingUnused, RingWords };
@@ -104,6 +125,8 @@ struct TickCost {
     U fsmCalls;
     uint64_t solveBatch, highQ, fewQ;
     U prepared, published, high, few, dispatches;
+    U forcedRing, forcedReady, forcedOther, forcedPublished, farPublished;
+    U byOrigin[3], publishedByOrigin[3];
     uint8_t teams[teamLimit];
 };
 inline TickCost cost;
@@ -193,6 +216,15 @@ inline void PublishTick() {
     extra[6]=cost.few; extra[7]=U(Micros(cost.fewQ));
     extra[8]=cost.dispatches;
     extra[9]=cost.solves[FormationSolve].n-cost.published;
+    auto* paths=farWords+FarWords+smallest*farStride;
+    paths[0]=tick; paths[1]=cost.forcedRing; paths[2]=cost.forcedReady;
+    paths[3]=cost.forcedOther; paths[4]=cost.forcedPublished; paths[5]=cost.farPublished;
+    auto* origins=lazyWords+LazyWords+smallest*originStride;
+    origins[0]=tick;
+    for (U i=0;i<3;++i) {
+        origins[1+i]=cost.byOrigin[i]-cost.publishedByOrigin[i];
+        origins[4+i]=cost.publishedByOrigin[i];
+    }
     for (U k=0;k<cost.dispatches;k+=4) {
         U word;
         memcpy(&word,cost.teams+k,sizeof word);
@@ -389,7 +421,9 @@ inline bool Start(U imageDelta, bool enabled) {
     memset(slow, 0, sizeof slow);
     cost={};
     insideUnit=jointSeed=settled=false;
-    destinations=issue=ringMoves=false;
+    destinations=issue=ringMoves=farMoves=lazyMoves=false;
+    for (auto& w:farWords) w.store(0,std::memory_order_relaxed);
+    for (auto& w:lazyWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:ringWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:issueWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:destinationWords) w.store(0,std::memory_order_relaxed);
@@ -777,16 +811,38 @@ template<bool Allies> U __fastcall FlankList(U,U,U* out,U,U,U) {
     memcpy(out,Allies ? c.allies : c.enemies,4*count);
     return reinterpret_cast<U>(out);
 }
+// 6C9D50 and 701260 consume only the ordered, strictly inside-100
+// subset. Radius and distance changes that preserve it do not invalidate
+// 554E40: it still classifies the live boxes and reads IDs on the owner.
+inline bool SameNeighborhood(const Candidates& c,bool allies) {
+    const U n=allies ? c.allySize : c.header[0], count=allies ? c.allyCount : c.enemyCount;
+    const auto* roster=allies ? c.allyRoster : c.original;
+    const auto* nearby=allies ? c.allies : c.enemies;
+    float own[3];
+    const auto* center=Center(c.formation,own);
+    const float x=center[0],z=center[2];
+    U seen=0;
+    for (U i=0;i<n;++i) {
+        const U f=D(roster[i]+0xADC);
+        if (!f) return false;
+        float tmp[3];
+        const auto* p=D(f+0x6EC) ? Center(f,tmp) : reinterpret_cast<const float*>(f+0x6DC);
+        const float dx=x-p[0],dz=z-p[2];
+        if (dx*dx+dz*dz<10000.f && (seen==count || nearby[seen++]!=roster[i])) return false;
+    }
+    return seen==count;
+}
 inline void __fastcall PublishFlanks(U unit) {
     auto* j=FindUnit(unit);
     if (projected && classifier) {
         if (j && j->flankSide && CurrentEnemies(j->candidates,unit) && CurrentAllies(j->candidates) &&
-            CurrentGeometry(j->candidates,false) && CurrentGeometry(j->candidates,true)) {
+            (farMoves ? SameNeighborhood(j->candidates,false) && SameNeighborhood(j->candidates,true) :
+                        CurrentGeometry(j->candidates,false) && CurrentGeometry(j->candidates,true))) {
             auto* out=reinterpret_cast<U*>(unit+0xD5C);
             const U f=j->candidates.formation;
             float temp[3];
             const auto* p=Center(f,temp);
-            if (!memcmp(p,&j->candidates.x,4) && !memcmp(p+2,&j->candidates.z,4)) {
+            if (farMoves || (!memcmp(p,&j->candidates.x,4) && !memcmp(p+2,&j->candidates.z,4))) {
                 const float center[]={p[0],p[2]};
                 U scratch;
                 using Classify=void (__thiscall*)(U,U*,U*,U*,U*,U*,U*,const float*,U,U,U);
@@ -794,6 +850,7 @@ inline void __fastcall PublishFlanks(U unit) {
                 reinterpret_cast<Classify>(classifier)(unit,&scratch,&scratch,&scratch,out,out+1,out+2,
                     center,*reinterpret_cast<const uint16_t*>(f+0x64C),0,0);
                 flankInput=nullptr;
+                if (farMoves) Far(FlankLists);
                 Count(Flanks);
                 return;
             }
@@ -810,6 +867,7 @@ inline void __fastcall PublishFlanks(U unit) {
             return;
         }
     }
+    if (farMoves) Far(FlankListMiss);
     Note(!j ? FlankSide : j->flankSide ? FlankChanged : j->candidates.reason);
     Count(FlankMiss);
     reinterpret_cast<void (__thiscall*)(U)>(delta+0x5557E0)(unit);

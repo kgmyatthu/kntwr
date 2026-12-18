@@ -836,6 +836,13 @@ inline void BindOrders(const Body& r2) {
 // The first reissue is in 51A530 itself, before the R2 queue gets a
 // turn. Rebase its three authenticated, immutable solver bodies privately.
 constexpr U enterOffset=ordersOffset+0x930;
+inline __declspec(naked) void TerminalGenerator() {
+    using kntwr_army_settled::TerminalSlots;
+    __asm {
+        mov edx,esi
+        jmp TerminalSlots
+    }
+}
 inline void BindEnter(U enter) {
     const Body state{0x617510,enter,code+enterOffset};
     const Body start{0x65D740,state.Target(0x61751D),state.copy+0x20};
@@ -850,6 +857,12 @@ inline void BindEnter(U enter) {
     for (U site:{0x51A544u,0x51A5D0u,0x51A606u,0x51A637u,0x51A673u,0x51A713u,0x51A721u,0x51A797u,
                  0x51A7CBu,0x51A872u,0x51A87Fu,0x51A8ADu,0x51A8F4u})
         ctor.Redirect(site,ctor.Target(site));
+    if (samples::farMoves) {
+        // 51A703: preserve push edx and the saved width; replace only
+        // the generator dispatch. 523440 and FF7EF0 still own the vector.
+        memcpy(ctor.copy+0x1D3,"\x52\xF3\x0F\x11\x44\x24\x78\xE8",8);
+        ctor.Redirect(0x51A70A,reinterpret_cast<U>(&TerminalGenerator));
+    }
     ctor.Redirect(0x51A8E3,reinterpret_cast<U>(code+pathOffset));
     ctor.Redirect(0x51A8FD,reinterpret_cast<U>(code+ordersOffset));
 }
