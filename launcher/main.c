@@ -353,7 +353,7 @@ typedef struct Options {
     BOOL army_samples, no_army_samples;
     BOOL no_army_search, no_army_limited, no_army_targets, no_army_index;
     BOOL no_army_batch, no_army_rows, no_army_seed, no_army_reads;
-    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations, no_army_ring_moves, no_army_far_moves, no_army_lazy_moves, no_army_bursts, no_army_generation, army_generation_trace, no_army_objectives;
+    BOOL no_army_stage_rows, no_army_bids, no_army_steep, no_army_projection, no_army_joint_seed, no_army_settled, no_army_issue, no_army_destinations, no_army_ring_moves, no_army_far_moves, no_army_lazy_moves, no_army_bursts, no_army_generation, army_generation_trace, no_army_objectives, no_army_compact, no_army_terminal;
     BOOL army_solver_shadow; /* --army-solver-shadow: same chain, native authoritative, kernel compared (KNTWR_ARMY_SOLVER_SHADOW); exclusive with memo */
     BOOL army_solver_workers; /* --army-solver-workers: opt-in parallel gather/solve, native ordered commit (army_solver_flags KNTWR_ARMY_SOLVER_WORKERS) */
     BOOL experimental_formation_rank; /* Explicit nonpersistent R2 rank policy; never implied by defaults. */
@@ -5607,13 +5607,18 @@ static void sb_pool_stall(Sb *b, const Run *r)
         const uint32_t *d=w+2+i*KNTWR_POOL_STALL_STRIDE;
         char name[9]={0};
         memcpy(name,d+2,8);
-        sb_fmt(b,"%s{\"tick\":%u,\"callback\":\"%s\",\"rva\":%u,\"owner_thread\":%u,\"observer\":%u,\"chunk\":%u,\"drained_us\":%u,\"samples\":[",
-               i ? "," : "",d[0],name,d[1],d[4],d[5],d[6],d[7]);
+        sb_fmt(b,"%s{\"tick\":%u,\"callback\":\"%s\",\"rva\":%u,\"owner_thread\":%u,\"observer\":%u,\"chunk\":",
+               i ? "," : "",d[0],name,d[1],d[4],d[5]);
+        if (d[6]==UINT32_MAX) sb_fmt(b,"null"); else sb_fmt(b,"%u",d[6]);
+        sb_fmt(b,",\"drained_us\":%u,\"samples\":[",d[7]);
         for (uint32_t j=0;j<d[8] && j<3;++j) {
-            const uint32_t *p=d+9+5*j;
-            sb_fmt(b,"%s{\"elapsed_us\":%u,\"state_code\":%u,\"state\":\"%s\",\"reason_code\":%u,\"reason\":\"%s\",\"hard_faults\":%u,\"context_switches\":%u}",
+            const uint32_t *p=d+9+5*j, *q=r->last.pool_join_words+7*(3*i+j);
+            const int32_t step=(int32_t)q[0];
+            const char* phase=step>0 ? "chunk" : step==-1 ? "drained" : step==-2 ? "wait" : step==-3 ? "resumed" : "between";
+            sb_fmt(b,"%s{\"elapsed_us\":%u,\"state_code\":%u,\"state\":\"%s\",\"reason_code\":%u,\"reason\":\"%s\",\"hard_faults\":%u,\"context_switches\":%u,"
+                     "\"phase\":\"%s\",\"outstanding\":%u,\"drained_mask\":%u,\"releasing_mask\":%u,\"ready_mask\":%u,\"waiting_mask\":%u,\"running_mask\":%u}",
                    j ? "," : "",p[0],p[1],p[1]<_countof(states) ? states[p[1]] : "unknown",p[2],
-                   p[1]!=5 ? "none" : p[2]<_countof(reasons) ? reasons[p[2]] : "unknown",p[3],p[4]);
+                   p[1]!=5 ? "none" : p[2]<_countof(reasons) ? reasons[p[2]] : "unknown",p[3],p[4],phase,q[1],q[2],q[3],q[4],q[5],q[6]);
         }
         sb_fmt(b,"],\"hard_fault_delta\":%u,\"eip\":%u,\"module\":\"%s\",\"eip_rva\":%u,\"image_stack_candidates\":[%u,%u,%u,%u],"
                  "\"lock_owner\":%u,\"lock_role\":\"%s\",\"query_status\":%u,\"context_error\":%u,\"chain_error\":%u}",
@@ -7100,6 +7105,14 @@ static BOOL write_receipt(Run *r, int exit_code)
         const uint32_t *trace=r->last.army_generator_trace;
         const uint32_t *obj=r->last.army_objective_words;
         const uint32_t *policy=r->last.army_policy_words;
+        const uint32_t *compact=r->last.army_compact_words;
+        sb_fmt(&b,"\"compact_pairs\":{\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u},"
+               "\"officer_rows\":{\"prepared\":%u,\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u},"
+               "\"terminal_cursor\":{\"installed\":%s,\"uses\":%u,\"fallbacks\":%u,\"pin_failures\":%u},",
+               settled && !r->opt.no_army_compact ? "true":"false",compact[0],compact[1],
+               compact[8],!r->opt.no_army_compact && !r->opt.no_army_stage_rows && !r->opt.no_army_batch &&
+               !r->opt.no_army_limited && r->opt.army_queue_pack && r->opt.army_queue_slots && r->opt.army_samples ? "true":"false",
+               compact[2],compact[3],compact[4] ? "true":"false",compact[5],compact[6],compact[7]);
         sb_fmt(&b,"\"planner_objectives\":{\"enabled\":%s,\"uses\":%u,\"fallbacks\":%u,"
                "\"prefix_hits\":%u,\"prefix_misses\":%u,\"corridor_hits\":%u,\"corridor_misses\":%u,"
                "\"enemy_scans\":%u,\"native_scans\":%u,\"melee_rejects\":%u,\"melee_native\":%u,"
@@ -7417,6 +7430,9 @@ static BOOL write_receipt(Run *r, int exit_code)
 #define KNTWR_DETAIL_NAME(name) #name,
         static const char *detail_names[] = { KNTWR_SOLDIER_DETAIL_FIELDS(KNTWR_DETAIL_NAME) };
 #undef KNTWR_DETAIL_NAME
+        const uint32_t *links = r->last.soldier_link_words;
+        sb_fmt(&b, "  \"soldier_links\": {\"enabled\":%s,\"link_uses\":%I64u,\"link_fallbacks\":%I64u},\n",
+               r->opt.soldier_opt_out & KNTWR_NO_SOLDIER_LINKS ? "false" : "true", s0_u64(links), s0_u64(links+2));
         const uint32_t *rows = r->last.soldier_row_words;
         sb_fmt(&b, "  \"soldier_rows\": {\"inline_rows\":%u,\"split_rows\":%u,\"callbacks\":%u,\"searches\":%u,"
                    "\"move_uses\":%u,\"move_fallbacks\":%u,\"terminal_uses\":%u,\"terminal_fallbacks\":%u},\n",
@@ -7819,6 +7835,8 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_u32_array(&b, "soldier_detail_words", s->soldier_detail_words, KNTWR_SOLDIER_DETAIL_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "soldier_row_words", s->soldier_row_words, KNTWR_SOLDIER_ROW_WORDS);
+            sb_fmt(&b, ",\n    ");
+            sb_u32_array(&b, "soldier_link_words", s->soldier_link_words, KNTWR_SOLDIER_LINK_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
             sb_fmt(&b, ",\n    ");
@@ -8880,6 +8898,8 @@ static int install_runtime(Run *r)
                                (r->opt.no_army_generation ? KNTWR_NO_ARMY_GENERATION : 0u) |
                                (r->opt.army_generation_trace ? KNTWR_ARMY_GENERATOR_TRACE : 0u) |
                                (r->opt.no_army_objectives ? KNTWR_NO_ARMY_OBJECTIVES : 0u) |
+                               (r->opt.no_army_compact ? KNTWR_NO_ARMY_COMPACT : 0u) |
+                               (r->opt.no_army_terminal ? KNTWR_NO_ARMY_TERMINAL : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);
@@ -9897,6 +9917,7 @@ static void usage(void)
         L"  --no-soldier-reuse           use the original linked request checks\n"
         L"  --no-soldier-leaves          keep additional closed soldier steps on the tick thread\n"
         L"  --no-soldier-batch           use per-actor contacts and native group formation\n"
+        L"  --no-soldier-links           link reserved route requests on the tick owner\n"
         L"  --no-soldier-compact         walk every roster slot and retain conservative soldier guards\n"
         L"  --soldier-node-phases sample one melee search step in 16; needs soldier_tail. Timings in receipt.\n"
         L"  --unit-update-phases  Time direct calls in each unit update on the tick thread. Needs a manager route (e.g. profile).\n"
@@ -9956,6 +9977,8 @@ static void usage(void)
         L"  --no-army-generation   disable same-pass planner geometry reuse and R2 projection.\n"
         L"  --army-generation-trace   profile objective generators and per-candidate evaluation.\n"
         L"  --no-army-objectives   disable per-generator eligibility and corridor reuse.\n"
+        L"  --no-army-compact      disable compact formation solves and officer-row preparation.\n"
+        L"  --no-army-terminal     disable terminal path projection during unit updates.\n"
         L"  --army-solver-memo    requires profile or a simulation feature (manager-routed tick), exclusive with --army-solver-shadow,\n"
         L"                        compatible with --army-storm-census: the flag=1 formation slot solver (0x502770, reached from the R1 FSM\n"
         L"                        state-enters and the R2 per-tick execute of the assignment command) is replaced by a bit-exact memoised\n"
@@ -10240,6 +10263,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-soldier-reuse")) o->soldier_opt_out |= KNTWR_NO_SOLDIER_REUSE;
         else if (!wcscmp(name, L"--no-soldier-leaves")) o->soldier_opt_out |= KNTWR_NO_SOLDIER_LEAVES;
         else if (!wcscmp(name, L"--no-soldier-batch")) o->soldier_opt_out |= KNTWR_NO_SOLDIER_BATCH;
+        else if (!wcscmp(name, L"--no-soldier-links")) o->soldier_opt_out |= KNTWR_NO_SOLDIER_LINKS;
         else if (!wcscmp(name, L"--no-soldier-compact")) o->soldier_opt_out |= KNTWR_NO_SOLDIER_COMPACT;
         else if (!wcscmp(name, L"--soldier-node-phases")) o->soldier_node_phases = TRUE;
         else if (!wcscmp(name, L"--soldier-work-trace")) o->soldier_work_trace = TRUE;
@@ -10340,6 +10364,8 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-army-generation")) o->no_army_generation = TRUE;
         else if (!wcscmp(name, L"--army-generation-trace")) o->army_generation_trace = TRUE;
         else if (!wcscmp(name, L"--no-army-objectives")) o->no_army_objectives = TRUE;
+        else if (!wcscmp(name, L"--no-army-compact")) o->no_army_compact = TRUE;
+        else if (!wcscmp(name, L"--no-army-terminal")) o->no_army_terminal = TRUE;
         else if (!wcscmp(name, L"--army-solver-shadow")) o->army_solver_shadow = TRUE;
         else if (!wcscmp(name, L"--army-solver-workers")) o->army_solver_workers = TRUE;
         else if (!wcscmp(name, L"--experimental-formation-rank")) o->experimental_formation_rank = TRUE;
@@ -11222,6 +11248,8 @@ static int run_main(Run *r, int argc, wchar_t **argv)
                                (r->opt.no_army_generation ? KNTWR_NO_ARMY_GENERATION : 0u) |
                                (r->opt.army_generation_trace ? KNTWR_ARMY_GENERATOR_TRACE : 0u) |
                                (r->opt.no_army_objectives ? KNTWR_NO_ARMY_OBJECTIVES : 0u) |
+                               (r->opt.no_army_compact ? KNTWR_NO_ARMY_COMPACT : 0u) |
+                               (r->opt.no_army_terminal ? KNTWR_NO_ARMY_TERMINAL : 0u) |
                                (r->opt.experimental_formation_rank ? KNTWR_EXPERIMENTAL_FORMATION_RANK : 0u) |
                                (r->opt.experimental_formation_rank_limited ? KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED : 0u) |
                                (r->opt.formation_rank_admission_census ? KNTWR_FORMATION_RANK_ADMISSION_CENSUS : 0u);

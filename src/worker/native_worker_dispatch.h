@@ -89,7 +89,8 @@ typedef void (__stdcall* ntw_pool_busy_fn)(ntw_pool_busy* event, ntw_u32 finishe
  * Census observes individual chunks; the optional stall probe requests
  * just the owner's chunk boundaries, without enabling the census. */
 enum ntw_pool_edge {
-    NTW_POOL_BEGIN, NTW_POOL_ENTER, NTW_POOL_CHUNK_BEGIN, NTW_POOL_CHUNK_END, NTW_POOL_LEAVE, NTW_POOL_JOIN
+    NTW_POOL_BEGIN, NTW_POOL_ENTER, NTW_POOL_CHUNK_BEGIN, NTW_POOL_CHUNK_END, NTW_POOL_LEAVE, NTW_POOL_JOIN,
+    NTW_POOL_WAIT_BEGIN, NTW_POOL_WAIT_END
 };
 typedef void (__stdcall* ntw_pool_edge_fn)(void* context, ntw_u32 lane, ntw_u32 edge, ntw_u32 value);
 
@@ -151,7 +152,7 @@ typedef struct ntw_pool_slot {
     ntw_u32 wakes;   /* 0x18 dispatches this worker took part in                                        */
     ntw_u32 init_result; /* 0x1C startup callback return value (0 also when no callback)                */
     ntw_u32 dispatch_chunk_count; /* 0x20 chunks in this dispatch (not lifetime chunks above)           */
-    ntw_u32 reserved;             /* 0x24                                                               */
+    ntw_u32 releasing;            /* 0x24 probe only: spans token release through the final SetEvent     */
     ntw_u64 dispatch_chunk_sum;   /* 0x28 summed body elapsed TSC ticks                                 */
     ntw_u64 dispatch_chunk_max;   /* 0x30 slowest individual body chunk                                 */
     ntw_u32 pad[2];               /* 0x38                                                               */

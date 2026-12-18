@@ -24,8 +24,9 @@ struct Stats : std::array<U, KNTWR_SOLDIER_TAIL_WORDS> {
     U gates[KNTWR_SOLDIER_GATE_WORDS];
     static inline U detail[KNTWR_SOLDIER_DETAIL_WORDS];
     U rows[KNTWR_SOLDIER_ROW_WORDS];
+    U links[KNTWR_SOLDIER_LINK_WORDS];
     void Read() {
-        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery, gates, detail, rows);
+        kntwr_soldier_tail::Snapshot(data(), heavy, watcher, batch, compact, melee, paths, bursts, windows, ordered, recovery, gates, detail, rows, links);
         const U* row = watcher + KNTWR_SOLDIER_COMMIT_BASE;
         const auto reasons = [&](U first, U last) {
             U n = 0;
@@ -639,13 +640,13 @@ void __fastcall MoveNext(B* actor, void*) {
     Put(reinterpret_cast<B*>(Get<U>(actor, 4)), 0x48, 14.5f);
 }
 
-void LinkedBegins() {
+void LinkedBegins(U n) {
     phase = "linked watcher reissue and rejected route";
-    constexpr U n = 513;
     std::vector<Actor> actors(n);
-    U entries[n], paths[0x710/4]{}, grid[16]{}, polygons[24]{}, request[0x70/4]{};
+    std::vector<U> entries(n);
+    U paths[0x710/4]{}, grid[16]{}, polygons[24]{}, request[0x70/4]{};
     B list[0x268]{};
-    Put(list, 0x260, n); Put(list, 0x264, A(entries));
+    Put(list, 0x260, n); Put(list, 0x264, A(entries.data()));
     paths[0] = request[1] = A(world->root.data());
     Put(grid, 0x38, paths[0]); Put(grid, 0x3c, A(polygons));
     DWORD old;
@@ -931,6 +932,55 @@ void LinkedBegins() {
         assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
         assert(VirtualProtect(world,sizeof(*world),PAGE_READONLY,&old));
         prior[0]=firstRoot;
+        phase = "route burst: shared root across chunks, retained child in the middle chunk";
+        Wrapper root{}, held{};
+        // A holder outside the stepping roster keeps the old shared child
+        // live. Every slot in chunk 1 must retain root and release held.
+        Actor other{};
+        Put(other.a,0x39c,A(&held));
+        const auto burst = [&] {
+            prepare();
+            root = held = firstRoot;
+            root[2] = n-256+1;
+            root[4] = held[5] = 0;
+            root[5] = A(&held);
+            held[2] = 257;
+            held[3] = held[4] = A(&root);
+            Put(paths,0x15c,A(&root)); Put(paths,0x160,A(&held)); Put(paths,0x708,2u);
+            for (U i=0; i<n; ++i) Put(actors[i].a,0x39c,i/256==1 ? A(&held) : A(&root));
+        };
+        burst();
+        reinterpret_cast<void(__thiscall*)(void*)>(At(0x585d10))(list);
+        const auto expectedPaths = std::to_array(paths);
+        const auto expectedFresh = fresh;
+        const auto expectedRoot = root, expectedHeld = held;
+        assert(root[2] == n+1 && held[2] == 1 && held[3] == A(&root) && !root[3]);
+        assert(Get<U>(paths,0x708)==n+2 && !Get<U>(paths,0x170));
+        for (U workers : {0u,1u,3u,8u}) for (U flags : {KNTWR_NO_SOLDIER_LINKS,0u}) {
+            StartPool(workers);
+            kntwr_soldier_tail::BindNode(delta,A(At(0x676fd0)),0,flags,A(At(0x553420)),nullptr,nullptr,false);
+            const U passes = workers==3 && n>513 ? 24 : 1;
+            for (U pass=0; pass<passes; ++pass) {
+                burst();
+                kntwr_soldier_tail::Run(A(list),delta,A(&pool),false);
+                assert(std::to_array(paths)==expectedPaths && root==expectedRoot && held==expectedHeld);
+                assert(fresh==expectedFresh && Get<U>(other.a,0x39c)==A(&held));
+                for (U i=0; i<n; ++i) {
+                    assert(Get<U>(actors[i].a,0x39c)==A(&fresh[i]));
+                    assert(fresh[i][2]==1 && fresh[i][3]==A(&root));
+                }
+            }
+            Stats stats{}; stats.Read();
+            assert(stats.links[flags ? 2 : 0]==passes*n && !stats.links[flags ? 0 : 2]);
+            const U* row = stats.paths;
+            assert(row[2*KNTWR_PATH_released]+row[2*(KNTWR_PATH_COUNT+KNTWR_PATH_released)]==passes*256);
+            if (passes>1) {
+                const auto us = [&](U field) { return double(stats.windows[2*field])/passes; };
+                std::printf("route burst n=%u workers=%u link_uses=%u link_fallbacks=%u publish=%.2f B=%.2f total=%.2f us\n",
+                    n,workers,stats.links[0],stats.links[2],us(KNTWR_WINDOW_publish_us),us(KNTWR_WINDOW_b_us),us(KNTWR_WINDOW_stage_us));
+            }
+            assert(ntw_pool_shutdown(&pool)==NTW_POOL_OK);
+        }
         phase = "one shared root, alternating children and unlinked first submissions";
         for (U workers : {1u, 3u}) {
             prepare();
@@ -979,7 +1029,7 @@ void LinkedBegins() {
         const auto expectedChildren = children, expectedRoots = prior, expectedFree = fresh;
         const auto expectedManager = std::to_array(paths);
         assert(Get<U>(paths, 0x170) == A(&children.back()) && Get<U>(paths, 0x708) == 2*n);
-        for (U workers : {1u, 3u}) {
+        for (U workers : {0u, 1u, 3u, 8u}) {
             resetChildren();
             StartPool(workers);
             kntwr_soldier_tail::BindNode(delta, A(At(0x676fd0)), 0, 0, A(At(0x553420)), nullptr, nullptr, false);
@@ -2607,8 +2657,8 @@ int main(int argc, char** argv) {
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
-    if (combat) { Combat(); FireVolley(); std::puts("PASS combat node and fire volley, 1 and 3 workers"); return 0; }
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); Secondary(); SpanChanges(); FormationMembers(); LinkedBegins();
+    if (combat) { LinkedBegins(4097); Combat(); FireVolley(); std::puts("PASS linked route burst, combat node and fire volley"); return 0; }
+    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); Secondary(); SpanChanges(); FormationMembers(); LinkedBegins(513);
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

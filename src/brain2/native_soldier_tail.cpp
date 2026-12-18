@@ -53,6 +53,7 @@ using Compact = uint64_t[KNTWR_COMPACT_COUNT];
 Compact stageCompact, compactTotals;
 using Paths = uint64_t[KNTWR_PATH_COUNT];
 Paths stagePaths, pathTotals[2];
+uint64_t linkTotals[2];
 using Burst = U[KNTWR_BURST_COUNT];
 Burst stageBurst;
 uint64_t burstTotals[2][KNTWR_BURST_COUNT];
@@ -251,6 +252,7 @@ struct alignas(64) ChunkResult {
     std::vector<Search> searches;
     std::vector<Begin> begins;
     std::vector<B> requests;
+    struct { U head, tail, count, reused, recycled, lastId; } links;
     struct Formation { U unit, count; };
     std::vector<Formation> formations;
     std::vector<Fire> fire;
@@ -306,7 +308,7 @@ struct Recovery { U lostUses, lostFallbacks, releaseUses, releaseFallbacks; };
 Recovery recovery[4];
 using Samples = Sample[KNTWR_TAIL_REASON_COUNT];
 struct StageWork {
-    U tick, reissues, retained, refreshed, stale, roster, turnClips, mountedQueries, spilled;
+    U tick, reissues, retained, refreshed, stale, roster, turnClips, mountedQueries, spilled, links;
     uint64_t volleyTicks;
     uint64_t pursuit, shove, firing, orders;
     Late late;
@@ -4315,6 +4317,33 @@ void ResolveRosters(Job& job, U pool) {
         }
     }
 }
+// Only private reservations may be linked before the join. Keep the owner
+// exceptions in the existing roster-ordered index: a skipped watcher returns
+// its reservation, and a non-transferred reference still needs native calls.
+void LinkRequests(ChunkResult& out) {
+    auto& chain = out.links;
+    U exceptions = 0;
+    for (B index : out.requests) {
+        const auto& b = out.begins[index];
+        if (!b.fresh) continue;
+        if (!b.used) {
+            out.requests[exceptions++] = index;
+            continue;
+        }
+        if (chain.tail) {
+            D(chain.tail + 0x14) = b.fresh;
+            D(b.fresh + 0x10) = chain.tail;
+        } else chain.head = b.fresh;
+        chain.tail = b.fresh;
+        chain.lastId = b.lastId;
+        ++chain.count;
+        chain.reused += b.reuse != 0;
+        chain.recycled += b.recycled;
+        if (b.reuse != b.old && !b.recycled) out.requests[exceptions++] = index;
+    }
+    out.requests.resize(exceptions);
+}
+
 template<bool classify>
 void __fastcall Compute(void* context, U chunk) {
     const auto started = Qpc();
@@ -4358,6 +4387,7 @@ void __fastcall Compute(void* context, U chunk) {
         output.searches.clear();
         output.begins.clear();
         output.requests.clear();
+        output.links = {};
         output.formations.clear();
         output.fire.clear();
         output.rays.hits.clear();
@@ -4794,6 +4824,8 @@ void __fastcall Compute(void* context, U chunk) {
             }
         }
     }
+    if constexpr (!classify)
+        if (!output.requests.empty() && !(soldierFlags & KNTWR_NO_SOLDIER_LINKS)) LinkRequests(output);
     output.ticks[classify ? 0 : 1] = Qpc() - started;
 }
 
@@ -5178,34 +5210,36 @@ void ReservePaths(const Job& job, ModeTotals& row) {
     if (paths) D(paths + 0x170) = free;
 }
 
-// Workers never touch list links. Splice their completed wrappers once,
-// in roster order; replacing a root with its own child transfers the
+// Join the private chains in roster order. Retain every new parent before
+// the first old release; replacing a root with its child transfers the
 // holder reference exactly (+1 at 7EE6F0, -1 at 811933), even if shared.
 void PublishPaths(const Job& job) {
     U manager = 0, tail = 0, fresh = 0, reuse = 0, recycled = 0, lastId = 0;
-    for (const auto& out : byChunk) for (B index : out.requests) {
-        const auto& b = out.begins[index];
-        if (!b.fresh) continue;
+    for (auto& out : byChunk) {
+        const auto& chain = out.links;
+        if ((soldierFlags & KNTWR_NO_SOLDIER_LINKS) && !out.requests.empty()) LinkRequests(out);
+        if (!chain.head && out.requests.empty()) continue;
         if (!manager) {
             manager = D(job.streams.model + 0xb4);
             tail = D(manager + 0x160);
         }
-        if (!b.used) {
-            // Watcher completed before invoking +08.
-            D(b.fresh) = D(manager + 0x170);
-            D(manager + 0x170) = b.fresh;
-            continue;
+        if (chain.head) {
+            D(chain.head + 0x10) = tail;
+            if (tail) D(tail + 0x14) = chain.head;
+            else D(manager + 0x15c) = chain.head;
+            tail = chain.tail;
+            lastId = chain.lastId;
+            fresh += chain.count;
+            reuse += chain.reused;
+            recycled += chain.recycled;
         }
-        D(b.fresh + 0x10) = tail;
-        if (tail) D(tail + 0x14) = b.fresh;
-        else D(manager + 0x15c) = b.fresh;
-        tail = b.fresh;
-        lastId = b.lastId;
-        ++fresh;
-        reuse += b.reuse != 0;
-        recycled += b.recycled;
-        if (b.reuse && b.reuse != b.old && !b.recycled)
-            reinterpret_cast<Step>(job.delta + 0x7ee6f0)(b.reuse);
+        for (B index : out.requests) {
+            const auto& b = out.begins[index];
+            if (!b.used) {
+                D(b.fresh) = D(manager + 0x170);
+                D(manager + 0x170) = b.fresh;
+            } else if (b.reuse) reinterpret_cast<Step>(job.delta + 0x7ee6f0)(b.reuse);
+        }
     }
     if (!fresh) return;
     D(tail + 0x14) = 0;
@@ -5216,6 +5250,7 @@ void PublishPaths(const Job& job) {
     D(manager + 0x6e8) += fresh - reuse;
     D(D(job.delta + 0x14d0a78)) = lastId;
     stagePaths[KNTWR_PATH_uses] += fresh;
+    work.links = fresh;
 }
 
 void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked& stats, uint64_t start) {
@@ -5305,7 +5340,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     if (stageMelee.uses) PublishMelee(pool, job);
     const auto cpuEndB = row.admitted ? TeamCpu(team) : cpuStartB;
     const auto computed = Qpc();
-    PublishPaths(job);
+    if (row.admitted) PublishPaths(job);
     if (cpuStartA != UINT64_MAX && cpuEndA != UINT64_MAX && cpuStartB != UINT64_MAX && cpuEndB != UINT64_MAX) {
         ++stageBatch[KNTWR_BATCH_cpu_stages];
         stageBatch[KNTWR_BATCH_a_cpu_us] = cpuEndA - cpuStartA;
@@ -5410,7 +5445,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
         }
         for (B index : output.requests) {
             const auto& b = output.begins[index];
-            if (b.used && b.old && b.reuse != b.old && !b.recycled) {
+            if (b.used && b.old) {
                 reinterpret_cast<Step>(delta + 0x811930)(b.old);
                 ++stagePaths[KNTWR_PATH_released];
             }
@@ -5993,6 +6028,7 @@ void Run(U manager, U delta, U pool, bool probe) {
             if (j != KNTWR_BURST_largest_unit) total += stageBurst[j];
             else if (stageBurst[j] > total) total = stageBurst[j];
         }
+        linkTotals[(soldierFlags & KNTWR_NO_SOLDIER_LINKS) != 0] += work.links;
         MergePaths(pathTotals[slow], stagePaths);
         const auto fields = std::bit_cast<std::array<U, std::size(meleeTotals)>>(stageMelee);
         for (U j = 0; j < fields.size(); ++j) meleeTotals[j] += fields[j];
@@ -6029,6 +6065,7 @@ void Reset() {
     AcquireSRWLockExclusive(&lock);
     std::memset(modes, 0, sizeof(modes));
     rowTotals = {};
+    linkTotals[0] = linkTotals[1] = 0;
     std::memset(rejected, 0, sizeof(rejected));
     heavy = {};
     std::memset(totals, 0, sizeof(totals));
@@ -6077,7 +6114,7 @@ void Reset() {
 void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWords, volatile U* batchWords,
               volatile U* compactWords, volatile U* meleeWords, volatile U* pathWords, volatile U* burstWords,
               volatile U* windowWords, volatile U* orderedWords, volatile U* recoveryWords, volatile U* gateWords,
-              volatile U* detailWords, volatile U* rowWords) {
+              volatile U* detailWords, volatile U* rowWords, volatile U* linkWords) {
     AcquireSRWLockShared(&lock);
     const auto write64 = [&](uint64_t value) {
         *words++ = static_cast<U>(value);
@@ -6146,6 +6183,8 @@ void Snapshot(volatile U* words, volatile U* heavyWords, volatile U* watcherWord
     for (U i=0;i<selectedCount;++i) for (U value : selected[i]) *words++=value;
     if (selectedCount<KNTWR_SOLDIER_SELECTED_ROWS) words[KNTWR_WORST_ordinal]=0;
     for (U v : std::bit_cast<std::array<U,KNTWR_SOLDIER_ROW_WORDS>>(rowTotals)) *rowWords++=v;
+    words = linkWords;
+    for (const auto count : linkTotals) write64(count);
     ReleaseSRWLockShared(&lock);
 }
 } // namespace kntwr_soldier_tail

@@ -164,7 +164,7 @@ struct Workspace {
     // Immutable row-fill description while the synchronous dispatcher is running.
     uint32_t rowM, rowStride, rowBlocks, nullMan;
     float rowZero, rowOne, rowWeight, rowDefault;
-    bool rowOwned, targets;
+    bool rowOwned, targets, compact;
     float facing[kMaxTargets];
     uint8_t moved[(kMaxTargets+7)/8]; // list blocks whose slot order changed on swap-removal
     uint8_t rowDone[kS / 4];
@@ -663,6 +663,9 @@ static void MatchRegions(const Workspace& w, uint32_t* men, uint32_t* slots, uin
         men+=half; slots+=half; n-=half;
     }
 }
+__forceinline float PosedCost(const Workspace& w,uint32_t man,uint32_t slot) {
+    return PairCost(w.man[man],w.slot[slot],_mm_set_ss(w.rowZero),_mm_set_ss(w.rowOne),_mm_set_ss(w.rowWeight));
+}
 static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
     // Reuse list scratch before RunSimd initializes it. A null slot's
     // effective and raw costs differ; keep native initialization there.
@@ -697,8 +700,8 @@ static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
         bool identity=true;
         for (uint32_t i=0;i<n;++i) {
             const auto* row=w.table+men[i]*w.rowStride;
-            original+=row[men[i]];
-            candidate+=row[slots[i]];
+            original+=w.compact ? PosedCost(w,men[i],men[i]) : row[men[i]];
+            candidate+=w.compact ? PosedCost(w,men[i],slots[i]) : row[slots[i]];
             identity &= men[i]==slots[i];
         }
         if (candidate<original) {
@@ -713,6 +716,45 @@ static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
     }
 }
 
+// Dense formation only: the facing penalty is nonnegative. In list order,
+// test both squared distances with the same binary32 operations as PairCost.
+// Only survivors need the two normalizations. Keep positions in list order
+// through swaps/removals so the scan never indexes either m-by-m table.
+static uint32_t CompactScan(const Workspace& w,uint32_t worst,uint32_t n,bool steep,float& a,float& b) {
+    const auto mx=_mm_set1_ps(w.gmx[worst]),mz=_mm_set1_ps(w.gmz[worst]);
+    const auto sx=_mm_set1_ps(w.gsx[worst]),sz=_mm_set1_ps(w.gsz[worst]);
+    const auto cost=_mm_set1_ps(w.lcost[worst]);
+    const auto distance=[](__m128 x,__m128 z,const float* xx,const float* zz) {
+        const auto dx=_mm_sub_ps(x,_mm_load_ps(xx)),dz=_mm_sub_ps(z,_mm_load_ps(zz));
+        return _mm_add_ps(_mm_mul_ps(dx,dx),_mm_mul_ps(dz,dz));
+    };
+    uint32_t result=kNoAccept;
+    float gain=0;
+    for (uint32_t i=0;i<n;i+=4) {
+        const auto other=_mm_load_ps(w.leff+i);
+        const auto d0=distance(sx,sz,w.gmx+i,w.gmz+i);
+        const auto d1=distance(mx,mz,w.gsx+i,w.gsz+i);
+        unsigned mask=_mm_movemask_ps(_mm_and_ps(_mm_cmplt_ps(other,_mm_set1_ps(FLT_MAX)),
+            _mm_cmpgt_ps(_mm_add_ps(cost,other),_mm_add_ps(d0,d1))));
+        while (mask) {
+            unsigned long bit;
+            _BitScanForward(&bit,mask);
+            const uint32_t j=i+bit;
+            if (j>=n) break;
+            const float ca=PosedCost(w,w.lman[j],w.lslot[worst]),cb=PosedCost(w,w.lman[worst],w.lslot[j]);
+            const float delta=(w.lcost[worst]+w.leff[j])-(ca+cb);
+            if (delta>gain) {
+                a=ca; b=cb;
+                if (!steep) return j;
+                if (result==kNoAccept && j+64<n) n=j+64;
+                gain=delta; result=j;
+            }
+            mask&=mask-1;
+        }
+    }
+    return result;
+}
+
 // RunSimd = the first-improvement solver (limit == 0) re-expressed over
 //   * two eager cost tables T[man id][slot] and TT[slot][man id] (cost, or `def` for a null man / null slot, so a pair's
 //     nA / nB values are plain lookups; the man id of a null man is `m`, a row/column that is all `def`), filled with the
@@ -724,7 +766,7 @@ static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
 // Tel = count Totals::evals / scans (hoisted out of the loop at compile time: two instantiations, no per-iteration branch).
 // Preconditions (checked by the caller): limit == 0, all MXCSR exception masks set, def/nos >= -FLT_MAX (so -inf is a safe
 // "not eligible" key), pairWeight >= 0 (so every PairCost >= 0 or NaN).  Writes w.curMan / w.cost (entry indexed) and Totals.
-template <bool Avx2, bool Tel, bool Prune = false, bool Indexed = false>
+template <bool Avx2, bool Tel, bool Prune = false, bool Indexed = false, bool Compact = false>
 void RunSimd(Workspace& w, const Env& env, const float def, const float nos, const uint32_t m, const float thr, Totals& tot) {
     const float kNegInf = -std::numeric_limits<float>::infinity();
     const float kPosInf = std::numeric_limits<float>::infinity();
@@ -756,6 +798,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         lkey[i] = (mnNon && thr > c) ? c : kNegInf;
         lman[i] = mnNon ? static_cast<uint32_t>(w.curMan[i]) : w.nullMan;
         lslot[i] = i;
+        if constexpr (Compact) { w.gmx[i]=man[lman[i]].x; w.gmz[i]=man[lman[i]].z; }
         lhasMan[i] = mnNon ? 0xFFFFFFFFu : 0u;
         lhasSlot[i] = hs ? 0xFFFFFFFFu : 0u;
     }
@@ -819,6 +862,9 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
             const float* const rowTT = TT + static_cast<size_t>(W) * S;    // man a at slot W (row of def when W has no slot)
             uint32_t oPos = kNoAccept;
             uint32_t first = 0;
+            float directA=0,directB=0;
+            if constexpr (Compact)
+                oPos=CompactScan(w,widx,ln,env.steep && swaps>=m,directA,directB);
             if constexpr (Prune) {
                 const auto base = _mm_set1_ps(cA), limit = _mm_set1_ps(thr);
                 for (; first < ordered; first += 8) {
@@ -829,7 +875,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 }
             }
             if constexpr (Avx2) oPos = ScanAvx2<Tel,Indexed>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
-            else oPos = ScanSse<Tel,Indexed>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
+            else if constexpr (!Compact) oPos = ScanSse<Tel,Indexed>(w, rowT, rowTT, ln, thr, cA, wSlot, wmNon, evals, first);
             if (oPos != kNoAccept) {
                 // 0x5029DF accept: exchange the men and recost both entries.  The recost values ARE the table entries the scan just compared
                 // (T[wm][O] = rowT[O], T[om][W] = rowTT[om]; the packed fill executes the scalar PairCost's IEEE operations per lane), so
@@ -840,7 +886,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 // roster's worth of exchanges, inspect the next window for
                 // a larger strict reduction. Preserve the first tie. Never
                 // change whether this worst row is retired or exchanged.
-                if (env.steep && !w.targets && m>=128 && swaps>=m) {
+                if (!Compact && env.steep && !w.targets && m>=128 && swaps>=m) {
                     const uint32_t end=oPos+64<ln ? oPos+64 : ln;
                     float gain=(leff[oPos]+cA)-(rowT[lslot[oPos]]+rowTT[lman[oPos]]);
                     for (uint32_t u=oPos+1;u<end;++u) {
@@ -853,13 +899,16 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 if (env.observeSwap) env.observeSwap(W, O);
                 const uint32_t om = lman[oPos];
                 const bool omNon = lhasMan[oPos] != 0, oSlot = lhasSlot[oPos] != 0;
-                float t1 = def;
-                if (omNon) {
+                float t1 = def, t2 = def;
+                if constexpr (Compact) {
+                    t1=directA; t2=directB;
+                    w.gmx[widx]=man[om].x; w.gmz[widx]=man[om].z;
+                    w.gmx[oPos]=man[wm].x; w.gmz[oPos]=man[wm].z;
+                } else if (omNon) {
                     if (wSlot) { t1 = rowTT[om]; if (t1 != t1) t1 = PairCost(man[om], slot[W], vzs, vos, vws); }
                     else t1 = nos;
                 }
-                float t2 = def;
-                if (wmNon) {
+                if (!Compact && wmNon) {
                     if (oSlot) { t2 = rowT[O]; if (t2 != t2) t2 = PairCost(man[wm], slot[O], vzs, vos, vws); }
                     else t2 = nos;
                 }
@@ -886,6 +935,10 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
                 if (last < ordered) ordered = last & ~7u;
             }
             if (widx != last) {
+                if constexpr (Compact) {
+                    w.gmx[widx]=w.gmx[last]; w.gmz[widx]=w.gmz[last];
+                    w.gsx[widx]=w.gsx[last]; w.gsz[widx]=w.gsz[last];
+                }
                 lslot[widx] = lslot[last]; lcost[widx] = lcost[last]; leff[widx] = leff[last]; lkey[widx] = lkey[last];
                 lman[widx] = lman[last]; lhasMan[widx] = lhasMan[last]; lhasSlot[widx] = lhasSlot[last];
             }
@@ -995,11 +1048,18 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     if (simd) {
         const uint64_t f0 = __rdtsc();
         PrepareCostRows(w, env, def, m, owned);
+        w.compact=env.compactPairs && !targets && !owned && !snapshot && !dispatch && !env.rows && !tel &&
+            policy==kIndexed && m>=128 && def==0 && thr==FLT_MAX && env.one==1.f && !(_mm_getcsr()&0xE040u);
+        if (w.compact) for (uint32_t i=0;i<m;++i) if (!w.manPtr[i] || !w.hasSlot[i]) { w.compact=false; break; }
+        if (w.compact) {
+            w.rowBlocks=0;
+            if (counters) counters->compactPairs=true;
+        }
         if (env.rows && !owned && !snapshot && m >= 128) {
             dispatch = env.rows;
             dispatchContext = env.rowContext;
         }
-        bool filled = dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks);
+        bool filled = w.compact || (dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks));
         if (filled) {
             for (uint32_t block = 0; block < w.rowBlocks; ++block)
                 if (!w.rowDone[block]) { filled = false; break; }
@@ -1026,7 +1086,8 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         }
     }
     if (simd) {
-        if (policy == kIndexed && !tel && def >= 0 && env.one == 1.0f) {
+        if (w.compact) RunSimd<false,false,false,false,true>(w,env,def,nos,m,thr,tot);
+        else if (policy == kIndexed && !tel && def >= 0 && env.one == 1.0f) {
             if (useAvx2) RunSimd<true, false, true, true>(w, env, def, nos, m, thr, tot);
             else RunSimd<false, false, true, true>(w, env, def, nos, m, thr, tot);
         } else if (policy == kPruned && !tel && def >= 0 && env.one == 1.0f) {
@@ -1071,6 +1132,33 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
 // cost table and strict acceptance rule. No cross-group writes or merges.
 void SearchGroup(Workspace& w,uint32_t group,uint32_t groups) {
     const uint32_t n=w.rowM, stride=w.rowStride;
+    if (w.compact) {
+        // The group owns this residue. Keep the current costs local to
+        // its slots rather than filling the unrelated cross-group pairs.
+        for (uint32_t i=group;i<n;i+=groups) w.cost[i]=PosedCost(w,w.curMan[i],i);
+        for (uint32_t i=group;i<n;i+=groups) {
+            const auto a=w.curMan[i];
+            const float cost=w.cost[i];
+            if (!(cost>0 && cost<FLT_MAX)) continue;
+            uint32_t winner=i;
+            float gain=0,left=0,right=0;
+            for (uint32_t j=group;j<n;j+=groups) {
+                const auto b=w.curMan[j];
+                if (i==j || !(w.cost[j]<FLT_MAX)) continue;
+                const float ax=w.slot[j].x-w.man[a].x,az=w.slot[j].z-w.man[a].z;
+                const float bx=w.slot[i].x-w.man[b].x,bz=w.slot[i].z-w.man[b].z;
+                const float before=cost+w.cost[j];
+                if (!(before>((ax*ax+az*az)+(bx*bx+bz*bz)))) continue;
+                const float l=PosedCost(w,b,i),r=PosedCost(w,a,j),delta=before-(l+r);
+                if (delta>gain) { gain=delta; winner=j; left=l; right=r; }
+            }
+            if (winner!=i) {
+                w.curMan[i]=w.curMan[winner]; w.curMan[winner]=a;
+                w.cost[i]=left; w.cost[winner]=right;
+            }
+        }
+        return;
+    }
     for (uint32_t i=group;i<n;i+=groups) {
         const auto a=w.curMan[i];
         if (a<0 || !w.hasSlot[i]) continue;

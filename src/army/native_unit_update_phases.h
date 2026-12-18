@@ -144,7 +144,7 @@ inline U Aggregate() { return reinterpret_cast<U>(code + aggregateOffset); }
 struct Body {
     U va, source;
     uint8_t* copy;
-    bool Pin(U size, uint64_t expected, const uint16_t* relocations = nullptr, U count = 0) const {
+    bool Pin(U size, uint64_t expected, const uint16_t* relocations = nullptr, U count = 0, U delta = imageDelta) const {
         memcpy(copy, reinterpret_cast<const void*>(source), size);
         uint64_t hash = 0xcbf29ce484222325ull;
         for (U i = 0; i < size;) {
@@ -152,7 +152,7 @@ struct Body {
             U word = copy[i];
             if (absolute) {
                 memcpy(&word, copy + i, sizeof word);
-                word -= imageDelta;
+                word -= delta;
                 ++relocations;
                 --count;
             }

@@ -114,6 +114,7 @@ def main():
         assert not probe['soldier_compact']['enabled']
         assert not probe['soldier_melee']['enabled']
         assert not probe['soldier_paths']['enabled']
+        assert not probe['soldier_links']['enabled']
         old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
         assert old['last_status']['brain_stage_words'][0] == 1
@@ -306,6 +307,10 @@ def main():
                 assert row['samples'][0]['state'] == 'Waiting' and row['samples'][0]['reason'] == 'WrPageIn'
                 assert row['samples'][1]['state'] == 'Ready' and row['module'] == 'ntdll'
                 assert row['lock_owner'] == 1000 and row['lock_role'] == 'visual'
+                assert row['samples'][0]['phase'] == 'chunk'
+                wait = row['samples'][1]
+                assert (wait['phase'], wait['outstanding'], wait['drained_mask']) == ('wait', 0, 3)
+                assert wait['ready_mask'] == wait['releasing_mask'] == 2 and wait['waiting_mask'] == 1
             tail = receipt['pool_tail']
             assert tail['enabled'] is (not flags) and not tail['chunk_clocks']
             top, other = tail['rows']
@@ -391,6 +396,7 @@ def main():
                 assert compact['enabled'] and compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
                 melee = receipt['soldier_melee']
                 assert melee['uses'] == 3 << 32 and melee['unchanged'] == 207
+                assert receipt['soldier_links'] == dict(enabled=True, link_uses=3 << 32, link_fallbacks=97)
                 routes = receipt['soldier_paths']
                 assert routes['enabled'] and routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
                 bursts = receipt['soldier_bursts']
@@ -495,6 +501,9 @@ def main():
                 assert summaries['far_forced']['uses']==31 and summaries['far_forced']['fallbacks']==4
                 assert summaries['far_forced']['seam']==29 and summaries['far_forced']['rows']==16
                 assert summaries['terminal_slots']['uses']==20 and summaries['flank_lists']['uses']==18
+                assert summaries['compact_pairs']==dict(enabled=False, uses=97, fallbacks=3)
+                assert summaries['officer_rows']['prepared']==87 and summaries['officer_rows']['uses']==85 and summaries['officer_rows']['fallbacks']==4
+                assert summaries['terminal_cursor']==dict(installed=True, uses=96, fallbacks=2, pin_failures=1)
                 assert summaries['slow_ticks'][0]['forced_ring']==5 and summaries['slow_ticks'][0]['far_published']==2
                 assert summaries['lazy_moves']['uses']==6 and summaries['lazy_moves']['fallbacks']==1
                 burst=summaries['burst_batches']

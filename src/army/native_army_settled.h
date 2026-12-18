@@ -21,8 +21,7 @@ struct Approach {
     qs::Crossing crossing;
     bool matched, dirty;
 };
-struct Slot { U flag,x,y,z,cell,frame; uint16_t angle; U a,b; };
-static_assert(sizeof(Slot)==36);
+using qs::Slot;
 struct Job {
     U f, layout, owner, command, serial, type, source, width, cursor[2], query;
     U issuer, progress;
@@ -791,15 +790,9 @@ inline void Admit(U move,U request,U container) {
     }
     sm::Destination(sm::DestLate);
 }
-inline void CopySlots(Job& j,const nf::Slot* slots) {
-    for (U i=0;i<j.roster.n;++i) {
-        const auto& s=slots[i];
-        j.slots[i]={s.flag,D(reinterpret_cast<U>(&s.x)),0,D(reinterpret_cast<U>(&s.z)),0,0,s.angle,0,0};
-    }
-}
 inline bool Geometry(Job& j) {
     if (j.r2) {
-        CopySlots(j,j.r2->slots);
+        qs::CopySlots(j.slots,j.r2->slots,j.roster.n);
         return true;
     }
     if (j.cached || (j.lazy && !j.issuer && !j.approach)) {
@@ -863,7 +856,7 @@ inline bool Geometry(Job& j) {
     nf::Slot slots[ns::kMaxM];
     nf::Result result;
     if (nf::Generate(in,slots,in.men,&result)!=nf::kOk || result.count!=in.men) return false;
-    CopySlots(j,slots);
+    qs::CopySlots(j.slots,slots,j.roster.n);
     return true;
 }
 inline bool Pack(Job& j) {
@@ -894,35 +887,7 @@ inline bool Pack(Job& j) {
     j.first=at; j.n=active;
     for (U i=0;i<active;++i) add(free[i]);
     if (tail) for (U i=0;i<fixed;++i) add(anchors[i]);
-    // 18F0200 reads formation and generated poses, writing only its
-    // caller-owned marker block. Reproduce 18F12EC/18F1349's partition
-    // on private rows. The original later makes all live overlay writes.
-    U marker[8]{}, vector[4]={0,n,n,reinterpret_cast<U>(j.slots)};
-    if (fixed && j.selected==UINT32_MAX &&
-        reinterpret_cast<U (__thiscall*)(U,U*,U*)>(qs::delta+0x18F0200)(j.f,vector,marker)==1) {
-        for (U k=0;k<2;++k) if (marker[k]) {
-            U src=n, dst=n;
-            for (U i=0;i<n;++i) {
-                if (j.before[i].man==marker[k]) src=i;
-                if (j.before[i].slot==marker[k+3]) dst=i;
-            }
-            if (src==n || dst==n) return false;
-            auto& other=j.before[dst].man;
-            if (other==marker[0] || other==marker[1] || (dst>=j.first && dst<j.first+active)) {
-                const U tmp=other; other=j.before[src].man; j.before[src].man=tmp;
-            }
-        }
-        U first=0;
-        for (U i=0;i<n;++i) {
-            bool anchor,mounted=false;
-            const U m=j.before[i].man;
-            if (!qs::Role(m,D(m),anchor,mounted)) return false;
-            if (anchor) {
-                const auto tmp=j.before[first]; j.before[first++]=j.before[i]; j.before[i]=tmp;
-            }
-        }
-        j.first=first;
-    }
+    if (fixed && j.selected==UINT32_MAX && !qs::ApplyMarkers(j.f,j.slots,j.before,n,j.first,active)) return false;
     memcpy(j.after,j.before+j.first,active*sizeof(ns::Entry12));
     j.failure=sm::DestSolve;
     return true;

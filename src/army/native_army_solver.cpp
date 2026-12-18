@@ -60,6 +60,10 @@ volatile LONG g_pathCacheInstalled;
 U g_cacheReturn, g_cacheNative;
 unsigned char g_pathCachePatch[8];
 U g_targetNative, g_targetReturn[2];
+U g_cursorNative, g_cursorReturn;
+volatile LONG g_cursorInstalled;
+unsigned char g_cursorPatch[8];
+constexpr unsigned char kCursorCall[8]={0xE8,0xFF,0x51,0xD4,0xFF,0x8B,0x08,0x89};
 volatile LONG g_targetInstalled[2];
 unsigned char g_targetPatch[2][8];
 constexpr unsigned char kTargetCall[2][8] = {
@@ -454,8 +458,8 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
     if (!data || !members || !unit || !rows) return false;
     const U normal = V(0x1333714), officer = V(0x134841C);
     if (Bits(normal + 0xF4) != V(0x64FA80) || Bits(normal + 0xA8) != V(0x461180)) return false;
-    // 18F0200 only reaches the geometry scan for this layout, side and a
-    // tagged officer. Leave that entire overlay (including 18F1200) native.
+    // Only a validated projection may replace the tagged officer overlay.
+    // Otherwise leave 18F0200 and 18F1200 together on the native path.
     const U layout = selected == 0xFFFFFFFFu ? Bits(f + 0x628) : 0;
     const U side = layout && Bits(Bits(layout) + 0x24) == V(0x18ED200) ? Bits(unit + 0x2C) : 0;
     const bool overlay = side && Bits(side + 0x1C) == 2;
@@ -675,6 +679,57 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
     return eax;
 }
 
+// 810C9C passes a stack result distinct from the formation. 555EA0 calls
+// 5A3820(node,0), then 7F05F0 once per ordered member (+1C, count +18).
+// With no successor (node+8), 816E40, 47B420 and 10D0900 always return
+// the same start (+8C,+90) and end (+84,+88). 7F063C gets mode zero;
+// only man+48/+50 and the running maximum vary. 7F06AE/6BF are SQRTSS
+// and DIVSS, not x87. Preserve both multiplies by inv before the dot.
+bool TerminalCursor(U f,U* out,U node) {
+    namespace sm=kntwr_army_samples;
+    if (!sm::insideUnit || !node || sm::D(node+8) || (_mm_getcsr()&0x1F80)!=0x1F80) return false;
+    const U n=sm::D(f+0x18);
+    const auto* men=reinterpret_cast<const U*>(sm::D(f+0x1C));
+    const auto startX=_mm_set1_ps(sm::F(node+0x8C)),startZ=_mm_set1_ps(sm::F(node+0x90));
+    const auto dx=_mm_sub_ps(_mm_set1_ps(sm::F(node+0x84)),startX);
+    const auto dz=_mm_sub_ps(_mm_set1_ps(sm::F(node+0x88)),startZ);
+    const auto zero=_mm_setzero_ps(),one=_mm_set1_ps(1.f);
+    const auto length=_mm_sqrt_ss(_mm_add_ss(_mm_mul_ss(dx,dx),_mm_mul_ss(dz,dz)));
+    if (!_mm_comigt_ss(length,zero)) return false;
+    const auto scalar=_mm_div_ss(one,length);
+    const auto inv=_mm_shuffle_ps(scalar,scalar,0);
+    const auto ux=_mm_mul_ps(dx,inv),uz=_mm_mul_ps(dz,inv);
+    auto best=zero;
+    for (U i=0;i<n;i+=4) {
+        // Repeat the last lane in a short block; an identical final
+        // candidate is idempotent even when the maximum is signed zero.
+        const U a=men[i],b=i+1<n ? men[i+1] : a,c=i+2<n ? men[i+2] : b,d=i+3<n ? men[i+3] : c;
+        const auto x=_mm_setr_ps(sm::F(a+0x48),sm::F(b+0x48),sm::F(c+0x48),sm::F(d+0x48));
+        const auto z=_mm_setr_ps(sm::F(a+0x50),sm::F(b+0x50),sm::F(c+0x50),sm::F(d+0x50));
+        const auto tx=_mm_mul_ps(_mm_mul_ps(_mm_sub_ps(x,startX),inv),ux);
+        const auto tz=_mm_mul_ps(_mm_mul_ps(_mm_sub_ps(z,startZ),inv),uz);
+        const auto t=_mm_min_ps(_mm_max_ps(zero,_mm_add_ps(tz,tx)),one);
+        // 7F073C can reject even this single segment (NaN or overflow).
+        // Nothing has been published: restart natively for that case.
+        const auto ex=_mm_sub_ps(_mm_add_ps(startX,_mm_mul_ps(dx,t)),x);
+        const auto ez=_mm_sub_ps(_mm_add_ps(startZ,_mm_mul_ps(dz,t)),z);
+        if (_mm_movemask_ps(_mm_cmplt_ps(_mm_add_ps(_mm_mul_ps(ex,ex),_mm_mul_ps(ez,ez)),_mm_set1_ps(FLT_MAX)))!=15)
+            return false;
+        // 7F0773 prefers the new value on equality, including +/-0.
+        const auto pairs=_mm_max_ps(t,_mm_shuffle_ps(t,t,_MM_SHUFFLE(3,3,1,1)));
+        best=_mm_max_ss(best,_mm_max_ss(pairs,_mm_movehl_ps(pairs,pairs)));
+    }
+    out[0]=node;
+    out[1]=_mm_cvtsi128_si32(_mm_castps_si128(best));
+    return true;
+}
+U* __fastcall CursorGate(U f,U edx,U* out,U path,U node) {
+    namespace sm=kntwr_army_samples;
+    if (TerminalCursor(f,out,node)) { sm::Compact(sm::CursorUsed); return out; }
+    sm::Compact(sm::CursorMiss);
+    return reinterpret_cast<decltype(&CursorGate)>(g_cursorNative)(f,edx,out,path,node);
+}
+
 // 57B021/57AFF3 call 555CA0 (five arguments); 57AC3B calls 539C90 (three).
 // Tail-jump on the tick owner to the corresponding private solver entry.
 // Outside that epoch, including during disarm, keep the original call ABI.
@@ -693,6 +748,8 @@ __declspec(naked) void CommandAssignGate() {
         test eax, dword ptr [g_routedMask]
         jz foreign
         mov eax, [esp + 8]
+        cmp eax, dword ptr [g_cursorReturn]
+        je cursor
         cmp eax, dword ptr [g_targetReturn]
         je ranged
         cmp eax, dword ptr [g_targetReturn+4]
@@ -715,6 +772,10 @@ __declspec(naked) void CommandAssignGate() {
         pop edx
         pop eax
         jmp TargetSolve
+    cursor:
+        pop edx
+        pop eax
+        jmp CursorGate
     foreign:
         pop edx
         pop eax
@@ -722,6 +783,8 @@ __declspec(naked) void CommandAssignGate() {
     native:
         push eax
         mov eax, [esp + 4]
+        cmp eax, dword ptr [g_cursorReturn]
+        je cursorNative
         cmp eax, dword ptr [g_targetReturn]
         je rangedNative
         cmp eax, dword ptr [g_targetReturn+4]
@@ -733,6 +796,9 @@ __declspec(naked) void CommandAssignGate() {
     rangedNative:
         pop eax
         jmp dword ptr [g_targetNative]
+    cursorNative:
+        pop eax
+        jmp dword ptr [g_cursorNative]
     commandNative:
         jmp dword ptr [g_commandNative]   // 6 bytes: FF 25 <g_commandNative>
         _emit 0x4B                        // tail marker (never executed)
@@ -785,7 +851,7 @@ bool CommandGateRange(U& begin, U& end) {
     if (!gate) return false;
     const auto p = reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(gate));
     const U native = FnAddress(const_cast<const U*>(&g_commandNative));
-    for (U offset = 6; offset + 8 <= 256; ++offset) {
+    for (U offset = 6; offset + 8 <= 320; ++offset) {
         if (memcmp(p + offset, kCmdTailMarker, 8) != 0) continue;
         U target; memcpy(&target, p + offset - 4, 4);
         if (p[offset - 6] != 0xFF || p[offset - 5] != 0x25 || target != native) continue;
@@ -797,6 +863,21 @@ bool CommandGateRange(U& begin, U& end) {
 bool BytesAre(U address, const unsigned char* want, U bytes) {
     __try { return memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), want, bytes) == 0; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool CursorPins() {
+    using kntwr_unit_phases::Body;
+    unsigned char bytes[0x19A];
+    constexpr uint16_t rel[]={0x7,0xCB,0x117};
+    __try {
+        // Check the live image after capacity routing, not the clone input.
+        return BytesAre(V(0x810C9C),kCursorCall,8) && Bits(V(0x1325DB4))==0x7F7FFFFFu &&
+            Body{0x555EA0,V(0x555EA0),bytes}.Pin(0x71,0xFDA364B483F44C34ull) &&
+            Body{0x5A3820,V(0x5A3820),bytes}.Pin(0x16,0x1D35091410B45CE4ull) &&
+            Body{0x7F05F0,V(0x7F05F0),bytes}.Pin(sizeof bytes,0x82D7423EC3FCB976ull,rel,_countof(rel),g_delta) &&
+            Body{0x47B420,V(0x47B420),bytes}.Pin(7,0x22B6AE6F19B54FA4ull) &&
+            Body{0x816E40,V(0x816E40),bytes}.Pin(7,0xBD3E951B2F38498Cull) &&
+            Body{0x10D0900,V(0x10D0900),bytes}.Pin(0x22,0xFDBB889BB7686F27ull);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 // Installs `call 555CA0` -> `call CommandAssignGate` at 57B021 (8 bytes swapped atomically; the three bytes of `ret 0x10` are rewritten with themselves).
 // Everything is pinned first: the complete 57B000 body (including the call's original rel32, hence its 555CA0 target).
@@ -850,6 +931,18 @@ bool InstallCommandRoute(const Binding& b) {
                     [i] { _InterlockedExchange(&g_targetInstalled[i], 1); })) return false;
         }
     }
+    namespace sm=kntwr_army_samples;
+    if (sm::terminalCursor && b.mode==ModeMemo) {
+        g_cursorNative=V(0x555EA0);
+        g_cursorReturn=V(0x810CA1);
+        memcpy(g_cursorPatch,kCursorCall,8);
+        const U cursorRel=gateBegin-g_cursorReturn;
+        memcpy(g_cursorPatch+1,&cursorRel,4);
+        const bool installed=CursorPins() && kntwr_entry_patch::Swap8(V(0x810C9C),kCursorCall,g_cursorPatch,kCmdSpan,
+            drain,[] { _InterlockedExchange(&g_cursorInstalled,1); });
+        sm::compactWords[sm::CursorInstalled]=installed;
+        if (!installed) { sm::Compact(sm::CursorAuthMiss); sm::Compact(sm::CursorMiss); }
+    }
     g_commandClone = b.cloneCommandAssign;   // armed last: until now the patched call ran the native 555CA0
     return true;
 }
@@ -859,6 +952,9 @@ bool RemoveCommandRoute() {
     U gateBegin, gateEnd;
     if (!CommandGateRange(gateBegin, gateEnd)) return false;
     const kntwr_entry_patch::Guard drain(gateBegin, gateEnd, nullptr);
+    if (_InterlockedCompareExchange(&g_cursorInstalled,0,0) &&
+        !kntwr_entry_patch::Swap8(g_cursorReturn-5,g_cursorPatch,kCursorCall,kCmdSpan,drain,
+                                  [] { _InterlockedExchange(&g_cursorInstalled,0); })) return false;
     for (U i=0; i<2; ++i)
         if (_InterlockedCompareExchange(&g_targetInstalled[i], 0, 0) &&
             !kntwr_entry_patch::Swap8(g_targetReturn[i]-5, g_targetPatch[i], kTargetCall[i], kCmdSpan, drain,
@@ -1025,6 +1121,7 @@ bool StartSettled(U workers) {
     }
     b->policy=SearchPolicy(); b->env=g_env;
     b->env.rows=nullptr; b->env.rowContext=nullptr;
+    b->env.compactPairs=kntwr_army_samples::compact;
     if (b->env.searchGroups) b->env.searchGroups=&staged::Groups;
     return true;
 }
@@ -1109,6 +1206,7 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
         if (j.cached) sm::Destination(sm::CachedVector);
         if (j.queued) sm::Destination(sm::QueueReady);
         if (j.ready) {
+            if (sm::compact) sm::Compact(j.counters.compactPairs ? sm::CompactUsed : sm::CompactMiss);
             sm::Accumulate(sm::Prepared); ++sm::cost.prepared;
             if (j.oriented && !j.lazy) sm::Destination(sm::DestPrepared);
             if (j.farForced) sm::Far(sm::FarPrepared);

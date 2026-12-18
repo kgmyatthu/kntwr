@@ -56,6 +56,12 @@ inline bool farMoves;
 inline bool lazyMoves;
 inline bool bursts;
 inline bool regeneration;
+inline bool compact;
+inline bool terminalCursor;
+enum CompactWord : U { CompactUsed, CompactMiss, OfficerUsed, OfficerMiss,
+    CursorInstalled, CursorUsed, CursorMiss, CursorAuthMiss, OfficerPrepared, CompactWords };
+inline std::atomic<U> compactWords[CompactWords];
+inline void Compact(CompactWord k) { compactWords[k].fetch_add(1,std::memory_order_relaxed); }
 enum Regen : U { Culled, Exact, PositionHit, PositionMiss, SameCell, FindRoute, Queries,
     EndpointsUs, RoutesUs, CollectUs, R2Prepared, R2Published, R2Miss, R2Unused,
     R2Forced, R2ForcedUsed, R2Late, R2Other, RegenWords };
@@ -440,6 +446,7 @@ inline bool Start(U imageDelta, bool enabled) {
     regeneration=false;
     for (auto& w:regenWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:policyCounters) w.store(0,std::memory_order_relaxed);
+    for (auto& w:compactWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:farWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:lazyWords) w.store(0,std::memory_order_relaxed);
     for (auto& w:ringWords) w.store(0,std::memory_order_relaxed);

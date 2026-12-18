@@ -5226,7 +5226,7 @@ void SnapshotBrainRow() {
                                      kntwr_state.soldier_path_words,kntwr_state.soldier_burst_words,
                                      kntwr_state.soldier_window_words,kntwr_state.soldier_ordered_words,
                                      kntwr_state.soldier_recovery_words,kntwr_state.soldier_gate_words,
-                                     kntwr_state.soldier_detail_words,kntwr_state.soldier_row_words);
+                                     kntwr_state.soldier_detail_words,kntwr_state.soldier_row_words,kntwr_state.soldier_link_words);
         kntwr_soldier_tail::NodeSnapshot(kntwr_state.soldier_node_words);
     }
     U* row=const_cast<U*>(kntwr_state.brain_s0_words);
@@ -5298,6 +5298,9 @@ void SnapshotArmySolver() {
     for(U i=0;i<KNTWR_ARMY_OBJECTIVE_WORDS;++i)
         kntwr_state.army_objective_words[i]=kntwr_unit_phases::generation::totals[i].load(std::memory_order_relaxed);
     static_assert(kntwr_army_samples::PolicyCounters+2==KNTWR_ARMY_POLICY_WORDS);
+    static_assert(kntwr_army_samples::CompactWords==KNTWR_ARMY_COMPACT_WORDS);
+    for (U i=0;i<KNTWR_ARMY_COMPACT_WORDS;++i)
+        kntwr_state.army_compact_words[i]=kntwr_army_samples::compactWords[i].load(std::memory_order_relaxed);
     for (U i=0;i<kntwr_army_samples::PolicyCounters;++i)
         kntwr_state.army_policy_words[i]=kntwr_army_samples::policyCounters[i].load(std::memory_order_relaxed);
     kntwr_state.army_policy_words[5]=kntwr_unit_phases::corridor::objectiveStorage;
@@ -5596,35 +5599,35 @@ void __stdcall ObserveDispatch(void* context,U lane,U edge,U value) {
     const PoolStamp now=PoolNow();
     if(edge==NTW_POOL_BEGIN) {
         watch.start=now; watch.chunks=value;
-        if(watch.team->observe_owner) watch.probe.claimed=0;
         watch.tick=GetCurrentThreadId()==static_cast<U>(Load(&tickOwner)) ? kntwr_army_samples::tick : 0;
         if(++watch.sequence==0) { memset(watch.lanes,0,sizeof(watch.lanes)); ++watch.sequence; }
+        if(watch.team->observe_owner) {
+            auto& p=watch.probe;
+            p.phase=p.drain=p.leaves=0;
+            p.owner=watch.team->holder_thread; p.tick=watch.tick; p.body=watch.team->body;
+            InterlockedExchange64(&p.start,now.qpc);
+            InterlockedExchange(&p.sequence,watch.sequence);
+        }
     } else if(edge==NTW_POOL_ENTER) {
         l.enter=now; l.thread=GetCurrentThreadId(); l.sequence=watch.sequence;
     } else if(edge==NTW_POOL_LEAVE) {
         l.leave=now; l.chunks=value;
-        if(lane && watch.team->observe_owner && watch.probe.chunk) {
-            const U body=watch.team->body;
-            const char* label=nullptr;
-            for(U n=0;n<poolCensusNameCount;++n)
-                if(poolCensusNames[n].body==body) { label=poolCensusNames[n].label; break; }
-            kntwr_pool_stall::Idle(watch.probe,watch.team->holder_thread,watch.tick,body-Address(selfModule),label,
-                [&]() { return Micro(watch.start.qpc,PoolNow().qpc); },[&](U tid) -> U {
-                    if(tid==config.main_thread_id) return Load(&visualOwner) ? 1u : 2u;
-                    for(U k=0;k<watch.team->workers;++k)
-                        if(tid==GetThreadId(reinterpret_cast<HANDLE>(watch.team->slots[k].thread))) return 3u;
-                    if(tid==static_cast<U>(Load(&tickOwner))) return 4u;
-                    return 0;
-                });
+        if(watch.team->observe_owner) {
+            auto& p=watch.probe;
+            if(lane) InterlockedOr(&p.leaves,1u<<(lane-1));
+            else p.phase=kntwr_pool_stall::Leaving;
+            InterlockedCompareExchange(&p.drain,Micro(watch.start.qpc,now.qpc)+1,0);
         }
     } else if(edge==NTW_POOL_CHUNK_BEGIN) {
         l.begin=now; l.index=value;
-        if(!lane && watch.team->observe_owner) _InterlockedExchange(&watch.probe.chunk,value+1);
+        if(!lane && watch.team->observe_owner) watch.probe.phase=value+1;
     } else if(edge==NTW_POOL_CHUNK_END) {
-        if(!lane && watch.team->observe_owner) kntwr_pool_stall::End(watch.probe);
+        if(!lane && watch.team->observe_owner) watch.probe.phase=kntwr_pool_stall::Between;
         l.end=now;
-    }
-    else {
+    } else if(edge==NTW_POOL_WAIT_BEGIN || edge==NTW_POOL_WAIT_END) {
+        watch.probe.phase=edge==NTW_POOL_WAIT_BEGIN ? kntwr_pool_stall::Waiting : kntwr_pool_stall::Returned;
+    } else {
+        if(watch.team->observe_owner) InterlockedExchange(&watch.probe.sequence,0);
         const auto elapsed=[&](PoolStamp s) { return Micro(watch.start.qpc,s.qpc); };
         const U wall=elapsed(now);
         if(wall<static_cast<U>(Load(&poolTailFloor))) return;
@@ -5671,8 +5674,15 @@ void PoolCensusPool(ntw_pool* storage, bool starting) {
         if (source.identity && source.identity!=storage) continue;
         source.identity=storage;
         if(config.gameplay_flags&KNTWR_POOL_STALL_PROBE) {
-            kntwr_pool_stall::Pool(starting,selfModule);
-            if(starting) storage->observe_owner=1;
+            auto& probe=poolWatch[&source-poolCensusSources].probe;
+            if(starting) {
+                probe.main=config.main_thread_id; probe.visual=&visualOwner; probe.tickOwner=&tickOwner;
+                probe.label=[](U body) -> const char* {
+                    for(U n=0;n<poolCensusNameCount;++n) if(poolCensusNames[n].body==body) return poolCensusNames[n].label;
+                    return nullptr;
+                };
+            }
+            kntwr_pool_stall::Pool(probe,storage,starting,selfModule);
         }
         if(starting && (!(config.gameplay_flags&KNTWR_NO_TICK_CLOCKS) || storage->census_enabled || storage->observe_owner)) {
             auto& watch=poolWatch[&source-poolCensusSources];
@@ -5754,7 +5764,7 @@ void PublishPoolBusy() {
     AcquireSRWLockShared(&poolTailLock);
     StateBegin();
     for(U i=0;i<1+poolTail[0]*KNTWR_POOL_TAIL_STRIDE;++i) kntwr_state.pool_tail_words[i]=poolTail[i];
-    if(config.gameplay_flags&KNTWR_POOL_STALL_PROBE) kntwr_pool_stall::Publish(kntwr_state.pool_stall_words);
+    if(config.gameplay_flags&KNTWR_POOL_STALL_PROBE) kntwr_pool_stall::Publish(kntwr_state.pool_stall_words,kntwr_state.pool_join_words);
     StateEnd();
     ReleaseSRWLockShared(&poolTailLock);
 }
@@ -6194,6 +6204,8 @@ bool StartModules() {
     kntwr_army_samples::batch=samples && slots && !(config.army_solver_flags&KNTWR_NO_ARMY_BATCH);
     kntwr_army_samples::reads=kntwr_army_samples::batch && !(config.army_solver_flags&KNTWR_NO_ARMY_READS);
     kntwr_army_samples::stageRows=kntwr_army_samples::batch && !(config.army_solver_flags&KNTWR_NO_ARMY_STAGE_ROWS);
+    kntwr_army_samples::compact=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_COMPACT);
+    kntwr_army_samples::terminalCursor=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_TERMINAL);
     kntwr_army_samples::bidCache=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_BIDS);
     kntwr_army_samples::regeneration=samples && !(config.army_solver_flags&KNTWR_NO_ARMY_GENERATION);
     kntwr_unit_phases::generation::enabled=samples && (config.army_solver_flags&KNTWR_ARMY_GENERATOR_TRACE);
@@ -7482,6 +7494,7 @@ bool Activate(const World& candidate) {
     for (U i=0;i<KNTWR_SOLDIER_GATE_WORDS;++i) kntwr_state.soldier_gate_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_DETAIL_WORDS;++i) kntwr_state.soldier_detail_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_ROW_WORDS;++i) kntwr_state.soldier_row_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_LINK_WORDS;++i) kntwr_state.soldier_link_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;
@@ -8498,6 +8511,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_SOLDIER_GATE_WORDS;++i) kntwr_state.soldier_gate_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_DETAIL_WORDS;++i) kntwr_state.soldier_detail_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_ROW_WORDS;++i) kntwr_state.soldier_row_words[i]=0;
+    for (U i=0;i<KNTWR_SOLDIER_LINK_WORDS;++i) kntwr_state.soldier_link_words[i]=0;
     for (U i=0;i<KNTWR_TICK_REMAINDER_WORDS;++i) kntwr_state.tick_remainder_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_WORDS;++i) kntwr_state.avoidance_words[i]=0;
     for (U i=0;i<KNTWR_AVOIDANCE_REFUSAL_WORDS;++i) kntwr_state.avoidance_refusal_words[i]=0;
@@ -8557,6 +8571,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_POOL_BUSY_WORDS;++i) kntwr_state.pool_busy_words[i]=0;
     for (U i=0;i<KNTWR_POOL_TAIL_WORDS;++i) kntwr_state.pool_tail_words[i]=0;
     for (U i=0;i<KNTWR_POOL_STALL_WORDS;++i) kntwr_state.pool_stall_words[i]=0;
+    for (U i=0;i<KNTWR_POOL_JOIN_WORDS;++i) kntwr_state.pool_join_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_WORST_WORDS;++i) kntwr_state.loco_worst_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_TAIL_WORDS;++i) kntwr_state.soldier_tail_words[i]=0;
     for (U i=0;i<KNTWR_SOLDIER_HEAVY_WORDS;++i) kntwr_state.soldier_heavy_words[i]=0;

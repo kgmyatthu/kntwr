@@ -72,6 +72,7 @@ struct Env {                   // every address already relocated
     bool jointSeed = false;
     bool steep = false;
     void (*searchGroups)(void* context,Workspace&,uint32_t groups) = nullptr;
+    bool compactPairs = false;  // dense formation: reject exchanges by squared distance before evaluating facing
 };
 
 enum SeedResult : uint32_t {
@@ -101,6 +102,7 @@ struct Counters {              // all per call; evals = native-equivalent 0x5281
     SeedResult seedResult;
     bool steep;
     bool grouped;
+    bool compactPairs;
 };
 
 enum FallbackReason : uint32_t {

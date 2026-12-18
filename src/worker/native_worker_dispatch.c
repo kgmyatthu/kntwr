@@ -154,9 +154,13 @@ ntw_u32 __stdcall ntw_pool_worker_start(void* param)
         }
         s->chunks += ntw_run(p, s->index + 1u, &s->dispatch_chunk_count, &s->dispatch_chunk_sum, &s->dispatch_chunk_max);
         s->wakes++;
+        /* A late signal can overlap the next dispatch. Only this persistent
+         * worker owns its marker; never access the old callback after ADEC. */
+        if (p->observe_owner) RD(s->releasing) = 1u;
         if (ADEC(p->outstanding) == 0u) {
             ((ntw_fn_handle)p->api.set_event)(p->done); /* last token: release the dispatching thread */
         }
+        if (p->observe_owner) RD(s->releasing) = 0u;
     }
 }
 
@@ -431,7 +435,11 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_
                 }
             }
             while (RD(pool->outstanding) != 0u) {
+                if (pool->observe_owner && pool->observe)
+                    pool->observe(pool->observation, 0u, NTW_POOL_WAIT_BEGIN, 0u);
                 ((ntw_fn_wait)pool->api.wait_single)(pool->done, NTW_INFINITE);
+                if (pool->observe_owner && pool->observe)
+                    pool->observe(pool->observation, 0u, NTW_POOL_WAIT_END, 0u);
             }
         }
     }

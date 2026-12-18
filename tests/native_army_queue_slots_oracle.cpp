@@ -749,6 +749,32 @@ void Seeded(U workers, U shape, bool targets, ntw_solver::Workspace& ws, ntw_sol
         const bool complete=std::all_of(rows.begin(),rows.end(),[](const auto& e){return e.slot!=0;});
         Check(c.grouped==(n>=384 && complete),"only dense assignments evaluate disjoint worker exchange groups");
     }
+    if (!targets && n<=ns::kMaxM) {
+        auto direct=env;
+        direct.rows=nullptr;
+        direct.searchGroups=env.searchGroups ? &kntwr_army_settled::Groups : nullptr;
+        uint64_t timings[2]={UINT64_MAX,UINT64_MAX};
+        std::vector<U> reference;
+        for (U pass:{0u,1u}) {
+            auto copy=rows;
+            direct.compactPairs=pass!=0;
+            ns::Counters sample{};
+            for (U rep=0;rep<4;++rep) {
+                copy=rows;
+                direct.observeSwap=rep ? nullptr : &Observe;
+                swaps.clear();
+                const auto start=phases::Clock();
+                const auto outcome=ns::SolveWith(ns::kIndexed,false,ws,direct,ctx,copy.data(),copy.data()+n,0,FLT_MAX,&eax,&sample);
+                if (rep) timings[pass]=(std::min)(timings[pass],phases::Clock()-start);
+                else if (!pass) reference=swaps;
+                else Check(reference==swaps,"compact formation retains each exchange in order");
+                Check(outcome==ns::kSolved && sample.compactPairs==bool(pass) && sample.iterations==c.iterations &&
+                      !memcmp(actual.data(),copy.data(),n*sizeof(copy[0])),"compact dense scan matches original order, costs and iterations");
+            }
+        }
+        printf("compact workers=%u n=%u shape=%u iter=%u dense_us=%llu compact_us=%llu\n",
+            workers,n,shape,c.iterations,sm::Micros(timings[0]),sm::Micros(timings[1]));
+    }
     if (c.grouped) {
         auto prior=rows;
         uint64_t serial=UINT64_MAX;
@@ -827,6 +853,11 @@ void Search(U workers, U n, U width=40) {
             c.x[i]=8.f*i; c.z[i]=-float(i);
             c.sx[i]=16.f*n-4.f*i; c.sz[i]=8.f*n-7.f*i;
         }
+        if (width==79) {
+            const float x=c.x[i],z=c.z[i];
+            c.sx[i]=18.f+.5f*x-.8660254f*z;
+            c.sz[i]=22.f+.8660254f*x+.5f*z;
+        }
         if (width==393 && n==787) {
             // 392 reversed plus a final insertion with 301 inversions.
             // The second rank stays at its own slots throughout.
@@ -898,7 +929,7 @@ void Search(U workers, U n, U width=40) {
                 xz[2*i+1] = c.sz[i];
             }
             const auto swap = ns::LimitedStep(step.data(),xz.data(),n,env.angleTable,threshold);
-            if (width==1)
+            if (width==1 || width==79)
                 Check(iterations==1 && sequence.empty() && swap.a==swap.b,"distant rank has no eligible limited swap");
             else
                 Check(iterations==1 && sequence.size()==1 && sequence.front()==((swap.a<<16)|swap.b),
@@ -1269,6 +1300,47 @@ void Limited(ntw_pool& pool, U n, bool changed, bool repeat = false, bool coldSt
     }
     qs::End();
     qs::limited = false;
+}
+// First R2 after 51A530: no selected man, two tagged officers in the rank.
+void OfficerRows(ntw_pool& pool,U workers,U n,bool stale,bool tail) {
+    Fixture stock,live;
+    for (auto* f:{&stock,&live}) {
+        f->Init(n,false);
+        for (U k=0;k<9;++k) {
+            Put<U>(f->m.men[k],0,NativeAddress(k<3 ? 0x134841C : 0x13477F8));
+            if (k<3) Put<U>(f->m.men[k],0x66C,0x57460000+k);
+        }
+    }
+    U army[0x1B0/4]{},unit=Addr(live.m.unit);
+    army[0xF0/4]=1; army[0xF4/4]=Addr(&unit);
+    qs::limited=true;
+    sm::stageRows=true;
+    SetUnitPredicate(tail);
+    as::StageLists lists(true);
+    DumpResult before,after;
+    uint64_t elapsed[2]{};
+    for (U pass:{0u,1u}) {
+        const auto used=sm::compactWords[sm::OfficerUsed].load(),miss=sm::compactWords[sm::OfficerMiss].load();
+        auto& f=pass ? live : stock;
+        unit=Addr(f.m.unit);
+        sm::compact=pass!=0;
+        qs::BeginBatch(Addr(army),&ntw_pool_dispatch,Addr(&pool));
+        Check(qs::count==1 && qs::jobs[0].active && qs::jobs[0].tagged==bool(pass),
+            "first unselected R2 with nine anchored members uses officer projection only when enabled");
+        if (stale) Put<U>(f.m.men[2],0x66C,0x57460000);
+        qs::command=Addr(f.m.cmdObj);
+        const auto fallback=sm::projection[sm::RowOverlay].load();
+        elapsed[pass]=f.Run(Addr(phases::code+phases::r2Offset),pass ? after : before,true);
+        Check(pass ? sm::compactWords[sm::OfficerUsed]==used+!stale && sm::compactWords[sm::OfficerMiss]==miss+stale :
+            sm::projection[sm::RowOverlay]==fallback+1,"previous overlay refusal, exact worker use and changed-tag fallback");
+        qs::End(); sm::End();
+    }
+    const auto diff=Diff(before,after);
+    Check(diff.empty(),diff.c_str());
+    printf("officer workers=%u n=%u stale=%u tail=%u owner_us=%llu projected_us=%llu\n",
+        workers,n,stale,tail,sm::Micros(elapsed[0]),sm::Micros(elapsed[1]));
+    SetUnitPredicate(0);
+    qs::limited=false;
 }
 // Compare the previous two work lists and the unit batch on the same mapped
 // 581AE0s. Include the worker barrier, exclude building fixtures and snapshots.
@@ -2006,8 +2078,9 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
         const auto diff=Diff(a,b);
         Check(diff.empty(),diff.c_str());
     }
-    printf("settled workers=%u men=%u inline=%u stale=%u used=%u baseline_us=%llu batch_us=%llu owner_us=%llu\n",
-        workers,n,U(callerOnly),U(stale),sm::cost.published,sm::Micros(reference),sm::Micros(barrier-start),sm::Micros(owner));
+    printf("settled workers=%u men=%u inline=%u stale=%u used=%u baseline_us=%llu batch_us=%llu owner_us=%llu compact=%u lanes=%u\n",
+        workers,n,U(callerOnly),U(stale),sm::cost.published,sm::Micros(reference),sm::Micros(barrier-start),sm::Micros(owner),
+        U(sm::compact),kntwr_army_settled::batch->lanes);
     const U hits=stale ? 0 : expected;
     Check(sm::issueWords[sm::UnitPublished]==used+(hits==16 ? 12 : U(hits!=0)) &&
           sm::issueWords[sm::SurfacePublished]==surfaces+(hits!=0) &&
@@ -2016,7 +2089,74 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
     Check(sm::cost.published==(stale ? 0u : expected),"only pristine solves published");
     as::EndSettled(); sm::End(); sm::settled=false;
 }
-void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limits=false) {
+// Execute the installed 810C9C call with 555EA0's exact three stack
+// arguments. Restore the caller before the full new-order fixture runs.
+void CursorBurst(U workers) {
+    using Call=U* (__fastcall*)(U,U,U*,U,U);
+    auto* entry=reinterpret_cast<uint8_t*>(NativeAddress(0x810C90));
+    constexpr uint8_t pushArgs[]={0xff,0x74,0x24,12,0xff,0x74,0x24,12,0xff,0x74,0x24,12};
+    constexpr uint8_t ret[]={0xc2,12,0};
+    uint8_t original[20];
+    memcpy(original,entry,sizeof original);
+    memcpy(entry,pushArgs,sizeof pushArgs);
+    memcpy(entry+17,ret,sizeof ret);
+    FlushInstructionCache(GetCurrentProcess(),entry,sizeof original);
+    const Call native=reinterpret_cast<Call>(NativeAddress(0x555EA0)),routed=reinterpret_cast<Call>(entry);
+    g_cmdTickOwner=GetCurrentThreadId(); g_cmdEpochMask=kCmdRouted;
+    constexpr U units=96,n=790;
+    struct Row { U form[8],roster[n]; uint8_t node[0x94],men[n][0x54]; };
+    std::vector<Row> rows(units);
+    for (U j=0;j<units;++j) {
+        auto& r=rows[j];
+        r.form[6]=n; r.form[7]=Addr(r.roster);
+        Put<float>(r.node,0x84,128.75f+j); Put<float>(r.node,0x88,-4.125f);
+        Put<float>(r.node,0x8C,-13.875f); Put<float>(r.node,0x90,1.75f+j);
+        for (U i=0;i<n;++i) {
+            r.roster[i]=Addr(r.men[i]);
+            Put<float>(r.men[i],0x48,-15.f+i*0.171f);
+            Put<float>(r.men[i],0x50,2.5f+j-i*0.013f);
+        }
+    }
+    sm::insideUnit=true;
+    uint64_t digest=0xcbf29ce484222325ull;
+    auto check=[&](Row& r,bool hit) {
+        U a[2]{},b[2]{};
+        const U before=sm::compactWords[hit ? sm::CursorUsed : sm::CursorMiss];
+        Check(native(Addr(r.form),0,a,0,Addr(r.node))==a && routed(Addr(r.form),0,b,0,Addr(r.node))==b &&
+              !memcmp(a,b,sizeof a),"all member prefixes match native path cursor and return address");
+        Check(sm::compactWords[hit ? sm::CursorUsed : sm::CursorMiss]==before+1,"terminal admission and same-call fallback");
+        digest=(digest^b[1])*0x100000001b3ull;
+    };
+    auto& r=rows[0];
+    for (U i=1;i<=n;++i) { r.form[6]=i; check(r,true); }
+    Put<U>(r.node,8,Addr(rows[1].node));
+    check(r,false);
+    Put<U>(r.node,8,0);
+    sm::insideUnit=false;
+    check(r,false);
+    sm::insideUnit=true;
+    uint64_t best[2]={UINT64_MAX,UINT64_MAX};
+    U result[2][units][2]{};
+    for (U pass=0;pass<8;++pass) {
+        const auto call=pass&1 ? routed : native;
+        const auto begin=phases::Clock();
+        for (U j=0;j<units;++j) call(Addr(rows[j].form),0,result[pass&1][j],0,Addr(rows[j].node));
+        const auto elapsed=phases::Clock()-begin;
+        if (elapsed<best[pass&1]) best[pass&1]=elapsed;
+    }
+    Check(!memcmp(result[0],result[1],sizeof result[0]) && sm::compactWords[sm::CursorUsed]==n+4*units,
+          "all 96 simultaneous movement starts consume the terminal path");
+    static uint64_t expected;
+    if (!workers) expected=digest;
+    Check(digest==expected,"terminal membership digest independent of pool size");
+    printf("unit_rest cursor workers=%u 96x790 native_us=%llu routed_us=%llu digest=%016llx\n",
+           workers,sm::Micros(best[0]),sm::Micros(best[1]),digest);
+    memcpy(entry,original,sizeof original);
+    FlushInstructionCache(GetCurrentProcess(),entry,sizeof original);
+    sm::insideUnit=false;
+    g_cmdTickOwner=0; g_cmdEpochMask=0;
+}
+void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limits=false,bool approaches=false) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
         reinterpret_cast<U>(&CreateEventW), reinterpret_cast<U>(&CloseHandle),
@@ -2039,6 +2179,7 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
         Search(workers,394,394);
         Search(workers,200,1);
         Search(workers,790,1);
+        Search(workers,790,79);
         Search(workers,787,393);
         Targets(workers,1600);
         Targets(workers,2361);
@@ -2051,7 +2192,9 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
                         timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance),
                         migrate ? g_clones.entries[KNTWR_CLONE_SOLVER_617510] : 0) != 0, "private routes");
     if (migrate) {
-        if (limits) {
+        if (approaches) {
+            for (auto kind:{March::Crossing,March::Replace}) Migrate(pool,workers,kind);
+        } else if (limits) {
             // The 801-row cases intentionally run the entire native search.
             // Keep them separate from repeated tick-owner migration.
             for (auto kind:{March::Implicit,March::Crossing,March::Replace}) {
@@ -2063,9 +2206,10 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
             for (U n:{200u,790u,801u}) LazyOrders(pool,workers,n,false);
             LazyOrders(pool,workers,790,true);
         } else {
-            for (auto kind:{March::Straight,March::Implicit,March::Crossing,March::Replace}) Migrate(pool,workers,kind);
+            CursorBurst(workers);
+            for (auto kind:{March::Straight,March::Implicit}) Migrate(pool,workers,kind);
         }
-        if (!limits && workers>3) {
+        if (!limits && !approaches && workers>3) {
             // Same 16-solve stage as the baseline. Exercise both the
             // previous four lanes and a full team on the same pool.
             auto* b=kntwr_army_settled::batch;
@@ -2075,6 +2219,9 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
             Settled(pool,workers,790,false,false);
             sm::bursts=true;
             b->lanes=lanes;
+            sm::compact=b->env.compactPairs=false;
+            Settled(pool,workers,790,false,false);
+            sm::compact=b->env.compactPairs=true;
             Settled(pool,workers,790,false,false);
             Check(sm::burstWords[sm::PeakLanes]==workers+1,"all participants consumed the large batch");
         }
@@ -2151,6 +2298,11 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
         Limited(pool,790,false,true);
         Check(sm::tail[sm::SnapshotRows]==2,"ordered roster uses current-stage poses and roles");
         for (U n:{200u,790u}) {
+            OfficerRows(pool,workers,n,false,false);
+            OfficerRows(pool,workers,n,false,true);
+        }
+        OfficerRows(pool,workers,790,true,false);
+        for (U n:{200u,790u}) {
             Fixture f;
             f.Init(n,false);
             auto& m=f.m;
@@ -2208,7 +2360,8 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> file, table;
     const bool search=argc==4 && !strcmp(argv[3],"--search");
     const bool limits=argc==4 && !strcmp(argv[3],"--move-limits");
-    const bool migrate=limits || (argc==4 && !strcmp(argv[3],"--tick-digest-migrate"));
+    const bool approaches=argc==4 && !strcmp(argv[3],"--migrate-approaches");
+    const bool migrate=limits || approaches || (argc==4 && !strcmp(argv[3],"--tick-digest-migrate"));
     Check((argc==3 || search || migrate) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
           Sha256(file.data(), file.size()) == kImageSha && Sha256(table.data(), table.size()) == kTableSha &&
           MapImage(file, table), "pinned image and angle table");
@@ -2224,16 +2377,28 @@ int main(int argc, char** argv) {
     PatchJump(0x564190, reinterpret_cast<const void*>(&SideSize));
     PatchJump(0x544220, reinterpret_cast<const void*>(&MarkNearby));
     PatchJump(0x564420, reinterpret_cast<const void*>(&FirstNearby));
+    sm::compact=true;
     auto binding = CommandBinding(as::ModeMemo, true);
     binding.pathAssignments = true;
     binding.targets = binding.indexSearch = true;
     binding.queuePack = true;
     if (migrate) {
+        sm::terminalCursor=true;
+        if (!limits) {
+            auto* getter=reinterpret_cast<uint8_t*>(NativeAddress(0x816E40));
+            *getter^=1;
+            Check(as::Start(binding) && sm::compactWords[sm::CursorAuthMiss]==1 &&
+                  sm::compactWords[sm::CursorMiss]==1 && CheckCall(0x810C9C,0x555EA0),
+                  "unrecognized cursor getter leaves the call native without blocking startup");
+            Check(as::Stop(),"unrecognized cursor stop");
+            *getter^=1;
+            FlushInstructionCache(GetCurrentProcess(),getter,1);
+        }
         for (U workers:{0u,1u,3u,8u}) {
             sm::bursts=true;
             Check(as::Start(binding) && as::StartSettled(workers),"migrated owner and helper workspaces");
-            Stage(workers,false,false,true,limits);
-            Check(as::Stop(),"migrated solver stop");
+            Stage(workers,false,false,true,limits,approaches);
+            Check(as::Stop() && CheckCall(0x810C9C,0x555EA0),"migrated solver restores the cursor call");
             qs::solverRows={};
         }
         return 0;

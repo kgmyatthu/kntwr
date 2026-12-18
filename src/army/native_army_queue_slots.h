@@ -66,6 +66,8 @@ struct Job {
     ntw_solver::StepResult swap;
     U included, vector, prefix, active, requested;
     bool tail, mounted, initial, due, lazy, issued;
+    bool tagged;
+    U officers[2],officerFree;
     U original[ntw_solver::kMaxM], roles[ntw_solver::kMaxM];
     float distance;
     bool ready;
@@ -330,12 +332,91 @@ inline bool Role(U m,U vt,bool& anchor,bool& mounted) {
     }
     return true;
 }
+struct Slot { U flag,x,y,z,cell,frame; uint16_t angle; U a,b; };
+static_assert(sizeof(Slot)==36);
+inline void CopySlots(Slot* out,const nf::Slot* slots,U n) {
+    for (U i=0;i<n;++i) {
+        const auto& s=slots[i];
+        out[i]={s.flag,D(reinterpret_cast<U>(&s.x)),0,D(reinterpret_cast<U>(&s.z)),0,0,s.angle,0,0};
+    }
+}
+// 18F0200 reads the roster and slot poses, writing only its marker block.
+// 18F12EC exchanges men, then 18F1349 partitions complete rows. The slot
+// permutation must survive the solve: 18F12AF restores slot order afterwards.
+inline bool ApplyMarkers(U f,Slot* slots,ntw_solver::Entry12* rows,U n,U& first,U active,U* officers=nullptr) {
+    U marker[8]{},vector[4]={0,n,n,reinterpret_cast<U>(slots)};
+    const U move=reinterpret_cast<U (__thiscall*)(U,U*,U*)>(delta+0x18F0200)(f,vector,marker);
+    if (officers) { officers[0]=marker[0]; officers[1]=marker[1]; }
+    if (move!=1) return true;
+    for (U k=0;k<2;++k) if (marker[k]) {
+        U src=n,dst=n;
+        for (U i=0;i<n;++i) {
+            if (rows[i].man==marker[k]) src=i;
+            if (rows[i].slot==marker[k+3]) dst=i;
+        }
+        if (src==n || dst==n) return false;
+        auto& other=rows[dst].man;
+        // The first exchange may have moved a free man into an anchor's
+        // former position. 18F1336 tests the current occupant, not dst.
+        bool anchor,mounted=false;
+        if (!Role(other,D(other),anchor,mounted)) return false;
+        if (other==marker[0] || other==marker[1] || !anchor) {
+            const U tmp=other; other=rows[src].man; rows[src].man=tmp;
+        }
+    }
+    first=0;
+    for (U i=0;i<n;++i) {
+        bool anchor,mounted=false;
+        const U m=rows[i].man;
+        if (!Role(m,D(m),anchor,mounted)) return false;
+        if (anchor) {
+            const auto tmp=rows[first]; rows[first++]=rows[i]; rows[i]=tmp;
+        }
+    }
+    return first+active==n;
+}
+inline bool OfficerStep(Job& j,const U* anchors,U fixed,U free) {
+    const U n=j.roster.n;
+    Slot slots[ntw_solver::kMaxM];
+    CopySlots(slots,j.slots,n);
+    ntw_solver::Entry12 entries[ntw_solver::kMaxM];
+    for (U i=0;i<n;++i) {
+        const U m=i<fixed ? anchors[i] : i<fixed+free ? j.rows[i-fixed].man : j.roster.men[i];
+        entries[i]={m,reinterpret_cast<U>(slots+i),0};
+    }
+    if (!ApplyMarkers(j.formation,slots,entries,n,fixed,free,j.officers)) return false;
+    float xz[2*ntw_solver::kMaxM];
+    for (U i=0;i<free;++i) {
+        const auto& e=entries[fixed+i];
+        const U m=e.man;
+        j.rows[i]={m,kntwr_army_samples::F(m+0x48),kntwr_army_samples::F(m+0x50),
+                   *reinterpret_cast<const uint16_t*>(m+0x64),0};
+        xz[2*i]=kntwr_army_samples::F(e.slot+4);
+        xz[2*i+1]=kntwr_army_samples::F(e.slot+12);
+    }
+    j.swap=ntw_solver::LimitedStep(j.rows,xz,free,reinterpret_cast<float*>(delta+0x176CFF8),
+                                  kntwr_army_samples::F(delta+0x1325D48));
+    auto& left=entries[fixed+j.swap.a];
+    auto& right=entries[fixed+j.swap.b];
+    const U man=left.man; left.man=right.man; right.man=man;
+    for (U i=0;i<free;++i) entries[fixed+i].cost=j.rows[i].cost;
+    for (U i=0;i<n;++i) {
+        const auto& e=entries[i];
+        const U slot=(e.slot-reinterpret_cast<U>(slots))/sizeof(Slot);
+        j.roster.men[slot]=e.man;
+        j.rows[slot].cost=e.cost;
+    }
+    j.tagged=true; j.prefix=0; j.active=n; j.officerFree=free;
+    kntwr_army_samples::Compact(kntwr_army_samples::OfficerPrepared);
+    return true;
+}
 inline void Predict(Job& j) {
     const U n = j.roster.n;
     const U selected = *reinterpret_cast<const uint8_t*>(j.command + 0x7C) ? j.selected : UINT32_MAX;
     U anchors[ntw_solver::kMaxM], fixed = 0, free = 0, chosen = 0;
     j.requested = selected;
-    j.mounted=false;
+    j.mounted=j.tagged=false;
+    bool tagged=false;
     j.tail=kntwr_army_samples::projected && j.owner &&
         reinterpret_cast<U (__thiscall*)(U)>(delta+0x54C8B0)(j.owner);
     for (U i = 0; i < n; ++i) {
@@ -349,6 +430,7 @@ inline void Predict(Job& j) {
                 *reinterpret_cast<const uint16_t*>(m+0x64), 0};
         } else {
             if (j.tail && i==selected) return; // 537687 omits this row
+            if (vt==delta+0x134841C && D(m+0x66C)-0x57460001u<2) tagged=true;
             anchors[fixed++]=m;
         }
     }
@@ -358,6 +440,15 @@ inline void Predict(Job& j) {
         fixed=0;
     }
     if (chosen) anchors[fixed++] = chosen;
+    if (tagged && selected==UINT32_MAX && j.generator==delta+va::kGeneratorMod &&
+        kntwr_army_samples::compact && kntwr_army_samples::stageRows && kntwr_army_samples::batch &&
+        j.owner && D(j.owner+0x2C) && D(D(j.owner+0x2C)+0x1C)==2) {
+        if (j.mounted || !OfficerStep(j,anchors,fixed,free)) {
+            kntwr_army_samples::Compact(kntwr_army_samples::OfficerMiss);
+            j.active=0;
+        }
+        return;
+    }
     float xz[2*ntw_solver::kMaxM];
     for (U i = 0; i < free; ++i) {
         const auto& s = j.slots[fixed+i];
@@ -402,13 +493,31 @@ inline bool CommitPacked(U f, U vector, ntw_solver::Entry12* rows, U selected, U
             j.vector=0;
             return false;
         }
-        // These rows only copy pointers into the still-live formation's
-        // assignment vector. Its ordered roster is the lifetime authority.
-        // No sampled soldier is dereferenced or written through on this path.
-        // On an overlay-capable side only an anchored officer can trigger
-        // the geometry overlay; retain its live tag check if any exist.
+        // The ordered live roster is the lifetime authority. For a tagged
+        // overlay also check both winning tags, roles and free-row poses.
         const bool stage=kntwr_army_samples::stageRows;
-        if (stage && overlay) for (U k=0;k<n;++k) {
+        if (j.tagged) {
+            // The native scan retains the last officer of each type.
+            U tag[2]{};
+            bool same=overlay;
+            for (U k=0;k<n && same;++k) {
+                const U m=j.original[k],vt=D(m);
+                same=vt==j.roles[k];
+                if (vt==delta+0x134841C) {
+                    const U id=D(m+0x66C)-0x57460001u;
+                    if (id<2) tag[id]=m;
+                }
+            }
+            for (U k=0;k<j.officerFree && same;++k) {
+                const auto& r=j.rows[k];
+                same=D(r.man+0x48)==D(reinterpret_cast<U>(&r.x)) && D(r.man+0x50)==D(reinterpret_cast<U>(&r.z)) &&
+                     *reinterpret_cast<const uint16_t*>(r.man+0x64)==r.angle;
+            }
+            if (!same || tag[0]!=j.officers[0] || tag[1]!=j.officers[1]) {
+                sm::Compact(sm::OfficerMiss); j.vector=0; return false;
+            }
+            sm::Compact(sm::OfficerUsed);
+        } else if (stage && overlay) for (U k=0;k<n;++k) {
             if (k==j.prefix) {
                 k+=j.active;
                 if (k==n) break;
@@ -451,7 +560,7 @@ inline bool CommitLimited(U f, U vector, ntw_solver::Entry12* rows, U prefix, U 
     for (U i = 0; i < count; ++i) {
         auto& j = jobs[i];
         if (j.command != command || j.formation != f || j.vector != vector) continue;
-        if (!j.active || j.prefix != prefix || j.active != end-prefix || (_mm_getcsr() & ~63u) != j.mxcsr) return false;
+        if (!j.active || j.tagged || j.prefix != prefix || j.active != end-prefix || (_mm_getcsr() & ~63u) != j.mxcsr) return false;
         rows += prefix;
         for (U k = 0; k < j.active; ++k) {
             const auto& r = j.rows[k];
