@@ -877,7 +877,7 @@ kntwr_harness(native_effect_erase_oracle STD 20 FP strict
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_frame_phases_oracle STD 20 FP strict
   SOURCES native_frame_phases_oracle.cpp "${KNTWR_SRC}/render/native_frame_phases.cpp"
-  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" DEFINES KNTWR_FRAME_PHASE_ORACLE LIBS bcrypt advapi32)
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" DEFINES KNTWR_FRAME_PHASE_ORACLE LIBS bcrypt advapi32 d3d9 user32)
 kntwr_harness(native_cloth_stream_oracle STD 20 FP strict
   SOURCES native_cloth_stream_oracle.cpp "${KNTWR_SRC}/render/native_cloth_stream.cpp" "${KNTWR_SRC}/render/native_frame_phases.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" DEFINES KNTWR_FRAME_PHASE_ORACLE LIBS bcrypt d3d9 user32 advapi32)
@@ -1274,6 +1274,10 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --cloth-stream-reuse)
     set_tests_properties(kntwr_cloth_stream_reuse_lifecycle PROPERTIES LABELS "image;render" TIMEOUT 30)
     kntwr_note_registered(kntwr_cloth_stream_reuse_lifecycle)
+    add_test(NAME kntwr_impostor_stream_reuse_lifecycle
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --impostor-stream-reuse)
+    set_tests_properties(kntwr_impostor_stream_reuse_lifecycle PROPERTIES LABELS "image;render" TIMEOUT 30)
+    kntwr_note_registered(kntwr_impostor_stream_reuse_lifecycle)
     add_test(NAME kntwr_render_diagnostics_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --render-diagnostics)
     set_tests_properties(kntwr_render_diagnostics_lifecycle PROPERTIES LABELS "image;render;diagnostic" TIMEOUT 30)
@@ -1380,6 +1384,7 @@ else()
     kntwr_note_skipped(kntwr_weighted_render_list_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_effect_erase_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_cloth_stream_reuse_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+    kntwr_note_skipped(kntwr_impostor_stream_reuse_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_render_diagnostics_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_runtime_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_army_bounds_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")

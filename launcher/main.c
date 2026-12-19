@@ -340,6 +340,7 @@ typedef struct Options {
     BOOL no_soldier_tail;
     BOOL no_cloth_stream_reuse;
     BOOL no_effect_erase;
+    BOOL no_impostor_stream_reuse;
     BOOL soldier_tail_probe;
     BOOL no_soldier_node;
     BOOL no_soldier_search_workers;
@@ -663,6 +664,7 @@ static const struct { uint32_t bit; const wchar_t *name; const char *jname; } k_
     { KNTWR_SOLDIER_TAIL, L"soldier_tail", "soldier_tail" },
     { KNTWR_CLOTH_STREAM_REUSE, L"cloth-stream-reuse", "cloth-stream-reuse" },
     { KNTWR_EFFECT_ERASE, L"effect-erase", "effect-erase" },
+    { KNTWR_IMPOSTOR_STREAM_REUSE, L"impostor-stream-reuse", "impostor-stream-reuse" },
 };
 #define NFEATURES (sizeof k_features / sizeof k_features[0])
 
@@ -7270,6 +7272,18 @@ static BOOL write_receipt(Run *r, int exit_code)
                w[0], w[1] ? "true" : "false", w[2], w[3], w[4], ((uint64_t)w[6] << 32) | w[5], w[7]);
     } else sb_fmt(&b, ",\"installed\":null");
     sb_fmt(&b, "},\n");
+    sb_fmt(&b, "  \"impostor_stream_reuse\": {\"requested\":%s,\"have_status\":%s",
+           r->opt.mask & KNTWR_IMPOSTOR_STREAM_REUSE ? "true" : "false", r->have_status ? "true" : "false");
+    if (r->have_status) {
+        const uint32_t *w = r->last.impostor_stream_words;
+        sb_fmt(&b, ",\"version\":%u,\"installed\":%s,\"renderers\":%u,\"calls\":%u,\"reused_uploads\":%u,"
+               "\"native_fill_requests\":%u,\"unsupported_calls\":%u,\"invalidated_renderers\":%u,"
+               "\"failures\":%u,\"bytes_avoided\":%I64u,\"last_refusal\":%u,\"discards\":%u,"
+               "\"overlaps\":%u,\"unknown_writers\":%u,\"source_invalidations\":%u",
+               w[0], w[1] ? "true" : "false", w[2], w[3], w[4], w[5], w[6], w[7], w[8],
+               ((uint64_t)w[10] << 32) | w[9], w[11], w[12], w[13], w[14], w[15]);
+    } else sb_fmt(&b, ",\"installed\":null");
+    sb_fmt(&b, "},\n");
     sb_brain_stage_census(&b, r);
     if ((r->opt.mask & KNTWR_SOLDIER_TAIL) && r->have_status) {
         const uint32_t *tail = r->last.soldier_tail_words;
@@ -7896,6 +7910,10 @@ static BOOL write_receipt(Run *r, int exit_code)
             if (r->opt.mask & KNTWR_EFFECT_ERASE) {
                 sb_fmt(&b, ",\n    ");
                 sb_u32_array(&b, "effect_erase_words", s->effect_erase_words, KNTWR_EFFECT_ERASE_WORDS);
+            }
+            if (r->opt.mask & KNTWR_IMPOSTOR_STREAM_REUSE) {
+                sb_fmt(&b, ",\n    ");
+                sb_u32_array(&b, "impostor_stream_words", s->impostor_stream_words, KNTWR_IMPOSTOR_STREAM_WORDS);
             }
             sb_fmt(&b, "\n  }");
         }
@@ -9702,6 +9720,7 @@ static void usage(void)
         L"                        all also implies soldier_tail unless --no-soldier-tail or an alternate brain/formation/ai_async2 route\n"
         L"                        all implies cloth-stream-reuse unless --no-cloth-stream-reuse\n"
         L"                        all implies effect-erase unless --no-effect-erase\n"
+        L"                        all implies impostor-stream-reuse unless --no-impostor-stream-reuse\n"
         L"                        all = batch64,ai,visual,loco,collide plus their default switches (--loco-clone --loco-parallel\n"
         L"                        --loco-owned-services --loco-quiet --loco-grid --loco-grid-incremental --loco-cw-workers\n"
         L"                        --collide-contact-workers --ai-poly --ai-record-test --ai-claim-once --brain-target-cull --tick-pcore\n"
@@ -9943,6 +9962,7 @@ static void usage(void)
         L"  --no-cavalry-orbit    opt out of cavalry_orbit (default set and --features all implication)\n"
         L"  --no-cloth-stream-reuse  keep native cloth uploads for every view\n"
         L"  --no-effect-erase     keep native pointer shifts when removing effects\n"
+        L"  --no-impostor-stream-reuse  keep native impostor uploads; required with all for --render-diagnostics or KNTWR_FRAME_PHASES=1\n"
         L"  --no-soldier-tail     disable pooled quiet soldier steps at site 6 for an owner-only comparison\n"
         L"  --soldier-tail-probe  Alternate stock and two-phase stages; needs soldier_tail. Timings in receipt.\n"
         L"  --no-soldier-node     keep native melee neighbor checks in soldier_tail\n"
@@ -10182,7 +10202,7 @@ static BOOL parse_features(const wchar_t *s, uint32_t *mask)
         for (i = 0; i < NFEATURES; ++i)
             if (_wcsicmp(tok, k_features[i].name) == 0) { bit = k_features[i].bit; break; }
         if (!bit) {
-            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail,cloth-stream-reuse,effect-erase.\n", tok);
+            errsay(L"unknown --features item \"%ls\"; use all,path,formation,ballistics,ai,ai_ctrl,batch64,brain2,visual,collide,collide_lod,loco,profile,brain,grid_census,ai_census,ai_async2,army_unit_shadow,cavalry_orbit,soldier_tail,cloth-stream-reuse,effect-erase,impostor-stream-reuse.\n", tok);
             return FALSE;
         }
         if (m & bit) {
@@ -10292,6 +10312,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(name, L"--no-soldier-tail")) o->no_soldier_tail = TRUE;
         else if (!wcscmp(name, L"--no-cloth-stream-reuse")) o->no_cloth_stream_reuse = TRUE;
         else if (!wcscmp(name, L"--no-effect-erase")) o->no_effect_erase = TRUE;
+        else if (!wcscmp(name, L"--no-impostor-stream-reuse")) o->no_impostor_stream_reuse = TRUE;
         else if (!wcscmp(name, L"--soldier-tail-probe")) o->soldier_tail_probe = TRUE;
         else if (!wcscmp(name, L"--no-soldier-node")) o->no_soldier_node = TRUE;
         else if (!wcscmp(name, L"--no-soldier-search-workers")) o->no_soldier_search_workers = TRUE;
@@ -10797,9 +10818,17 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         return -1;
     }
     if ((o->mask & KNTWR_ALL) == KNTWR_ALL)
-        o->mask |= KNTWR_CLOTH_STREAM_REUSE | KNTWR_EFFECT_ERASE;
+        o->mask |= KNTWR_CLOTH_STREAM_REUSE | KNTWR_EFFECT_ERASE | KNTWR_IMPOSTOR_STREAM_REUSE;
     if (o->no_cloth_stream_reuse) o->mask &= ~KNTWR_CLOTH_STREAM_REUSE;
     if (o->no_effect_erase) o->mask &= ~KNTWR_EFFECT_ERASE;
+    if (o->no_impostor_stream_reuse) o->mask &= ~KNTWR_IMPOSTOR_STREAM_REUSE;
+    if (o->mask & KNTWR_IMPOSTOR_STREAM_REUSE) {
+        wchar_t phase[2];
+        if (o->render_diagnostics || (GetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", phase, 2) == 1 && phase[0] == L'1')) {
+            errsay(L"Render diagnostics and KNTWR_FRAME_PHASES=1 require --no-impostor-stream-reuse.\n");
+            return -1;
+        }
+    }
     if (!o->mask) {
         errsay(L"Feature opt-outs leave no enabled features.\n");
         return -1;

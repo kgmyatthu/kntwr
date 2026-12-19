@@ -81,7 +81,7 @@ static_assert(KNTWR_COLLIDE_LOD==0x400u && !(KNTWR_ALL&KNTWR_COLLIDE_LOD) &&
 static_assert(KNTWR_ALL==(KNTWR_AI_ASYNC|KNTWR_BATCH64|KNTWR_VISUAL|KNTWR_LOCO|KNTWR_COLLIDE), "KNTWR_ALL is exactly the optimization set batch64,ai,visual,loco,collide");
 static_assert(!(KNTWR_ALL&KNTWR_PROFILE) && (KNTWR_VALID_MASK&KNTWR_PROFILE), "profiling stays available only by explicit selection");
 static_assert(KNTWR_BRAIN_SLOTS==23u && KNTWR_BRAIN_FAMILIES==5u && KNTWR_BRAIN_SITE_FIRST==46u && KNTWR_BRAIN_SITES==49u && KNTWR_BRAIN_WORDS==512u, "brain profiling geometry");
-static_assert(sizeof(kntwr_status)==4*(KNTWR_EFFECT_ERASE_WORDS+
+static_assert(sizeof(kntwr_status)==4*(KNTWR_IMPOSTOR_STREAM_WORDS+KNTWR_EFFECT_ERASE_WORDS+
     KNTWR_CLOTH_STREAM_WORDS+KNTWR_ARMY_COMPACT_WORDS+KNTWR_POOL_JOIN_WORDS+KNTWR_SOLDIER_LINK_WORDS+KNTWR_LOCO_STREAM_WORDS+KNTWR_POOL_STALL_WORDS+KNTWR_ARMY_POLICY_WORDS+KNTWR_COLLIDE_PROJECTION_WORDS+KNTWR_SOLDIER_ROW_WORDS+KNTWR_ARMY_OBJECTIVE_WORDS+KNTWR_ARMY_GENERATOR_TRACE_WORDS+KNTWR_CONTACT_BATCH_WORDS+KNTWR_POOL_TAIL_WORDS+KNTWR_LOCO_MOTION_WORDS+KNTWR_ARMY_GENERATION_WORDS+KNTWR_COMBAT_STRATA_WORDS+KNTWR_SOLDIER_DETAIL_WORDS+KNTWR_ARMY_BURST_WORDS+KNTWR_SOLDIER_GATE_WORDS+KNTWR_ARMY_LAZY_WORDS+KNTWR_SOLDIER_RECOVERY_WORDS+KNTWR_ARMY_FAR_WORDS+KNTWR_SOLDIER_ORDERED_WORDS+KNTWR_ARMY_RING_WORDS+KNTWR_ARMY_DESTINATION_WORDS+KNTWR_COLLIDE_FOLD_WORDS+KNTWR_AI_SCORE_TERMS_WORDS+KNTWR_GROUP_WORDS+KNTWR_ARMY_ISSUE_WORDS+KNTWR_AI_SCORE_RUN_WORDS+KNTWR_COLLIDE_PACKET_WORDS+KNTWR_ARMY_SETTLED_WORDS+KNTWR_ARMY_COST_WORDS+KNTWR_AVOIDANCE_REFUSAL_WORDS+KNTWR_AVOIDANCE_WORDS+KNTWR_ARMY_PROJECTION_WORDS+29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS+KNTWR_LOCO_SPATIAL_WORDS+KNTWR_AI_CTRL_GEOMETRY_WORDS+KNTWR_RENDER_DIAGNOSTIC_WORDS+KNTWR_BRAIN_STAGE_WORDS+KNTWR_ARMY_REGROUP_WORDS+KNTWR_SOLDIER_TAIL_WORDS+KNTWR_UNIT_PHASE_WORDS+KNTWR_LOCO_REPLAY_PHASE_WORDS+KNTWR_QUEUE_PHASE_WORDS+KNTWR_QUEUE_PACK_WORDS+KNTWR_LOCO_STORE_WORDS+KNTWR_SOLDIER_HEAVY_WORDS+KNTWR_ARMY_QUEUE_WORDS+KNTWR_SOLDIER_NODE_WORDS+KNTWR_SOLDIER_WATCHER_WORDS+KNTWR_LOCO_TICK_PASS_WORDS+KNTWR_COLLIDE_PHASE_WORDS+KNTWR_ARMY_SAMPLE_WORDS+KNTWR_AI_CTRL_SCORE_WORDS+KNTWR_COLLIDE_EFFECT_WORDS+KNTWR_LOCO_FUSION_WORDS+KNTWR_COLLIDE_PIPELINE_WORDS+KNTWR_LOCO_REPEAT_WORDS+KNTWR_COLLIDE_TAIL_WORDS+KNTWR_LOCO_GRID_REASON_WORDS+KNTWR_COLLIDE_ORDER_WORDS+KNTWR_SOLDIER_BATCH_WORDS+KNTWR_ARMY_TAIL_WORDS+KNTWR_TICK_REMAINDER_WORDS+KNTWR_LOCO_GRID_MAP_WORDS+KNTWR_SOLDIER_COMPACT_WORDS+KNTWR_LOCO_TAIL_WORDS+KNTWR_LOCO_STALL_WORDS+KNTWR_SOLDIER_MELEE_WORDS+KNTWR_ARMY_CORRIDOR_WORDS+KNTWR_SOLDIER_PATH_WORDS+KNTWR_AVOIDANCE_TRACKER_WORDS+KNTWR_COLLIDE_STALL_WORDS+KNTWR_LOCO_CLOCK_WORDS+KNTWR_SOLDIER_BURST_WORDS+KNTWR_LOCO_WORST_WORDS+KNTWR_POOL_BUSY_WORDS+KNTWR_PLANNER_TAIL_WORDS+KNTWR_COLLIDE_WORST_WORDS+KNTWR_SOLDIER_WINDOW_WORDS+KNTWR_LOCO_STEADY_WORDS+KNTWR_LOCO_GROUND_WORDS)+sizeof(kntwr_grid_census_status), "status ABI preserves all existing words");
 static_assert(KNTWR_AI_SLICE_BUDGET_WORDS==8u && offsetof(kntwr_status,ai_slice_budget_words)==offsetof(kntwr_status,ai_ctrl_words)+16*sizeof(uint32_t), "slice budget words retain their shipped offset");
 static_assert(offsetof(kntwr_status,ai_park_words)==offsetof(kntwr_status,ai_slice_budget_words)+KNTWR_AI_SLICE_BUDGET_WORDS*sizeof(uint32_t) &&
@@ -261,7 +261,10 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,pool_join_words)+KNTWR_POOL_JOIN_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_compact_words) &&
               offsetof(kntwr_status,army_compact_words)+KNTWR_ARMY_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,cloth_stream_words) &&
               offsetof(kntwr_status,cloth_stream_words)+KNTWR_CLOTH_STREAM_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,effect_erase_words) &&
-              offsetof(kntwr_status,effect_erase_words)+KNTWR_EFFECT_ERASE_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,effect_erase_words)+KNTWR_EFFECT_ERASE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,impostor_stream_words) &&
+              offsetof(kntwr_status,impostor_stream_words)+KNTWR_IMPOSTOR_STREAM_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              KNTWR_IMPOSTOR_STREAM_WORDS==16u && KNTWR_IMPOSTOR_STREAM_REUSE==0x01000000u &&
+              (KNTWR_VALID_MASK&KNTWR_IMPOSTOR_STREAM_REUSE) && !(KNTWR_ALL&KNTWR_IMPOSTOR_STREAM_REUSE) &&
               KNTWR_EFFECT_ERASE_WORDS==8u && KNTWR_ABI==3u &&
               KNTWR_BRAIN_STAGE_WORDS==71u &&
               sizeof(((kntwr_status*)nullptr)->loco_spatial_words)==24u*sizeof(uint32_t) &&
@@ -4746,22 +4749,30 @@ static bool SyncDrainInFlight(kntwr_stop_fn stop,volatile kntwr_status* state,ui
     return entered && draining && !syncGuardErrors && resumed && (nextModel || (stopping && ending.result==0));
 }
 
-static int RenderHookFixture(bool erase,bool rollback,kntwr_start_fn start,kntwr_stop_fn stop,
+static int RenderHookFixture(U feature,bool rollback,kntwr_start_fn start,kntwr_stop_fn stop,
                               volatile kntwr_status* state,kntwr_config config) {
     auto* snapshot=static_cast<kntwr_status*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(kntwr_status)));
     if(!snapshot) return 1;
-    const U feature=erase ? KNTWR_EFFECT_ERASE : KNTWR_CLOTH_STREAM_REUSE;
-    const U* words=erase ? snapshot->effect_erase_words : snapshot->cloth_stream_words;
-    const U last=(erase ? KNTWR_EFFECT_ERASE_WORDS : KNTWR_CLOTH_STREAM_WORDS)-1;
-    const U call=erase ? 0x124B241 : 0x1194117;
+    const bool erase=feature==KNTWR_EFFECT_ERASE, impostor=feature==KNTWR_IMPOSTOR_STREAM_REUSE;
+    const U* words=impostor ? snapshot->impostor_stream_words : erase ? snapshot->effect_erase_words : snapshot->cloth_stream_words;
+    const U last=impostor ? 11 : (erase ? KNTWR_EFFECT_ERASE_WORDS : KNTWR_CLOTH_STREAM_WORDS)-1;
+    const U call=impostor ? 0x1425ef8 : erase ? 0x124B241 : 0x1194117;
     uint8_t stock[6],tick[8];
     memcpy(stock,At(call),sizeof stock);
     memcpy(tick,At(0x57DF40),sizeof tick);
     root[0x2829c]=1;
     config.enabled_mask=feature;
     if(!erase) {
-        Check(start(&config)==1,"cloth reuse needs a selected main thread");
+        Check(start(&config)==1,"stream reuse needs a selected main thread");
         config.main_thread_id=GetCurrentThreadId();
+    }
+    if(impostor) {
+        Check(SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",L"1") && start(&config)==1,
+              "frame phase tracing excludes impostor reuse");
+        Check(SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",L"0")!=0,"disable frame phase tracing");
+        config.scheduling_flags=KNTWR_RENDER_DIAGNOSTICS;
+        Check(start(&config)==1,"render diagnostics exclude impostor reuse");
+        config.scheduling_flags=0;
     }
     if(rollback) {
         config.enabled_mask|=KNTWR_BATCH64;
@@ -4773,9 +4784,11 @@ static int RenderHookFixture(bool erase,bool rollback,kntwr_start_fn start,kntwr
               !memcmp(stock,At(call),sizeof stock) && *batch==foreign,"later activation failure rolls back the render hook only");
         Check(stop(nullptr)==0 && Replace(batch,original),"rolled-back render hook has drained");
     } else {
-        for(U mask:{feature,KNTWR_BATCH64,feature}) {
+        const U masks[]={feature,KNTWR_BATCH64,feature,feature|KNTWR_CLOTH_STREAM_REUSE,KNTWR_CLOTH_STREAM_REUSE,feature};
+        for(U i=0;i<(impostor ? _countof(masks) : 3u);++i) {
+            const U mask=masks[i];
             config.enabled_mask=mask;
-            const bool on=mask==feature;
+            const bool on=(mask&feature)!=0;
             Check(start(&config)==0,"render hook lifecycle start");
             const ULONGLONG end=GetTickCount64()+3000;
             while(GetTickCount64()<end) {
@@ -4794,11 +4807,17 @@ static int RenderHookFixture(bool erase,bool rollback,kntwr_start_fn start,kntwr
                 const U expected[KNTWR_EFFECT_ERASE_WORDS]={U(on),U(on)};
                 Check(!memcmp(words,expected,sizeof expected),"effect erase starts with fresh counters or a cleared status row");
             }
+            if(impostor) {
+                const U expected[KNTWR_IMPOSTOR_STREAM_WORDS]={U(on),U(on)};
+                Check(!memcmp(words,expected,sizeof expected) &&
+                      snapshot->cloth_stream_words[1]==U((mask&KNTWR_CLOTH_STREAM_REUSE)!=0),
+                      "impostor counters reset and cloth installation follows its own bit");
+            }
             Check(stop(nullptr)==0 && ReadState(state,*snapshot) && snapshot->phase==KNTWR_STOPPED &&
                   words[0]==U(on) && !words[1] && !memcmp(stock,At(call),sizeof stock),"stop restores native bytes and publishes removal");
             if(failures) break;
         }
-        const uint8_t foreign=0x90;
+        const uint8_t foreign=stock[0]^1;
         Check(CavalryPatchBytes(call,&foreign,1),"contest the render hook site");
         Check(start(&config)==0 && CavalryWaitFailed(state,*snapshot) && snapshot->error==kSlotConflict &&
               !snapshot->active_mask && !words[1] && words[last] && words[last]==snapshot->error_detail &&
@@ -10402,13 +10421,16 @@ int main(int argc,char** argv) {
         return VisualBusyFixture(argv[3]+14,start,stop,state,config);
     }
     if(child && (!strcmp(argv[3],"--cloth-stream-reuse") || !strcmp(argv[3],"--cloth-stream-rollback") ||
+                 !strcmp(argv[3],"--impostor-stream-reuse") || !strcmp(argv[3],"--impostor-stream-rollback") ||
                  !strcmp(argv[3],"--effect-erase") || !strcmp(argv[3],"--effect-erase-rollback"))) {
         const bool erase=!strcmp(argv[3],"--effect-erase") || !strcmp(argv[3],"--effect-erase-rollback");
-        const char* rollback=erase ? "--effect-erase-rollback" : "--cloth-stream-rollback";
+        const bool impostor=!strcmp(argv[3],"--impostor-stream-reuse") || !strcmp(argv[3],"--impostor-stream-rollback");
+        const char* rollback=impostor ? "--impostor-stream-rollback" : erase ? "--effect-erase-rollback" : "--cloth-stream-rollback";
         const bool rollingBack=!strcmp(argv[3],rollback);
         if(!rollingBack) Check(RunChild(argv[1],argv[2],rollback),"render hook activation rollback");
         BindOwnedImage(import);
-        return RenderHookFixture(erase,rollingBack,start,stop,state,config);
+        const U feature=impostor ? KNTWR_IMPOSTOR_STREAM_REUSE : erase ? KNTWR_EFFECT_ERASE : KNTWR_CLOTH_STREAM_REUSE;
+        return RenderHookFixture(feature,rollingBack,start,stop,state,config);
     }
     if(child && !strncmp(argv[3],"--avoidance-",12)) {
         BindOwnedImage(import);

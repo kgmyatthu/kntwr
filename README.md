@@ -114,6 +114,29 @@ Same automatic 120,253-man replay, settings and machine, ticks 1002–1250. Mean
 runs, and control vs candidate end records were identical over 1,279 common records. One candidate frame took
 141.3 ms, so outliers remain; the 13 ms average target is not met.
 
+### Frame checkpoint: impostor upload reuse
+
+With `VISUAL` or `--features all`, KNTWR reuses identical impostor vertex uploads by default within a single frame,
+never across frames. Changed source data, a buffer discard, an overlapping write, an uncertain buffer lifetime or
+an unknown writer sends the upload back to the native path. Native indices, draw order and rendering workload stay
+the same. The receipt counts uses, fallbacks and bytes. Frame and render diagnostics are incompatible with reuse:
+pass `--no-impostor-stream-reuse` to turn it off. The phase capture helper already passes this flag.
+
+| Run order | Mean, reuse off | Mean, reuse on | p95, reuse off | p95, reuse on |
+|---|---|---|---|---|
+| off → on | 27.64 ms | 26.96 ms | 35.86 ms | 34.79 ms |
+| on → off | 27.04 ms | 26.74 ms | 34.45 ms | 33.79 ms |
+
+On one build and machine, the fixed 120,253-man replay (ticks 1002–1250) averaged 27.34 → 26.85 ms across run
+means (1.78% lower). The first pair's maximum rose from 42.47 to 61.28 ms. Outliers remain and the 13 ms target
+is unmet. Do not add this gain to earlier checkpoints.
+
+All six 180-second captures exited normally (code 0) with no observed native failures. In a separate comparison,
+end-of-tick digests matched for all 1,294 common records through tick 1295; unequal log lengths alone caused
+comparison exit code 2. Hardware checks found identical vertex and index buffer bytes and unchanged draws even
+when buffers wrapped differently, including batches above 16,384 quads. Six focused CTest cases and three script
+self-checks passed. This is not full release qualification or proof of determinism across battles or machines.
+
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
 required release hook resident, including after an interrupted world load. Even a refused Stop disables new private

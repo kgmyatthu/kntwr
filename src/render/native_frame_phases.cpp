@@ -15,6 +15,8 @@ const GUID Provider = {0xa9fd22a1,0x66ce,0x4a2b,{0x84,0xe4,0x9f,0x37,0xb8,0x4c,0
 const EVENT_DESCRIPTOR Completion = {1,1,0,4,0,0,1};
 const EVENT_DESCRIPTOR BatchSummary = {2,1,0,4,0,0,1};
 const EVENT_DESCRIPTOR UploadSummary = {3,1,0,4,0,0,1};
+const EVENT_DESCRIPTOR ReuseSummary = {4,1,0,4,0,0,1};
+const EVENT_DESCRIPTOR WriterSummary = {5,1,0,4,0,0,1};
 struct Record {
     U version, phase, tid, sequence;
     LARGE_INTEGER begin, end;
@@ -55,7 +57,7 @@ constexpr U Unknown = UINT32_MAX;
 constexpr U CountFault = 1, Unfinished = 2, Capacity = 4, Ambiguous = 8;
 struct Scope {
     Scope* parent;
-    U phase, view, depth, table;
+    U phase, view, depth, table, viewObject;
     bool valid;
     int64_t nestedTicks;
     const U* counter; // Non-null only across a matched begin/end in this Submission.
@@ -104,6 +106,155 @@ struct Witness {
 };
 Witness* witness;
 constexpr U Validation = 4, Outside = 8;
+
+// ID4 is passive. Production shares the native lifetime checks but never
+// samples, allocates diagnostic storage or emits rows.
+struct ReuseRecord {
+    U version, tid, sequence, flags;
+    LARGE_INTEGER begin, end;
+    U period, ordinal, calls, first, repeats, equal, different, unknown, strict, disjoint;
+    U overlap, discard, lifecycle, binding, writer, failure, capacity, scope;
+    U locks, unlocks, successful, meshes, scratchUsed, reserved;
+    uint64_t bytes, repeatBytes, equalBytes, strictBytes, disjointBytes, differentBytes, unknownBytes, scratchCapacity;
+};
+static_assert(sizeof(ReuseRecord) == 192 && offsetof(ReuseRecord,period) == 32 &&
+              offsetof(ReuseRecord,bytes) == 128 && offsetof(ReuseRecord,scratchCapacity) == 184);
+// ID5 counts (intervening +2C attempt, first reference) associations, not
+// device traffic. Commit each association only at that mesh's next pre-fill.
+struct WriterKey {
+    U lockSite, writerSite, target, meshVT, providerVT;
+};
+struct WriterCounts {
+    U calls, writerCalls, completed, unproven, discard, overlap, lifecycle, cursor;
+    U failed, unknown, affected, reserved;
+    uint64_t bytes, completedBytes;
+};
+struct WriterRecord {
+    U version, tid, sequence, flags;
+    LARGE_INTEGER begin, end;
+    U ordinal, index, count;
+    WriterKey key;
+    WriterCounts totals;
+};
+static_assert(sizeof(WriterRecord) == 128 && offsetof(WriterRecord,key) == 44 &&
+              offsetof(WriterRecord,totals) == 64 && offsetof(WriterCounts,bytes) == 48);
+constexpr U WriterLimit = 64, Unresolved = 1, OverflowKey = 2, BadInterval = 4, Mixed = 8;
+constexpr U Sample = 1, Period = 16, Scratch = 16*1024*1024;
+enum Rejection : U { Overlap=1, Discard=2, Lifetime=4, Binding=8, Writer=16, Failure=32, Full=64, ScopeLoss=128 };
+struct Identity {
+    U mesh, group, source, count, capacity, length, maxQuads, descriptor, vb, ib, stream, ring;
+};
+struct Span {
+    U resource, pages, page, size, offset, bytes, cursor;
+};
+struct IndexSpan {
+    U wrapper, resource, offset, capacity;
+};
+struct Reference {
+    Identity key;
+    Span span;
+    IndexSpan indices;
+    U snapshot, rejected, generation, attemptReasons;
+    bool intervened, associated;
+    uint64_t pending;
+};
+struct Fill {
+    Scope* scope;
+    Reference* ref;
+    Identity key;
+    Span span;
+    U rejected;
+    bool repeat, intervened, exact, different, copied, uploaded, bound, indexed, drew;
+};
+struct Auxiliary {
+    U mesh, stream, vb, source, vertices;
+};
+struct Attempt {
+    U ring, bytes, output, map;
+    Auxiliary aux;
+    Span span;
+    bool recognized, locked, wrote, unlocking;
+    const U *stack, *callback;
+    WriterKey key;
+    U callbacks;
+    bool mixed, returned;
+};
+struct Reuse {
+    ReuseRecord row;
+    U manager, groups, count, owner, ordinal, view, generations, rangeCount, taskCount;
+    bool published, generating, dispatched, needsDispatch;
+    LONG epoch;
+    Fill fill;
+    Attempt attempt;
+    Reference refs[128];
+};
+struct Samples {
+    U writerCount;
+    WriterRecord writers[WriterLimit];
+    WriterCounts pending[128][WriterLimit]; // Initialized lazily via Reference::pending.
+    uint8_t scratch[Scratch];
+};
+Reuse* reuse;
+Samples* samples;
+Reuse guard;
+U guardTable, hits, nativeFailures;
+uint64_t avoided;
+volatile LONG production;
+volatile LONG receiptSequence;
+volatile U receipt[ReuseWords] = {1};
+bool Production() { return reuse == &guard; }
+void PublishReuse() {
+    const auto& r = guard.row;
+    InterlockedIncrement(&receiptSequence);
+    // Commit once per outer Renderer. Calls counts actual true-vfill
+    // requests; unsupported excludes the first full copy of each mesh.
+    receipt[ReuseRenderers] = receipt[ReuseRenderers]+1;
+    receipt[ReuseCalls] = receipt[ReuseCalls]+r.calls;
+    receipt[ReuseHits] = receipt[ReuseHits]+hits;
+    receipt[ReuseNativeFills] = receipt[ReuseNativeFills]+r.calls-hits;
+    receipt[ReuseUnsupported] = receipt[ReuseUnsupported]+r.calls-hits-r.first;
+    receipt[ReuseInvalidated] = receipt[ReuseInvalidated]+!!(r.calls && (r.flags || r.binding || r.overlap ||
+        r.discard || r.lifecycle || r.writer || r.failure || r.scope || r.capacity));
+    receipt[ReuseFailures] = receipt[ReuseFailures]+nativeFailures;
+    const uint64_t bytes = (uint64_t(receipt[ReuseBytesHi])<<32) + receipt[ReuseBytesLo] + avoided;
+    receipt[ReuseBytesLo] = U(bytes);
+    receipt[ReuseBytesHi] = U(bytes>>32);
+    receipt[ReuseDiscards] = receipt[ReuseDiscards]+r.discard;
+    receipt[ReuseOverlaps] = receipt[ReuseOverlaps]+r.overlap;
+    receipt[ReuseUnknownWriters] = receipt[ReuseUnknownWriters]+r.writer;
+    receipt[ReuseSourceInvalidations] = receipt[ReuseSourceInvalidations]+(r.calls ? r.scope : 0);
+    InterlockedIncrement(&receiptSequence);
+}
+// Worker probes never touch the main-thread witness, including across Stop.
+volatile LONG armed, foreignEpoch;
+void CloseFill();
+void FinishReuse(const Record& r, bool emit);
+void RefuseScope() {
+    auto& r = reuse->row;
+    r.flags |= Outside;
+    ++r.scope;
+}
+void OpenReuse() {
+    auto& t = *reuse;
+    t.row = {};
+    t.row.version = 1;
+    t.row.tid = mainThread;
+    t.row.period = Period;
+    t.row.ordinal = ++t.ordinal;
+    if (samples) {
+        t.row.scratchCapacity = Scratch;
+        if (!(t.ordinal % Period)) t.row.flags = Sample;
+        samples->writerCount = 0;
+    } else {
+        hits = nativeFailures = 0;
+        avoided = 0;
+    }
+    t.view = t.generations = 0;
+    t.generating = false;
+    if (!t.published || t.epoch != foreignEpoch) RefuseScope();
+    t.published = false;
+    InterlockedExchange(&armed,1);
+}
 void OpenUploads(U phase) {
     auto& w = *witness;
     if (++w.epoch == 0) {
@@ -141,7 +292,8 @@ void Open(Scope& scope, const Record& r) {
     scope.counter = nullptr;
     if (!current) {
         used = failures = failedFlags = 0;
-        OpenUploads(r.phase);
+        if (witness) OpenUploads(r.phase);
+        if (reuse && r.phase == Renderer) OpenReuse();
     }
     scope.depth = current ? current->depth+1 : 0;
     scope.valid = r.phase == Renderer ? !current :
@@ -169,23 +321,36 @@ void Flush(const Record& r) {
     }
 }
 void Complete(Record& r, bool abnormal) {
-    QueryPerformanceCounter(&r.end);
+    if (!Production()) QueryPerformanceCounter(&r.end);
     const bool scoped = r.phase == Renderer || r.phase == Submission;
     if (scoped) {
+        if (reuse && reuse->fill.scope == current) {
+            reuse->row.flags |= Unfinished;
+            CloseFill();
+        }
         if (current->counter) Fail(Unfinished);
-        if (abnormal) failedFlags |= Unfinished;
+        if (abnormal) {
+            failedFlags |= Unfinished;
+            if (Production()) ++nativeFailures;
+        }
         current = current->parent;
         // An inner queue has a different native draw counter. Remove its whole
         // interval from the suspended parent batch so their typed sums are disjoint.
-        if (current && current->counter) current->nestedTicks += r.end.QuadPart-r.begin.QuadPart;
+        if (!Production() && current && current->counter) current->nestedTicks += r.end.QuadPart-r.begin.QuadPart;
+    }
+    if (Production()) {
+        if (r.phase == Renderer && !current) FinishReuse(r,false);
+        return;
     }
     if (!Enabled()) {
+        if (reuse && r.phase == Renderer && !current) FinishReuse(r,false);
         if (scoped && current) failedFlags |= Ambiguous;
         return;
     }
     if (abnormal) r.flags |= 2;
     Emit(Completion,r);
     if (scoped && !current) { Flush(r); FlushUploads(r); }
+    if (reuse && r.phase == Renderer && !current) FinishReuse(r,true);
 }
 // On exception the normal return envelope is bypassed. Leave the unwind's FP
 // state and LastError alone, even if EventWrite itself uses the FP registers.
@@ -207,6 +372,721 @@ __declspec(noinline) void CompleteAbnormal(Record& r) {
 U Word(U address) { return *reinterpret_cast<const volatile U*>(address); }
 bool Range(U address, U bytes) {
     return address >= 0x10000 && !(address & 3) && bytes <= UINT32_MAX - address;
+}
+U At(U va) { return image+va-Base; }
+void Reject(U reasons) {
+    auto& r = reuse->row;
+    if (reasons & Overlap) ++r.overlap;
+    if (reasons & Discard) ++r.discard;
+    if (reasons & Lifetime) ++r.lifecycle;
+    if (reasons & Binding) ++r.binding;
+    if (reasons & Writer) ++r.writer;
+    if (reasons & Failure) ++r.failure;
+    if (reasons & Full) { ++r.capacity; r.flags |= Capacity; }
+    if (reasons & ScopeLoss) ++r.scope;
+}
+void Publication(Record& r, const U* s) {
+    auto& t = *reuse;
+    t.published = false;
+    if (current) { RefuseScope(); return; }
+    t.owner = t.manager = 0;
+    if (r.flags || s[11] != At(0x76f8e6) || !s[0]) return;
+    __try {
+        t.owner = s[0]; // EDI at the owner's +64 call, after both producer paths.
+        t.manager = s[6];
+        if (!Range(t.manager,t.taskCount+4) || Word(t.manager) != At(0x1425e94)) return;
+        if (Production()) r.count1 = Word(t.manager+0x80);
+        if (!r.count1 || r.count1 > 4096) return;
+        t.groups = Word(t.manager+0x84);
+        t.count = r.count1;
+        t.published = Range(t.groups,t.count*4) && Word(t.manager+0x80) == t.count;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+}
+bool Source(const Identity& k) {
+    const U m = k.mesh, g = k.group;
+    return Range(m,0x4b4) && Word(m) == At(0x1425c14) && Word(m+0x10) == 0x87 &&
+        Word(m+0x4ac) == At(0x1425bf0) && Word(m+0x4b0) == m &&
+        Word(m+0x5c) == g+12 && Range(g,28) && Word(g) == m && !Word(g+8) &&
+        Word(g+16) == k.capacity && Word(g+20) == k.length && Word(g+24) == k.source &&
+        k.length <= k.capacity && k.count <= k.length/4 && k.count <= k.maxQuads &&
+        Word(m+0x50) == k.maxQuads && k.maxQuads <= Unknown/6 &&
+        Word(m+0x54) == k.maxQuads*4 && Word(m+0x58) == k.maxQuads*6 &&
+        Word(m+0x60) == k.count && k.count && k.count <= Unknown/256 && Range(k.source,k.count*256);
+}
+bool Published(const Identity& k) {
+    const auto& t = *reuse;
+    if (!t.generations || t.generating || current->viewObject != t.view || t.epoch != foreignEpoch ||
+        !t.owner || Word(t.manager) != At(0x1425e94) || Word(t.manager+0x80) != t.count ||
+        Word(t.manager+0x84) != t.groups || Word(t.manager+t.rangeCount) || Word(t.manager+t.taskCount)) return false;
+    for (U i=0; i<t.count; ++i) if (Word(t.groups+4*i) == k.group) return true;
+    return false;
+}
+bool Layout(const Identity& k) {
+    const U d = k.descriptor, w = k.ring;
+    return Range(d,28) && Word(d) == At(0x1407c90) && Word(d+8) == k.mesh && Word(k.mesh+12) == d &&
+        !(Word(d+24)&0xffff) && Word(d+16) == k.vb && Word(d+20) == k.ib && Range(k.ib,16) &&
+        Range(k.vb,40) && Word(k.vb+4) == 1 && Word(k.vb) == k.stream && Range(k.stream,0x1c) &&
+        Word(k.stream+8) == 64 && Word(k.stream) == w && Range(w,0x60) && Word(w) == At(0x14173c4) &&
+        Word(w+8) == 1 && (Word(w+12)&255) == 1 && !Word(w+0x20);
+}
+bool PageIdentity(U w, const Span& p) {
+    const U n = Word(w+0x44);
+    return n && n <= 50 && n <= Word(w+0x54) && p.page < n && p.size && p.size <= Unknown/n &&
+        Word(w+0x48) == p.size && Word(w+0x5c) == p.size && Word(w+0x14) == n*p.size &&
+        Word(w+0x18) == n*p.size && Word(w+0x58) == p.pages && Range(p.pages,n*4) &&
+        Range(p.resource,4) && Word(p.pages+p.page*4) == p.resource &&
+        p.bytes && p.offset <= p.size && p.bytes <= p.size-p.offset;
+}
+bool Bound(const Identity& k, const Span& p) {
+    return Layout(k) && PageIdentity(k.ring,p) && Word(k.ring+0x10) == p.resource &&
+        Word(k.ring+0x1c) == p.cursor && Word(k.stream+4) == p.offset &&
+        Word(k.stream+12) == p.bytes && Word(k.stream+16) == 1 && p.bytes == k.count*256;
+}
+// 115C06D requests D3DFMT_INDEX16. 12031A0 truncates each quad's
+// base to SI, not the vertex count: 11B0945 and 116346F retain 4*q.
+// Keep that wrap exactly as stock. Validate the whole materialized stream
+// and the original IB window, never infer a maximum q from an index value.
+bool IndexBinding(const Identity& k, IndexSpan& prior, bool first) {
+    if (!Range(k.ib,16)) return false;
+    const U wrapper = Word(k.ib);
+    if (!Range(wrapper,16) || Word(wrapper) != At(0x1417338)) return false;
+    const IndexSpan now{wrapper, Word(wrapper+8), Word(k.ib+12), Word(wrapper+12)};
+    if (!Range(now.resource,4) || uint64_t(Word(k.ib+4))*2 != now.offset ||
+        Word(k.ib+8) != uint64_t(k.count)*6 || now.offset + uint64_t(k.maxQuads)*12 > now.capacity)
+        return false;
+    if (first) prior = now;
+    return !memcmp(&prior,&now,sizeof(now));
+}
+U Preferred(U address) {
+    return address-image < imageSize ? address-image+Base : 0;
+}
+U WriterTable(U object) {
+    if (!Range(object,4)) return 0;
+    const U vt = Preferred(Word(object));
+    return (vt & 3) ? 0 : vt;
+}
+U WriterIndex(const WriterKey& key, U flags) {
+    auto& t = *samples;
+    U i = 0;
+    for (; i<t.writerCount; ++i) {
+        const auto& row = t.writers[i];
+        if (row.flags == OverflowKey || (row.flags == flags && !memcmp(&row.key,&key,sizeof(key)))) return i;
+    }
+    auto& row = t.writers[t.writerCount++];
+    row = {};
+    if (i == WriterLimit-1) row.flags = OverflowKey;
+    else { row.flags = flags; row.key = key; }
+    return i;
+}
+void AssociateWriters(bool succeeded) {
+    if (!samples) return;
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    const auto& k = a.key;
+    const U flags = a.mixed ? Mixed | Unresolved :
+        !k.lockSite || !k.writerSite || !k.target || !k.meshVT || (!k.providerVT && k.writerSite != 0x11adf51) ?
+        Unresolved : 0;
+    const bool completed = succeeded && a.returned && !a.callback;
+    U slot = Unknown;
+    for (U i=0; i<t.row.meshes; ++i) {
+        auto& ref = t.refs[i];
+        if (!ref.associated) continue;
+        ref.associated = false;
+        if (slot == Unknown) slot = WriterIndex(k,flags);
+        auto& c = samples->pending[i][slot];
+        const uint64_t bit = uint64_t(1)<<slot;
+        if (!(ref.pending & bit)) { ref.pending |= bit; c = {}; }
+        const U reasons = ref.attemptReasons;
+        ++c.calls;
+        c.writerCalls += a.callbacks;
+        c.completed += completed;
+        c.unproven += !a.recognized || !a.wrote || !a.returned || a.callback;
+        c.discard += !!(reasons & Discard);
+        c.overlap += !!(reasons & Overlap);
+        c.lifecycle += !!(reasons & Lifetime);
+        c.cursor += !!(reasons & Binding);
+        c.failed += !succeeded;
+        c.unknown += !!(flags & Unresolved);
+        c.bytes += a.span.bytes;
+        if (completed) c.completedBytes += a.span.bytes;
+    }
+}
+void CommitWriters(U mesh) {
+    auto& t = *reuse;
+    auto& mask = t.refs[mesh].pending;
+    for (U i=0; mask; ++i, mask>>=1) {
+        if (!(mask&1)) continue;
+        auto& c = samples->writers[i].totals;
+        const auto& p = samples->pending[mesh][i];
+        c.calls += p.calls;
+        c.writerCalls += p.writerCalls;
+        c.completed += p.completed;
+        c.unproven += p.unproven;
+        c.discard += p.discard;
+        c.overlap += p.overlap;
+        c.lifecycle += p.lifecycle;
+        c.cursor += p.cursor;
+        c.failed += p.failed;
+        c.unknown += p.unknown;
+        ++c.affected;
+        c.bytes += p.bytes;
+        c.completedBytes += p.completedBytes;
+    }
+}
+void Damage(U w, U resource, U reasons) {
+    auto& t = *reuse;
+    for (U i=0; i<t.row.meshes; ++i) {
+        auto& ref = t.refs[i];
+        if (ref.span.bytes && ((!w && !resource) || ref.key.ring == w || ref.span.resource == resource)) {
+            ref.rejected |= reasons;
+            if (ref.associated) ref.attemptReasons |= reasons;
+        }
+    }
+    auto& f = t.fill;
+    if (f.scope && ((!w && !resource) || f.key.ring == w || (resource && f.span.resource == resource)))
+        f.rejected |= reasons;
+}
+void AbortAttempt() {
+    auto& a = reuse->attempt;
+    Damage(a.ring,a.span.resource,Failure | Writer);
+    AssociateWriters(false);
+    a = {};
+}
+void CloseFill() {
+    auto& t = *reuse;
+    auto& f = t.fill;
+    auto& r = t.row;
+    if (!f.scope) return;
+    if (t.attempt.ring) AbortAttempt();
+    if (!f.uploaded) f.rejected |= Failure;
+    if (!f.bound || !f.indexed || !f.drew) f.rejected |= Binding;
+    if ((r.flags & (Outside|Unfinished)) || t.epoch != foreignEpoch) f.rejected |= ScopeLoss;
+    if (f.ref && ((f.uploaded && !f.repeat) || Production())) f.ref->rejected |= f.rejected;
+    if (samples && f.repeat) {
+        const uint64_t bytes = uint64_t(f.key.count)*256;
+        if (!f.copied || !f.exact) { ++r.unknown; r.unknownBytes += bytes; }
+        else if (f.different) { ++r.different; r.differentBytes += bytes; }
+        else {
+            ++r.equal; r.equalBytes += bytes;
+            if (!f.rejected) {
+                if (f.intervened) { ++r.disjoint; r.disjointBytes += bytes; }
+                else { ++r.strict; r.strictBytes += bytes; }
+            }
+        }
+    }
+    Reject(f.rejected);
+    f = {};
+}
+void FinishReuse(const Record& record, bool emit) {
+    auto& t = *reuse;
+    if (t.attempt.ring) AbortAttempt();
+    InterlockedExchange(&armed,0);
+    if (foreignEpoch != t.epoch || (failedFlags & Ambiguous)) RefuseScope();
+    if (failedFlags || t.generating || (record.flags & Unfinished)) t.row.flags |= Unfinished;
+    if (Production()) { PublishReuse(); return; }
+    t.row.begin = record.begin;
+    t.row.end = record.end;
+    if (!emit) return;
+    Emit(ReuseSummary,t.row);
+    U count = 0, index = 0;
+    for (U i=0; i<samples->writerCount; ++i) count += samples->writers[i].totals.calls != 0;
+    for (U i=0; i<samples->writerCount; ++i) {
+        auto& row = samples->writers[i];
+        if (!row.totals.calls) continue;
+        row.version = 1; row.tid = mainThread;
+        if (t.row.flags & ~Sample) row.flags |= BadInterval;
+        row.begin = record.begin; row.end = record.end;
+        row.ordinal = t.ordinal; row.index = index++; row.count = count;
+        Emit(WriterSummary,row);
+    }
+}
+void BeforeFill(const U* s) {
+    auto& t = *reuse;
+    auto& r = t.row;
+    const bool produce = Production();
+    // At 1194112 the independent IB flag, vertex fill and IB are already on
+    // the stack. At the earlier passive gate AL is the not-yet-pushed flag.
+    const U* sp = s+11;
+    if (current->table != 0x1425c14 || ((produce ? sp[1] : s[7])&255) != 1) return;
+    const U* locals = sp+(produce ? 3 : 0);
+    if (t.fill.scope) { RefuseScope(); CloseFill(); }
+    if (t.attempt.ring) AbortAttempt();
+    if (++r.calls == Unknown) r.flags |= Capacity;
+    auto& f = t.fill;
+    f.scope = current;
+    auto& k = f.key;
+    k.mesh = s[1];
+    k.descriptor = locals[10];
+    k.vb = locals[7];
+    k.ib = locals[6];
+    if (!current->valid || !current->counter || current->depth != 1 || current->phase != Submission ||
+        k.mesh != current->mesh || k.descriptor != current->descriptor) {
+        RefuseScope(); f.rejected |= ScopeLoss; return;
+    }
+    if (!Range(k.mesh,0x4b4)) { f.rejected |= Binding; return; }
+    k.count = Word(k.mesh+0x60);
+    if (!k.count || k.count > Unknown/256) { f.rejected |= Failure; return; }
+    if (produce || (r.flags & Sample)) {
+        U i = 0;
+        while (i<r.meshes && t.refs[i].key.mesh != k.mesh) ++i;
+        if (i == sizeof(t.refs)/sizeof(t.refs[0])) f.rejected |= Full;
+        else {
+            auto& ref = t.refs[i];
+            if (i == r.meshes) { ++r.meshes; ref = {}; ref.key.mesh = k.mesh; }
+            if (!ref.span.bytes) ref.snapshot = Unknown;
+            f.ref = &ref;
+            if (ref.span.bytes) {
+                // Freeze eligibility BEFORE the stock repeat advances its own ring.
+                if (samples) {
+                    ++r.repeats; r.repeatBytes += uint64_t(k.count)*256;
+                    CommitWriters(i);
+                }
+                f.repeat = true;
+                f.intervened = ref.intervened;
+                f.rejected = ref.rejected;
+            }
+        }
+    }
+    k.group = Word(k.mesh+0x5c)-12;
+    if (!Range(k.group,28) || !Range(k.vb,40)) { f.rejected |= Binding; return; }
+    k.capacity = Word(k.group+16); k.length = Word(k.group+20); k.source = Word(k.group+24);
+    k.maxQuads = Word(k.mesh+0x50);
+    k.stream = Word(k.vb);
+    if (!Range(k.stream,0x1c)) { f.rejected |= Binding; return; }
+    k.ring = Word(k.stream);
+    if (!Source(k) || !Layout(k) || locals[15] || (produce && (sp[0] != k.ib ||
+        uint64_t(k.maxQuads)*256 > Unknown || uint64_t(k.capacity)*64 > Unknown ||
+        s[6] != Word(At(0x182eb20)) || !s[6]))) { f.rejected |= Binding; return; }
+    if (!Published(k)) { f.rejected |= ScopeLoss; return; }
+    if (!f.repeat) return;
+    auto& ref = *f.ref;
+    if (ref.generation == t.generations) f.rejected |= ScopeLoss;
+    if (produce && !IndexBinding(k,ref.indices,false)) f.rejected |= Binding;
+    if (produce && (ref.key.group != k.group || ref.key.source != k.source || ref.key.count != k.count ||
+        ref.key.capacity != k.capacity || ref.key.length != k.length || ref.key.maxQuads != k.maxQuads))
+        f.rejected |= ScopeLoss;
+    if (memcmp(&ref.key,&k,sizeof(k)) || !Bound(k,ref.span) || Word(k.vb+0x24) != k.count*4)
+        f.rejected |= Binding;
+    if (produce) {
+        // The publication follows BOTH direct producers. The first listener
+        // returned from its synchronous scheduler join; a later empty listener
+        // cannot rewrite that generation. A reservation, new root or lifetime
+        // event invalidates this evidence, even if every address matches.
+        if (f.rejected || r.flags || failedFlags || admission < 0 || t.epoch != foreignEpoch ||
+            ref.generation != 1 || t.generations != 2 || t.dispatched || t.needsDispatch) return;
+        f.span = ref.span;
+        f.uploaded = true;
+        ++hits;
+        avoided += uint64_t(k.count)*256;
+        // Preserve the native capacity check, VB+24 refresh, independent IB
+        // generation, bind and draw. No synthetic allocation or cursor update.
+        *reinterpret_cast<uint8_t*>(const_cast<U*>(sp+1)) = 0;
+        return;
+    }
+    if (ref.snapshot == Unknown || ref.key.count != k.count) return;
+    f.exact = true;
+    f.different = memcmp(samples->scratch+ref.snapshot,reinterpret_cast<const void*>(k.source),k.count*256) != 0;
+}
+// Stack below PUSHAD, EFLAGS, helper return and operation is untouched stock ESP.
+enum Probe : U {
+    PreFill=2, DecideFill, RingAttempt, OtherMap, LockBegin, LockEnd, WriteVertices, UnlockBegin, UnlockEnd,
+    BindBegin, BindEnd, IndexBegin, IndexEnd, IndexResult, DrawBegin, DrawEnd, Generate, Joined,
+    DispatchRoot, Mutate, RingLife, DescriptorLife, BufferLife, DeviceLife,
+    InitialPart, InitialWhole, InstancePart, InstanceVertices, InstanceIndices, MainVertices, ExtraVertices, WriterReturned
+};
+bool Separate(U p, U bytes, U q, U size) {
+    return uint64_t(p)+bytes <= q || uint64_t(q)+size <= p;
+}
+bool LiveSource(U source, U bytes) {
+    if (!Range(source,bytes)) return false;
+    const U end = source+bytes;
+    while (source < end) {
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(reinterpret_cast<void*>(source),&m,sizeof(m)) || m.State != MEM_COMMIT ||
+            (m.Protect & PAGE_GUARD) || !(m.Protect & (PAGE_READONLY|PAGE_READWRITE|PAGE_WRITECOPY|
+                PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))) return false;
+        const U available = m.RegionSize-(source-reinterpret_cast<U>(m.BaseAddress));
+        if (available >= end-source) break;
+        source += available;
+    }
+    return true;
+}
+bool AuxiliaryLayout(const Attempt& a) {
+    const auto& x = a.aux;
+    const U m = x.mesh, s = x.stream, vt = a.key.meshVT;
+    const bool rect = vt == 0x1409080;
+    const U u = m+(rect ? 0x64 : 0x218), t = u+0x440;
+    const U providerVT = rect ? 0x140905c : 0x140c7ac;
+    return (rect || vt == 0x140c7d0) && Range(m,rect ? 0x4ac : 0x864) &&
+        Word(m) == At(vt) && a.stack[15] == At(0x11b0929) && a.stack[16] == m &&
+        a.stack[17] == t && a.stack[18] == s && a.stack[7] == x.vb &&
+        Word(t) == At(providerVT) && Word(t+4) == m && Word(At(providerVT)) == At(0x11aaee6) &&
+        Word(At(providerVT+12)) == At(rect ? 0x11696f0 : 0x116a8c0) &&
+        Word(u) == At(rect ? 0x1409048 : 0x140c614) && Word(u+0x14) == 24 &&
+        Word(Word(u)) == At(0x4e74c0) && Word(Word(m)+0x4c) == At(0x47af90) &&
+        Word(Word(m)+0x50) == At(rect ? 0x11b11d0 : 0x11b11a0) &&
+        Word(Word(m)+0x54) == At(0x461180) && Word(Word(m)+0x6c) == At(0x47af90) &&
+        Word(Word(m)+0x9c) == At(0x447880) && Word(Word(m)+0xb4) == At(0x462cb0) &&
+        Word(Word(m)+0xcc) == At(0x461180) && Word(Word(m)+0x44) == At(rect ? 0x4cdc70 : 0x5d66e0) &&
+        (rect ? Word(Word(u)+12) == At(0x116ae00) && x.vertices == 4 :
+            Word(Word(m)+0x3c) == At(0x1184070) && Word(m+0x860) == x.vertices && Word(m+0x85c) == x.source) &&
+        x.vertices && uint64_t(x.vertices)*24 == a.bytes && Range(x.vb,40) && Word(x.vb) == s &&
+        Range(s,28) && Word(s) == a.ring && Word(s+8) == 24 && Word(s+12) == a.bytes && Word(s+16) == 1 &&
+        Range(a.ring,0x60) && Word(a.ring) == At(0x14173c4) && !Word(a.ring+0x20);
+}
+bool AuxiliaryBounds(const Attempt& a) {
+    if (!AuxiliaryLayout(a) || a.callbacks != 1 || a.mixed || !Range(a.map,a.bytes)) return false;
+    const auto& x = a.aux;
+    const bool rect = a.key.meshVT == 0x1409080;
+    const U stackLow = __readfsdword(8), stackHigh = __readfsdword(4);
+    const U p = a.map, n = a.bytes;
+    // Neither the caller's pairs nor anything the native formatter can
+    // re-read may alias the WRITEONLY destination. Never read that destination.
+    if (!Separate(p,n,stackLow,stackHigh-stackLow) || !Separate(p,n,image,imageSize) ||
+        !Separate(p,n,x.mesh,rect ? 0x4ac : 0x864) || !Separate(p,n,x.vb,40) ||
+        !Separate(p,n,x.stream,28) || !Separate(p,n,a.ring,0x60) ||
+        !Separate(p,n,a.span.pages,Word(a.ring+0x44)*4) || !Separate(p,n,a.span.resource,4) ||
+        (!rect && (!Separate(p,n,x.source,n) || !Separate(x.source,n,stackLow,stackHigh-stackLow)))) return false;
+    return a.key.writerSite == 0x11b081f && a.key.target == (rect ? 0x11696f0 : 0x116a8c0) &&
+        a.key.providerVT == (rect ? 0x140905c : 0x140c7ac) &&
+        a.stack[9] == p && a.stack[10] == n && a.stack[11] == p && a.stack[12] == n &&
+        Word(x.stream+4) == a.span.offset && PageIdentity(a.ring,a.span) &&
+        Word(a.ring+0x10) == a.span.resource && Word(a.ring+0x1c) == a.span.cursor;
+}
+void BeginAttempt(const U* s, const U* sp) {
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    if (a.ring) {
+        if (a.locked || a.span.bytes) RefuseScope();
+        AbortAttempt();
+    }
+    a.ring = s[6]; a.bytes = sp[2];
+    a.stack = sp;
+    // Mesh registers/argument at the five actual +2C calls. Never attribute
+    // an arbitrary ring writer to whatever queue batch happens to be open.
+    if (t.row.meshes) {
+        U mesh = 0;
+        switch (Preferred(sp[0])) {
+        case 0x1146529: a.key.lockSite = 0x1146526; mesh = s[0]; break;
+        case 0x11ad516: a.key.lockSite = 0x11ad513; mesh = sp[12]; break;
+        case 0x11ade60: a.key.lockSite = 0x11ade5d; mesh = s[2]; break;
+        case 0x11adf0d: a.key.lockSite = 0x11adf0b; mesh = s[2]; break;
+        case 0x11b07d9: a.key.lockSite = 0x11b07d7; mesh = s[0]; break;
+        }
+        a.key.meshVT = WriterTable(mesh);
+    } else if (sp[0] == At(0x11b07d9)) a.key.lockSite = 0x11b07d7;
+    auto& f = t.fill;
+    const auto& k = f.key;
+    // +2C -> 11B07D9; 11B0760's locals/saved regs occupy 0x28 bytes.
+    a.recognized = f.scope && !f.uploaded && a.ring == k.ring && sp[0] == At(0x11b07d9) &&
+        sp[15] == At(0x11b0929) && sp[16] == k.mesh && sp[17] == k.mesh+0x4ac && sp[18] == k.stream &&
+        sp[7] == k.vb && sp[24] == At(0x11ad579) && sp[25] == k.mesh && sp[26] == k.vb &&
+        (sp[27]&255) == 1 && sp[4] == k.stream+4 && sp[3] == a.bytes && a.bytes == k.count*256 &&
+        Source(k) && Layout(k);
+    // These two single-callback writers can certify a disjoint append.
+    // They are never an impostor fill, census entry or source snapshot.
+    if (!f.scope && a.key.lockSite == 0x11b07d7 && (a.key.meshVT == 0x1409080 || a.key.meshVT == 0x140c7d0) &&
+        sp[1] == reinterpret_cast<U>(sp+11) && sp[3] == a.bytes && sp[4] == sp[18]+4 && sp[16] == s[0] &&
+        sp[18] == s[4] && sp[15] == At(0x11b0929)) {
+        auto& x = a.aux;
+        x.mesh = s[0]; x.stream = sp[18]; x.vb = sp[7];
+        if (a.key.meshVT == 0x1409080) x.vertices = 4;
+        else if (Range(x.mesh,0x864)) {
+            x.vertices = Word(x.mesh+0x860);
+            x.source = Word(x.mesh+0x85c);
+        }
+        a.recognized = AuxiliaryLayout(a);
+    }
+    if (!a.recognized) Damage(a.ring,0,Writer);
+    for (U i=0; i<t.row.meshes; ++i) {
+        auto& ref = t.refs[i];
+        if (!ref.span.bytes || ref.key.ring != a.ring) continue;
+        ref.intervened = true;
+        ref.associated = samples != nullptr;
+        ref.attemptReasons = Word(a.ring+0x1c) != ref.span.cursor ? Binding : 0;
+        ref.rejected |= ref.attemptReasons;
+    }
+}
+void BeginLock(const U* s, const U* sp) {
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    if (++t.row.locks == Unknown) t.row.flags |= Capacity;
+    if (a.ring != s[1] || a.span.bytes) {
+        RefuseScope(); Damage(0,0,Writer); AbortAttempt(); a.ring = s[1];
+    }
+    auto& p = a.span;
+    p.resource = sp[0]; p.offset = sp[1]; p.bytes = sp[2]; a.output = sp[3];
+    p.pages = Word(a.ring+0x58); p.page = s[0]; p.size = Word(a.ring+0x48);
+    const U flags = sp[4] & ~0x800u; // 1184A30 optionally adds NOSYSLOCK.
+    const bool valid = PageIdentity(a.ring,p) && a.bytes == p.bytes && s[4] == p.bytes &&
+        Word(a.ring+0x1c) == p.page*p.size+p.offset && uint64_t(p.page)*p.size+p.offset+p.bytes+31 <= Unknown &&
+        (flags == 0x1000 || (flags == 0x2000 && !p.offset)) && Range(a.output,4);
+    if (!valid) { Damage(a.ring,p.resource,Failure); a.recognized = false; }
+    else p.cursor = (p.page*p.size+p.offset+p.bytes+31)&~31u;
+    for (U i=0; i<t.row.meshes; ++i) {
+        auto& ref = t.refs[i];
+        auto& old = ref.span;
+        if (!old.bytes || (ref.key.ring != a.ring && old.resource != p.resource)) continue;
+        if (!ref.associated) ref.attemptReasons = 0;
+        ref.intervened = true;
+        ref.associated = samples != nullptr;
+        U& reasons = ref.attemptReasons;
+        if (old.resource != p.resource || old.page != p.page || old.pages != p.pages ||
+            old.size != p.size || ref.key.ring != a.ring) reasons |= Lifetime;
+        if (sp[4]&0x2000) reasons |= Discard;
+        if (old.resource == p.resource && old.offset < uint64_t(p.offset)+p.bytes && p.offset < old.offset+old.bytes)
+            reasons |= Overlap;
+        if (!a.recognized) reasons |= Writer;
+        if (old.cursor != p.page*p.size+p.offset) reasons |= Binding;
+        ref.rejected |= reasons;
+    }
+}
+void WriterGate();
+void Callback(U op, const U* s, const U* sp) {
+    auto& a = reuse->attempt;
+    if (!a.locked || !a.stack) return;
+    if (op == WriterReturned) {
+        if (a.callback && sp == a.stack+(a.key.lockSite == 0x11adf0b ? 2 : 5)) {
+            if (a.aux.mesh && a.recognized && !AuxiliaryBounds(a)) a.recognized = false;
+            a.returned = true;
+            a.callback = nullptr;
+        }
+        return;
+    }
+    // The +10 call gate saves the actual indirect target above the args.
+    const U indirect = op == InstancePart ? *sp++ : 0;
+    // The lock callee popped its four arguments. The writer takes four
+    // arguments on this same native frame (three cdecl for the memset).
+    if (sp != a.stack+(op == InstanceIndices ? 2 : 1)) return;
+    U lock, site;
+    switch (op) {
+    case InitialPart: lock = 0x1146526; site = 0x11465b9; break;
+    case InitialWhole: lock = 0x1146526; site = 0x11465ef; break;
+    case InstancePart: lock = 0x11ad513; site = 0x11ad530; break;
+    case InstanceVertices: lock = 0x11ade5d; site = 0x11adeaa; break;
+    case InstanceIndices: lock = 0x11adf0b; site = 0x11adf51; break;
+    case MainVertices: lock = 0x11b07d7; site = 0x11b081f; break;
+    default: lock = 0x11b07d7; site = 0x11b088b; break;
+    }
+    auto& k = a.key;
+    if (k.lockSite != lock) return;
+    a.callback = sp;
+    a.returned = false;
+    ++a.callbacks;
+    U target = 0x12a3320, vt = 0;
+    if (op != InstanceIndices) {
+        const U actual = op == InstancePart ? indirect : s[1];
+        vt = WriterTable(s[6]);
+        // Only undo our own vtable redirect; ESI is the loaded callee,
+        // not a fresh lookup or a guess from the owning mesh type.
+        target = actual == reinterpret_cast<U>(WriterGate) ? 0x1205f40 : Preferred(actual);
+    }
+    if (a.callbacks > 1 && (k.writerSite != site || k.target != target || k.providerVT != vt)) {
+        a.mixed = true;
+        k.writerSite = k.target = k.providerVT = 0;
+        a.recognized = false;
+        Damage(a.ring,a.span.resource,Writer);
+    } else if (!a.mixed) {
+        k.writerSite = site; k.target = target; k.providerVT = vt;
+    }
+    if (a.aux.mesh && a.recognized) {
+        a.wrote = op == MainVertices && !a.wrote && s[0] == a.aux.mesh && s[6] == a.stack[17] &&
+            !(s[8]&0x400) && !sp[0] && sp[1] == a.aux.vertices && sp[2] == reinterpret_cast<U>(a.stack+9) &&
+            !sp[3] && AuxiliaryBounds(a) && (k.meshVT == 0x1409080 || LiveSource(a.aux.source,a.bytes));
+        if (!a.wrote) a.recognized = false;
+    }
+}
+void Vertices(const U* s, const U* sp) {
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    auto& f = t.fill;
+    const auto& k = f.key;
+    // Pair is the caller's local copy of the returned pair immediately above it.
+    // Never dereference a WRITEONLY mapping or retain it in a reference.
+    // The relocated CALL now returns inside MainWriterGate. Require entry
+    // from that exact live callback frame and the pinned writer slot instead.
+    if (!a.recognized || a.aux.mesh || !a.locked || a.wrote || a.callback != sp+1 || a.key.writerSite != 0x11b081f ||
+        a.key.target != 0x1205f40 || a.key.providerVT != 0x1425bf0 || s[6] != k.mesh+0x4ac ||
+        sp[1] || sp[2] != k.count*4 || sp[4] || !Range(sp[3],16) || !Range(Word(sp[3]),a.bytes) ||
+        Word(sp[3]) != a.map || Word(sp[3]+8) != a.map || Word(sp[3]+4) != a.bytes || Word(sp[3]+12) != a.bytes ||
+        !Separate(a.map,a.bytes,k.source,a.bytes) || !Source(k) || !Bound(k,a.span)) {
+        Damage(a.ring,a.span.resource,Writer);
+        a.recognized = false;
+        return;
+    }
+    f.copied = a.wrote = true;
+    if (!samples || !f.ref) return;
+    if (f.repeat) {
+        if (f.exact && memcmp(samples->scratch+f.ref->snapshot,reinterpret_cast<const void*>(k.source),a.bytes))
+            f.different = true;
+    } else if (a.bytes <= Scratch-t.row.scratchUsed) {
+        memcpy(samples->scratch+t.row.scratchUsed,reinterpret_cast<const void*>(k.source),a.bytes);
+        f.ref->snapshot = t.row.scratchUsed;
+    } else f.rejected |= Full;
+}
+void EndUnlock(const U* s) {
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    if (!a.ring || s[1] != a.ring) return;
+    const bool success = a.unlocking && LONG(s[7]) >= 0 && a.locked && a.span.cursor &&
+        PageIdentity(a.ring,a.span) && Word(a.ring+0x10) == a.span.resource &&
+        Word(a.ring+0x1c) == a.span.cursor && !Word(a.ring+0x20);
+    // Cursor continuity is an observation about the allocator, not proof
+    // that the callback stayed inside the requested range. Never clear Writer.
+    if (success) for (U i=0; i<t.row.meshes; ++i) {
+        auto& ref = t.refs[i];
+        if (ref.span.bytes && ref.key.ring == a.ring) ref.span.cursor = a.span.cursor;
+    }
+    if (!success || !a.wrote || !a.recognized || !a.returned || a.callback) {
+        Damage(a.ring,a.span.resource,success ? Writer : Failure);
+        AssociateWriters(success);
+        a = {};
+        return;
+    }
+    auto& f = t.fill;
+    if (a.aux.mesh) {
+        AssociateWriters(true);
+        a = {};
+        return;
+    }
+    if (!Bound(f.key,a.span) || !Source(f.key)) { AbortAttempt(); return; }
+    if (!Published(f.key)) f.rejected |= ScopeLoss;
+    f.uploaded = true;
+    f.span = a.span;
+    if (samples) {
+        ++t.row.successful;
+        t.row.bytes += a.bytes;
+    }
+    AssociateWriters(true);
+    if (f.ref && !f.repeat) {
+        ++t.row.first;
+        f.ref->key = f.key;
+        f.ref->span = a.span;
+        f.ref->generation = t.generations;
+        if (samples && f.ref->snapshot != Unknown) t.row.scratchUsed += a.bytes;
+    }
+    a = {};
+}
+void ObserveReuse(const U* s) {
+    auto& t = *reuse;
+    auto& a = t.attempt;
+    auto& f = t.fill;
+    const auto& k = f.key;
+    const U* sp = s+11;
+    __try {
+        const U op = s[10];
+        if (LONG(s[7]) < 0 && (op == LockEnd || op == UnlockEnd || op == BindEnd || op == IndexResult || op == DrawEnd)) {
+            if (Production() && (f.scope || a.ring)) ++nativeFailures;
+            if (s[7] == 0x88760868 || s[7] == 0x88760869 || s[7] == 0x88760870 || s[7] == 0x88760874)
+                Damage(0,0,Lifetime | Failure); // D3D9 device lost, not reset, removed or hung.
+        }
+        switch (op) {
+        case PreFill: case DecideFill:
+            // A fetched gate can outlive Stop. These two sites have distinct
+            // native stacks; only the installed production site may edit one.
+            if ((op == DecideFill) == Production()) BeforeFill(s);
+            break;
+        case RingAttempt: BeginAttempt(s,sp); break;
+        case OtherMap: Damage(s[6],0,Writer); break;
+        case LockBegin: BeginLock(s,sp); break;
+        case LockEnd:
+            if (!a.ring || s[1] != a.ring || LONG(s[7]) < 0 || !Range(a.output,4) || !Word(a.output))
+                AbortAttempt();
+            else { a.locked = true; a.map = Word(a.output); a.output = 0; }
+            break;
+        case WriteVertices: Vertices(s,sp); break;
+        case InitialPart: case InitialWhole: case InstancePart: case InstanceVertices:
+        case InstanceIndices: case MainVertices: case ExtraVertices: case WriterReturned:
+            Callback(op,s,sp); break;
+        case UnlockBegin:
+            if (Word(s[1]) != At(0x14173c4)) break; // Also used by the dedicated cloth VB.
+            if (++t.row.unlocks == Unknown) t.row.flags |= Capacity;
+            if (a.ring != s[1] || a.unlocking || sp[0] != a.span.resource || Word(s[1]+0x20)) {
+                Damage(s[1],sp[0],Failure); break;
+            }
+            if (sp[2] != At(0x11b08b4) || (a.aux.mesh && a.recognized && !AuxiliaryBounds(a))) a.recognized = false;
+            a.unlocking = true;
+            break;
+        case UnlockEnd: EndUnlock(s); break;
+        case BindBegin:
+            if (f.scope && (!f.uploaded || f.bound || !Bound(k,f.span) || sp[1] || s[0] != k.ring ||
+                sp[2] != f.span.resource || sp[3] != f.span.offset || sp[4] != 64 ||
+                sp[11] != At(0x11946ca) || sp[12] != k.vb || sp[13] != k.ib || Word(k.vb+36) != k.count*4))
+                f.rejected |= Binding;
+            break;
+        case BindEnd:
+            if (f.scope) {
+                if (LONG(s[7]) < 0) f.rejected |= Failure;
+                else f.bound = true;
+            }
+            break;
+        case IndexBegin:
+            if (f.scope && (!f.bound || !sp[0] || !Range(Word(k.ib),12) || Word(Word(k.ib)+8) != sp[0] ||
+                Word(k.ib+8) != k.count*6)) f.rejected |= Binding;
+            break;
+        case IndexResult:
+            if (f.scope && LONG(s[7]) < 0) f.rejected |= Failure;
+            break;
+        case IndexEnd:
+            if (f.scope) {
+                if (!(s[7]&255)) f.rejected |= Failure;
+                else f.indexed = true;
+            }
+            break;
+        case DrawBegin:
+            if (f.scope && (!f.indexed || !Bound(k,f.span) || !Source(k) || !Published(k) ||
+                (Production() && f.ref && !IndexBinding(k,f.ref->indices,!f.repeat)) ||
+                sp[7] != At(0x1163485) || sp[1] != 4 || sp[2] || sp[3] || sp[4] != k.count*4 ||
+                sp[5] != Word(k.ib+4) || sp[6] != k.count*2 || Word(k.vb+36) != sp[4])) f.rejected |= Binding;
+            break;
+        case DrawEnd:
+            if (f.scope) {
+                if (LONG(s[7]) < 0) f.rejected |= Failure;
+                else f.drew = true;
+            }
+            break;
+        case Generate: {
+            // 11F3B20 saved ESI and EDI, then called 121ED40 on manager ECX.
+            const U view = sp[3];
+            if (!t.manager || t.manager != s[6]) { RefuseScope(); break; }
+            if (t.generating || f.scope || current->phase != Renderer ||
+                !Range(view,4) || !((sp[2] == At(0x1143379) && Word(view) == At(0x140b38c)) ||
+                (sp[2] == At(0x11434f9) && Word(view) == At(0x140b89c))) ||
+                (t.generations && (Word(t.manager+t.rangeCount) || Word(t.manager+t.taskCount)))) RefuseScope();
+            t.view = view; t.generating = true; t.dispatched = false;
+            t.needsDispatch = Word(t.manager+t.rangeCount) != 0;
+            break;
+        }
+        case DispatchRoot:
+            if (!t.generating || t.generations || t.dispatched || s[0] != t.manager) RefuseScope();
+            t.dispatched = true;
+            break;
+        case Joined:
+            // Normal return includes 11B5DE0's scheduler join (if nonempty)
+            // and the tail exchange of both command counters at 11FBAF0.
+            if (!t.generating || t.needsDispatch != t.dispatched ||
+                Word(t.manager+t.rangeCount) || Word(t.manager+t.taskCount)) RefuseScope();
+            ++t.generations; t.generating = false; break;
+        case Mutate: RefuseScope(); Damage(0,0,ScopeLoss); break;
+        case RingLife: Damage(s[6],0,Lifetime); break;
+        case DescriptorLife:
+            for (U i=0; i<t.row.meshes; ++i) if (t.refs[i].key.descriptor == s[6]) t.refs[i].rejected |= Lifetime;
+            if (f.scope && k.descriptor == s[6]) f.rejected |= Lifetime;
+            break;
+        case BufferLife:
+            for (U i=0; i<t.row.meshes; ++i) if (t.refs[i].key.vb == sp[2]) t.refs[i].rejected |= Lifetime;
+            if (f.scope && k.vb == sp[2]) f.rejected |= Lifetime;
+            break;
+        case DeviceLife: Damage(0,0,Lifetime); break;
+        }
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        t.row.flags |= Capacity;
+        if (Production()) ++nativeFailures;
+        if (f.scope) { f.exact = false; f.rejected |= Failure; }
+        Damage(0,0,Failure);
+    }
 }
 U ViewTable(U view) {
     if (!Range(view,4)) return UINT32_MAX;
@@ -375,6 +1255,7 @@ void Accumulate(const Scope& scope, uint64_t ticks, U attempts) {
 // PUSHAD, EFLAGS, helper return, marker, then the untouched native stack.
 // The extra pushed word at begin is consumed by the mesh acceptance call.
 void __cdecl ObserveBatch(const U* s) {
+    if (s[10] >= PreFill) { ObserveReuse(s); return; }
     Scope& scope = *current;
     const bool begin = s[10] != 0;
     if (!scope.valid) return;
@@ -397,12 +1278,20 @@ void __cdecl ObserveBatch(const U* s) {
         scope.mesh = s[1];
         scope.descriptor = s[4];
         scope.counter = counter;
+        if (Production()) return;
         scope.attempts = *counter;
         scope.nestedTicks = 0;
         scope.flags = 0;
         scope.work = MeshWork(scope.mesh,scope.table,scope.flags);
         QueryPerformanceCounter(&scope.begin);
     } else {
+        if (reuse && reuse->fill.scope == current) CloseFill();
+        if (Production()) {
+            if (scope.counter != counter || scope.mesh != s[1]) RefuseScope();
+            scope.counter = nullptr;
+            scope.table = 0;
+            return;
+        }
         LARGE_INTEGER end;
         QueryPerformanceCounter(&end);
         if (scope.counter != counter || scope.mesh != s[1] || end.QuadPart-scope.begin.QuadPart < scope.nestedTicks)
@@ -412,15 +1301,97 @@ void __cdecl ObserveBatch(const U* s) {
         scope.table = 0;
     }
 }
+enum : U { LockedOffset = offsetof(Reuse,attempt)+offsetof(Attempt,locked),
+           RecognizedOffset = offsetof(Reuse,attempt)+offsetof(Attempt,recognized),
+           MeshCountOffset = offsetof(Reuse,row)+offsetof(ReuseRecord,meshes) };
 __declspec(naked) void CaptureBatch() {
+    // Only arithmetic flags change in the filter. Save those in AH and
+    // OF in AL; ADD 7Fh restores OF from 0/1, SAHF restores the other five.
+    // Unrelated native calls never need PUSHAD/POPAD or a POPFD.
     __asm {
+        push eax
+        lahf
+        seto al
+        push edx
+        mov edx, fs:[24h]
+        cmp dword ptr [esp+12], PreFill
+        jb batch
+        cmp armed, 0
+        je done
+        cmp edx, mainThread
+        jne foreign
+        cmp current, 0
+        je foreign
+        mov edx, [esp+12]
+        cmp edx, InitialPart
+        jb other
+        mov edx, reuse
+        cmp byte ptr [edx+LockedOffset], 0
+        je done
+        // Unknown writes were already refused at attempt AND at actual
+        // Lock (including aliases). Only the passive ID5 needs their names.
+        cmp production, 0
+        je capture
+        cmp byte ptr [edx+RecognizedOffset], 0
+        je done
+        jmp capture
+    other:
+        cmp edx, DecideFill
+        jbe mesh
+        cmp edx, BindBegin
+        jae drawOrScope
+        // Before the first tracked mesh, ring traffic cannot affect a
+        // reference. Foreign writers have already invalidated the epoch.
+        cmp production, 0
+        je capture
+        cmp dword ptr [guard+MeshCountOffset], 0
+        je done
+        jmp capture
+    drawOrScope:
+        cmp edx, DrawEnd
+        ja capture
+        // Only the three COM returns carry HRESULTs. On entry EAX can
+        // instead be a high address such as the graphics driver's vtable.
+        cmp dword ptr [esp+4], 0
+        jge mesh
+        cmp edx, BindEnd
+        je capture
+        cmp edx, IndexResult
+        je capture
+        cmp edx, DrawEnd
+        je capture
+    mesh:
+        mov edx, current
+        cmp dword ptr [edx+16], 01425c14h
+        je capture
+    done:
+        pop edx
+        add al, 7fh
+        sahf
+        pop eax
+        ret 4
+    foreign:
+        lock inc foreignEpoch
+        jmp done
+    batch:
+        cmp edx, mainThread
+        jne done
+        cmp current, 0
+        je done
+        cmp production, 0
+        je capture
+        cmp dword ptr [esp+12], 0
+        je mesh
+        // A nested, unexpected batch must still invalidate a live one.
+        cmp ecx, guardTable
+        jne mesh
+    capture:
+        pop edx
+        add al, 7fh
+        sahf
+        pop eax
         pushfd
         pushad
-        mov eax, fs:[24h]
-        cmp eax, mainThread
-        jne done
-        cmp dword ptr [current], 0
-        je done
         mov ebp, esp
         push dword ptr fs:[34h]
         and esp, -16
@@ -437,7 +1408,6 @@ __declspec(naked) void CaptureBatch() {
         mov eax, [ebp-4]
         mov fs:[34h], eax
         mov esp, ebp
-    done:
         popad
         popfd
         ret 4
@@ -462,6 +1432,209 @@ __declspec(naked) void EndGate() {
         jmp dword ptr [endNext]
     }
 }
+
+#define PROBE(op) __asm push op __asm call CaptureBatch
+#define FORWARD(name, op) \
+    U name##Target; \
+    __declspec(naked) void name() { PROBE(op) __asm jmp dword ptr [name##Target] }
+// Per-quad reservations normally precede publication. JECXZ reads the
+// same admission bit without changing flags, even on a producer thread.
+#define PRODUCER(name) \
+    U name##Target; \
+    __declspec(naked) void name() { \
+        __asm push ecx \
+        __asm mov ecx, armed \
+        __asm jecxz idle \
+        __asm pop ecx \
+        PROBE(Mutate) \
+        __asm jmp dword ptr [name##Target] \
+        __asm idle: \
+        __asm pop ecx \
+        __asm jmp dword ptr [name##Target] \
+    }
+PRODUCER(DirectProducerGate)
+PRODUCER(ReserveGate)
+PRODUCER(RangeGate)
+#undef PRODUCER
+FORWARD(RebuildGate, Mutate)
+FORWARD(ClearGate, Mutate)
+FORWARD(CreatePageGate, RingLife)
+FORWARD(ReleasePageGate, RingLife)
+FORWARD(ResetPageGate, RingLife)
+FORWARD(DestroyPageGate, RingLife)
+FORWARD(AttemptGate, RingAttempt)
+FORWARD(OtherMapGate, OtherMap)
+FORWARD(WriterGate, WriteVertices)
+#undef FORWARD
+U ownerNext, descriptorNext, managerNext, buffersNext, resetNext, deviceNext, deviceGlobal, fillNext, lockNext, unlockNext;
+U generateNext, nativeGenerate, rootNext, nativeRoot, bindNext, indexNext, nativeIndex, resultNext, drawNext;
+__declspec(naked) void OwnerGate() {
+    PROBE(Mutate)
+    __asm {
+        sub esp, 0ch
+        push esi
+        push edi
+        jmp dword ptr [ownerNext]
+    }
+}
+__declspec(naked) void DescriptorGate() {
+    PROBE(DescriptorLife)
+    __asm {
+        push edi
+        mov edi, ecx
+        cmp byte ptr [edi+18h], 0
+        jmp dword ptr [descriptorNext]
+    }
+}
+__declspec(naked) void ManagerGate() {
+    PROBE(Mutate)
+    __asm {
+        push ecx
+        push ebx
+        push esi
+        mov esi, ecx
+        jmp dword ptr [managerNext]
+    }
+}
+__declspec(naked) void BuffersGate() {
+    PROBE(BufferLife)
+    __asm {
+        sub esp, 18h
+        push ebx
+        push ebp
+        jmp dword ptr [buffersNext]
+    }
+}
+__declspec(naked) void ResetGate() {
+    PROBE(DeviceLife)
+    __asm {
+        cmp byte ptr [edi+0d18h], 0
+        jmp dword ptr [resetNext]
+    }
+}
+__declspec(naked) void DeviceGate() {
+    PROBE(DeviceLife)
+    __asm {
+        mov ecx, deviceGlobal
+        mov ecx, [ecx]
+        jmp dword ptr [deviceNext]
+    }
+}
+__declspec(naked) void GenerateGate() {
+    PROBE(Generate)
+    __asm call dword ptr [nativeGenerate]
+    PROBE(Joined)
+    __asm jmp dword ptr [generateNext]
+}
+__declspec(naked) void RootGate() {
+    PROBE(DispatchRoot)
+    __asm call dword ptr [nativeRoot]
+    __asm jmp dword ptr [rootNext]
+}
+__declspec(naked) void PreFillGate() {
+    // AL=1 reaches 1194117 through only tests, pushes and a singleton load.
+    // The CALL itself belongs to the production cloth observer.
+    PROBE(PreFill)
+    __asm {
+        mov byte ptr [esp+68h], al
+        test bl, bl
+        jmp dword ptr [fillNext]
+    }
+}
+U decisionNext;
+__declspec(naked) void DecisionGate() {
+    PROBE(DecideFill)
+    __asm {
+        push dword ptr [esp+28h]
+        push esi
+        jmp dword ptr [decisionNext]
+    }
+}
+__declspec(naked) void LockGate() {
+    // End the redirect at the native return address, never across it: a peer
+    // could be parked inside the driver during the frozen install.
+    __asm mov eax, [ecx]
+    __asm push ecx
+    PROBE(LockBegin)
+    __asm call dword ptr [eax+2ch]
+    PROBE(LockEnd)
+    __asm jmp dword ptr [lockNext]
+}
+__declspec(naked) void UnlockGate() {
+    __asm mov ecx, [eax]
+    PROBE(UnlockBegin)
+    __asm call dword ptr [ecx+30h]
+    PROBE(UnlockEnd)
+    __asm jmp dword ptr [unlockNext]
+}
+// Each displaced span ends exactly at the stock return PC. Observe the
+// loaded target and the *normal* return without touching the mapped bytes.
+#define VERTEX_GATE(name, op, owner) \
+    U name##Next; \
+    __declspec(naked) void name() { \
+        __asm push 0 \
+        __asm mov ecx, owner \
+        PROBE(op) \
+        __asm call esi \
+        PROBE(WriterReturned) \
+        __asm jmp dword ptr [name##Next] \
+    }
+VERTEX_GATE(InitialPartGate, InitialPart, ebx)
+VERTEX_GATE(InitialWholeGate, InitialWhole, ebx)
+VERTEX_GATE(MainWriterGate, MainVertices, ebp)
+VERTEX_GATE(ExtraWriterGate, ExtraVertices, ebp)
+#undef VERTEX_GATE
+U instancePartNext, instanceVerticesNext, instanceIndicesNext, nativeMemset;
+__declspec(naked) void InstancePartGate() {
+    __asm push eax
+    __asm push 0
+    // Resolve once like stock. CALL evaluates its ESP-relative operand
+    // before it pushes the return address, replacing the saved target.
+    __asm push dword ptr [edx+10h]
+    PROBE(InstancePart)
+    __asm lea esp, [esp+4]
+    __asm call dword ptr [esp-4]
+    PROBE(WriterReturned)
+    __asm jmp dword ptr [instancePartNext]
+}
+__declspec(naked) void InstanceVerticesGate() {
+    __asm push eax
+    __asm push 0
+    PROBE(InstanceVertices)
+    __asm call esi
+    PROBE(WriterReturned)
+    __asm jmp dword ptr [instanceVerticesNext]
+}
+__declspec(naked) void InstanceIndicesGate() {
+    PROBE(InstanceIndices)
+    __asm call dword ptr [nativeMemset]
+    PROBE(WriterReturned)
+    __asm jmp dword ptr [instanceIndicesNext]
+}
+__declspec(naked) void BindGate() {
+    PROBE(BindBegin)
+    __asm call dword ptr [eax+190h]
+    PROBE(BindEnd)
+    __asm jmp dword ptr [bindNext]
+}
+__declspec(naked) void IndexGate() {
+    PROBE(IndexBegin)
+    __asm call dword ptr [nativeIndex]
+    PROBE(IndexEnd)
+    __asm jmp dword ptr [indexNext]
+}
+__declspec(naked) void ResultGate() {
+    __asm call dword ptr [eax+1a0h]
+    PROBE(IndexResult)
+    __asm jmp dword ptr [resultNext]
+}
+__declspec(naked) void DrawGate() {
+    PROBE(DrawBegin)
+    __asm call dword ptr [eax+148h]
+    PROBE(DrawEnd)
+    __asm jmp dword ptr [drawNext]
+}
+#undef PROBE
 
 // The saved frame belongs to this invocation, including when a native phase nests another.
 struct Cpu {
@@ -638,6 +1811,7 @@ struct Pin {
     bool direct = false;
     U suffix = 0; // bytes[prefix..] after the relocated operand
     bool owned = false, dirty = false;
+    U* forward = nullptr;
 };
 constexpr Pin Registered(U slot) {
     return {slot,0x1143360,RegisteredGate,{0x56,0x57,0x8b,0xf9,0x8b,0x77,0x1c,0x8b,0x47,0x18,0x8d,0x04}};
@@ -683,6 +1857,155 @@ Pin pins[] = {
 };
 constexpr U PinCount = sizeof(pins) / sizeof(pins[0]);
 static_assert(PinCount == CopyCall + 2 + 16);
+
+#define ROUTE(name) name, &name##Target
+template<size_t N>
+constexpr Pin Route(U slot, U native, void (*gate)(), U* target, const uint8_t (&bytes)[N]) {
+    Pin p{slot,native,gate,{},U(N)};
+    for (U i=0; i<N; ++i) p.bytes[i] = bytes[i];
+    p.forward = target;
+    return p;
+}
+Pin tracePins[] = {
+    Route(0x1425ec0,0x1226610,ROUTE(RebuildGate),{0x55,0x8b,0xec,0x81,0xec,0xe8,0,0,0}),
+    Route(0x1425efc,0x1222ce0,ROUTE(ReserveGate),{0x53,0x8b,0x5c,0x24,0x0c,0x57,0x8b,0xf9}),
+    Route(0x1425f00,0x1222dd0,ROUTE(DirectProducerGate),{0x83,0xec,0x10,0x56,0x8b,0x74,0x24,0x18}),
+    Route(0x1425f08,0x11fb4d0,ROUTE(ClearGate),{0xe9,0x1b,6,0,0}),
+    Route(0x1425f0c,0x11f4bf0,ROUTE(RangeGate),{0x8b,0x54,0x24,4,0x8d,0x81}),
+    Route(0x14173c4,0x113d020,ROUTE(DestroyPageGate),{0x56,0x8b,0xf1,0x8b,0x46,0x58}),
+    Route(0x14173e0,0x115bc60,ROUTE(CreatePageGate),{0x83,0xec,8,0x53,0x55,0x56,0x8b,0xf1}),
+    Route(0x14173e4,0x11616b0,ROUTE(ResetPageGate),{0x56,0x8b,0xf1,0x83,0x7e,0x18,0}),
+    Route(0x14173e8,0x11610a0,ROUTE(ReleasePageGate),{0x56,0x8b,0xf1,0x57,0x33,0xff}),
+    Route(0x14173f0,0x11831c0,ROUTE(AttemptGate),{0x51,0x53,0x56,0x8b,0xf1,0x8b,0x46,0x14}),
+    Route(0x14173f4,0x1183520,ROUTE(OtherMapGate),{0x8b,0x44,0x24,4,0xc7,0,0,0,0,0}),
+    Route(0x1425bfc,0x1205f40,ROUTE(WriterGate),{0x8b,0x41,4,0x8b,0x4c,0x24,0x0c,0x8b,0x54,0x24,8}),
+    {0x1425be4,0x11f3b10,nullptr,{0x8b,0x49,8,0x8b,1,0xff,0x60,0x70},8},
+    {0x1425f04,0x11f3b20,nullptr,{0x56,0x57,0x8b,0xf9},4},
+    {0x1425c50,0x47b7e0,nullptr,{0x8b,0x41,0x54,0xc3},4},
+    {0x1425c54,0x47b3a0,nullptr,{0x8b,0x41,0x58,0xc3},4},
+    {0x1425c58,0x121cb80,nullptr,{0x8b,0x41,0x60,0xc1,0xe0,2,0xc3},7},
+    {0x1425c5c,0x121c820,nullptr,{0x8b,0x41,0x60,0x8d,4,0x40,3,0xc0,0xc3},9},
+    {0x1425ccc,0x4cdc50,nullptr,{0xb8,3,0,0,0,0xc3},6},
+    // Provider +C4 writes six words per quad. Pin the truncation, format,
+    // independent fill flag and byte-to-index conversion used by IndexBinding.
+    {0x1425cd8,0x1203180,nullptr,{0x8b,0x44,0x24,4,0x83,0xec,8,0x53,0x8b,0xd9,0x8b,8}},
+    {0,0x120318c,nullptr,{0x56,0x57,0x33,0xf6,0x33,0xff,0x39,0x73,0x50,0x76,0x39},11,0,true},
+    {0,0x12031a0,nullptr,{0x0f,0xb7,0xd6,0x8d,0x49,0x0c,0x66,0x89,0x51,0xf4,0x47},11,0,true},
+    {0,0x12031ab,nullptr,{0x66,0x89,0x51,0xfa,0x83,0xc6,4,0x8d,0x42,2},10,0,true},
+    {0,0x12031b5,nullptr,{0x66,0x89,0x41,0xf6,0x8d,0x42,3,0x66,0x89,0x41,0xf8},11,0,true},
+    {0,0x12031c0,nullptr,{0x66,0x89,0x41,0xfc,0x8d,0x42,1,0x66,0x89,0x41,0xfe},11,0,true},
+    {0,0x12031cb,nullptr,{0x3b,0x7b,0x50,0x72,0xd0,0x5f,0x5e,0x5b,0x83,0xc4,8},11,0,true},
+    {0,0x12031d6,nullptr,{0xc2,0xc,0},3,0,true},
+    {0x141734c,0x115c020,nullptr,{0x55,0x8b,0xe9,0x83,0x7d,0xc,0,0x76,0x7c},9},
+    {0,0x115c06d,nullptr,{0x6a,0x65,0x50,0xff,0x75,0xc,0x57,0xff,0xd6},9,0,true},
+    {0,0x11ae4d9,nullptr,{0x80,0x7c,0x24,0x2c,1,0xf,0x85,0x37,1,0,0},11,0,true},
+    {0,0x11ae56a,nullptr,{0xff,0x93,0xc4,0,0,0},6,0,true},
+    {0,0x11ae61b,nullptr,{0x8b,0x45,0xc,0x8b,0xce,0xd1,0xe8,0x89,0x45,4},10,0,true},
+    {0,0x11ae625,nullptr,{0x8b,6,0xff,0x50,0x48,0x5f,0x89,0x45,8},9,0,true},
+    {0x1425c64,0x124df60,nullptr,{0x8d,0x81,0xac,4,0,0,0xc2,4,0},9},
+    {0x1425cb0,0x447880,nullptr,{0xb0,1,0xc3},3},
+    {0x1425ce0,0x461180,nullptr,{0x33,0xc0,0xc3},3},
+    {0,0x11b0813,nullptr,{0x6a,0,0x8d,0x4c,0x24,0x14,0x51,0x50,0x6a,0,0x8b,0xcd},12,0,true},
+    {0,0x11b081f,nullptr,{0xff,0xd6,0x8b,7,0x8b,0xcf,0xff,0x90,0xcc,0,0,0},12,0,true},
+    {0,0x11940e4,nullptr,{0x75,0x1a,0x84,0xc0,0x75,0x16},6,0,true},
+    {0,0x1194100,nullptr,{0xff,0x74,0x24,0x64,0xff,0x74,0x24,0x6c,0xff,0x74,0x24,0x20},12,0,true},
+    {0,0x119410c,nullptr,{0x8b,0x0d,0xff,0x74,0x24,0x28,0x56},2,0x182eb20,true,5},
+    {0,0x1194117,nullptr,{0xe8,0x44,0x94,1,0,0x84,0xc0},7,0,true},
+    // Native vfill=false bypasses only the vertex loop. Validate its
+    // independent index call, capacity test, branch and vertex-count refresh.
+    {0,0x11ad560,nullptr,{0x8b,0x44,0x24,8,0x56,0x8b,0xf1,0x85,0xc0,0x74,0x12},11,0,true},
+    {0,0x11ad56b,nullptr,{0xff,0x74,0x24,0x14,0x50,0xff,0x74,0x24,0x10},9,0,true},
+    {0,0x11ad574,nullptr,{0xe8,0x57,0x33,0,0,0x84,0xc0,0x74,0x1c},9,0,true},
+    {0,0x11ad57d,nullptr,{0x8b,0x44,0x24,0x10,0x85,0xc0,0x74,0x1a,0xff,0x74,0x24,0x18},12,0,true},
+    {0,0x11ad589,nullptr,{0x8b,0xce,0x50,0xff,0x74,0x24,0x10,0xe8,0x9b,0x0e,0,0},12,0,true},
+    {0,0x11b08d0,nullptr,{0x51,0x53,0x55,0x56,0x8b,0x74,0x24,0x14,0x89,0x4c,0x24,0x0c},12,0,true},
+    {0,0x11b08ea,nullptr,{0xff,0x52,0x3c,0x3b,0xf8,0x77,0x5f,0x80,0x7c,0x24,0x20,1},12,0,true},
+    {0,0x11b08f6,nullptr,{0x8b,0x6c,0x24,0x1c,0x75,0x40,0x8b,6,0x8b,0xce},10,0,true},
+    {0,0x11b0924,nullptr,{0xe8,0x37,0xfe,0xff,0xff,0x84,0xc0,0x74,0x23},9,0,true},
+    {0,0x11b093c,nullptr,{0x8b,6,0x8b,0xce,0xff,0x50,0x44,0x5f,0x5e,0x89,0x45,0x24},12,0,true},
+    // Only the observed SCREEN_RECT_MESH formatter and GRID_SURFACE_MESH
+    // provider. The shared 11696F0 prefix/slot is already in the cloth pins.
+    {0x1409048,0x4e74c0,nullptr,{0x8b,0x41,0x14,0xc3},4},
+    {0x1409054,0x116ae00,nullptr,{0x55,0x8b,0xec,0x83,0xe4,0xf0,0x83,0xec,0x28,0x8b,0x45,8}},
+    {0x140c7b8,0x116a8c0,nullptr,{0x8b,0x41,4,0x56,0x8b,0xb0,0x5c,8,0,0,0x8b,0x44}},
+    {0x14090c4,0x4cdc70,nullptr,{0xb8,4,0,0,0,0xc3},6},
+    {0x14090d0,0x11b11d0,nullptr,{0x8d,0x81,0xa4,4,0,0,0xc2,4,0},9},
+    {0x140c814,0x5d66e0,nullptr,{0x8b,1,0xff,0x60,0x3c},5},
+    {0x140c80c,0x1184070,nullptr,{0x8b,0x81,0x60,8,0,0,0xc3},7},
+    {0x140c820,0x11b11a0,nullptr,{0x8d,0x81,0x58,6,0,0,0xc2,4,0},9},
+    {0x140905c,0x11aaee6,nullptr,{0x81,0xe9,0x40,4,0,0,0xe9,0xcf,0xc5,0x33,0xff},11},
+    {0x1409134,0x462cb0,nullptr,{0x32,0xc0,0xc3},3},
+    {0,0x11696fc,nullptr,{0x8d,0xa9,0xc0,0xfb,0xff,0xff,0x57,0x8b,0x7c,0x24,0x34,0x8b},12,0,true},
+    {0,0x1169708,nullptr,{0xcd,0x8b,0x37,0xff,0x13,0x8b,0x4c,0x24,0x30,0x8b,0x54,0x24},12,0,true},
+    {0,0x1169714,nullptr,{0x2c,0xff,0x74,0x24,0x38,0xf,0xaf,0xc1,0x89,0x6c,0x24,0x18},12,0,true},
+    {0,0x1169720,nullptr,{0x89,0x6c,0x24,0x24,0x89,0x54,0x24,0x28,3,0xc6,0x89,0x44},12,0,true},
+    {0,0x116972c,nullptr,{0x24,0x14,0x8d,4,0xa,0x89,0x44,0x24,0x1c,0x8b,0xcd,0x8b},12,0,true},
+    {0,0x1169738,nullptr,{7,0x89,0x44,0x24,0x20,0x8d,0x44,0x24,0x14,0x50,0x8d,0x44},12,0,true},
+    {0,0x1169744,nullptr,{0x24,0x24,0x50,0xff,0x53,0xc,0x5f,0x5e,0x5d,0x5b,0x83,0xc4},12,0,true},
+    {0,0x1169750,nullptr,{0x18,0xc2,0x10,0},4,0,true},
+    {0,0x116ae0c,nullptr,{0x56,0x57,0x8b,0xb9,0x44,4,0,0,0x8b,0x10,0x8b,0x70},12,0,true},
+    {0,0x116ae18,nullptr,{4,0x8b,0xce,0xc7,0x44,0x24,0x18,0xbd,0x37,0x86,0x35,0xf3},12,0,true},
+    {0,0x116ae24,nullptr,{0xf,0x10,0x47,0x50,0xf3,0xf,0x11,0x44,0x24,0x10,0xf3,0xf},12,0,true},
+    {0,0x116ae30,nullptr,{0x10,0x47,0x54,0xf3,0xf,0x11,0x44,0x24,0x14,0xc7,0x44,0x24},12,0,true},
+    {0,0x116ae3c,nullptr,{0x1c,0,0,0,0,0xf,0x10,0x44,0x24,0x10,0xc7,0x44},12,0,true},
+    {0,0x116ae48,nullptr,{0x24,0x20,0,0,0x80,0x3f,0xc7,0x44,0x24,0x24,0xff,0xff},12,0,true},
+    {0,0x116ae54,nullptr,{0xff,0xff,0xf,0x11,2,0x89,0x54,0x24,0xc,0xf3,0xf,0x7e},12,0,true},
+    {0,0x116ae60,nullptr,{0x44,0x24,0x20,0x66,0xf,0xd6,0x42,0x10,0x8b,6,0x8b,0},12,0,true},
+    {0,0x116ae6c,nullptr,{0xff,0xd0,0xf3,0xf,0x10,0x47,0x50,0x8b,0x4c,0x24,0xc,3},12,0,true},
+    {0,0x116ae78,nullptr,{0xc8,0xf3,0xf,0x11,0x44,0x24,0x10,0xf3,0xf,0x10,0x47,0x5c},12,0,true},
+    {0,0x116ae84,nullptr,{0xf3,0xf,0x11,0x44,0x24,0x14,0xc7,0x44,0x24,0x18,0xbd,0x37},12,0,true},
+    {0,0x116ae90,nullptr,{0x86,0x35,0xc7,0x44,0x24,0x1c,0,0,0,0,0xf,0x10},12,0,true},
+    {0,0x116ae9c,nullptr,{0x44,0x24,0x10,0xc7,0x44,0x24,0x20,0,0,0,0,0xc7},12,0,true},
+    {0,0x116aea8,nullptr,{0x44,0x24,0x24,0xff,0xff,0xff,0xff,0xf,0x11,1,0x89,0x4c},12,0,true},
+    {0,0x116aeb4,nullptr,{0x24,0xc,0xf3,0xf,0x7e,0x44,0x24,0x20,0x66,0xf,0xd6,0x41},12,0,true},
+    {0,0x116aec0,nullptr,{0x10,0x8b,0xce,0x8b,6,0x8b,0,0xff,0xd0,0xf3,0xf,0x10},12,0,true},
+    {0,0x116aecc,nullptr,{0x47,0x58,0x8b,0x4c,0x24,0xc,3,0xc8,0xf3,0xf,0x11,0x44},12,0,true},
+    {0,0x116aed8,nullptr,{0x24,0x10,0xf3,0xf,0x10,0x47,0x54,0xf3,0xf,0x11,0x44,0x24},12,0,true},
+    {0,0x116aee4,nullptr,{0x14,0xc7,0x44,0x24,0x18,0xbd,0x37,0x86,0x35,0xc7,0x44,0x24},12,0,true},
+    {0,0x116aef0,nullptr,{0x1c,0,0,0x80,0x3f,0xf,0x10,0x44,0x24,0x10,0xc7,0x44},12,0,true},
+    {0,0x116aefc,nullptr,{0x24,0x20,0,0,0x80,0x3f,0xc7,0x44,0x24,0x24,0xff,0xff},12,0,true},
+    {0,0x116af08,nullptr,{0xff,0xff,0xf,0x11,1,0x89,0x4c,0x24,0xc,0xf3,0xf,0x7e},12,0,true},
+    {0,0x116af14,nullptr,{0x44,0x24,0x20,0x66,0xf,0xd6,0x41,0x10,0x8b,0xce,0x8b,6},12,0,true},
+    {0,0x116af20,nullptr,{0x8b,0,0xff,0xd0,0xf3,0xf,0x10,0x47,0x58,0x8b,0x4c,0x24},12,0,true},
+    {0,0x116af2c,nullptr,{0xc,0xf3,0xf,0x11,0x44,0x24,0x10,0xf3,0xf,0x10,0x47,0x5c},12,0,true},
+    {0,0x116af38,nullptr,{0xf3,0xf,0x11,0x44,0x24,0x14,0xc7,0x44,0x24,0x18,0xbd,0x37},12,0,true},
+    {0,0x116af44,nullptr,{0x86,0x35,0xc7,0x44,0x24,0x1c,0,0,0x80,0x3f,0xf,0x10},12,0,true},
+    {0,0x116af50,nullptr,{0x44,0x24,0x10,0xc7,0x44,0x24,0x20,0,0,0,0,0xc7},12,0,true},
+    {0,0x116af5c,nullptr,{0x44,0x24,0x24,0xff,0xff,0xff,0xff,0xf,0x11,4,1,0x5f},12,0,true},
+    {0,0x116af68,nullptr,{0xf3,0xf,0x7e,0x44,0x24,0x1c,0x66,0xf,0xd6,0x44,1,0x10},12,0,true},
+    {0,0x116af74,nullptr,{0x5e,0x8b,0xe5,0x5d,0xc2,0xc,0},7,0,true},
+    {0,0x116a8cc,nullptr,{0x24,0xc,0x8d,0x14,0x40,0x8b,0x44,0x24,8,0xc1,0xe2,3},12,0,true},
+    {0,0x116a8d8,nullptr,{0x8d,0xc,0x40,0x8b,0x44,0x24,0x10,0x8b,0,0x8d,4,0xc8},12,0,true},
+    {0,0x116a8e4,nullptr,{0x8b,0xc8,0xb,0xca,0xb,0xce,0xf6,0xc1,0xf,0x74,0xf,0x52},12,0,true},
+    {0,0x116a8f0,nullptr,{0x56,0x50,0xe8,0x89,0x8b,0x13,0,0x83,0xc4,0xc,0x5e,0xc2},12,0,true},
+    {0,0x116a8fc,nullptr,{0x10,0,0x85,0xd2,0x74,0x12,0x2b,0xf0,0xf,0x10,4,6},12,0,true},
+    {0,0x116a908,nullptr,{0x8d,0x40,0x10,0xf,0x11,0x40,0xf0,0x83,0xea,0x10,0x75,0xf0},12,0,true},
+    {0,0x116a914,nullptr,{0x5e,0xc2,0x10,0},4,0,true},
+    {0,0x11b07c5,nullptr,{0x8b,0xb,0x8b,1,0x8b,0x50,0x2c,0x8d,0x43,4,0x50,0x55},12,0,true},
+    {0,0x11b07d1,nullptr,{0x55,0x8d,0x44,0x24,0x24,0x50,0xff,0xd2,0xeb,0x12,0x8b,0xb},12,0,true},
+    {0,0x11b07dd,nullptr,{0x8d,0x54,0x24,0x20,0x6a,1,0xff,0x73,4,0x8b,1,0x55},12,0,true},
+    {0,0x11b07e9,nullptr,{0x52,0xff,0x50,0x30,0x8b,8,0x8b,0x40,4,0x89,0x4c,0x24},12,0,true},
+    {0,0x11b07f5,nullptr,{0x10,0x89,0x44,0x24,0x14,0x85,0xc9,0xf,0x84,0xb6,0,0},12,0,true},
+    {0,0x11b0801,nullptr,{0,0x8b,0x6c,0x24,0x30,0x8b,0xcf,0x8b,0x45,0,0x8b,0x70},12,0,true},
+    {0,0x11b080d,nullptr,{0xc,0x8b,7,0xff,0x50,0x44},6,0,true},
+    {0,0x11b082b,nullptr,{0xa8,1,0x74,0x7e},4,0,true},
+    // Both branches of the entire 1205F40 body must be the bounded synchronous writer.
+    {0,0x1205f4b,nullptr,{0x56,0x8b,0x40,0x5c,0xc1,0xe2,6,0x8b,0x70,0x0c},10,0,true},
+    {0,0x1205f55,nullptr,{0x8b,0x44,0x24,8,0xc1,0xe0,6,3,1,0x8b,0xc8},11,0,true},
+    {0,0x1205f60,nullptr,{0x0b,0xce,0xf6,0xc1,0x0f,0x74,0x0f,0x52,0x56,0x50},10,0,true},
+    {0,0x1205f6a,nullptr,{0xe8,0x11,0xd5,9,0,0x83,0xc4,0x0c,0x5e,0xc2,0x10,0},12,0,true},
+    {0,0x1205f76,nullptr,{0x85,0xd2,0x74,0x16,0x2b,0xf0,0x0f,0x1f,0x40,0},10,0,true},
+    {0,0x1205f80,nullptr,{0x0f,0x10,4,6,0x8d,0x40,0x10,0x0f,0x11,0x40,0xf0},11,0,true},
+    {0,0x1205f8b,nullptr,{0x83,0xea,0x10,0x75,0xf0,0x5e,0xc2,0x10,0},9,0,true},
+    {0,0x121ed40,nullptr,{0x83,0xec,0x48,0x56,0x57,0x8b,0xf9},7,0,true},
+    {0,0x11f4c0b,nullptr,{0xf0,0x0f,0xc1,0x81},4,0,true},
+    {0,0x11fbaf0,nullptr,{0x33,0xd2,0x8d,0x81},4,0,true},
+    {0,0x11fbaf8,nullptr,{0x87,0x10,0x33,0xd2,0x8d,0x81},6,0,true},
+    {0,0x121edfc,nullptr,{0x8b,0x87},2,0,true},
+    {0,0x11b5de0,nullptr,{0x57,0x8b,0x7c,0x24,8,0x8b,0x47,4},8,0,true},
+    {0,0x123b5f0,nullptr,{0x56,0x8b,0xf1,0x57,0x8b,0x7c,0x24,0x0c},8,0,true}
+};
+#undef ROUTE
 
 bool Enter() {
     LONG n = admission;
@@ -820,7 +2143,7 @@ void FinishUpload(Upload& u, bool ok) {
 void ObserveUpload(Cpu* cpu, U body, U phase) {
     const U* s = cpu->regs;
     const U shape = phase == UploadCall ? 3 : 4; // RET 12 / cdecl
-    if (GetCurrentThreadId() != mainThread || !current) { CallBody(cpu,body,shape); return; }
+    if (GetCurrentThreadId() != mainThread || !current || !witness) { CallBody(cpu,body,shape); return; }
     auto& w = *witness;
     auto& r = w.row;
     if (phase == CopyCall) {
@@ -869,22 +2192,37 @@ void __cdecl Dispatch(Cpu* cpu) {
     const U args = (phase >= Renderer && phase <= ShadowSweep) || phase == QueueCleanup ? 0 :
         phase == BulkEffects || phase == BattleUiSprite ? 2 : 1;
     const bool entered = Enter();
-    Record r;
+    Record r{};
     Scope scope;
+    const bool guardScope = entered && Production();
     const bool record = entered && GetCurrentThreadId() == mainThread &&
-        (phase != BattleUiSprite || spriteDepth) && Enabled();
+        (guardScope ? (phase == Renderer || phase == ImpostorPublication || (phase == Submission && current)) :
+                      (phase != BattleUiSprite || spriteDepth) && Enabled());
+    if (entered && reuse && armed && (phase == Renderer || phase == ImpostorPublication || phase == Submission) &&
+        !record) InterlockedIncrement(&foreignEpoch);
     if (record) {
         r.version = 1; r.phase = phase; r.tid = mainThread; r.flags = 0;
-        Counts(r, s[6], s+12);
-        if (phase == Renderer || phase == Submission) Open(scope,r);
+        if (!guardScope) Counts(r, s[6], s+12);
+        if (reuse) {
+            if (phase == ImpostorPublication) {
+                if (!current) { reuse->epoch = foreignEpoch; InterlockedExchange(&armed,1); }
+                Publication(r,s);
+            }
+            if (current && (phase == Renderer || (phase == Submission && reuse->fill.scope))) RefuseScope();
+        }
+        if (phase == Renderer || phase == Submission) {
+            Open(scope,r);
+            scope.viewObject = phase == Submission ? s[12] : 0;
+        }
         if (phase == SpriteDispatch) ++spriteDepth;
-        QueryPerformanceCounter(&r.begin);
+        if (!guardScope) QueryPerformanceCounter(&r.begin);
     }
     __try {
         CallBody(cpu, body, args);
     } __finally {
         if (record) {
             if (phase == SpriteDispatch) --spriteDepth;
+            if (reuse && phase == ImpostorPublication && AbnormalTermination()) reuse->published = false;
             if (AbnormalTermination()) CompleteAbnormal(r);
             else Complete(r, false);
         }
@@ -924,15 +2262,44 @@ CodeSite sites[] = {
     Direct(pins[Submission-1],0x119493f),
     Direct(pins[UploadCall-1]), Direct(pins[CopyCall-1])
 };
-constexpr U SiteCount = sizeof(sites)/sizeof(sites[0]);
+CodeSite traceSites[] = {
+    {0x76f5b0,5,{0x83,0xec,0x0c,0x56,0x57},OwnerGate,&ownerNext},
+    {0x1136680,7,{0x57,0x8b,0xf9,0x80,0x7f,0x18,0},DescriptorGate,&descriptorNext},
+    {0x11465b5,6,{0x6a,0,0x8b,0xcb,0xff,0xd6},InitialPartGate,&InitialPartGateNext},
+    {0x11465eb,6,{0x6a,0,0x8b,0xcb,0xff,0xd6},InitialWholeGate,&InitialWholeGateNext},
+    {0x1161193,7,{0x80,0xbf,0x18,0x0d,0,0,0},ResetGate,&resetNext},
+    {0x116cf20,6,{0x8b,0x0d},DeviceGate,&deviceNext},
+    {0x1183315,6,{0x8b,1,0x51,0xff,0x50,0x2c},LockGate,&lockNext},
+    {0x11940de,6,{0x88,0x44,0x24,0x68,0x84,0xdb},PreFillGate,&fillNext},
+    {0x1194112,5,{0xff,0x74,0x24,0x28,0x56},DecisionGate,&decisionNext},
+    {0x1197f70,5,{0x83,0xec,0x18,0x53,0x55},BuffersGate,&buffersNext},
+    {0x119c6ed,6,{0xff,0x90,0x90,1,0,0},BindGate,&bindNext},
+    {0x119c755,5,{0xe8,0x96,0xee,9,0},IndexGate,&indexNext},
+    {0x11ad048,5,{0x8b,8,0xff,0x51,0x30},UnlockGate,&unlockNext},
+    {0x11ad52d,6,{0x50,0x6a,0,0xff,0x52,0x10},InstancePartGate,&instancePartNext},
+    {0x11adea7,5,{0x50,0x6a,0,0xff,0xd6},InstanceVerticesGate,&instanceVerticesNext},
+    {0x11adf51,5,{0xe8,0xca,0x53,0x0f,0},InstanceIndicesGate,&instanceIndicesNext},
+    {0x11b081b,6,{0x6a,0,0x8b,0xcd,0xff,0xd6},MainWriterGate,&MainWriterGateNext},
+    {0x11b0887,6,{0x6a,0,0x8b,0xcd,0xff,0xd6},ExtraWriterGate,&ExtraWriterGateNext},
+    {0x11e4f20,5,{0x51,0x53,0x56,0x8b,0xf1},ManagerGate,&managerNext},
+    {0x11f3b24,5,{0xe8,0x17,0xb2,2,0},GenerateGate,&generateNext},
+    {0x12000fe,6,{0xff,0x90,0x48,1,0,0},DrawGate,&drawNext},
+    {0x121eebe,5,{0xe8,0x1d,0x6f,0xf9,0xff},RootGate,&rootNext},
+    {0x123b60a,6,{0xff,0x90,0xa0,1,0,0},ResultGate,&resultNext}
+};
+bool GuardSite(const CodeSite& site) {
+    return site.gate == BeginGate || site.gate == EndGate || site.gate == SubmissionGate;
+}
 // Frozen whole-instruction transaction. In particular 1194873 spans three
 // instructions, so a thread between them must refuse publication and rollback.
-U SwapCode(bool install) {
+template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount], bool scopeOnly = false) {
     uint8_t patch[SiteCount][7]{};
     bool selected[SiteCount]{};
     U any = 0;
     for (U i=0; i<SiteCount; ++i) {
         const auto& site = sites[i];
+        if (install && ((scopeOnly && !GuardSite(site)) || (site.gate == PreFillGate && Production()) ||
+            (site.gate == DecisionGate && !Production()))) continue;
         if (!install && !site.owned && !site.protection && !site.flush) continue;
         any = site.va;
         patch[i][0] = site.next ? 0xe9 : 0xe8;
@@ -955,7 +2322,7 @@ U SwapCode(bool install) {
     U refused = 0;
     for (U i=0; i<SiteCount; ++i) {
         auto& site = sites[i];
-        if (!install && !site.owned) continue;
+        if (!patch[i][0] || (!install && !site.owned)) continue;
         const U address = image+site.va-Base;
         if (!Page(image,address,Executable)) return site.va;
         auto* code = reinterpret_cast<void*>(address);
@@ -996,6 +2363,29 @@ U SwapCode(bool install) {
     }
     return refused;
 }
+template<size_t N, size_t M>
+U CheckSites(U base, U size, CodeSite (&code)[N], Pin (&dependencies)[M], bool scopeOnly = false) {
+    for (const auto& site : code) {
+        if (scopeOnly && !GuardSite(site)) continue;
+        const U address = base+site.va-Base;
+        if (site.owned || site.protection || site.flush || size < site.va-Base+site.size ||
+            !Page(base,address,Executable) || memcmp(reinterpret_cast<void*>(address),site.stock,site.size)) return site.va;
+    }
+    for (const auto& pin : dependencies) {
+        if (scopeOnly && pin.gate != RendererGate && pin.gate != ImpostorGate &&
+            pin.gate != SubmissionGate && pin.gate != UploadGate && pin.slot != 0x1409068 &&
+            !(pin.direct && !pin.gate)) continue;
+        const U slot = base + pin.slot - Base, native = base + pin.native - Base;
+        if (!pin.direct && (pin.owned || pin.dirty || size < pin.slot-Base+4 ||
+            !Page(base,slot,PAGE_READONLY) || Word(slot) != native)) return pin.slot;
+        if (size < pin.native-Base+pin.prefix+(pin.absolute ? 4 : 0)+pin.suffix || !Page(base,native,Executable) ||
+            memcmp(reinterpret_cast<const void*>(native),pin.bytes,pin.prefix) ||
+            (pin.absolute && Word(native+pin.prefix) != base+pin.absolute-Base) ||
+            (pin.suffix && memcmp(reinterpret_cast<const void*>(native+pin.prefix+4),pin.bytes+pin.prefix,pin.suffix)))
+            return pin.native;
+    }
+    return 0;
+}
 bool Swap(Pin& pin, bool install) {
     auto* slot = reinterpret_cast<volatile LONG*>(image + pin.slot - Base);
     const LONG native = image + pin.native - Base, gate = reinterpret_cast<LONG>(pin.gate);
@@ -1031,43 +2421,57 @@ bool Requested() {
     wchar_t value[2];
     return GetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", value, 2) == 1 && value[0] == L'1';
 }
-bool Active() { return admission >= 0; }
+bool Active() { return admission >= 0 && !production; }
 U ClothGate(U base, U site) {
-    if (!Active() || image != base) return 0;
+    if (admission < 0 || image != base) return 0;
     const auto& renderer = pins[Renderer-1];
     if (site == renderer.slot && renderer.owned) return reinterpret_cast<U>(renderer.gate);
+    if ((site == 0x11ad048 || site == 0x11b081b || site == 0x1194112) && reuse)
+        for (const auto& call : traceSites)
+            if (call.va == site && call.owned) return reinterpret_cast<U>(call.gate);
     if (site == pins[UploadCall-1].slot || site == pins[CopyCall-1].slot) {
         for (const auto& call : sites)
             if (call.va == site && call.owned) return reinterpret_cast<U>(call.gate);
     }
     return 0;
 }
-U Start(U base, U size, U tid) {
-    if (!base || !tid || (image && (image != base || imageSize != size)) || provider ||
-        admission != Closed) return ERROR_INVALID_PARAMETER;
-    for (const auto& site : sites) {
-        const U address = base+site.va-Base;
-        if (site.owned || site.protection || site.flush || size < site.va-Base+site.size ||
-            !Page(base,address,Executable) || memcmp(reinterpret_cast<void*>(address),site.stock,site.size)) return site.va;
+static U Install(U base, U size, U tid, bool produce) {
+    if (!base || !tid || size < 0x182ef70-Base || size > Unknown-base ||
+        (image && (image != base || imageSize != size))) return ERROR_INVALID_PARAMETER;
+    if (provider || production || admission != Closed || (produce && Requested())) return ERROR_BUSY;
+    if (const U refused = CheckSites(base,size,sites,pins,produce)) return refused;
+    wchar_t value[2];
+    const bool trace = produce || (Requested() && GetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",value,2) == 1 &&
+        value[0] == L'1');
+    U ranges = 0, tasks = 0;
+    if (trace) {
+        deviceGlobal = base+0x182ef6c-Base;
+        for (auto& site : traceSites)
+            if (site.next == &deviceNext) memcpy(site.stock+2,&deviceGlobal,4);
+        if (const U refused = CheckSites(base,size,traceSites,tracePins)) return refused;
+        // --large-battle doubles both arrays. Require matching operands at
+        // reservation, the consuming load and both exchanges, not stock offsets.
+        ranges = Word(base+0x121edfe-Base);
+        tasks = Word(base+0x11f4bf6-Base);
+        if (!((ranges == 0x400e8 && tasks == 0x1a00ec) || (ranges == 0x800e8 && tasks == 0x3400ec)) ||
+            Word(base+0x11f4c0f-Base) != ranges || Word(base+0x11fbaf4-Base) != ranges ||
+            Word(base+0x11fbafe-Base) != tasks) return 0x121edfe;
     }
-    for (const auto& pin : pins) {
-        const U slot = base + pin.slot - Base, native = base + pin.native - Base;
-        if (!pin.direct && (pin.owned || pin.dirty || size < pin.slot-Base+4 ||
-            !Page(base,slot,PAGE_READONLY) || Word(slot) != native)) return pin.slot;
-        if (size < pin.native-Base+pin.prefix+(pin.absolute ? 4 : 0)+pin.suffix || !Page(base,native,Executable) ||
-            memcmp(reinterpret_cast<const void*>(native),pin.bytes,pin.prefix) ||
-            (pin.absolute && Word(native+pin.prefix) != base+pin.absolute-Base) ||
-            (pin.suffix && memcmp(reinterpret_cast<const void*>(native+pin.prefix+4),pin.bytes+pin.prefix,pin.suffix)))
-            return pin.native;
-    }
-    witness = static_cast<Witness*>(VirtualAlloc(nullptr,sizeof(Witness),MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    if (!witness) return GetLastError();
-    const U error = EventRegister(&Provider, nullptr, nullptr, &provider);
-    if (error) {
-        provider = 0;
-        VirtualFree(witness,0,MEM_RELEASE);
-        witness = nullptr;
-        return error;
+    if (produce) {
+        memset(&guard,0,sizeof(guard));
+        guardTable = base+0x1425c14-Base;
+        production = 1;
+    } else {
+        witness = static_cast<Witness*>(VirtualAlloc(nullptr,sizeof(Witness)+(trace ? sizeof(Reuse)+sizeof(Samples) : 0),
+                                                    MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+        if (!witness) return GetLastError();
+        const U error = EventRegister(&Provider,nullptr,nullptr,&provider);
+        if (error) {
+            provider = 0;
+            VirtualFree(witness,0,MEM_RELEASE);
+            witness = nullptr;
+            return error;
+        }
     }
     if (!image) { // Pinned even across Stop, including fetched-but-not-entered gates.
         image = base; imageSize = size;
@@ -1075,32 +2479,90 @@ U Start(U base, U size, U tid) {
         for (const auto& site : sites) if (site.next) *site.next = image+site.va-Base+site.size;
     }
     mainThread = tid;
-    for (auto& pin : pins) if (!pin.direct && pin.gate && !Swap(pin, true)) {
+    if (trace) {
+        static_assert(sizeof(Witness)%alignof(Reuse) == 0);
+        static_assert(sizeof(Reuse)%alignof(Samples) == 0);
+        reuse = produce ? &guard : reinterpret_cast<Reuse*>(witness+1);
+        if (!produce) samples = reinterpret_cast<Samples*>(reuse+1);
+        reuse->rangeCount = ranges;
+        reuse->taskCount = tasks;
+        nativeGenerate = At(0x121ed40); nativeRoot = At(0x11b5de0); nativeIndex = At(0x123b5f0);
+        nativeMemset = At(0x12a3320);
+        for (const auto& site : traceSites) *site.next = At(site.va)+site.size;
+        for (auto& pin : tracePins) if (pin.forward) {
+            *pin.forward = At(pin.native);
+            if (!Swap(pin,true)) {
+                const U refused = Stop();
+                return refused ? refused : pin.slot;
+            }
+        }
+        if (const U site = SwapCode(true,traceSites)) {
+            const U refused = Stop();
+            return refused ? refused : site;
+        }
+    }
+    for (auto& pin : pins) if (!pin.direct && pin.gate &&
+            (!produce || pin.gate == RendererGate || pin.gate == ImpostorGate) && !Swap(pin,true)) {
         const U refused = Stop();
         return refused ? refused : pin.slot;
     }
-    if (const U site = SwapCode(true)) {
+    if (const U site = SwapCode(true,sites,produce)) {
         const U refused = Stop();
         return refused ? refused : site;
     }
+    if (produce) {
+        InterlockedIncrement(&receiptSequence);
+        for (U i=ReuseRenderers; i<ReuseWords; ++i) receipt[i] = 0;
+        receipt[ReuseInstalled] = 1;
+        InterlockedIncrement(&receiptSequence);
+    }
     InterlockedExchange(&admission, 0);
     return 0;
+}
+U Start(U base, U size, U tid) { return Install(base,size,tid,false); }
+U StartReuse(U base, U size, U tid) {
+    const U error = Install(base,size,tid,true);
+    if (error) receipt[ReuseLastRefusal] = error;
+    return error;
+}
+void ReuseSnapshot(volatile U* words) {
+    for (;;) {
+        const LONG before = receiptSequence;
+        if (before&1) { YieldProcessor(); continue; }
+        for (U i=0; i<ReuseWords; ++i) words[i] = receipt[i];
+        if (before == receiptSequence) return;
+    }
 }
 U Stop() {
     InterlockedOr(&admission, Closed);
     const ULONGLONG deadline = GetTickCount64()+15000;
     while (admission != Closed) {
-        if (GetTickCount64() >= deadline) return ERROR_TIMEOUT;
+        if (GetTickCount64() >= deadline) {
+            if (production) receipt[ReuseLastRefusal] = ERROR_TIMEOUT;
+            return ERROR_TIMEOUT;
+        }
         Sleep(1);
     }
+    InterlockedExchange(&armed,0);
+    reuse = nullptr;
+    samples = nullptr;
     if (witness) {
         VirtualFree(witness,0,MEM_RELEASE);
         witness = nullptr;
     }
-    U refused = SwapCode(false);
+    U refused = SwapCode(false,sites);
+    if (const U site = SwapCode(false,traceSites)) refused = site;
+    for (U i=sizeof(tracePins)/sizeof(tracePins[0]); i; --i) {
+        auto& pin = tracePins[i-1];
+        if ((pin.owned || pin.dirty) && !Swap(pin,false)) refused = pin.slot;
+    }
     for (U i = PinCount; i; --i) {
         auto& pin = pins[i-1];
         if (!pin.direct && (pin.owned || pin.dirty) && !Swap(pin, false)) refused = pin.slot;
+    }
+    if (production) {
+        if (refused) receipt[ReuseLastRefusal] = refused;
+        else { receipt[ReuseInstalled] = 0; production = 0; }
     }
     if (provider) {
         const U error = EventUnregister(provider);

@@ -8,7 +8,7 @@ int wmain(int argc, wchar_t **argv)
     static kntwr_trace_storage copy;
     wchar_t log_path[MAXP];
     wchar_t *args[] = {L"kntwr", L"--features", L"all", L"--no-tick-pcore", L"--tick-log", log_path, L"--loco-grid-fusion",
-                       L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics",
+                       L"--ai-ctrl-histogram", L"--ai-ctrl-geometry", L"--ai-ctrl-verify", L"--render-diagnostics", L"--no-impostor-stream-reuse",
                        L"--pool-stall-probe", L"--no-loco-stream-move",
                        L"--no-loco-empty-geometry", L"--no-loco-compact-walk", L"--no-loco-ground-step",
                        L"--brain-stage-census", L"--soldier-work-trace", L"--unit-update-phases", L"--loco-replay-phases",
@@ -16,6 +16,7 @@ int wmain(int argc, wchar_t **argv)
                        L"--no-collide-effect-log", L"--no-collide-fused-gather", L"--no-collide-pipeline", L"--no-collide-stream",
                        L"--no-combat-visits", L"--no-collide-reciprocal", L"--no-collide-projection", L"--no-collide-tail", L"--no-collide-slot-order", L"--no-collide-packet-rows", L"--no-collide-fold", L"--no-group-batch", L"--no-avoidance", L"--no-avoidance-trackers", L"--no-tick-clocks", L"--no-pool-rejoin"};
     if (argc != 4 && argc != 6) return 1;
+    if (!SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", L"0")) return 1;
     wchar_t *invalid[] = {L"kntwr", L"--soldier-tail-probe", L"--no-soldier-tail", L"--features", L"all"};
     if (parse_args((int)_countof(invalid), invalid, &g_run.opt) != -1) return 1;
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
@@ -50,6 +51,7 @@ int wmain(int argc, wchar_t **argv)
         !(loco_flags_from(&g_run.opt) & KNTWR_LOCO_NO_WORKER_STORES) || g_run.opt.no_loco_split_replay) return 1;
     const uint32_t control_mask = g_run.opt.mask;
     if (!(control_mask & KNTWR_CLOTH_STREAM_REUSE) || !(control_mask & KNTWR_EFFECT_ERASE)) return 1;
+    if (!(control_mask & KNTWR_IMPOSTOR_STREAM_REUSE)) return 1;
     if (!(g_run.opt.ai_ctrl_flags & KNTWR_NO_AI_PLANNER_INLINE)) return 1;
     wchar_t *cloth[] = {L"kntwr", L"--features", L"all", L"--no-cloth-stream-reuse"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
@@ -68,6 +70,24 @@ int wmain(int argc, wchar_t **argv)
     g_run.cfg.enabled_mask = g_run.opt.mask;
     if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.solo", argv[1]) < 0 ||
         !write_receipt(&g_run, 0)) return 1;
+    wchar_t *reuse[] = {L"kntwr", L"--features", L"impostor-stream-reuse", L"--no-impostor-stream-reuse"};
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(3, reuse, &g_run.opt) || g_run.opt.mask != KNTWR_IMPOSTOR_STREAM_REUSE) return 1;
+    g_run.cfg.enabled_mask = g_run.opt.mask;
+    if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.reuse", argv[1]) < 0 ||
+        !write_receipt(&g_run, 0)) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(4, reuse, &g_run.opt) != -1) return 1;
+    reuse[2] = L"all";
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(4, reuse, &g_run.opt) ||
+        g_run.opt.mask != ((control_mask | KNTWR_SOLDIER_TAIL) & ~KNTWR_IMPOSTOR_STREAM_REUSE)) return 1;
+    reuse[3] = L"--render-diagnostics";
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (parse_args(4, reuse, &g_run.opt) != -1) return 1;
+    ZeroMemory(&g_run.opt, sizeof(g_run.opt));
+    if (!SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", L"1") || parse_args(3, reuse, &g_run.opt) != -1 ||
+        !SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", L"0")) return 1;
     wchar_t *fixed_inline[] = {L"kntwr", L"--features", L"all", L"--ai-planner-inline"};
     ZeroMemory(&g_run.opt, sizeof(g_run.opt));
     if (parse_args((int)_countof(fixed_inline), fixed_inline, &g_run.opt) ||
@@ -431,6 +451,9 @@ int wmain(int argc, wchar_t **argv)
         memcpy(g_run.last.effect_erase_words, erase_words, sizeof erase_words);
         const uint32_t cloth_words[] = {1, i == 1, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0};
         memcpy(g_run.last.cloth_stream_words, cloth_words, sizeof(cloth_words));
+        const uint32_t reuse_words[] = {1, 1, 3, 110, 80, 30, 4, 5, 6, 0x80000001u, 7, 0, 8, 9, 10, 11};
+        if (i == 1) memcpy(g_run.last.impostor_stream_words, reuse_words, sizeof reuse_words);
+        else ZeroMemory(g_run.last.impostor_stream_words, sizeof g_run.last.impostor_stream_words);
         if (!write_receipt(&g_run, 0)) return 1;
         if (i == 1) {
             wchar_t *probe[] = {L"kntwr", L"--features", L"all", L"--soldier-tail-probe", L"--no-soldier-node", L"--soldier-node-phases",
@@ -473,6 +496,8 @@ int wmain(int argc, wchar_t **argv)
             if (g_run.opt.mask != ((control_mask | KNTWR_SOLDIER_TAIL) & ~KNTWR_EFFECT_ERASE)) return 1;
             g_run.cfg.enabled_mask = g_run.opt.mask;
             ZeroMemory(g_run.last.effect_erase_words, sizeof(g_run.last.effect_erase_words));
+            g_run.last.impostor_stream_words[1] = 0;
+            g_run.last.impostor_stream_words[11] = ERROR_INVALID_DATA;
             if (swprintf_s(g_run.opt.receipt, _countof(g_run.opt.receipt), L"%ls.probe", argv[i]) < 0 ||
                 !write_receipt(&g_run, 0)) return 1;
         }

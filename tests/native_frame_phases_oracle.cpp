@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#include <d3d9.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -87,6 +88,7 @@ void Map(const char* path) {
     Check(RelocateNativeImage(image,sizeOfImage,nt,base-0x400000),"loader relocations");
     for (U i=0; i<SlotCount; ++i) { ReadOnly(slots[i]); originals[i] = Pointer(slots[i]); }
     for (U va : clothPins) ReadOnly(va);
+    ReadOnly(0x1425bfc); ReadOnly(0x14173f0); ReadOnly(0x140c7b8);
     DWORD old;
     for (const auto& call : calls)
         Check(VirtualProtect(reinterpret_cast<void*>(At(call.va)),5,PAGE_EXECUTE_READ,&old) != 0,"RX call page");
@@ -108,15 +110,67 @@ struct UploadEvent {
     U calls, copies, first, repeats, failures, early, changes, unqualified;
     U collisions, mismatches, samples, different, skipped, views, repeatViews, reserved;
 };
-Event events[384];
-Typed typed[384];
+struct ReuseEvent {
+    U version, thread, sequence, flags;
+    uint64_t begin, end;
+    U period, ordinal, calls, first, repeats, equal, different, unknown, strict, disjoint;
+    U overlap, discard, lifecycle, binding, writer, failure, capacity, scope;
+    U locks, unlocks, successful, meshes, scratchUsed, reserved;
+    uint64_t bytes, repeatBytes, equalBytes, strictBytes, disjointBytes, differentBytes, unknownBytes, scratchCapacity;
+};
+static_assert(sizeof(ReuseEvent) == 192);
+struct WriterEvent {
+    U version, thread, sequence, flags;
+    uint64_t begin, end;
+    U ordinal, index, count, lockSite, writerSite, target, mesh, provider;
+    U calls, callbacks, completed, unproven, discard, overlap, lifecycle, cursor;
+    U failed, unresolved, affected, reserved;
+    uint64_t bytes, completedBytes;
+};
+static_assert(sizeof(WriterEvent) == 128);
+WriterEvent writers[64];
+U writerRows, writerCount;
+bool afterReuse;
+Event events[2048];
+Typed typed[512];
 UploadEvent upload;
-U written, summaries, uploads;
+ReuseEvent reuse;
+U written, summaries, uploads, reuseRows;
 void Observe(const void* data, U bytes) {
-    if (bytes == 128) {
+    // ID3 and ID5 are both 128 bytes. ID3 precedes the ID4 parent;
+    // only ID5 can follow it before the next completion.
+    if (bytes != 128) {
+        Check(!afterReuse || !writerCount || writerCount == writers[0].count,"complete writer group");
+        afterReuse = bytes == 192;
+    }
+    if (bytes == 192) {
+        writerCount = 0;
+        ++reuseRows;
+        std::memcpy(&reuse,data,192);
+        Check(written && reuse.version == 1 && reuse.thread == tid && reuse.sequence == written+summaries+uploads+reuseRows+writerRows &&
+              !reuse.reserved && events[written-1].phase == 7 && reuse.begin == events[written-1].begin &&
+              reuse.end == events[written-1].end && reuse.period == 16 && reuse.ordinal == reuseRows &&
+              (reuse.flags&1) == (reuseRows%16 == 0) && reuse.scratchCapacity == 16*1024*1024 &&
+              reuse.scratchUsed <= reuse.scratchCapacity && reuse.equal+reuse.different+reuse.unknown == reuse.repeats &&
+              reuse.equalBytes+reuse.differentBytes+reuse.unknownBytes == reuse.repeatBytes &&
+              reuse.strict+reuse.disjoint <= reuse.equal && reuse.strictBytes+reuse.disjointBytes <= reuse.equalBytes,
+              "192-byte reuse row has exact parent, cadence, global sequence and source partition");
+    } else if (bytes == 128 && afterReuse) {
+        Check(writerCount < _countof(writers) && (reuse.flags&1),"bounded writers follow selected ID4 only");
+        auto& w = writers[writerCount];
+        std::memcpy(&w,data,sizeof(w));
+        ++writerRows;
+        Check(w.version == 1 && w.thread == tid && w.sequence == written+summaries+uploads+reuseRows+writerRows &&
+              w.begin == reuse.begin && w.end == reuse.end && w.ordinal == reuse.ordinal && w.index == writerCount &&
+              w.count == writers[0].count && w.index < w.count && w.count <= 64 && !w.reserved &&
+              !!(w.flags&4) == !!(reuse.flags&~1u) && w.affected && w.affected <= reuse.repeats &&
+              w.affected <= w.calls && w.completed <= w.callbacks && w.completed+w.failed <= w.calls &&
+              w.completedBytes <= w.bytes,"writer associations follow the selected parent in the global sequence");
+        ++writerCount;
+    } else if (bytes == 128) {
         ++uploads;
         std::memcpy(&upload,data,128);
-        Check(written && upload.version == 1 && upload.thread == tid && upload.sequence == written+summaries+uploads &&
+        Check(written && upload.version == 1 && upload.thread == tid && upload.sequence == written+summaries+uploads+reuseRows+writerRows &&
               !upload.reserved && events[written-1].phase == 7 && upload.begin == events[written-1].begin &&
               upload.end == events[written-1].end && upload.repeatTicks <= upload.ticks && upload.ticks <= upload.end-upload.begin,
               "128-byte upload witness follows matching renderer and typed summaries");
@@ -124,13 +178,13 @@ void Observe(const void* data, U bytes) {
         Check(summaries < sizeof(typed)/sizeof(typed[0]) && written,"bounded summary follows a completion");
         auto& t = typed[summaries++]; std::memcpy(&t,data,64);
         const auto& outer = events[written-1];
-        Check(t.version == 1 && t.thread == tid && t.sequence == written+summaries+uploads &&
+        Check(t.version == 1 && t.thread == tid && t.sequence == written+summaries+uploads+reuseRows+writerRows &&
               ((outer.phase == 7 && t.begin == outer.begin && t.end == outer.end && t.ticks <= t.end-t.begin) ||
                (outer.phase == 12 && (t.flags&8) && !t.begin && !t.end && !t.ticks)),"typed identity, bounds, sequence");
     } else {
         Check(bytes == 48 && written < sizeof(events)/sizeof(events[0]),"48-byte completion");
         auto& r = events[written++]; std::memcpy(&r,data,48);
-        Check(r.version == 1 && r.thread == tid && r.sequence == written+summaries+uploads && r.begin && r.end >= r.begin,"completion header/order/QPC");
+        Check(r.version == 1 && r.thread == tid && r.sequence == written+summaries+uploads+reuseRows+writerRows && r.begin && r.end >= r.begin,"completion header/order/QPC");
     }
     SetLastError(1234);
     __asm { fninit }
@@ -327,6 +381,8 @@ __declspec(naked) void RunBatch() {
         lea ebx, descriptor
         lea edi, iteratorObject
         mov ecx, [esi]
+        mov eax, 7fffffffh
+        add eax, 1
         stc
         call dword ptr [beginSite]
         mov seen[0], edx
@@ -339,6 +395,7 @@ __declspec(naked) void RunBatch() {
         mov eax, delta
         add [esp+14h], eax
         lea esp, [esp+4]
+        xor eax, eax
         stc
         call dword ptr [endSite]
         lea esp, [esp-4]
@@ -373,8 +430,9 @@ void Batch(U table, U work, U attempts, bool unfinished = false) {
     delta = attempts; skipEnd = unfinished;
     RunBatch();
     Check(seen[0] == Pointer(table+0xfc) && seen[1] == descriptor[2] && seen[2] == reinterpret_cast<U>(descriptor) &&
-          (seen[3]&1) && (unfinished || (seen[4] == Pointer(0x140b38c+12) && seen[5] == reinterpret_cast<U>(iteratorObject) &&
-          seen[6] == seen[5] && (seen[7]&1))) && seen[8] == marker && seen[9] == inputMx &&
+          (seen[3]&0x8d5) == 0x895 && (unfinished || (seen[4] == Pointer(0x140b38c+12) &&
+          seen[5] == reinterpret_cast<U>(iteratorObject) && seen[6] == seen[5] && (seen[7]&0x8c5) == 0x45)) &&
+          seen[8] == marker && seen[9] == inputMx &&
           seen[10] == 0x3f800000 && seen[11] == 482,"displaced instructions, GPR, flags, XMM, MXCSR, x87, LastError");
 }
 enum class Scenario { Empty, Calibration, Unclosed, Exception, Overflow, Full, Nested, NestedRenderer, Clean, TwoViews, EmptyRenderer, Unbound, Cloth };
@@ -872,6 +930,892 @@ void Join(HANDLE thread) {
     Check(thread && WaitForSingleObject(thread,5000) == WAIT_OBJECT_0 && GetExitCodeThread(thread,&result) && !result,"worker joined");
     CloseHandle(thread);
 }
+// Mapped publication -> listener -> submission -> stock ring, writer, Unlock,
+// VB/IB binding and indexed draw. Only the absent scheduler/device are supplied.
+namespace imp {
+enum class Case { Empty, Strict, OwnDiscard, Append, Changed, Overlap, Discard, Page, Offset, Reset, Unknown,
+                  Partial, FailedLock, FailedUnlock, HandledError, FailedBind, FailedDraw, Zero, Overflow,
+                  Capacity, Table, Nested, Foreign, Unwind, Regenerate, Third, Reservation, Early, Outstanding,
+                  OtherWriter, OtherFailed, ManyWriters, SharedWriter, InstanceWriter, Wrap, Source, FirstLock,
+                  FirstUnlock, FirstBind, FirstDraw, FirstHandled, FirstEarly, FirstUnwind, StopWhileActive, Republish, Resize,
+                  Wide, BadIndexCapacity, BadIndexOffset, BadIndexFormat, ChangedIndex, BadVertexCapacity, DeviceLost,
+                  Rect, RectWrongInner, RectWrongStride, RectSkipped, RectFailed,
+                  Grid, GridSmall, GridAlias, GridOverflow, GridCount };
+Case mode;
+struct Item {
+    U a[0x4b4/4], d[7], vb[16], ib[4], g[7], stream[7];
+};
+Item items[129], *item;
+U impManager[0x3400f0/4], groups[_countof(items)], listener, device[105], graphics[0xa34/4], deviceVT, rangeSlot;
+U ring[24], indexWrapper[8], pages[2], resourceVt[2], resources[13];
+U auxMesh[0x864/4], auxStream[7], auxVB[10], otherFormatter[4];
+U publish, visit, fill, bind, root, count, draws, binds, locks, unlocks, actualOffset, status, passIndex;
+bool nested, probeState;
+constexpr U pageBytes = 4*1024*1024;
+alignas(16) B src[2*pageBytes], dest[4*pageBytes];
+enum class Bench { Off, Empty, Reserve, Edges, Streams, Draws, EarlyLocks, LateLocks, Writers, Tiny, Large, Mixed, Heavy, Refused };
+Bench bench;
+U background, checksum;
+// Test-only counters at the actual mapped callees. Replay the displaced
+// instructions without replacing the native writer or fill.
+U writerBody, fillBody, copies, vertexFlag, indexFlag, fillFlags, fillError, fillEax, fillXmm, fillMx, fillX87;
+__declspec(naked) void CountWriter() {
+    __asm {
+        pushfd
+        inc copies
+        popfd
+        mov eax, [ecx+4]
+        mov ecx, [esp+0ch]
+        jmp dword ptr [writerBody]
+    }
+}
+__declspec(naked) void ReadFlags() {
+    __asm {
+        pushfd
+        pop fillFlags
+        mov fillEax, eax
+        mov eax, fs:[34h]
+        mov fillError, eax
+        movd fillXmm, xmm7
+        stmxcsr fillMx
+        fstp dword ptr fillX87
+        mov eax, [esp+10h]
+        mov vertexFlag, eax
+        mov eax, [esp+14h]
+        mov indexFlag, eax
+        mov eax, [esp+8]
+        push esi
+        jmp dword ptr [fillBody]
+    }
+}
+constexpr U halBytes = 3*256;
+constexpr U highCounts[] = {23720,20904,19485,16385,16384};
+U wideQ, submittedIndex;
+IDirect3DDevice9* hal;
+IDirect3DVertexBuffer9* vertices;
+IDirect3DIndexBuffer9* indices;
+constexpr uint16_t quad[] = {0,2,3,0,3,1};
+struct Inputs { B vertex[256]; uint16_t index[6]; };
+Inputs baseline[8];
+bool optimized;
+void D3D(HRESULT hr, const char* what) {
+    if (hr != D3D_OK) { std::fprintf(stderr,"HAL %s: 0x%08x\n",what,U(hr)); std::exit(1); }
+}
+void CheckWideInputs(IDirect3DVertexBuffer9* vb, IDirect3DIndexBuffer9* ib, U offset, U stride) {
+    // The first native draw has the largest count. Compare every byte of
+    // both arms, including vertices beyond the first wrapped INDEX16 value.
+    static std::vector<B> firstVB, firstIB;
+    const U vbSize = wideQ*256, ibSize = wideQ*12;
+    D3DINDEXBUFFER_DESC desc;
+    D3D(ib->GetDesc(&desc),"IB format");
+    Check(vb == vertices && ib == indices && stride == 64 && desc.Format == D3DFMT_INDEX16 &&
+          offset == (optimized ? 0 : draws*vbSize) && item->vb[9] == wideQ*4 &&
+          !item->ib[1] && item->ib[2] == wideQ*6 && indexWrapper[4] == ibSize,
+          "original index-fill cursor and full native draw counts despite 16-bit index wrap");
+    void* ptr;
+    D3D(vb->Lock(offset,vbSize,&ptr,D3DLOCK_READONLY),"wide VB readback");
+    if (firstVB.empty()) firstVB.assign(static_cast<B*>(ptr),static_cast<B*>(ptr)+vbSize);
+    Check(!std::memcmp(ptr,src,vbSize) && !std::memcmp(ptr,firstVB.data(),vbSize),"all wide bound VB bytes");
+    D3D(vb->Unlock(),"wide VB Unlock");
+    D3D(ib->Lock(0,ibSize,&ptr,D3DLOCK_READONLY),"wide IB readback");
+    if (firstIB.empty()) firstIB.assign(static_cast<B*>(ptr),static_cast<B*>(ptr)+ibSize);
+    Check(!std::memcmp(ptr,firstIB.data(),ibSize),"all wide bound IB bytes");
+    for (U n=0; n<wideQ*6; ++n)
+        Check(static_cast<uint16_t*>(ptr)[n] == uint16_t(4*(n/6)+quad[n%6]),"native INDEX16 truncation");
+    D3D(ib->Unlock(),"wide IB Unlock");
+}
+void CheckInputs() {
+    static const U nativeOffsets[] = {0,256,512,0,256,512,0,256};
+    static const U reusedOffsets[] = {0,256,0,512,256,0,0,256};
+    Check(draws < _countof(baseline),"eight ordered HAL draws");
+    IDirect3DVertexBuffer9* vb;
+    IDirect3DIndexBuffer9* ib;
+    U offset, stride;
+    D3D(hal->GetStreamSource(0,&vb,&offset,&stride),"GetStreamSource");
+    D3D(hal->GetIndices(&ib),"GetIndices");
+    if (mode == Case::Wide) {
+        CheckWideInputs(vb,ib,offset,stride);
+        ib->Release(); vb->Release();
+        ++draws;
+        return;
+    }
+    Check(vb == vertices && ib == indices && stride == 64 && item->vb[9] == 4 && item->ib[2] == 6 &&
+          !item->ib[1] && offset == (optimized ? reusedOffsets : nativeOffsets)[draws],
+          "real stream binding follows actual post-omission ring and DISCARD");
+    Inputs inputs;
+    void* data;
+    D3D(vb->Lock(offset,sizeof(inputs.vertex),&data,D3DLOCK_READONLY),"readable VB Lock");
+    std::memcpy(inputs.vertex,data,sizeof(inputs.vertex));
+    D3D(vb->Unlock(),"VB Unlock");
+    D3D(ib->Lock(0,sizeof(inputs.index),&data,D3DLOCK_READONLY),"IB readback");
+    std::memcpy(inputs.index,data,sizeof(inputs.index));
+    D3D(ib->Unlock(),"IB Unlock");
+    ib->Release(); vb->Release();
+    Check(!std::memcmp(inputs.vertex,reinterpret_cast<void*>(item->g[6]),sizeof(inputs.vertex)) &&
+          !std::memcmp(inputs.index,quad,sizeof(quad)),"actual bound VB and native quad IB bytes");
+    if (optimized) Check(!std::memcmp(&inputs,&baseline[draws],sizeof(inputs)),"all ordered HAL vertex/index inputs equal");
+    else baseline[draws] = inputs;
+    ++draws;
+}
+void __fastcall GenerateBody(void* m,void*) {
+    Check(m == impManager,"generation manager");
+    if (impManager[rangeSlot]) {
+        __asm {
+            push edi
+            lea edi, impManager
+            call dword ptr [root]
+            pop edi
+        }
+    }
+    reinterpret_cast<NoArg>(At(0x11fbaf0))(m,nullptr);
+}
+__declspec(naked) void Publish() {
+    __asm {
+        push edi
+        lea edi, self
+        lea ecx, impManager
+        mov edx, [ecx]
+        call arguments
+        pop edi
+        ret
+    arguments:
+        // The mapped CALL's RET 4 consumes the float, not our continuation.
+        push 0
+        jmp dword ptr [publish]
+    }
+}
+__declspec(naked) void VisitView() {
+    __asm {
+        push ebp
+        push esi
+        push edi
+        lea esi, listener
+        lea ebp, view
+        mov edi, ebp
+        call dword ptr [visit]
+        pop edi
+        pop esi
+        pop ebp
+        ret
+    }
+}
+HRESULT __stdcall LockPage(U* obj,U offset,U bytes,void** map,U flags) {
+    Check((obj == resourceVt || obj == resourceVt+1) && bytes && bytes <= sizeof(dest)-offset &&
+          (flags == 0x1000 || flags == 0x2000),"original ring Lock range/flags");
+    ++locks;
+    actualOffset = offset;
+    if (passIndex && mode == Case::GridCount && locks == 2) auxMesh[0x860/4] = 2;
+    if (mode == (passIndex ? Case::Unwind : Case::FirstUnwind)) Throw(nullptr,nullptr,0);
+    if (mode == (passIndex ? Case::FailedLock : Case::FirstLock)) return HRESULT(0x88760827);
+    *map = dest+offset;
+    return S_OK;
+}
+HRESULT __stdcall UnlockPage(U* obj) {
+    Check(obj == resourceVt || obj == resourceVt+1,"native Unlock resource");
+    ++unlocks;
+    if (mode == (passIndex ? Case::FailedUnlock : Case::FirstUnlock) ||
+        ((mode == Case::OtherFailed || mode == Case::RectFailed) && unlocks == 2)) return HRESULT(0x88760827);
+    if (mode == (passIndex ? Case::HandledError : Case::FirstHandled)) return E_FAIL;
+    return S_OK;
+}
+HRESULT __stdcall BindPage(U* obj,U stream,U buffer,U offset,U stride) {
+    Check(obj == &deviceVT && !stream && buffer == ring[4] && offset == item->stream[1] && stride == 64,
+          "actual SetStreamSource arguments follow live descriptor");
+    if (bench != Bench::Off) {
+        // Same consumer work in both arms, including a retained binding.
+        checksum = checksum*31 + dest[offset] + 257*dest[offset+item->a[24]*256-1];
+    } else if (optimized && !(vertexFlag&255)) {
+        Check(!std::memcmp(dest+offset,reinterpret_cast<void*>(item->g[6]),item->a[24]*256),
+              "skipped draw consumes retained native bytes");
+    } else Check(offset == actualOffset,"native draw consumes actual last Lock");
+    ++binds;
+    return mode == (passIndex ? Case::FailedBind : Case::FirstBind) ? HRESULT(0x88760827) : S_OK;
+}
+HRESULT __stdcall BindIndex(U* obj,U ib) {
+    Check(obj == &deviceVT && ib == indexWrapper[2],"actual SetIndices");
+    return S_OK;
+}
+HRESULT __stdcall Draw(U* obj,U type,U baseIndex,U minIndex,U vertices,U start,U primitives) {
+    Check(obj == &deviceVT && type == 4 && !baseIndex && !minIndex && !start &&
+          vertices == item->a[24]*4 && primitives == item->a[24]*2,"actual indexed draw consumes native VB/IB counts");
+    ++draws;
+    if (mode == Case::DeviceLost && draws == 2) return HRESULT(0x88760868);
+    return mode == (passIndex ? Case::FailedDraw : Case::FirstDraw) ? HRESULT(0x88760827) : S_OK;
+}
+void __cdecl DrawBatch() {
+    using Indexed = B (__fastcall *)(void*,void*,U*,U*,U,U,U,U);
+    const auto ok = reinterpret_cast<Indexed>(At(0x1163370))(manager,nullptr,item->vb,item->ib,0,4,1,0);
+    Check(ok == (mode != (passIndex ? Case::FailedDraw : Case::FirstDraw)),"native indexed HRESULT propagation");
+    if (hal) CheckInputs();
+}
+__declspec(naked) void Batch() {
+    __asm {
+        pushad
+        sub esp, 80h
+        mov esi, item
+        mov ebx, [esi+0ch]
+        mov ecx, [esi]
+        mov dword ptr [esp+14h], 0
+        call dword ptr [beginSite]
+        add esp, 4
+        mov [esp+24h], ebx
+        mov eax, [ebx+10h]
+        mov [esp+18h], eax
+        mov eax, [ebx+14h]
+        mov [esp+14h], eax
+        mov dword ptr [esp+38h], 0
+        cmp background, 0
+        je submit
+        cmp background, 1
+        je finish
+        call dword ptr [bind]
+        cmp background, 2
+        je finish
+        call DrawBatch
+        jmp finish
+    submit:
+        mov eax, submittedIndex
+        mov [esp+60h], eax
+        mov dword ptr [esp+64h], 057aa5500h
+        cmp fillBody, 0
+        je plain
+        fld1
+        movd xmm7, marker
+        stmxcsr [esp+70h]
+        ldmxcsr inputMx
+        mov dword ptr fs:[34h], 458
+    plain:
+        xor ebx, ebx
+        mov eax, 0ac00ff01h
+        call dword ptr [fill]
+        cmp fillBody, 0
+        je returned
+        ldmxcsr [esp+70h]
+    returned:
+        movzx eax, al
+        mov status, eax
+        test al, al
+        jz finish
+        cmp dword ptr [esi+60h], 0
+        je finish
+        cmp dword ptr ring[10h], 0
+        je finish
+        call dword ptr [bind]
+        test al, al
+        jz finish
+        call DrawBatch
+        inc dword ptr [esp+10h]
+    finish:
+        lea edi, iteratorObject
+        call dword ptr [endSite]
+        add esp, 7ch
+        popad
+        ret
+    }
+}
+void One(U i) {
+    item = items+i;
+    submittedIndex = 0x79acce00 | (hal && mode == Case::Wide && !passIndex);
+    Batch();
+    const bool failed = mode == (passIndex ? Case::FailedLock : Case::FirstLock) ||
+        mode == (passIndex ? Case::FailedUnlock : Case::FirstUnlock) || mode == Case::Overflow;
+    Check(status == !failed,"stock AL failure, early success and error-handler outputs retained");
+    if (optimized || hal)
+        Check((vertexFlag&~1u) == 0x57aa5500 && indexFlag == submittedIndex && fillEax == 0xac00ff01 &&
+              !(fillFlags&0x8c5) && fillError == 458 && fillXmm == marker && fillMx == inputMx && fillX87 == 0x3f800000,
+              "pushed vfill low byte only: IB, EAX, TEST flags, XMM, MXCSR, x87 and LastError preserved");
+}
+void UnknownWrite() {
+    U pair[2]{}, offset;
+    using Lock = U* (__fastcall *)(U*,void*,U*,U,U,U*);
+    Check(reinterpret_cast<Lock>(Pointer(0x14173f0))(ring,nullptr,pair,256,256,&offset) == pair && pair[0],
+          "unknown caller still maps the ring");
+    std::memset(reinterpret_cast<void*>(pair[0]),0xff,256);
+    if (mode == Case::Outstanding) return;
+    Check(reinterpret_cast<B (__fastcall *)(U*,void*)>(At(0x11ad030))(ring,nullptr) == 1,"unknown writer Unlock");
+}
+void OtherWrite(U index) {
+    // Run the stock +2C -> +C -> Unlock on a separate stream outside the
+    // impostor fill. Vary the actual loaded target while keeping both VTs
+    // fixed. Each private relay tails into the real native bounded copy.
+    const U site = 0x1146660+8*index;
+    const U slot = 0x1425bfc, prior = Pointer(slot);
+    Fixture relay(At(site),At(0x1205f40));
+    Foreign(slot,At(site));
+    U other[7] = {reinterpret_cast<U>(ring),0,64};
+    using Upload = B (__fastcall *)(void*,void*,U*,U*,U*);
+    const auto ok = reinterpret_cast<Upload>(At(0x11b0760))(impManager,nullptr,items[0].a,items[0].a+0x4ac/4,other);
+    Foreign(slot,prior);
+    Check(ok == (mode != Case::OtherFailed) && other[3] == 256 && dest[other[1]+255] == src[255],
+          "unproven writer still executes actual native upload and propagates raw Unlock failure");
+}
+U __fastcall InstanceCount(U*,void*) { return 4; }
+U* __fastcall InstanceProvider(U* mesh,void*) { return mesh+0x4ac/4; }
+void __fastcall InstanceCopy(U* obj,void*,U start,U* pair,U vertices,U instances) {
+    Check(obj == items[0].a+0x4ac/4 && !start && vertices == 4 && instances == 4 && pair[1] == 256 &&
+          pair[0] == reinterpret_cast<U>(dest+256),"alternate +10 callback receives original native arguments");
+    std::memset(reinterpret_cast<void*>(pair[0]),0x5c,pair[1]);
+}
+void InstanceWrite() {
+    const U countSlot = 0x1425c14+0x6c, providerSlot = 0x1425c14+0x54, writerSlot = 0x1425bf0+0x10;
+    const U oldCount = Pointer(countSlot), oldProvider = Pointer(providerSlot), oldWriter = Pointer(writerSlot);
+    Fixture target(At(0x1146660),reinterpret_cast<U>(&InstanceCopy));
+    Foreign(countSlot,reinterpret_cast<U>(&InstanceCount));
+    Foreign(providerSlot,reinterpret_cast<U>(&InstanceProvider));
+    Foreign(writerSlot,At(0x1146660));
+    U stream[7] = {reinterpret_cast<U>(ring),0,64}, vertices = 4;
+    using Write = B (__fastcall *)(void*,void*,U*,U*,U,U*);
+    const auto ok = reinterpret_cast<Write>(At(0x11ad4c0))(impManager,nullptr,items[0].a,&vertices,4,stream);
+    Foreign(writerSlot,oldWriter);
+    Foreign(providerSlot,oldProvider);
+    Foreign(countSlot,oldCount);
+    Check(ok && dest[511] == 0x5c && stream[1] == 256,"alternate stock writer executed and unlocked");
+}
+void AuxiliaryWrite() {
+    const bool grid = mode >= Case::Grid;
+    const U vertices = mode == Case::GridOverflow ? 0x20000004 : mode == Case::Grid ? 4096 :
+        mode == Case::GridSmall ? 3 : 4;
+    const U offset = grid ? 0x218 : 0x64;
+    U* layout = auxMesh+offset/4;
+    U* adapter = layout+0x440/4;
+    auxMesh[0] = At(grid ? 0x140c7d0 : 0x1409080);
+    layout[0] = At(grid ? 0x140c614 : 0x1409048);
+    layout[5] = 24;
+    adapter[0] = At(grid ? 0x140c7ac : 0x140905c);
+    adapter[1] = reinterpret_cast<U>(auxMesh);
+    if (mode == Case::RectWrongInner) {
+        // Same working stride and leaf, but not the authenticated formatter.
+        otherFormatter[0] = At(0x4e74c0);
+        otherFormatter[3] = At(0x116ae00);
+        layout[0] = reinterpret_cast<U>(otherFormatter);
+    }
+    auxMesh[0x860/4] = vertices;
+    auxMesh[0x85c/4] = reinterpret_cast<U>(mode == Case::GridAlias ? dest+256 : src);
+    auxStream[0] = reinterpret_cast<U>(ring);
+    auxStream[2] = mode == Case::RectWrongStride ? 32 : 24;
+    auxVB[0] = reinterpret_cast<U>(auxStream);
+    auxVB[1] = 1;
+    std::memset(dest+256,0x79,96);
+    using Write = B (__fastcall *)(void*,void*,U*,U*,U);
+    const auto write = reinterpret_cast<Write>(At(0x11b08d0));
+    B ok;
+    if (mode == Case::RectSkipped) {
+        Fixture skip(At(0x11b0802),At(0x11b08ad));
+        ok = write(impManager,nullptr,auxMesh,auxVB,1);
+    } else ok = write(impManager,nullptr,auxMesh,auxVB,1);
+    Check(ok == (mode != Case::RectFailed) && auxStream[1] == 256 && locks == 2 && unlocks == 2,
+          "stock auxiliary stream materialized at native offset; raw failure preserved");
+    if (!grid) Check(dest[351] == (mode == Case::RectSkipped ? 0x79 : 0xff),
+                     "actual four-record rectangle formatter or deliberate missing callback");
+    else if (mode != Case::GridAlias)
+        Check(!std::memcmp(dest+256,src,auxMesh[0x860/4]*24),"actual grid copy for dynamic vertex count");
+}
+DWORD WINAPI Reserve(void*) {
+    if (mode == Case::Foreign) reinterpret_cast<NoArg>(Pointer(0x1425f08))(impManager,nullptr);
+    else reinterpret_cast<p::Body>(Pointer(0x1425f0c))(impManager,nullptr,1);
+    return 0;
+}
+// Isolate the common native sites, not an emulation of game frame time.
+// Use a valid bound stream for unrelated draws. Late traffic deliberately
+// arrives after both passes so unknown writers never manufacture a hit.
+void BenchSubmission() {
+    if (bench <= Bench::Reserve) return;
+    if (!passIndex && (bench == Bench::EarlyLocks || bench == Bench::Mixed))
+        for (U i=0; i<460; ++i) UnknownWrite();
+    for (U i=0; i<count; ++i) One(i);
+    if (!passIndex && ((bench >= Bench::Edges && bench <= Bench::Draws) || bench == Bench::Mixed)) {
+        background = bench == Bench::Edges ? 1 : bench == Bench::Streams ? 2 : 3;
+        item->a[0] = At(0x1429034);
+        for (U i=0; i<3150; ++i) Batch();
+        item->a[0] = At(0x1425c14);
+        background = 0;
+    }
+    if (passIndex && bench == Bench::LateLocks)
+        for (U i=0; i<460; ++i) UnknownWrite();
+    if (passIndex && bench == Bench::Writers) {
+        using Upload = B (__fastcall *)(void*,void*,U*,U*,U*);
+        U stream[7] = {reinterpret_cast<U>(ring),0,64};
+        const auto write = reinterpret_cast<Upload>(At(0x11b0760));
+        for (U i=0; i<460; ++i)
+            Check(write(impManager,nullptr,item->a,item->a+0x4ac/4,stream),"native intervening upload");
+    }
+}
+U __fastcall Submission(void*,void*,U) {
+    if (bench != Bench::Off) BenchSubmission();
+    else if (mode == Case::Wrap) {
+        if (!passIndex) { One(0); One(1); }
+        else {
+            // Skipping A postpones the wrap; C appends, B and A survive.
+            // D now performs DISCARD, and A must be uploaded again.
+            for (U i : {0u,2u,1u,0u,3u,0u}) One(i);
+        }
+    } else if (passIndex) {
+        if (mode == Case::Partial) {
+            const B three[] = {0x6a,3,0x58};
+            Fixture shorter(At(0x11b0810),three);
+            One(0);
+        } else One(mode == Case::Capacity ? 4 : 0);
+        if (mode == Case::SharedWriter) One(1);
+    } else {
+        if (mode == Case::Strict && optimized) ::Batch(0x1429034,11,1);
+        for (U i=0; i<count; ++i) {
+            if (i == 1 && mode == Case::Overlap) ring[7] = 0;
+            if (i == 1 && mode == Case::Discard) ring[7] = ring[5];
+            One(i);
+        }
+    }
+    return 0x9abcde73;
+}
+U rawUnlock;
+__declspec(naked) void StateProbe() {
+    __asm {
+        push esi
+        lea esi, indexWrapper
+        lea eax, resourceVt
+        call dword ptr [rawUnlock]
+        pop esi
+        ret
+    }
+}
+void __fastcall Renderer(void*,void*) {
+    if (mode == Case::Empty || nested) return;
+    if (probeState) {
+        probeState = false;
+        const B ret[] = {0xc3};
+        Fixture continuation(At(0x11ad04d),ret);
+        rawUnlock = At(0x11ad048);
+        resources[12] = reinterpret_cast<U>(&RenderBody);
+        RenderParent(reinterpret_cast<U>(&StateProbe),0);
+        resources[12] = reinterpret_cast<U>(&UnlockPage);
+        Check(GetLastError() == 987 && before[0] == reinterpret_cast<U>(resources) && before[1] == 5678 &&
+              before[2] == marker && before[3] == inputMx && (before[4]&1) && after[0] == 0xa1b2c37e &&
+              after[1] == 0xbadf00d && after[2] == after[0] && after[3] == outputMx && (after[4]&1) &&
+              after[5] == 0x3f800000,"raw Unlock preserves COM inputs, EAX, EDX, XMM, x87, MXCSR, CF and LastError");
+    }
+    for (passIndex=0; passIndex<(mode == Case::Third ? 3u : 2u); ++passIndex) {
+        if (passIndex) {
+            if (mode == Case::Changed || mode == Case::Reservation) src[255] ^= 1;
+            if (mode == Case::Source) {
+                items[0].g[6] = reinterpret_cast<U>(src+256);
+                src[511] = src[255]^1;
+            }
+            if (mode == Case::FirstEarly) ring[4] = pages[0];
+            if (mode == Case::Republish) { items[0].g[2] = 1; Publish(); }
+            if (mode == Case::Resize) ++items[0].g[4];
+            if (mode == Case::BadIndexCapacity) --indexWrapper[3];
+            if (mode == Case::BadIndexOffset) items[0].ib[3] = 1;
+            if (mode == Case::BadIndexFormat) indexWrapper[0] = At(0x141738c);
+            if (mode == Case::ChangedIndex) indexWrapper[2] = reinterpret_cast<U>(resourceVt);
+            if (mode == Case::DeviceLost) DrawBatch(); // Unrelated draw, handled negative HRESULT.
+            if (mode == Case::Offset) items[0].stream[1] += 64;
+            if (mode == Case::Page) ring[4] = pages[1];
+            if (mode == Case::Early) ring[4] = 0;
+            if (mode == Case::Unknown || mode == Case::Outstanding) UnknownWrite();
+            if (mode == Case::OtherWriter || mode == Case::OtherFailed || mode == Case::SharedWriter) OtherWrite(0);
+            if (mode == Case::InstanceWriter) InstanceWrite();
+            if (mode >= Case::Rect) AuxiliaryWrite();
+            if (mode == Case::ManyWriters) for (U i=0; i<65; ++i) OtherWrite(i);
+            if (mode == Case::Regenerate) impManager[rangeSlot] = 1;
+            if (mode == Case::Reservation) Reserve(nullptr);
+            if (mode == Case::Foreign) Join(CreateThread(nullptr,0,&Reserve,nullptr,0,nullptr));
+            if (mode == Case::Nested) {
+                nested = true;
+                reinterpret_cast<NoArg>(Slot(p::Renderer))(self,manager);
+                nested = false;
+            }
+            if (mode == Case::Reset) {
+                const U cursor = ring[7];
+                ring[6] = 0; // No release needed by the private fixture.
+                reinterpret_cast<NoArg>(Pointer(0x14173e4))(ring,nullptr);
+                ring[6] = ring[5]; ring[7] = cursor; // same COM pointer, cursor and layout (ABA)
+            }
+        }
+        view[0] = At(passIndex ? 0x140b89c : 0x140b38c);
+        visit = At(passIndex ? 0x11434f1 : 0x1143371);
+        VisitView();
+        if (mode == (passIndex ? Case::Unwind : Case::FirstUnwind)) ExceptionalSubmit();
+        else SubmitAt(At(calls[2].va)-4);
+        if (mode == Case::StopWhileActive && !passIndex) {
+            stopThread = CreateThread(nullptr,0,Stopper,nullptr,0,nullptr);
+            const auto deadline = GetTickCount64()+3000;
+            while (p::ClothGate(base,0x1194112) && GetTickCount64() < deadline) Sleep(1);
+            Check(!p::ClothGate(base,0x1194112) && WaitForSingleObject(stopThread,0) == WAIT_TIMEOUT &&
+                  Slot(p::Renderer) != originals[6],"Stop drains admitted Renderer before removing decision hook");
+        }
+    }
+}
+void Run(Case which) {
+    mode = which;
+    count = which == Case::Wrap ? 4 : which == Case::Table ? _countof(items) : which == Case::Capacity ? 5 :
+        which == Case::Append || which == Case::Overlap || which == Case::Discard || which == Case::SharedWriter ? 2 : 1;
+    if (bench != Bench::Off) count = 7;
+    const U maxQ = which == Case::Wide ? wideQ : which == Case::Capacity ? 16384 :
+        bench >= Bench::Heavy ? 20904 : bench >= Bench::Large ? 4096 : 1;
+    indexWrapper[0] = At(0x1417338);
+    indexWrapper[2] = hal ? reinterpret_cast<U>(indices) : reinterpret_cast<U>(indexWrapper);
+    indexWrapper[3] = maxQ*12;
+    indexWrapper[4] = 0;
+    impManager[0x80/4] = count;
+    impManager[rangeSlot] = 1;
+    for (U i=0; i<count; ++i) {
+        auto& x = items[i]; x = {};
+        const U quads = bench >= Bench::Heavy && i ? 512 : maxQ;
+        x.a[0] = At(0x1425c14); x.a[3] = reinterpret_cast<U>(x.d); x.a[4] = 0x87;
+        x.a[20] = quads; x.a[21] = quads*4; x.a[22] = quads*6;
+        x.a[23] = reinterpret_cast<U>(x.g+3);
+        x.a[0x4ac/4] = At(0x1425bf0); x.a[0x4b0/4] = reinterpret_cast<U>(x.a);
+        x.d[0] = At(0x1407c90); x.d[2] = reinterpret_cast<U>(x.a);
+        x.d[4] = reinterpret_cast<U>(x.vb); x.d[5] = reinterpret_cast<U>(x.ib);
+        x.vb[0] = reinterpret_cast<U>(x.stream); x.vb[1] = 1;
+        x.stream[0] = reinterpret_cast<U>(ring); x.stream[2] = 64;
+        x.ib[0] = reinterpret_cast<U>(indexWrapper);
+        x.g[0] = reinterpret_cast<U>(x.a); x.g[4] = x.g[5] = quads*4;
+        // Force just the large mesh through the native fallback to measure
+        // the cost of a refused high-count repeat with identical draw work.
+        if (which == Case::BadVertexCapacity || (bench == Bench::Refused && !i)) x.g[4] = 0x4000000;
+        x.g[2] = which == Case::Zero ? 0 : which == Case::Overflow ? 0x1000000 : quads;
+        x.g[6] = reinterpret_cast<U>(src+(hal ? i*256 : bench != Bench::Off ? (i%4)*256*quads : 0));
+        groups[i] = reinterpret_cast<U>(x.g);
+    }
+    ring[4] = mode == Case::FirstEarly ? 0 : pages[0]; ring[7] = mode == Case::Discard ? 256 : 0;
+    ring[5] = ring[6] = ring[18] = ring[23] = which == Case::Wide ? maxQ*512 :
+        hal ? halBytes : mode == Case::OwnDiscard ? 256 : bench != Bench::Off ? sizeof(dest) : pageBytes;
+    locks = unlocks = draws = binds = copies = checksum = 0;
+    if (bench == Bench::Reserve || bench == Bench::Mixed) {
+        const auto reserve = reinterpret_cast<NoArg>(Pointer(0x1425efc));
+        for (U i=0; i<25600; ++i) reserve(impManager,nullptr);
+    }
+    Publish();
+    reinterpret_cast<NoArg>(Slot(p::Renderer))(self,manager);
+}
+void Hardware() {
+    D3DPRESENT_PARAMETERS params{};
+    params.hDeviceWindow = CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,
+        0,0,32,32,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    Check(params.hDeviceWindow && !IsWindowVisible(params.hDeviceWindow),"hidden nonactivating window");
+    params.Windowed = TRUE; params.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    params.BackBufferHeight = params.BackBufferWidth = 32;
+    auto* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    Check(d3d != nullptr,"real D3D9 required");
+    D3D(d3d->CreateDevice(D3DADAPTER_DEFAULT,D3DDEVTYPE_HAL,params.hDeviceWindow,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING|D3DCREATE_FPU_PRESERVE,&params,&hal),"CreateDevice");
+    d3d->Release();
+    D3D(hal->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX6),"SetFVF");
+    D3D(hal->SetRenderState(D3DRS_LIGHTING,FALSE),"disable lighting");
+    D3D(hal->CreateVertexBuffer(halBytes,D3DUSAGE_DYNAMIC,0,D3DPOOL_DEFAULT,&vertices,nullptr),"dynamic readable VB");
+    D3D(hal->CreateIndexBuffer(sizeof(quad),0,D3DFMT_INDEX16,D3DPOOL_DEFAULT,&indices,nullptr),"readable IB");
+    void* bytes;
+    D3D(indices->Lock(0,sizeof(quad),&bytes,0),"IB write Lock");
+    items[0].a[20] = 1;
+    U pair[] = {reinterpret_cast<U>(bytes),sizeof(quad)};
+    using Write = void (__fastcall *)(void*,void*,U*,U,U);
+    reinterpret_cast<Write>(At(0x1203180))(items[0].a,nullptr,pair,0,0);
+    D3D(indices->Unlock(),"IB write Unlock");
+    for (U i=0; i<16; ++i) {
+        const float v[16] = {2.f+float(i/4)+float(i%2)*16.f,2.f+float((i/2)%2)*16.f,0.5f,1.f};
+        std::memcpy(src+64*i,v,sizeof(v));
+    }
+    const U mockPage = pages[0];
+    pages[0] = reinterpret_cast<U>(vertices);
+    indexWrapper[2] = reinterpret_cast<U>(indices);
+    graphics[0x7b8/4] = reinterpret_cast<U>(hal);
+    D3D(hal->BeginScene(),"BeginScene");
+    Run(Case::Wrap);
+    D3D(hal->EndScene(),"EndScene");
+    Check(draws == 8 && copies == (optimized ? 5u : 8u),"eight real indexed draws; native copies 8 -> 5");
+    for (U i=0; i<highCounts[0]*4; ++i) {
+        const float v[16] = {0.f,0.f,0.5f,1.f,float(i)};
+        std::memcpy(src+64*i,v,sizeof(v));
+    }
+    for (U q : highCounts) {
+        wideQ = q;
+        vertices->Release(); indices->Release();
+        D3D(hal->CreateVertexBuffer(q*512,D3DUSAGE_DYNAMIC,0,D3DPOOL_DEFAULT,&vertices,nullptr),"wide VB");
+        D3D(hal->CreateIndexBuffer(q*12,0,D3DFMT_INDEX16,D3DPOOL_DEFAULT,&indices,nullptr),"wide IB");
+        pages[0] = reinterpret_cast<U>(vertices);
+        // First draw requests the stock 11AE430 -> 11833B0 -> 1203180
+        // index fill on this real buffer. The repeat requests no IB refill.
+        D3D(hal->BeginScene(),"wide BeginScene");
+        Run(Case::Wide);
+        D3D(hal->EndScene(),"wide EndScene");
+        Check(draws == 2 && copies == (optimized ? 1u : 2u),"wide HAL indexed draws, native copies 2 -> 1");
+    }
+    pages[0] = mockPage;
+    indexWrapper[2] = reinterpret_cast<U>(indexWrapper);
+    graphics[0x7b8/4] = reinterpret_cast<U>(&deviceVT);
+    indices->Release(); vertices->Release(); hal->Release(); hal = nullptr;
+    DestroyWindow(params.hDeviceWindow);
+}
+void ProductionCases() {
+    U before[p::ReuseWords], after[p::ReuseWords];
+    p::ReuseSnapshot(before);
+    Hardware();
+    p::ReuseSnapshot(after);
+    U wideBytes = 0;
+    for (U q : highCounts) wideBytes += q*256;
+    Check(after[p::ReuseCalls]-before[p::ReuseCalls] == 8+2*_countof(highCounts) &&
+          after[p::ReuseHits]-before[p::ReuseHits] == 3+_countof(highCounts) &&
+          after[p::ReuseBytesLo]-before[p::ReuseBytesLo] == 768+wideBytes && after[p::ReuseDiscards] &&
+          !after[p::ReuseFailures],"HAL successful hits and actual downstream wrap refusal");
+    for (U q : highCounts) {
+        wideQ = q;
+        p::ReuseSnapshot(before);
+        Run(Case::Wide);
+        p::ReuseSnapshot(after);
+        Check(copies == 1 && locks == 1 && unlocks == 1 && binds == 2 && draws == 2 &&
+              after[p::ReuseHits]-before[p::ReuseHits] == 1 &&
+              after[p::ReuseBytesLo]-before[p::ReuseBytesLo] == q*256,"mapped full-count reuse across word wrap");
+    }
+    probeState = true;
+    for (auto c : {Case::Strict,Case::OwnDiscard,Case::Append,Case::Rect,Case::Grid,Case::GridSmall,
+                   Case::BadIndexCapacity,Case::BadIndexOffset,Case::BadIndexFormat,Case::ChangedIndex,Case::BadVertexCapacity,
+                   Case::DeviceLost,
+                   Case::RectWrongInner,Case::RectWrongStride,Case::RectSkipped,Case::RectFailed,
+                   Case::GridAlias,Case::GridOverflow,Case::GridCount,Case::Source,Case::Reset,Case::Reservation,
+                   Case::Republish,Case::Resize,Case::Third,
+                   Case::Foreign,Case::Nested,Case::Regenerate,Case::OtherWriter,Case::InstanceWriter,Case::Unknown,
+                   Case::Outstanding,Case::Page,Case::Offset,Case::Overlap,Case::Discard,Case::Table,
+                   Case::FirstLock,Case::FirstUnlock,Case::FirstHandled,Case::FirstBind,Case::FirstDraw,
+                   Case::FirstEarly,Case::FirstUnwind,Case::FailedBind,Case::FailedDraw,Case::Zero,Case::Overflow}) {
+        p::ReuseSnapshot(before);
+        Run(c);
+        p::ReuseSnapshot(after);
+        const bool hit = c == Case::Strict || c == Case::OwnDiscard || c == Case::Append ||
+            c == Case::Rect || c == Case::Grid || c == Case::GridSmall || c == Case::FailedDraw || c == Case::FailedBind ||
+            c == Case::Third;
+        const bool missing = c == Case::FirstLock || c == Case::FirstEarly || c == Case::FirstUnwind;
+        const U expected = c == Case::Zero || c == Case::Overflow ? 0 :
+            count+1-hit-missing+(c == Case::OtherWriter || c == Case::Third);
+        if (copies != expected || after[p::ReuseHits]-before[p::ReuseHits] != U(hit)) {
+            std::fprintf(stderr,"production case %u copies=%u expected=%u snapshot:",U(c),copies,expected);
+            for (U x : after) std::fprintf(stderr," %u",x);
+            std::fputc('\n',stderr);
+        }
+        Check(copies == expected && after[p::ReuseHits]-before[p::ReuseHits] == U(hit) &&
+              after[p::ReuseCalls] == after[p::ReuseHits]+after[p::ReuseNativeFills] &&
+              after[p::ReuseBytesLo]-before[p::ReuseBytesLo] == 256*hit && !after[p::ReuseBytesHi],
+              "production copy counts, admission and receipt agree");
+        if (c == Case::Reservation || c == Case::Source)
+            Check(dest[actualOffset+255] == reinterpret_cast<B*>(items[0].g[6])[255],"new producer bytes reuploaded");
+        if (c == Case::FirstLock || c == Case::FirstUnlock || c == Case::FirstHandled || c == Case::FirstDraw ||
+            c == Case::FirstBind || c == Case::FirstUnwind || c == Case::FailedBind || c == Case::FailedDraw)
+            Check(after[p::ReuseFailures] > before[p::ReuseFailures],"observed failure not hidden by AL");
+        if (c == Case::Strict || c == Case::OwnDiscard || c == Case::Append)
+            Check(locks == count && unlocks == count && binds == count+1 && draws == count+1 &&
+                  !(vertexFlag&255),"native full first fills; repeat still bound and drawn");
+    }
+    Check(after[p::ReuseInvalidated] && after[p::ReuseUnknownWriters] && after[p::ReuseOverlaps] &&
+          after[p::ReuseSourceInvalidations],"receipt separates ordinary conservative refusals");
+    Run(Case::StopWhileActive);
+    Join(stopThread);
+    p::ReuseSnapshot(after);
+    Check(copies == 2 && !after[p::ReuseInstalled] && after[p::ReuseHits] && after[p::ReuseBytesLo],
+          "concurrent close forwards unadmitted submission and retains receipt");
+}
+void Benchmark() {
+    // The pre-publication reservation body needs the game's allocator. Only
+    // its dispatch cost is measured, not command construction.
+    const B ret[] = {0xc3};
+    Fixture reservation(At(0x1222ce0),ret);
+    static const char* names[] = {"","scopes","reserve25600","edges3150","bind3150","draw3150",
+        "earlyLock460","lateLock460","writer460","tiny7","large7","mixed","heavy20904","refuse20904"};
+    static double native[_countof(names)];
+    static U sums[_countof(names)];
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    for (U i=0; i<sizeof(src); ++i) src[i] = B(i^(i>>8)^(i>>20));
+    for (U n=1; n<_countof(names); ++n) {
+        bench = Bench(n);
+        const U loops = bench >= Bench::Large ? 3 : bench == Bench::Empty || bench == Bench::Tiny ? 128 : 16;
+        Run(Case::Strict);
+        if (!optimized) sums[n] = checksum;
+        const U requests = bench <= Bench::Reserve ? 0 : 14;
+        Check(checksum == sums[n] && draws == requests + (bench == Bench::Draws || bench == Bench::Mixed ? 3150 : 0) &&
+              copies == (optimized ? requests/2+(bench == Bench::Refused) : requests) +
+                        (bench == Bench::Writers ? 460 : 0) && locks == unlocks &&
+              locks == copies + (bench == Bench::EarlyLocks || bench == Bench::LateLocks || bench == Bench::Mixed ? 460 : 0),
+              "benchmark native checksum, draw, Lock, Unlock and copy parity");
+        double us[7];
+        for (auto& sample : us) {
+            LARGE_INTEGER begin, end;
+            QueryPerformanceCounter(&begin);
+            for (U i=0; i<loops; ++i) Run(Case::Strict);
+            QueryPerformanceCounter(&end);
+            sample = (end.QuadPart-begin.QuadPart)*1e6/freq.QuadPart/loops;
+        }
+        std::sort(us,us+_countof(us));
+        if (!optimized) native[n] = us[3];
+        else std::printf("%-14s native=%8.2f guard=%8.2f delta=%+8.2f us  draws=%u copies=%u sum=%08x\n",
+                         names[n],native[n],us[3],us[3]-native[n],draws,copies,checksum);
+    }
+    bench = Bench::Off;
+}
+enum class Arm { Passive, Native, Production };
+void Cases(bool smoke, bool emitWriters = false, Arm arm = Arm::Passive) {
+    const B ret[] = {0xc3}, ret4[] = {0xc2,4,0}, zero[] = {0x33,0xc0,0xc3}, yes[] = {0xb0,1,0xc3};
+    const B yes4[] = {0xb0,1,0xc2,4,0}, leaveGeneration[] = {0x5f,0x5e,0xc2,4,0}, pushView[] = {0xff,0x74,0x24,4};
+    Fixture renderer(originals[6],reinterpret_cast<U>(&Renderer)), submit(At(calls[2].target),reinterpret_cast<U>(&Submission));
+    Fixture beforeSubmit(At(calls[2].va)-4,pushView), afterSubmit(At(calls[2].va)+5,ret4);
+    beginSite = At(batchBegin); endSite = At(batchEnd);
+    Fixture beginReturn(beginSite+sizeof(beginBytes),ret), endReturn(endSite+sizeof(endBytes),ret);
+    Fixture afterPublish(At(0x76f8e6),ret), frame(At(0x1143379),ret), shadow(At(0x11434f9),ret);
+    Fixture generate(At(0x121ed40),reinterpret_cast<U>(&GenerateBody)), afterGenerate(At(0x11f3b29),leaveGeneration);
+    Fixture scheduler(At(0x11b5de0),ret), afterRoot(At(0x121eec3),ret);
+    Fixture afterFill(At(0x119411c),ret), afterBind(At(0x11946ca),ret), query(At(0x45c190),zero);
+    Fixture pageLimit(At(0x527e70),zero), decl(At(0x1240500),yes4), frequency(At(0x123fd40),ret4);
+    Fixture errorHandler(At(0x115fcc0),yes);
+    publish = At(0x76f8e3); fill = At(0x11940de); bind = At(0x11946b7); root = At(0x121eebe);
+    rangeSlot = Pointer(0x121edfe)/4;
+    impManager[0] = At(0x1425e94); impManager[0x84/4] = reinterpret_cast<U>(groups);
+    listener = reinterpret_cast<U>(impManager+0x88/4);
+    impManager[0x88/4] = At(0x1425be0); impManager[0x90/4] = reinterpret_cast<U>(impManager);
+    queue[0x14/4] = 0; iteratorObject[0] = At(0x140b38c);
+    deviceVT = reinterpret_cast<U>(device);
+    device[0x148/4] = reinterpret_cast<U>(&Draw); device[0x190/4] = reinterpret_cast<U>(&BindPage);
+    device[0x1a0/4] = reinterpret_cast<U>(&BindIndex);
+    graphics[0x7b8/4] = reinterpret_cast<U>(&deviceVT); graphics[0xa30/4] = 1;
+    *reinterpret_cast<U*>(At(0x182ef6c)) = reinterpret_cast<U>(graphics);
+    *reinterpret_cast<U*>(At(0x182eb20)) = reinterpret_cast<U>(impManager);
+    indexWrapper[2] = reinterpret_cast<U>(indexWrapper);
+    resources[11] = reinterpret_cast<U>(&LockPage); resources[12] = reinterpret_cast<U>(&UnlockPage);
+    resourceVt[0] = resourceVt[1] = reinterpret_cast<U>(resources);
+    pages[0] = reinterpret_cast<U>(resourceVt); pages[1] = reinterpret_cast<U>(resourceVt+1);
+    ring[0] = At(0x14173c4); ring[2] = ring[3] = 1; ring[17] = ring[21] = 1; ring[22] = reinterpret_cast<U>(pages);
+    src[0] = 0x3d; src[255] = 0xb1;
+    if (arm != Arm::Passive) {
+        writerBody = At(0x1205f47); fillBody = At(0x11ad565);
+        Fixture countWriter(At(0x1205f40),reinterpret_cast<U>(&CountWriter));
+        Fixture readFlags(At(0x11ad560),reinterpret_cast<U>(&ReadFlags));
+        optimized = arm == Arm::Production;
+        if (bench != Bench::Off) Benchmark();
+        else if (optimized) ProductionCases();
+        else Hardware();
+        fillBody = 0;
+        return;
+    }
+    probeState = !smoke;
+    for (U i=0; i<16; ++i) {
+        Run(emitWriters && i == 15 ? Case::Append : Case::Strict);
+        if (!smoke && !i) Check(!reuse.flags && reuse.successful == 2 && reuse.bytes == 512 &&
+              !reuse.repeats && !reuse.scratchUsed && !reuse.meshes,"unselected Renderer records census but no reuse");
+    }
+    if (emitWriters) {
+        Check(locks == 3 && unlocks == 3 && binds == 3 && draws == 3 && dest[767] == src[255],
+              "calibration executes intervening writer and mandatory repeat");
+        return;
+    }
+    Check(locks == 2 && unlocks == 2 && binds == 2 && draws == 2 && dest[511] == src[255],
+          "both mandatory stock writes, bindings and draws ran");
+    if (smoke) return;
+    Check(!writerRows && reuseRows == 16 && reuse.flags == 1 && reuse.calls == 2 && reuse.first == 1 && reuse.successful == 2 &&
+          reuse.locks == 2 && reuse.unlocks == 2 && reuse.strict == 1 && reuse.equal == 1 && reuse.strictBytes == 256 &&
+          reuse.repeatBytes == 256 && !reuse.disjoint && reuse.scratchUsed == 256,"exact untouched first copy survives");
+    const auto sample = [](Case which) {
+        while ((reuseRows+1)%16) Run(Case::Empty);
+        Run(which);
+    };
+    sample(Case::OwnDiscard);
+    Check(reuse.strict == 1 && !reuse.discard && locks == 2,"own mandatory DISCARD is later than the decision");
+    sample(Case::Append);
+    Check(reuse.disjoint == 1 && !reuse.strict && reuse.disjointBytes == 256 && reuse.successful == 3,
+          "verified bounded synchronous append preserves the first range only in the extension");
+    const auto& w = writers[0];
+    Check(writerCount == 1 && !w.flags && w.lockSite == 0x11b07d7 && w.writerSite == 0x11b081f &&
+          w.target == 0x1205f40 && w.mesh == 0x1425c14 && w.provider == 0x1425bf0 && w.calls == 1 &&
+          w.callbacks == 1 && w.completed == 1 && w.affected == 1 && w.bytes == 256 && w.completedBytes == 256 &&
+          !w.unproven && !w.discard && !w.overlap && !w.lifecycle && !w.cursor && !w.failed && !w.unresolved,
+          "known append is one complete association; the repeat's own write and non-repeating meshes are absent");
+    for (auto c : {Case::Rect,Case::Grid,Case::GridSmall,Case::RectWrongInner,Case::RectWrongStride,
+                   Case::RectSkipped,Case::RectFailed,Case::GridAlias,Case::GridOverflow,Case::GridCount}) {
+        sample(c);
+        const bool grid = c >= Case::Grid;
+        const bool bounded = c == Case::Rect || c == Case::Grid || c == Case::GridSmall;
+        const U bytes = c == Case::Grid ? 98304 : c == Case::GridSmall ? 72 : c == Case::RectWrongStride ? 128 : 96;
+        Check(reuse.calls == 2 && reuse.successful == 2 && reuse.bytes == 512 && reuse.scratchUsed == 256 &&
+              reuse.first == 1 && reuse.meshes == 1 && reuse.equal == 1 && !reuse.strict && locks == 3 && unlocks == 3 &&
+              draws == 2 && writerCount == 1 && w.calls == 1 && w.bytes == bytes && w.affected == 1 &&
+              w.mesh == (grid ? 0x140c7d0 : 0x1409080) && w.lockSite == 0x11b07d7,
+              "auxiliary observations do not enter impostor census, snapshots or draw counts");
+        if (c != Case::RectSkipped)
+            Check(w.target == (grid ? 0x116a8c0 : 0x11696f0) && w.provider == (grid ? 0x140c7ac : 0x140905c) &&
+                  w.writerSite == 0x11b081f && w.callbacks == 1 && !w.unresolved,"observed provider and actual native callback");
+        if (bounded)
+            Check(reuse.disjoint == 1 && reuse.disjointBytes == 256 && !reuse.writer && !reuse.binding &&
+                  w.completed == 1 && w.completedBytes == bytes && !w.unproven && !w.failed,
+                  "proven disjoint rectangle and both aligned and fallback grid copies retain the first span");
+        else
+            Check(!reuse.disjoint && (reuse.writer || reuse.failure) && (w.unproven || w.failed),
+                  "wrong formatter, stride, count, alias, wrapped product, missing callback or raw failure refuses reuse");
+        if (c == Case::RectSkipped) Check(w.unresolved && !w.callbacks && !w.completed,"skipped body cannot certify a write");
+        if (c == Case::RectFailed) Check(w.failed && !w.completed && reuse.failure,"failed rectangle Unlock not accepted");
+    }
+    sample(Case::OtherWriter);
+    Check(reuse.equal == 1 && reuse.writer == 1 && !reuse.binding && !reuse.strict && !reuse.disjoint &&
+          writerCount == 1 && !w.flags && w.target == 0x1146660 && w.mesh == 0x1425c14 && w.provider == 0x1425bf0 &&
+          w.callbacks == 1 && w.completed == 1 && w.unproven == 1 && !w.cursor && !w.failed && w.completedBytes == 256,
+          "actual target, not VT guess; successful unknown write advances only observed cursor, not eligibility");
+    sample(Case::InstanceWriter);
+    Check(reuse.writer && !reuse.binding && !reuse.disjoint && !reuse.strict && writerCount == 1 &&
+          !w.flags && w.lockSite == 0x11ad513 && w.writerSite == 0x11ad530 && w.target == 0x1146660 &&
+          w.mesh == 0x1425c14 && w.provider == 0x1425bf0 && w.unproven && w.completed && w.completedBytes == 256,
+          "same target reached through alternate +10 site stays unproven despite normal callback and Unlock");
+    sample(Case::OtherFailed);
+    Check(reuse.writer && reuse.failure && reuse.binding && !reuse.disjoint && writerCount == 1 &&
+          w.callbacks == 1 && w.failed == 1 && !w.completed && w.bytes == 256 && !w.completedBytes,
+          "failed intervening Unlock does not advance trusted cursor or count as a completion");
+    sample(Case::SharedWriter);
+    Check(reuse.equal == 2 && reuse.writer == 2 && !reuse.binding && !reuse.disjoint && writerCount == 2 &&
+          writers[1].target == 0x1146660 && writers[1].calls == 2 && writers[1].callbacks == 2 &&
+          writers[1].affected == 2 && writers[1].unproven == 2 && writers[1].completedBytes == 512 && locks == 5,
+          "one physical writer counts once per affected repeat, never twice on the same reference");
+    sample(Case::ManyWriters);
+    const auto& tail = writers[63];
+    Check(reuse.writer && !reuse.binding && !reuse.disjoint && writerCount == 64 && writers[62].target == 0x1146850 &&
+          tail.flags == 2 && !tail.lockSite && !tail.writerSite && !tail.target && !tail.mesh && !tail.provider &&
+          tail.calls == 2 && tail.affected == 1 && tail.completed == 2 && tail.unproven == 2 && tail.completedBytes == 512,
+          "overflow retains associations and reason counts without attributing them to an invented writer");
+    sample(Case::Changed);
+    Check(reuse.different == 1 && reuse.differentBytes == 256 && !reuse.equal && dest[511] == src[255],"one changed final byte");
+    sample(Case::Third);
+    Check(reuse.repeats == 2 && reuse.strict == 1 && !reuse.disjoint && reuse.binding && locks == 3,
+          "third upload cannot refresh the first stream offset");
+    for (auto c : {Case::Overlap,Case::Discard,Case::Page,Case::Offset,Case::Reset,Case::Unknown,Case::Partial,
+                   Case::Early,Case::Outstanding,Case::FailedLock,Case::FailedUnlock,Case::HandledError,Case::FailedBind,Case::FailedDraw}) {
+        sample(c);
+        Check(reuse.repeats == 1 && !reuse.strict && !reuse.disjoint,"unsafe repeat cannot survive");
+        if (c == Case::Overlap) Check(reuse.overlap && !reuse.discard && writerCount == 1 && w.overlap && !w.discard,
+                                      "overlap despite NOOVERWRITE");
+        if (c == Case::Discard) Check(reuse.discard && !reuse.overlap && writerCount == 1 && w.discard && !w.overlap,
+                                      "DISCARD kills even a non-overlapping span");
+        if (c == Case::Unknown) Check(!reuse.binding && writerCount == 1 && w.flags == 1 && w.unresolved == 1 &&
+              !w.target && !w.lockSite && !w.callbacks && !w.completed && w.unproven && !w.failed && w.bytes == 256,
+              "unhooked callback not invented from successful raw Lock and Unlock");
+        if (c == Case::Page || c == Case::Offset) Check(reuse.binding,"page and offset mismatches");
+        if (c == Case::Reset) Check(reuse.lifecycle,"ring reset rejects pointer ABA");
+        if (c == Case::Unknown || c == Case::Partial) Check(reuse.writer,"unknown and partial writer excluded");
+        if (c == Case::FailedLock || c == Case::FailedUnlock || c == Case::HandledError)
+            Check(reuse.failure && reuse.successful == 1 && reuse.bytes == 256,"raw HRESULT required even on AL success");
+        if (c == Case::FailedBind || c == Case::FailedDraw) Check(reuse.failure,"raw bind/draw failure");
+        if (c == Case::Early) Check(reuse.successful == 1 && reuse.unknown == 1 && locks == 1,"AL success without a real lock");
+        if (c == Case::Outstanding) Check(reuse.failure && reuse.locks == 3 && reuse.unlocks == 2,"outstanding lock refused");
+    }
+    for (auto c : {Case::Zero,Case::Overflow}) {
+        sample(c);
+        Check(!reuse.successful && !reuse.first && !reuse.repeats && reuse.failure && !locks,"zero/overflow not materialization");
+    }
+    sample(Case::Capacity);
+    Check((reuse.flags&4) && reuse.capacity && reuse.scratchUsed == 16*1024*1024 && reuse.unknown == 1 &&
+          reuse.unknownBytes == pageBytes && !reuse.equal,"scratch cap has no partial equality fallback");
+    sample(Case::Table);
+    Check((reuse.flags&4) && reuse.capacity && reuse.meshes == 128 && reuse.successful == 130,"bounded table overflow explicit");
+    for (auto c : {Case::Nested,Case::Foreign,Case::Regenerate,Case::Reservation}) {
+        sample(c);
+        Check((reuse.flags&8) && reuse.scope && !reuse.strict && !reuse.disjoint,"foreign, nested or new producer work excluded");
+    }
+    sample(Case::Unwind);
+    Check((reuse.flags&2) && !reuse.strict && !reuse.disjoint && reuse.failure,"native Lock exception propagated, not a success");
+}
+} // namespace imp
 void Restored() {
     MEMORY_BASIC_INFORMATION m;
     for (U i=0; i<SlotCount; ++i) {
@@ -888,11 +1832,84 @@ void Restored() {
               VirtualQuery(site,&m,sizeof(m)) && m.Protect == PAGE_EXECUTE_READ,"stock E8, destination and RX protection restored");
     }
 }
+void Production() {
+    U words[p::ReuseWords];
+    SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",L"1");
+    Check(p::StartReuse(base,sizeOfImage,tid) == ERROR_BUSY && !p::Active(),"explicit refusal of requested diagnostic mode");
+    SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",nullptr);
+    SetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",nullptr);
+    const U prior = written;
+    imp::Cases(false,false,imp::Arm::Native);
+    for (U site : {0x1194112u,0x11b08f6u,0x11b093cu,0x12000feu,0x12031a0u,0x115c06du}) {
+        const B bad[] = {0xcc};
+        Fixture foreign(At(site),bad);
+        Check(p::StartReuse(base,sizeOfImage,tid) == site && *reinterpret_cast<B*>(At(site)) == 0xcc &&
+              Slot(p::Renderer) == originals[6] && Pointer(0x14173f0) == At(0x11831c0),"foreign production dependency retained");
+        p::ReuseSnapshot(words);
+        Check(words[p::ReuseVersion] == 1 && !words[p::ReuseInstalled] && words[p::ReuseLastRefusal] == site,
+              "failed install receipt");
+    }
+    Check(!p::StartReuse(base,sizeOfImage,tid) && !p::Active() && p::Start(base,sizeOfImage,tid) == ERROR_BUSY &&
+          p::ClothGate(base,0x1194112) && Destination(calls[copyCall]) == At(calls[copyCall].target) &&
+          Destination(calls[11]) == At(calls[11].target) && Slot(p::BulkEffects) == originals[3],
+          "production installs no diagnostics; cannot add passive owner");
+    imp::Cases(false,false,imp::Arm::Production);
+    Restored();
+    Check(written == prior && !p::StartReuse(base,sizeOfImage,tid),"production emits no observer records and restarts");
+    p::ReuseSnapshot(words);
+    Check(words[p::ReuseInstalled] && !words[p::ReuseRenderers] && !words[p::ReuseLastRefusal] && !words[p::ReuseBytesLo],
+          "fresh guard receipt");
+    {
+        const B bad[] = {0xcc};
+        Fixture foreign(At(0x1194112),bad);
+        Check(p::Stop() == 0x1194112 && *reinterpret_cast<B*>(At(0x1194112)) == 0xcc &&
+              Slot(p::Renderer) == originals[6] && Pointer(0x14173f0) == At(0x11831c0),
+              "foreign decision survives while remaining hooks roll back");
+        p::ReuseSnapshot(words);
+        Check(words[p::ReuseLastRefusal] == 0x1194112 && p::StartReuse(base,sizeOfImage,tid) == ERROR_BUSY,
+              "contested rollback cannot be replaced by a new owner");
+    }
+    Check(!p::Stop() && Pointer(0x1194112) == 0x282474ff,"finish decision rollback");
+    Restored();
+    std::puts("production D3D9 HAL: 8 wrap draws/arm (8 -> 5 copies), 10 wide draws/arm (10 -> 5 copies), identical VB and INDEX16 bytes");
+}
 int main(int argc, char** argv) {
     const bool smoke = argc == 3 && !std::strcmp(argv[1],"--emit");
-    Check(smoke || argc == 2,"usage: native_frame_phases_oracle [--emit] <stock Napoleon.exe>");
+    const bool emitWriters = argc == 3 && !std::strcmp(argv[1],"--emit-writers");
+    const bool emitReuse = emitWriters || (argc == 3 && !std::strcmp(argv[1],"--emit-reuse"));
+    const bool benchmark = argc == 3 && !std::strcmp(argv[1],"--bench-reuse");
+    Check(smoke || emitReuse || benchmark || argc == 2,
+          "usage: native_frame_phases_oracle [--emit|--emit-reuse|--emit-writers|--bench-reuse] <stock Napoleon.exe>");
     Map(argv[argc-1]); tid = GetCurrentThreadId();
     Restored();
+    SetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",emitReuse ? L"1" : nullptr);
+    if (benchmark) {
+        SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",nullptr);
+        imp::bench = imp::Bench::Empty;
+        imp::Cases(false,false,imp::Arm::Native);
+        Check(!p::StartReuse(base,sizeOfImage,tid),"benchmark guard install");
+        imp::bench = imp::Bench::Empty;
+        imp::Cases(false,false,imp::Arm::Production);
+        Check(!p::Stop(),"benchmark guard restore");
+        Restored();
+        return 0;
+    }
+    if (emitReuse) {
+        SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",L"1");
+        Check(!p::Start(base,sizeOfImage,tid) && p::EnabledForTest(),"external ETW session must enable reuse trace");
+        imp::Cases(true,emitWriters);
+        Check(!p::Stop(),"reuse ETW unregister");
+        Restored();
+        if (emitWriters)
+            std::printf("pid=%lu tid=%u id=4 rows=16 selected=1 ordinal=16 calls=3 first=2 successful=3 disjoint=1 disjoint_bytes=256\n"
+                        "id=5 rows=1 ordinal=16 lock_site=11b07d7 writer_site=11b081f target=1205f40 mesh=1425c14 provider=1425bf0 "
+                        "calls=1 writer_calls=1 completed=1 affected_repeats=1 lock_bytes=256 completed_bytes=256 flags=0\n",
+                        GetCurrentProcessId(),tid);
+        else
+            std::printf("pid=%lu tid=%u id=4 rows=16 selected=1 ordinal=16 calls=2 first=1 successful=2 strict=1 strict_bytes=256\n",
+                        GetCurrentProcessId(),tid);
+        return 0;
+    }
     if (smoke) {
         Check(!p::Start(base,sizeOfImage,tid) && p::EnabledForTest(),"external ETW session must enable frame phases");
         BypassAndNull();
@@ -1026,6 +2043,38 @@ int main(int argc, char** argv) {
     Foreign(slots[4],456);
     Check(p::Stop() == slots[4] && Slot(p::BattleUiUpdate) == 456 && Slot(p::Renderer) == originals[6],"foreign replacement retained on rollback");
     Foreign(slots[4],originals[4]); Check(!p::Stop(),"finish restored shutdown"); Restored();
+    Check(!reuseRows && Pointer(0x14173f0) == At(0x11831c0) && Pointer(0x1425bfc) == At(0x1205f40),
+          "off by default: no extra hooks or rows");
+    SetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",L"1");
+    {
+        const B bad[] = {0xcc};
+        Fixture foreign(At(0x12000fe),bad);
+        Check(p::Start(base,sizeOfImage,tid) == 0x12000fe && *reinterpret_cast<B*>(At(0x12000fe)) == 0xcc,
+              "foreign raw draw owner must not be overwritten");
+    }
+    for (U site : {0x11465b5u,0x11465ebu,0x11ad52du,0x11adea7u,0x11adf51u,0x11b081bu,0x11b0887u}) {
+        const B bad[] = {0xcc};
+        Fixture foreign(At(site),bad);
+        Check(p::Start(base,sizeOfImage,tid) == site && *reinterpret_cast<B*>(At(site)) == 0xcc,
+              "foreign writer call boundary refuses trace installation");
+    }
+    for (U body : {0x1169744u,0x116af68u,0x116a908u}) {
+        const B bad[] = {0xcc};
+        Fixture foreign(At(body),bad);
+        Check(p::Start(base,sizeOfImage,tid) == body,"unapproved formatter or copy body refuses qualification");
+    }
+    const B ranges[] = {0xe8,0,8,0}, tasks[] = {0xec,0,0x34,0};
+    Fixture consume(At(0x121edfe),ranges);
+    Check(p::Start(base,sizeOfImage,tid) == 0x121edfe,"mixed command layouts refused");
+    Fixture reserveRanges(At(0x11f4c0f),ranges), reserveTasks(At(0x11f4bf6),tasks);
+    Fixture clearRanges(At(0x11fbaf4),ranges), clearTasks(At(0x11fbafe),tasks);
+    Check(!p::Start(base,sizeOfImage,tid),"install passive trace on expanded command layout");
+    Check(p::StartReuse(base,sizeOfImage,tid) == ERROR_BUSY && p::Active(),"cannot add production owner to passive trace");
+    imp::Cases(false);
+    Check(!p::Stop() && Pointer(0x14173f0) == At(0x11831c0) && Pointer(0x1425bfc) == At(0x1205f40) &&
+          Pointer(0x11ad048) == 0x51ff088b && Pointer(0x1183318) == 0x852c50ff,"restore passive trace slots and inline spans");
+    Restored();
+    Production();
     std::printf("frame phase oracle passed: %u completions\n",written);
     return 0;
 }

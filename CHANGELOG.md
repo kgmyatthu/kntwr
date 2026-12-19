@@ -4,6 +4,9 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- Identical impostor vertex uploads are now reused within a frame by default with `VISUAL` or `--features all`.
+  Use `--no-impostor-stream-reuse` to opt out or run frame or render diagnostics. One fixed replay measured 1.78%
+  lower average frame time (27.34 → 26.85 ms); outliers remain. See the README for measurement limits.
 - Visual preparation that starts while the worker pool is busy now rejoins workers once available, without restarting
   completed work. The existing global `--no-pool-rejoin` opt-out restores the legacy fallback. One matched 120,253-man
   fixture measured about 14.6% lower average frame time (32.10 → 27.43 ms); see README for limits.

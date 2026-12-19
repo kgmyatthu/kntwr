@@ -81,6 +81,14 @@ def main():
         solo = json.loads(Path(str(paths[0]) + '.solo').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert solo['requested'] == ['effect-erase'] and solo['requested_mask'] == 0x800000
         assert solo['effect_erase'] == dict(requested=True, have_status=False, installed=None)
+        reuse = json.loads(Path(str(paths[0]) + '.reuse').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        assert reuse['requested'] == ['impostor-stream-reuse'] and reuse['requested_mask'] == 0x01000000
+        assert reuse['impostor_stream_reuse'] == dict(requested=True, have_status=False, installed=None)
+        counters = dict(requested=True, have_status=True, version=1, installed=True, renderers=3, calls=110,
+                        reused_uploads=80, native_fill_requests=30, unsupported_calls=4, invalidated_renderers=5,
+                        failures=6, bytes_avoided=(7 << 32) + 0x80000001, last_refusal=0, discards=8,
+                        overlaps=9, unknown_writers=10, source_invalidations=11)
+        assert probe['impostor_stream_reuse'] == dict(counters, installed=False, last_refusal=13)
         assert 'effect-erase' not in probe['requested'] and not probe['requested_mask'] & 0x800000
         assert 'effect_erase_words' not in probe['last_status']
         assert probe['effect_erase'] == dict(requested=False, have_status=True, version=0, installed=False,
@@ -173,6 +181,16 @@ def main():
                 cloth_calls=40, reused_uploads=30, native_fill_requests=10, unsupported_calls=2,
                 invalidated_renderers=3, failures=4, bytes_avoided=(2 << 32) + 17, last_refusal=0)
             assert receipt['last_status']['cloth_stream_words'] == [1, 1 - flags, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0]
+            assert ('impostor-stream-reuse' in receipt['requested']) == (not flags)
+            assert bool(receipt['requested_mask'] & 0x01000000) == (not flags)
+            if flags:
+                assert 'impostor_stream_words' not in receipt['last_status']
+                assert receipt['impostor_stream_reuse'] == dict(dict.fromkeys(counters, 0), requested=False,
+                                                               have_status=True, installed=False)
+            else:
+                assert receipt['impostor_stream_reuse'] == counters
+                assert receipt['last_status']['impostor_stream_words'] == [
+                    1, 1, 3, 110, 80, 30, 4, 5, 6, 0x80000001, 7, 0, 8, 9, 10, 11]
             assert 'effect-erase' in receipt['requested'] and receipt['requested_mask'] & 0x800000
             assert receipt['effect_erase'] == dict(
                 requested=True, have_status=True, version=1, installed=not flags,

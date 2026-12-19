@@ -575,8 +575,29 @@ bool Page(U va, U size, DWORD protection) {
         (m.Protect & protection) && p-reinterpret_cast<U>(m.BaseAddress)+size <= m.RegionSize;
 }
 U Dependencies() {
-    for (const auto& c : code)
-        if (!Page(c.va,c.size,Executable) || memcmp(reinterpret_cast<void*>(At(c.va)),c.bytes,c.size)) return c.va;
+    for (const auto& c : code) {
+        if (!Page(c.va,c.size,Executable)) return c.va;
+        const auto* actual = reinterpret_cast<const uint8_t*>(At(c.va));
+        if (c.va == 0x1194112) {
+            if (const U owner = kntwr_frame_phases::ClothGate(image,c.va)) {
+                if (actual[0] != 0xe9 || At(c.va)+5+Load(At(c.va)+1) != owner) return c.va;
+                continue;
+            }
+        }
+        // Only the exact owned raw Unlock and vertex callback redirects may
+        // replace stock bytes. Validate the full surrounding pin and padding.
+        if (c.va == 0x11ad03f || c.va == 0x11b0794) {
+            const U site = c.va == 0x11ad03f ? 0x11ad048 : 0x11b081b;
+            if (const U owner = kntwr_frame_phases::ClothGate(image,site)) {
+                const U offset = site-c.va, end = offset+(site == 0x11ad048 ? 5 : 6);
+                if (memcmp(actual,c.bytes,offset) || actual[offset] != 0xe9 || At(site)+5+Load(At(site)+1) != owner ||
+                    (end == offset+6 && actual[offset+5] != 0x90) ||
+                    memcmp(actual+end,c.bytes+end,c.size-end)) return site;
+                continue;
+            }
+        }
+        if (memcmp(actual,c.bytes,c.size)) return c.va;
+    }
     for (const auto& p : operands)
         if (!Page(p.va,4,Executable) || Load(At(p.va)) != At(p.target)) return p.va;
     for (const auto& p : slots)

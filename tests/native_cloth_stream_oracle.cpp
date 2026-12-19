@@ -482,8 +482,40 @@ void Observe(const void* bytes,U n) {
           !row[23] && !row[25] && row[29] == 1,"diagnostic observes exactly one qualified stock upload");
     ++observed;
 }
-void Coexist(U tid) {
-    Check(!phase::Start(base,extent,tid),"install diagnostic before stream reuse");
+void Coexist(U tid, bool trace, bool production = false) {
+    SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES",production ? nullptr : L"1");
+    SetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",trace ? L"1" : nullptr);
+    Check(!(production ? phase::StartReuse(base,extent,tid) : phase::Start(base,extent,tid)),"install phase owner before cloth");
+    const U decision = phase::ClothGate(base,0x1194112);
+    Check(production ? decision && Target(0x1194112) == decision : !decision && Word(0x1194112) == 0x282474ff,
+          "only production owns the pre-push decision site");
+    if (production) {
+        Patch foreign(0x1194112,reinterpret_cast<U>(&FailUnlock));
+        Check(cs::Install(base,extent,tid) == 0x1194112 && Target(0x1194112) == reinterpret_cast<U>(&FailUnlock),
+              "foreign pre-push redirect is not owned by production");
+    }
+    const bool guarded = production || trace;
+    const U gate = phase::ClothGate(base,0x11ad048);
+    Check(guarded ? gate && Target(0x11ad048) == gate : !gate && Word(0x11ad048) == 0x51ff088b,
+          "raw Unlock observer requires a reuse owner");
+    const U writer = phase::ClothGate(base,0x11b081b);
+    Check(guarded ? writer && Target(0x11b081b) == writer : !writer && Word(0x11b081b) == 0xcd8b006a,
+          "vertex callback redirect requires a reuse owner");
+    if (trace) {
+        Patch foreign(0x11b081b,reinterpret_cast<U>(&FailUnlock));
+        Check(cs::Install(base,extent,tid) == 0x11b081b && Target(0x11b081b) == reinterpret_cast<U>(&FailUnlock),
+              "a foreign writer redirect is not the exact owned observer");
+    }
+    if (trace) {
+        Patch padding(0x11b0820);
+        Check(cs::Install(base,extent,tid) == 0x11b081b && *padding.address == 0xc3,
+              "a foreign final byte in the writer redirect refuses installation");
+    }
+    if (trace) {
+        Patch foreign(0x11ad048,reinterpret_cast<U>(&FailUnlock));
+        Check(cs::Install(base,extent,tid) == 0x11ad048 && Target(0x11ad048) == reinterpret_cast<U>(&FailUnlock),
+              "owned Unlock observer cannot authorize a foreign redirect");
+    }
     phase::ObserveForTest(&Observe);
     const U render = Word(0x140ce78), upload = Target(0x11b0924), copy = Target(0x1204c52);
     {
@@ -503,13 +535,21 @@ void Coexist(U tid) {
                 Check(reinterpret_cast<decltype(&Submission)>(Target(0x1188e64))(queue,manager,&view) == 1,"diagnostic submission");
             }
         };
-        Check(reinterpret_cast<Body>(Word(0x140ce78))(&renderer,nullptr) == 1 && observed == 1,"diagnostic renderer calls installed stream gate");
+        const U prior = observed;
+        Check(reinterpret_cast<Body>(Word(0x140ce78))(&renderer,nullptr) == 1 && observed == prior+!production,
+              "shared renderer calls cloth; only diagnostics emit rows");
+        if (production) {
+            U words[cs::Words]; cs::Snapshot(words);
+            Check(words[cs::ReusedUploads] == 3 && words[cs::NativeFillRequests] == 1,
+                  "production impostor admission does not change native cloth reuse");
+        }
     }
     Check(!cs::Remove() && Word(0x140ce78) == render && Target(0x11b0924) == upload && Target(0x1204c52) == copy,
           "removing reuse preserves diagnostic owners");
     phase::ObserveForTest(nullptr);
     Check(!phase::Stop() && Word(0x140ce78) == At(0x1163530) && Target(0x11b0924) == At(0x11b0760) &&
-          Target(0x1204c52) == At(0x12a3480),"diagnostic restores stock owners");
+          Target(0x1204c52) == At(0x12a3480) && Word(0x11ad048) == 0x51ff088b &&
+          Word(0x11b081b) == 0xcd8b006a && Word(0x11b081f) == 0x078bd6ff,"diagnostic restores stock owners");
 }
 int main(int argc,char** argv) {
     Check(argc == 2,"usage: native_cloth_stream_oracle <stock Napoleon.exe>");
@@ -537,7 +577,9 @@ int main(int argc,char** argv) {
         auto& c = work[0]; copies = 0;
         Check(reinterpret_cast<Fill>(stale)(manager,nullptr,c.mesh,c.vb,c.ib,1,0) == 1 && copies == 1,"stale post-stop gate forwards");
     }
-    Coexist(tid);
+    Coexist(tid,false);
+    Coexist(tid,true);
+    Coexist(tid,false,true);
     for (auto& c : work) c.Release();
     device->Release(); DestroyWindow(params.hDeviceWindow); VirtualFree(reinterpret_cast<void*>(base),0,MEM_RELEASE);
     std::printf("stock D3D9: 16 binds/draws per arm; copies 16 -> 4; input bytes equal; CPU submission us/32 batches off=%.2f on=%.2f\n",off,on);

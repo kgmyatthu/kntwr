@@ -7794,6 +7794,10 @@ void PublishSnapshotWorkers() {
     static_assert(kntwr_snapshot_workers::kWords==KNTWR_SNAPSHOT_WORKERS_WORDS, "snapshot words fill snapshot_words");
     StateBegin(); kntwr_snapshot_workers::Snapshot(kntwr_state.snapshot_words); StateEnd();
 }
+void PublishImpostorStream() {
+    static_assert(kntwr_frame_phases::ReuseWords==KNTWR_IMPOSTOR_STREAM_WORDS);
+    StateBegin(); kntwr_frame_phases::ReuseSnapshot(kntwr_state.impostor_stream_words); StateEnd();
+}
 void PublishClothStream() {
     static_assert(kntwr_cloth_stream::Words==KNTWR_CLOTH_STREAM_WORDS);
     StateBegin(); kntwr_cloth_stream::Snapshot(kntwr_state.cloth_stream_words); StateEnd();
@@ -7937,9 +7941,16 @@ DWORD WINAPI Monitor(void*) {
         if (refused) RecordError(SlotConflict,refused);
         PublishRenderDiagnostics();
     }
-    if (!failure && framePhasesRequested) {
+    const bool phaseAttempted=!failure && framePhasesRequested;
+    if (phaseAttempted) {
         const U refused=kntwr_frame_phases::Start(imageBase,imageSize,config.main_thread_id);
         if (refused) RecordError(SlotConflict,refused);
+    }
+    const bool reuseAttempted=!failure && (config.enabled_mask&KNTWR_IMPOSTOR_STREAM_REUSE);
+    if (reuseAttempted) {
+        const U refused=kntwr_frame_phases::StartReuse(imageBase,imageSize,config.main_thread_id);
+        if (refused) RecordError(SlotConflict,refused);
+        PublishImpostorStream();
     }
     const bool clothAttempted=!failure && (config.enabled_mask&KNTWR_CLOTH_STREAM_REUSE);
     if (clothAttempted) {
@@ -7984,6 +7995,7 @@ DWORD WINAPI Monitor(void*) {
         PublishPoolCensus();
         PublishSnapshotWorkers();
         PublishRenderDiagnostics();
+        if (reuseAttempted) PublishImpostorStream();
         if (clothAttempted) PublishClothStream();
         if (eraseAttempted) PublishEffectErase();
         if (Load(&enabled)) {
@@ -8034,7 +8046,8 @@ DWORD WINAPI Monitor(void*) {
     const U clothRefusal=clothAttempted ? kntwr_cloth_stream::Remove() : 0;
     if (clothRefusal) RecordError(clothRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,clothRefusal);
     if (clothAttempted) PublishClothStream();
-    const U phaseRefusal=framePhasesRequested ? kntwr_frame_phases::Stop() : 0;
+    const U phaseRefusal=(phaseAttempted || reuseAttempted) ? kntwr_frame_phases::Stop() : 0;
+    if (reuseAttempted) PublishImpostorStream();
     if (phaseRefusal) RecordError(phaseRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,phaseRefusal);
     if (config.scheduling_flags & KNTWR_RENDER_DIAGNOSTICS) {
         const U refused=kntwr_render_diagnostics::Remove();
@@ -8421,7 +8434,8 @@ static U StartImpl(void* raw) {
         // --army-solver-memo / --army-solver-shadow: like the census, a routed tick behind the MANAGER clone and main_thread_id; the two modes are exclusive.
         ((next.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW)) && (!(next.enabled_mask&kManagerRouted) || !next.main_thread_id ||
             (next.va_watch_flags&(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))==(KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW))) ||
-        ((next.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS|KNTWR_CLOTH_STREAM_REUSE)) && !next.main_thread_id) || next.profile_site>KNTWR_TIMED_SITES) return BadConfig;
+        ((next.enabled_mask&KNTWR_IMPOSTOR_STREAM_REUSE) && (next.scheduling_flags&KNTWR_RENDER_DIAGNOSTICS)) ||
+        ((next.enabled_mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS|KNTWR_AI_CENSUS|KNTWR_CLOTH_STREAM_REUSE|KNTWR_IMPOSTOR_STREAM_REUSE)) && !next.main_thread_id) || next.profile_site>KNTWR_TIMED_SITES) return BadConfig;
     const LONG before=Load(&life);
     if (before!=Never && before!=Stopped) return BadConfig;
     if (_InterlockedCompareExchange(&life,Running,before)!=before) return BadConfig;
@@ -8446,8 +8460,10 @@ static U StartImpl(void* raw) {
         _InterlockedExchange(&life,before); return CapacityError;
     }
     framePhasesRequested=kntwr_frame_phases::Requested();
-    if (framePhasesRequested && !next.main_thread_id) { _InterlockedExchange(&life,before); return BadConfig; }
-    if ((framePhasesRequested || (next.enabled_mask&(KNTWR_CLOTH_STREAM_REUSE|KNTWR_EFFECT_ERASE)) || (next.gameplay_flags&KNTWR_LARGE_BATTLE) ||
+    if (framePhasesRequested && (!next.main_thread_id || (next.enabled_mask&KNTWR_IMPOSTOR_STREAM_REUSE))) {
+        _InterlockedExchange(&life,before); return BadConfig;
+    }
+    if ((framePhasesRequested || (next.enabled_mask&(KNTWR_CLOTH_STREAM_REUSE|KNTWR_EFFECT_ERASE|KNTWR_IMPOSTOR_STREAM_REUSE)) || (next.gameplay_flags&KNTWR_LARGE_BATTLE) ||
          (next.scheduling_flags&(KNTWR_TICK_SPIN_ASSIST|KNTWR_BATTLE_DOD|KNTWR_RECORD_ARENA|KNTWR_RENDER_DIAGNOSTICS)) ||
          (next.brain_flags&KNTWR_BRAIN_HOT_MASK)) && !PinLargeRuntime()) {
         _InterlockedExchange(&life,before); return ThreadError;
@@ -8601,6 +8617,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_RENDER_DIAGNOSTIC_WORDS;++i) kntwr_state.render_diagnostic_words[i]=0;
     for (U i=0;i<KNTWR_CLOTH_STREAM_WORDS;++i) kntwr_state.cloth_stream_words[i]=0;
     for (U i=0;i<KNTWR_EFFECT_ERASE_WORDS;++i) kntwr_state.effect_erase_words[i]=0;
+    for (U i=0;i<KNTWR_IMPOSTOR_STREAM_WORDS;++i) kntwr_state.impostor_stream_words[i]=0;
     for (U i=0;i<KNTWR_BRAIN_STAGE_WORDS;++i) kntwr_state.brain_stage_words[i]=0;
     if(config.scheduling_flags&KNTWR_BRAIN_STAGE_CENSUS) kntwr_move_census::Reset();
     for (U i=0;i<KNTWR_AI_PREPASS_CENSUS_WORDS;++i) kntwr_state.ai_prepass_census_words[i]=0;
