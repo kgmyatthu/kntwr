@@ -4,6 +4,9 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- Visual preparation that starts while the worker pool is busy now rejoins workers once available, without restarting
+  completed work. The existing global `--no-pool-rejoin` opt-out restores the legacy fallback. One matched 120,253-man
+  fixture measured about 14.6% lower average frame time (32.10 → 27.43 ms); see README for limits.
 - Cloth uploads repeated across render passes in a frame are now reused instead of re-sent; native draws are unchanged.
   On by default with a `--no-cloth-stream-reuse` opt-out and receipt counters. One matched fixture measured about 10%
   lower average frame time (31.7 → 28.5 ms); other scenes and machines are not measured.

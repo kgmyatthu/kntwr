@@ -1779,16 +1779,19 @@ static int BattleOwnedLifecycleFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     printf("native host lifecycle (owned battle): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
-static U* PrepareVisualArena() {
+using ArenaPoseFn=void (__fastcall*)(U,void*,U);
+using ArenaTailFn=void (__cdecl*)(void*,void*,void*);
+static U* PrepareVisualArena(ArenaPoseFn pose=TestArenaPose,ArenaTailFn tail=TestArenaTail) {
+    if(pose==TestArenaPose)
+        Check(RedirectImage(0x75d280,reinterpret_cast<const void*>(&TestArenaPrepare)),"install synthetic arena reset");
     const struct { U va; const void* fn; } redirects[]={
-        {0x75d280,reinterpret_cast<const void*>(&TestArenaPrepare)},
         {0x611a60,reinterpret_cast<const void*>(&TestAnimationOwner)},
-        {0x7911e0,reinterpret_cast<const void*>(&TestArenaPose)},
+        {0x7911e0,reinterpret_cast<const void*>(pose)},
         {0x10d3140,reinterpret_cast<const void*>(&TestArenaBacking)},
         {0x4c3900,reinterpret_cast<const void*>(&TestArenaEnter)},
         {0x4c3a00,reinterpret_cast<const void*>(&TestArenaLeave)},
         {0x7c5990,reinterpret_cast<const void*>(&TestArenaResize)},
-        {0x708870,reinterpret_cast<const void*>(&TestArenaTail)}};
+        {0x708870,reinterpret_cast<const void*>(tail)}};
     for(const auto& redirect:redirects) Check(RedirectImage(redirect.va,redirect.fn),"install native-arena owned-process adapter");
     arenaOwnerMethods[1]=A(reinterpret_cast<const void*>(&TestRootArena));
     arenaOwner[0]=A(arenaOwnerMethods);
@@ -1861,6 +1864,195 @@ static int VisualArenaFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile k
     Check(stop(nullptr)==0,"native arena fixture joins before releasing backing chunks");
     ReleaseVisualArena();
     printf("native host lifecycle (per-worker native arenas): checks=%u failures=%u max_dispatch_us=%u\n",checks,failures,maxDispatchUs);
+    return failures ? 1 : 0;
+}
+// Hold the installed snapshot dispatch across the visual entry, not a simulated pool state.
+static struct {
+    HANDLE entered,release,snapshot,stopping;
+    StopCall stop;
+    volatile kntwr_status* state;
+    U caller,csr,count;
+    unsigned short cw;
+    bool hold,foreign,fault,shard;
+    volatile LONG visits[kArenaItems],helpers;
+    U* buffers[kArenaItems][3];
+    unsigned char last;
+} busyVisual;
+static void __fastcall HoldSnapshot(void*,void*,void*,void*,U) {
+    SetEvent(busyVisual.entered);
+    if(WaitForSingleObject(busyVisual.release,10000)!=WAIT_OBJECT_0) InterlockedIncrement(&arenaProblems);
+}
+static DWORD WINAPI DispatchSnapshot(void*) {
+    U items[257]={A(arenaItems)},owner[4]={0,0,0,A(items)},context[0x294/4]={};
+    context[0x28c/4]=context[0x290/4]=A(arenaContext);
+    U task[]={A(At(0x1345364)),257,0,1,A(owner),A(context),0,0};
+    reinterpret_cast<U (__fastcall*)(void*,void*)>(*At(0x1345368))(task,nullptr);
+    return 0;
+}
+static unsigned short VisualControl() {
+    unsigned short cw;
+    __asm fnstcw word ptr [cw]
+    return cw;
+}
+static U __fastcall VisualTrue(U) { return 1; }
+static U VisualBytes(U i) { return i<32 ? 32768u : 64u; }
+static void __fastcall BusyPose(U context,void*,U item) {
+    auto& b=busyVisual;
+    const U index=(item-A(arenaItems))/sizeof(arenaItems[0]);
+    if(index>=b.count || InterlockedIncrement(&b.visits[index])!=1) {
+        InterlockedIncrement(&arenaProblems);
+        return;
+    }
+    const bool helper=GetCurrentThreadId()!=b.caller;
+    const bool threaded=b.shard && index>=32;
+    if((helper && !threaded) || VisualControl()!=b.cw || (_mm_getcsr()&~63u)!=(b.csr&~63u))
+        InterlockedIncrement(&arenaProblems);
+    reinterpret_cast<void (__fastcall*)(U)>(At(0x75d280))(context);
+    for(U i=0;i<3;++i) {
+        U* arena=reinterpret_cast<U*>(ArenaAddress(i));
+        if(!!arena[7]!=threaded || !!arena[8]!=threaded ||
+           arena[11]!=(threaded ? 2u : (b.foreign && i==2 ? 1u : 0u)))
+            InterlockedIncrement(&arenaProblems);
+        U* buffer=reinterpret_cast<U* (__fastcall*)(U,void*,U,U)>(At(0x10e9dc0))(A(arena),nullptr,VisualBytes(index),4);
+        b.buffers[index][i]=buffer;
+        for(U w=0;w<VisualBytes(index)/4;++w) buffer[w]=item+i+w;
+        if(index==31 && arena[0]==arena[1]) InterlockedIncrement(&arenaProblems);
+    }
+    if(helper) {
+        InterlockedIncrement(&b.helpers);
+        SetEvent(arenaOverlap);
+    } else if(threaded && WaitForSingleObject(arenaOverlap,3000)!=WAIT_OBJECT_0) {
+        InterlockedIncrement(&arenaProblems);
+        SetEvent(arenaOverlap);
+    }
+    if(threaded && index==32) {
+        // The other participant must finish the last logical item before this chunk returns.
+        const volatile unsigned char* finalStatus=arenaStatus+b.count-1;
+        const ULONGLONG deadline=GetTickCount64()+3000;
+        while(*finalStatus!=1 && GetTickCount64()<deadline) SwitchToThread();
+        if(*finalStatus!=1) InterlockedIncrement(&arenaProblems);
+    }
+    if(index==31 && b.snapshot && !b.hold) {
+        if(b.stop.stop) {
+            b.stopping=CreateThread(nullptr,0,ConcurrentStop,&b.stop,0,nullptr);
+            const ULONGLONG deadline=GetTickCount64()+3000;
+            while(b.state->phase!=KNTWR_RESTORING && GetTickCount64()<deadline) Sleep(1);
+            Check(b.state->phase==KNTWR_RESTORING && WaitForSingleObject(b.stopping,0)==WAIT_TIMEOUT,
+                  "Stop waits for the visual prefix owner");
+        }
+        SetEvent(b.release);
+        Check(WaitForSingleObject(b.snapshot,3000)==WAIT_OBJECT_0,"snapshot owner joins before suffix");
+        if(b.fault) RaiseException(0xe0000042,0,0,nullptr);
+    }
+}
+static void __cdecl BusyTail(void*,void*,void* last) {
+    busyVisual.last=*static_cast<unsigned char*>(last);
+    ++arenaTails;
+    for(U i=0;i<3;++i) {
+        const U* arena=reinterpret_cast<U*>(ArenaAddress(i));
+        if(arena[7] || arena[8] || arena[11]!=(busyVisual.foreign && i==2 ? 1u : 0u))
+            ++arenaProblems;
+    }
+}
+static int VisualBusyFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,
+                             volatile kntwr_status* state,kntwr_config config) {
+    auto& b=busyVisual;
+    const bool zero=!strcmp(mode,"zero"),legacy=!strcmp(mode,"legacy"),stopping=!strcmp(mode,"stop");
+    b.hold=!strcmp(mode,"held");
+    b.count=!strcmp(mode,"single") ? 64u : 128u;
+    b.caller=GetCurrentThreadId();
+    b.state=state;
+    U* slot=PrepareVisualArena(BusyPose,BusyTail);
+    if(!slot || failures) return 1;
+    Check(RedirectImage(0x79ff50,reinterpret_cast<const void*>(&HoldSnapshot)),"install snapshot body barrier");
+    U empty[2][7]={},methods[18]={},receiver[]={A(methods)};
+    methods[16]=A(reinterpret_cast<const void*>(&VisualTrue));
+    methods[17]=A(reinterpret_cast<const void*>(&TestArenaVirtualZero));
+    alignas(4) uint8_t lastEntity[sizeof(arenaEntity)]={};
+    Put(lastEntity,0,A(arenaEntityMethods));
+    lastEntity[0xec]=0x5a;
+    arenaItems[b.count-1][2]=A(lastEntity);
+    arenaRecords[b.count-1][1]=A(receiver);
+    Put(arenaContext,0x1e8,A(empty[0])); Put(arenaContext,0x1ec,A(empty[1]));
+    Put(arenaSelf,0xf8,b.count);
+    root[0x2829c]=0;
+    config.enabled_mask=KNTWR_VISUAL;
+    config.main_thread_id=b.caller;
+    config.workers=zero ? 0 : 1;
+    config.scheduling_flags=KNTWR_SNAPSHOT_WORKERS;
+    if(legacy) config.gameplay_flags|=KNTWR_NO_POOL_REJOIN;
+    if(start(&config) || !WaitActive(state,KNTWR_VISUAL)) return 1;
+    const U savedCsr=_mm_getcsr();
+    const unsigned short savedCw=VisualControl(),wanted=static_cast<unsigned short>(savedCw^0x400);
+    b.cw=wanted; b.csr=savedCsr^0x2000;
+    __asm fldcw word ptr [wanted]
+    _mm_setcsr(b.csr);
+    unsigned char expected[kArenaItems]={};
+    const bool fault=!strcmp(mode,"fault");
+    for(U pass=0;pass<=(fault ? 2u : 1u);++pass) {
+        b.foreign=pass && !strcmp(mode,"foreign");
+        b.fault=pass==1 && fault;
+        b.shard=pass && (!strcmp(mode,"rejoin") || stopping);
+        if(stopping && pass) b.stop.stop=stop;
+        // The animation root resets outside 75D280. Leave both context cursors for the real reset.
+        U* rootArena=reinterpret_cast<U*>(arenaRoot);
+        rootArena[1]=rootArena[0];
+        if(rootArena[0]) *reinterpret_cast<U*>(rootArena[0]+0xf4244)=0;
+        arenaContext[0x16c]=0;
+        for(U i=0;i<3;++i) {
+            U* arena=reinterpret_cast<U*>(ArenaAddress(i));
+            arena[11]=b.foreign && i==2 ? 1u : 0u;
+            arenaBuckets[i][0]=arenaBuckets[i][1]=arena[0];
+        }
+        memset(arenaStatus,0xcc,b.count);
+        for(U i=0;i<b.count;++i) b.visits[i]=0;
+        b.last=0;
+        if(pass==1 && !zero) {
+            b.entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            b.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            b.snapshot=CreateThread(nullptr,0,DispatchSnapshot,nullptr,0,nullptr);
+            if(!b.snapshot || WaitForSingleObject(b.entered,3000)!=WAIT_OBJECT_0) return 1;
+        }
+        reinterpret_cast<void (__fastcall*)(void*,void*,U)>(pass ? *slot : A(At(kVisualOriginalVa)))(arenaSelf,nullptr,0);
+        if(b.snapshot) {
+            if(b.hold) Check(WaitForSingleObject(b.snapshot,0)==WAIT_TIMEOUT,"snapshot remains busy through tail");
+            SetEvent(b.release);
+            if(WaitForSingleObject(b.snapshot,3000)!=WAIT_OBJECT_0) return 1;
+            CloseHandle(b.snapshot); CloseHandle(b.entered); CloseHandle(b.release);
+            b.snapshot=nullptr;
+        }
+        Check(VisualControl()==b.cw && _mm_getcsr()==b.csr,"caller FP controls preserved");
+        Check(arenaTails==static_cast<LONG>(pass+1) && b.last==0x5a && arenaStatus[b.count-1]==1,
+              "one restored serial tail receives the last logical entity byte");
+        if(!pass) memcpy(expected,arenaStatus,b.count);
+        bool intact=true;
+        for(U j=0;j<b.count;++j) {
+            intact&=b.visits[j]==1 && arenaStatus[j]==(b.fault && j==31 ? 0xcc : expected[j]);
+            for(U i=0;i<3;++i) for(U w=0;w<VisualBytes(j)/4;++w)
+                intact&=b.buffers[j][i] && b.buffers[j][i][w]==A(arenaItems[j])+i+w;
+        }
+        Check(intact && !arenaProblems && !!b.helpers==b.shard,"exact indexed outputs, live prefix buffers and actual helper use");
+    }
+    __asm fldcw word ptr [savedCw]
+    _mm_setcsr(savedCsr);
+    if(stopping) {
+        Check(WaitForSingleObject(b.stopping,5000)==WAIT_OBJECT_0 && !b.stop.result,"Stop joins the visual suffix");
+        CloseHandle(b.stopping);
+    } else {
+        static kntwr_status snapshot;
+        const ULONGLONG deadline=GetTickCount64()+3000;
+        do {
+            if(ReadState(state,snapshot) && snapshot.visual_words[1]+snapshot.visual_words[2]==(fault ? 2u : 1u)) break;
+            Sleep(1);
+        } while(GetTickCount64()<deadline);
+        const auto& v=snapshot.visual_words;
+        Check(v[0]==(fault ? 2u : 1u) && v[1]==b.shard && v[4]==(zero || legacy ? 0u : b.count/32) &&
+              v[14]==b.shard && v[15]==b.foreign && v[8]==fault && (!fault || v[12]==31),
+              "BUSY prefix, native fallback, arena refusal and sticky fault counters");
+        Check(!stop(nullptr),"visual busy fixture stops");
+    }
+    ReleaseVisualArena();
+    printf("visual busy %s: checks=%u failures=%u\n",mode,checks,failures);
     return failures ? 1 : 0;
 }
 // Synthetic native planner: retain an element pointer in a native frame past the former 40 ms cap.
@@ -10205,6 +10397,10 @@ int main(int argc,char** argv) {
     U* import=ModuleImport(dll,"GetModuleHandleW");
     if(!import) { fprintf(stderr,"main-module identity import not found\n"); return 2; }
     const U originalImport=*import;
+    if(child && !strncmp(argv[3],"--visual-busy-",14)) {
+        BindOwnedImage(import);
+        return VisualBusyFixture(argv[3]+14,start,stop,state,config);
+    }
     if(child && (!strcmp(argv[3],"--cloth-stream-reuse") || !strcmp(argv[3],"--cloth-stream-rollback") ||
                  !strcmp(argv[3],"--effect-erase") || !strcmp(argv[3],"--effect-erase-rollback"))) {
         const bool erase=!strcmp(argv[3],"--effect-erase") || !strcmp(argv[3],"--effect-erase-rollback");

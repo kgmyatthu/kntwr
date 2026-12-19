@@ -3926,6 +3926,7 @@ struct VisualJob {
     void* self;
     U count, chunkSize, mxcsr, fpuControl, caller, lastByte;
     volatile LONG workerSeen;
+    U chunkBase;
 };
 VisualJob* visualJob; // only the acquired main-thread owner publishes/reads this stack pointer
 // Mirror the game's TBB arena epoch (77083F..770888 / 770ACF..770B17), not its TBB TLS registry.
@@ -3986,7 +3987,7 @@ int VisualFilter(EXCEPTION_POINTERS* exception, U item, U index) {
 void __fastcall VisualChunk(void* context, U chunk) {
     VisualJob* job=static_cast<VisualJob*>(context);
     if (GetCurrentThreadId()!=job->caller) _InterlockedExchange(&job->workerSeen,1);
-    const U first=chunk*job->chunkSize;
+    const U first=(job->chunkBase+chunk)*job->chunkSize;
     const U end=job->count-first<job->chunkSize ? job->count : first+job->chunkSize;
     const U savedCsr=_mm_getcsr();
     unsigned short savedCw=0, wantedCw=static_cast<unsigned short>(job->fpuControl);
@@ -4025,11 +4026,15 @@ U __fastcall VisualLoop(void* self) {
     if (chunkSize<32) chunkSize=32;
     job->chunkSize=chunkSize;
     const U chunks=job->count/chunkSize+(job->count%chunkSize!=0);
-    // Nonblocking readiness test: another tick dispatcher may win the subsequent
-    // pool CAS; the pool then executes inline. workerSeen records actual execution,
-    // not a guessed success from a racy st_calls snapshot.
-    if (job->count>=64 && poolReady && pool.workers &&
-        Load(reinterpret_cast<volatile LONG*>(&pool.state))==NTW_POOL_S_READY) {
+    U next=0;
+    while (chunks-next>=2 && job->count>=64 && poolReady && pool.workers && !Load(&visualFaulted)) {
+        const U state=Load(reinterpret_cast<volatile LONG*>(&pool.state));
+        if (state==NTW_POOL_S_BUSY && !pool.no_rejoin) {
+            // Keep native serial cursors until READY. 75D280 is one-shot; new slots claim successor blocks.
+            VisualChunk(job,next++);
+            continue;
+        }
+        if (state!=NTW_POOL_S_READY) break;
         VisualArenaProvider provider={kVisualArenaMethods,pool.workers+1};
         VisualArenas arenas={};
         const U savedIndex=visualArenaIndex;
@@ -4037,19 +4042,21 @@ U __fastcall VisualLoop(void* self) {
         __try {
             if (VisualArenaBegin(self,provider,arenas)) {
                 ++visualWords[VwArenaEpochs];
-                ntw_pool_dispatch(Address(&pool),FnAddress(&VisualChunk),chunks,job);
+                job->chunkBase=next;
+                // A racing owner can still win the dispatch CAS; the pool handles that fallback.
+                ntw_pool_dispatch(Address(&pool),FnAddress(&VisualChunk),chunks-next,job);
+                next=chunks;
             } else {
                 ++visualWords[VwArenaBusy];
-                for (U c=0;c<chunks;++c) VisualChunk(job,c);
             }
         } __finally {
             // The dispatcher has joined every chunk, including SEH-failed items, before the native serial tail.
             VisualArenaEnd(arenas);
             visualArenaIndex=savedIndex;
         }
-    } else {
-        for (U c=0;c<chunks;++c) VisualChunk(job,c);
+        break;
     }
+    for (;next<chunks;++next) VisualChunk(job,next);
     visualWords[VwChunks]+=chunks;
     return job->lastByte;
 }
@@ -4069,10 +4076,11 @@ void __fastcall VisualApplyBody(void* self, void* edx, U argument) {
             QueryPerformanceCounter(&begin);
             ++visualWords[VwCalls];
             const U count=*reinterpret_cast<const U*>(Address(self)+0xf8);
-            VisualJob job={self,count,0,_mm_getcsr(),AiFpuControl(),GetCurrentThreadId(),0,0};
+            VisualJob job={self,count,0,_mm_getcsr(),AiFpuControl(),GetCurrentThreadId(),0,0,0};
             visualJob=&job;
-            if (count<64 || Load(&visualFaulted) || !poolReady || !pool.workers ||
-                Load(reinterpret_cast<volatile LONG*>(&pool.state))!=NTW_POOL_S_READY) {
+            const U state=poolReady && pool.workers ? Load(reinterpret_cast<volatile LONG*>(&pool.state)) : NTW_POOL_S_UNINIT;
+            if (count<64 || Load(&visualFaulted) ||
+                (state!=NTW_POOL_S_READY && (state!=NTW_POOL_S_BUSY || pool.no_rejoin))) {
                 if (!*reinterpret_cast<const unsigned char*>(Address(self)+0x130)) visualWords[VwItems]+=count;
                 original(self,edx,argument);
             } else {

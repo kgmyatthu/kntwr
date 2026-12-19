@@ -98,6 +98,22 @@ without it were equal for all 1,284 common records of that fixture; this is not 
 checkpoints were measured in separate captures, so their gains are not added into a combined figure, and the 13 ms
 frame target is still not reached.
 
+### Frame checkpoint: visual worker rejoin
+
+When the worker pool is still busy, visual preparation starts serially and switches to workers once they become
+available; completed work is never restarted. The existing global `--no-pool-rejoin` keeps the legacy busy-entry
+fallback (it also affects tick dispatch); there is no new feature flag.
+
+| Order | Control mean | Candidate mean | Control p95 | Candidate p95 |
+|---|---|---|---|---|
+| control → candidate | 31.40 ms | 27.69 ms | 41.66 ms | 35.06 ms |
+| candidate → control | 32.80 ms | 27.16 ms | 43.96 ms | 38.71 ms |
+
+Same automatic 120,253-man replay, settings and machine, ticks 1002–1250. Mean of run means: 32.10 → 27.43 ms
+(14.6% lower); do not combine with earlier checkpoint percentages. Tick p95 stayed 70.9–72.1 ms across these four
+runs, and control vs candidate end records were identical over 1,279 common records. One candidate frame took
+141.3 ms, so outliers remain; the 13 ms average target is not met.
+
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
 required release hook resident, including after an interrupted world load. Even a refused Stop disables new private

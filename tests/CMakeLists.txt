@@ -1256,6 +1256,12 @@ if(KNTWR_HAVE_IMAGE)
   set_tests_properties(kntwr_pose_scratch_oracle PROPERTIES LABELS "image;render" TIMEOUT 30)
   kntwr_note_registered(kntwr_pose_scratch_oracle)
   if(TARGET native_runtime_lifecycle)
+    foreach(mode rejoin held single foreign legacy zero stop fault)
+      add_test(NAME kntwr_visual_busy_${mode}
+        COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --visual-busy-${mode})
+      set_tests_properties(kntwr_visual_busy_${mode} PROPERTIES LABELS "image;render" TIMEOUT 30)
+      kntwr_note_registered(kntwr_visual_busy_${mode})
+    endforeach()
     add_test(NAME kntwr_weighted_render_list_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --weighted-render-list)
     set_tests_properties(kntwr_weighted_render_list_lifecycle PROPERTIES LABELS "image;render" TIMEOUT 30)
