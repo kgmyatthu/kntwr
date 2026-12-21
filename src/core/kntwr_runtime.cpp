@@ -2728,7 +2728,7 @@ bool AiShutdown() {
     return true;
 }
 // ===================================================================================================================
-// In-process crash capture (KNTWR_AI_ASYNC runs). The game installs its own unhandled-exception filter and exits with the
+// Opt-in in-process crash capture (--crash-dumps). The game installs its own unhandled-exception filter and exits with the
 // exception code, so WER and the event log see nothing. CrashVeh is a first-chance vectored handler (first in the chain) that, for
 // the fatal-class exceptions (access violation, illegal instruction, stack overflow, in-page error, 0xC0000409), records what the
 // faulting thread looked like into kntwr_status::crash_words (layout: kntwr_runtime.h), writes a minidump through a helper thread and
@@ -2911,12 +2911,9 @@ LONG CALLBACK CrashVeh(EXCEPTION_POINTERS* info) {
     _InterlockedExchange(&crashBusy,0);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-// kntwr_start (KNTWR_AI_ASYNC requested): everything the handler needs is created here, none of it on the faulting thread.
+// Prepare everything at opt-in startup, never on the faulting thread.
 void CrashInstall() {
     if (crashHandler) return;
-    StateBegin();
-    for (U i=0;i<32;++i) kntwr_state.crash_words[i]=0;
-    StateEnd();
     IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS32 nt;
     crashSelfLo=Address(selfModule); crashSelfHi=0;
     if (Read(crashSelfLo,&dos,sizeof(dos)) && dos.e_magic==IMAGE_DOS_SIGNATURE && dos.e_lfanew>=sizeof(dos) && dos.e_lfanew<0x100000 &&
@@ -2939,17 +2936,27 @@ void CrashInstall() {
         if (crashRequest && crashDone) crashThread=CreateThread(nullptr,0,CrashDumpMain,nullptr,0,nullptr);
         if (!crashThread) crashSetupError=GetLastError();
     }
+    _InterlockedExchange(&crashBusy,0);
     crashHandler=AddVectoredExceptionHandler(1,CrashVeh);
 }
-// Monitor end / failed start: after this no new record can begin; a dump in flight is waited for (bounded).
-void CrashRemove() {
-    if (crashHandler) { RemoveVectoredExceptionHandler(crashHandler); crashHandler=nullptr; }
+// Removing the VEH does not join a handler already recording. Drain it before stopping its writer or permitting restart.
+bool CrashRemove() {
+    if (crashHandler) {
+        if (!RemoveVectoredExceptionHandler(crashHandler)) return false;
+        crashHandler=nullptr;
+        const ULONGLONG deadline=DrainDeadline();
+        while (_InterlockedCompareExchange(&crashBusy,-1,0)) {
+            if (GetTickCount64()>=deadline) return false;
+            Sleep(1);
+        }
+    }
     if (crashThread) {
         _InterlockedExchange(&crashStop,1);
         SetEvent(crashRequest);
-        WaitForSingleObject(crashThread,5000);
+        if (WaitForSingleObject(crashThread,5000)!=WAIT_OBJECT_0) return false;
         CloseHandle(crashThread); crashThread=nullptr;
     }
+    return true;
 }
 struct BrainTable { U table, original, site; };
 constexpr U kBrainSlotOffset=0x0c;
@@ -6218,7 +6225,7 @@ DWORD WINAPI Monitor(void*) {
         if(!retainLargeVariant) kntwr_variant_identity::SetFailure(nullptr);
     }
     if (!AiShutdown()) clean=false;
-    CrashRemove();
+    if (!CrashRemove()) { RecordError(StopTimeout,KNTWR_CRASH_DUMPS); clean=false; }
     kntwr_profile_stop();
     // Cavalry flush detour: a refusal inside StopModules left it live with the adapter state resident (that stop
     // already reported failure). Retry once more at the final teardown; only a successful removal lets the last
@@ -6460,12 +6467,12 @@ static U StartImpl(void* raw) {
     renderDrainDeadline=0;
     ResetEvent(stopEvent);
     ResetEvent(budgetWakeEvent);
-    if (config.enabled_mask&KNTWR_AI_ASYNC) CrashInstall();
     StateBegin();
     PublishMemory();
     kntwr_state.requested_mask=config.enabled_mask; kntwr_state.active_mask=0; kntwr_state.error=0; kntwr_state.error_detail=0;
     kntwr_state.pid=GetCurrentProcessId(); kntwr_state.image_base=imageBase; kntwr_state.workers=config.workers;
     kntwr_state.phase=KNTWR_VERIFYING;
+    for (U i=0;i<32;++i) kntwr_state.crash_words[i]=0;
     for (U i=0;i<32;++i) kntwr_state.visual_words[i]=0;
     for (U i=0;i<KNTWR_ALLOCATOR_WORDS;++i) kntwr_state.allocator_words[i]=0;
     for(U i=0;i<KNTWR_COLLISION_WORDS;++i) kntwr_state.collision_words[i]=0;
@@ -6558,6 +6565,7 @@ static U StartImpl(void* raw) {
     for (U i=0;i<KNTWR_LOCO_CW_WORDS;++i) kntwr_state.loco_cw_words[i]=0;
     for (U i=0;i<KNTWR_LOCO_GRID_BUILD_WORDS;++i) kntwr_state.loco_grid_build_words[i]=0;
     StateEnd();
+    if (config.gameplay_flags&KNTWR_CRASH_DUMPS) CrashInstall();
     PublishPoolBusy();
     DWORD tid=0;
     HANDLE thread=CreateThread(nullptr,0,Monitor,nullptr,CREATE_SUSPENDED,&tid);

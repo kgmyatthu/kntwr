@@ -30,6 +30,8 @@ static int check_config(void)
     CHECK(c->loco_flags == (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET |
                             KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_CW_WORKERS));
 
+    PARSE(L"--crash-dumps");
+    CHECK(c->gameplay_flags == (KNTWR_DRAG_LADDER | KNTWR_LARGE_BATTLE | KNTWR_CRASH_DUMPS));
     PARSE(L"--setup");
     CHECK(o->setup);
     PARSE(L"--check", L"--no-launch", L"--no-steam", L"--focus", L"--allow-concurrent", L"--no-console",
@@ -88,7 +90,8 @@ int wmain(int argc, wchar_t **argv)
     g_run.have_status = TRUE;
     for (int i = 1; i <= 2; ++i) {
         wchar_t log_path[MAXP];
-        wchar_t *args[] = {L"kntwr", L"--receipt", argv[i], L"--tick-log", log_path, L"--render-diagnostics", L"--unit-order-trace"};
+        wchar_t *args[] = {L"kntwr", L"--receipt", argv[i], L"--tick-log", log_path,
+                           L"--render-diagnostics", L"--unit-order-trace", L"--crash-dumps"};
         if (swprintf_s(log_path, _countof(log_path), L"%ls.bin", argv[i]) < 0 ||
             parse_args(i == 1 ? 5 : (int)_countof(args), args, o)) return 1;
         configure_runtime(&g_run);

@@ -449,7 +449,8 @@ enum kntwr_memory_word {
 #define KNTWR_WOUNDED_PCT_SHIFT 8u
 #define KNTWR_WOUNDED_PCT_MASK (0x7Fu << KNTWR_WOUNDED_PCT_SHIFT) /* percent 1..100 in bits 8..14; nonzero requires KNTWR_WOUNDED */
 #define KNTWR_WOUNDED_PCT_DEFAULT 33u
-#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK)
+#define KNTWR_CRASH_DUMPS 0x40000u /* gameplay_flags: local diagnostic only (--crash-dumps), off by default. */
+#define KNTWR_GAMEPLAY_FLAGS_VALID (KNTWR_DRAG_LADDER | KNTWR_WOUNDED | KNTWR_LARGE_BATTLE | KNTWR_WOUNDED_PCT_MASK | KNTWR_CRASH_DUMPS)
 #define KNTWR_WOUNDED_WORDS 16u /* wounded_words (kntwr_wounded_hook::Word, labels KNTWR_WOUNDED_LABELS; last_cat is a last-value word, the rest are counters; word 15 reserved zero) */
 #define KNTWR_DEFER_WORDS 16u /* Reserved ABI 3 row. */
 #define KNTWR_POOL_CENSUS_ROWS 25u
@@ -707,7 +708,7 @@ typedef struct kntwr_config {
     uint32_t ai_deferred;    /* Reserved, must be zero. */
     uint32_t ai_ctrl_flags;  /* KNTWR_AI_CTRL_FLAGS_VALID */
     uint32_t ai_prepass_flags; /* KNTWR_AI_PREPASS_FLAGS_VALID */
-    uint32_t gameplay_flags;   /* Appended at offset 64 (config 64 -> 68 bytes). Shipping: drag ladder and large battles. SHARED-SIMULATION change: every peer of a multiplayer game must run the same value. */
+    uint32_t gameplay_flags;   /* Multiplayer peers must match all settings except the local KNTWR_CRASH_DUMPS diagnostic. */
     uint32_t army_solver_flags; /* KNTWR_ARMY_SOLVER_FLAGS_VALID */
     uint32_t scheduling_flags; /* KNTWR_SCHEDULING_FLAGS_VALID */
 } kntwr_config;
@@ -827,16 +828,16 @@ typedef struct kntwr_status {
        0 native planner calls dispatched, 1 completed, 6 max_planner_us, 7 sum_planner_us,
        10 event-operation failures. Other indices retain their old ABI positions and are zero:
        no cross-tick stack parking, arbitrary-frame abort, quarantined partial think, or dropped update.
-       Native faults propagate normally and are captured in crash_words, not suppressed. */
+       Native faults propagate normally; KNTWR_CRASH_DUMPS optionally records them in crash_words. */
     uint32_t ai_words[16];
     /* Retained ABI row: word 11 counts planner admissions. All other indices are zero.
        Subordinate lifetime is protected by joining native frames, not pointer snapshots, scratch swaps,
        or the removed non-unwinding abort path. */
     uint32_t ai_extra_words[32];
-    /* In-process crash capture (KNTWR_AI_ASYNC runs): a first-chance vectored handler records every EXCEPTION_ACCESS_VIOLATION /
+    /* Opt-in KNTWR_CRASH_DUMPS (zeroed each start): a first-chance vectored handler records every EXCEPTION_ACCESS_VIOLATION /
        ILLEGAL_INSTRUCTION / STACK_OVERFLOW / IN_PAGE_ERROR / 0xC0000409 that is NOT a deliberate probe (guarded reads of foreign
        memory), writes a minidump of the process
-       (first two distinct exceptions only) and then lets the exception continue to the game's own handlers. The words describe the
+       (first two distinct exceptions per process only) and then lets the exception continue to the game's own handlers. The words describe the
        LAST recorded exception and are written WITHOUT the status sequence lock (the process may be about to die): 0 count (number of
        recorded exceptions, written last), 1 thread id, 2 exception code, 3 EIP (preferred-base VA when in the main image, else raw),
        4 raw EIP, 5 fault address (ExceptionInformation[1], 0 if none), 6 model tick ([model+0x58]; 0 when unreadable), 7 packed:
@@ -1913,7 +1914,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_SCHEDULING_FLAGS_VALID == 0x400001c0u &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
-              KNTWR_GAMEPLAY_FLAGS_VALID == 0x7f07u &&
+              KNTWR_CRASH_DUMPS == 0x40000u && KNTWR_GAMEPLAY_FLAGS_VALID == 0x47f07u &&
               KNTWR_ANIM_GUARD_WORDS == 8u &&
               KNTWR_FORMATION_RESIDUAL_WORDS == 832u &&
               KNTWR_ENGAGE_CENSUS_WORDS == 6832u &&

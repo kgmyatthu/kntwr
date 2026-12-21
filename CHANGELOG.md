@@ -4,6 +4,8 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- Crash dump writing is now off by default. Use `--crash-dumps` to capture up to two dumps per process.
+  Qualifying first-chance exceptions can cause a hitch while a dump is written, even if the game continues.
 - Run `KNTWR.exe` without flags for large battles, eight workers, mounted officers with normal infantry spacing,
   cavalry orbit and drag-out formation rounding. Wounded animations for shot casualties are disabled.
   AI controller histogram and geometry optimizations are on; KNTWR no longer pins the tick to a performance core.

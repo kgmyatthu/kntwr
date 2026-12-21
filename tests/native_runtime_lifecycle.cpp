@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <dbghelp.h>
 #include <intrin.h>
 #include <xmmintrin.h>
 #include <stdint.h>
@@ -311,7 +312,7 @@ static_assert(KNTWR_ABI==3u && sizeof(kntwr_config)==76 && offsetof(kntwr_config
               "ABI 3 configuration offsets include the reserved words");
 static_assert(KNTWR_TIMER_STREAM==0x40u && KNTWR_SAMPLE_STREAM==0x80u && KNTWR_RENDER_DIAGNOSTICS==0x100u &&
               KNTWR_ARMY_SAMPLES==0x40000000u && KNTWR_ARMY_QUEUE_PACK==0x10u && KNTWR_ARMY_QUEUE_SLOTS==0x20u &&
-              KNTWR_DRAG_LADDER==1u && KNTWR_WOUNDED==2u && KNTWR_LARGE_BATTLE==4u &&
+              KNTWR_DRAG_LADDER==1u && KNTWR_WOUNDED==2u && KNTWR_LARGE_BATTLE==4u && KNTWR_CRASH_DUMPS==0x40000u &&
               KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u &&
               KNTWR_VA_WATCH==1u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARENA_RELEASE==0x80u &&
               KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u &&
@@ -1269,10 +1270,94 @@ static int InstallConflict(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     printf("native host lifecycle (brain install conflict): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
+// Only the owned DLL's directory/file imports are redirected. DbgHelp writes the real dump; the last handle deletes it.
+static LONG dumpDirectories, dumpOpens;
+static HANDLE dumpReader;
+static BOOL WINAPI TestDumpDirectory(LPCWSTR,LPSECURITY_ATTRIBUTES) {
+    InterlockedIncrement(&dumpDirectories);
+    SetLastError(ERROR_ALREADY_EXISTS);
+    return FALSE;
+}
+static HANDLE WINAPI TestDumpFile(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE) {
+    const LONG slot=InterlockedIncrement(&dumpOpens);
+    wchar_t dir[MAX_PATH],path[MAX_PATH];
+    const DWORD n=GetTempPathW(MAX_PATH,dir);
+    if(!n || n>=MAX_PATH || _snwprintf_s(path,MAX_PATH,_TRUNCATE,L"%skntwr-test-%lu-%ld.dmp",dir,GetCurrentProcessId(),slot)<0)
+        return INVALID_HANDLE_VALUE;
+    HANDLE file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    if(file!=INVALID_HANDLE_VALUE && !DuplicateHandle(GetCurrentProcess(),file,GetCurrentProcess(),&dumpReader,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(file);
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+static bool IsolateDumps() {
+    U* dir=ModuleImport(runtimeModule,"CreateDirectoryW");
+    U* file=ModuleImport(runtimeModule,"CreateFileW");
+    return dir && file && Replace(dir,A(reinterpret_cast<void*>(&TestDumpDirectory))) &&
+           Replace(file,A(reinterpret_cast<void*>(&TestDumpFile)));
+}
+static bool DumpHasException(DWORD code) {
+    auto read=[](DWORD offset,auto& value) {
+        LARGE_INTEGER pos={}; pos.QuadPart=offset;
+        DWORD got=0;
+        return SetFilePointerEx(dumpReader,pos,nullptr,FILE_BEGIN) &&
+               ReadFile(dumpReader,&value,sizeof(value),&got,nullptr) && got==sizeof(value);
+    };
+    MINIDUMP_HEADER header;
+    if(!dumpReader || !read(0,header) || header.Signature!=MINIDUMP_SIGNATURE) return false;
+    for(U i=0;i<header.NumberOfStreams;++i) {
+        MINIDUMP_DIRECTORY entry;
+        if(!read(header.StreamDirectoryRva+i*sizeof(entry),entry)) return false;
+        if(entry.StreamType==ExceptionStream) {
+            MINIDUMP_EXCEPTION_STREAM fault;
+            return read(entry.Location.Rva,fault) && fault.ThreadId==GetCurrentThreadId() && fault.ExceptionRecord.ExceptionCode==code;
+        }
+    }
+    return false;
+}
+static void HandledFault(DWORD code) {
+    __try { RaiseException(code,0,0,nullptr); }
+    __except(GetExceptionCode()==code ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return; }
+    Check(false,"first-chance capture must not swallow the exception");
+}
+static int CrashDumpFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    if(!IsolateDumps()) return 1;
+    const volatile U* words=state->crash_words;
+    for(LONG cycle=0;cycle<4 && !failures;++cycle) {
+        const bool capture=(cycle&1)!=0;
+        const DWORD code=cycle<2 ? EXCEPTION_ACCESS_VIOLATION : EXCEPTION_ILLEGAL_INSTRUCTION;
+        config.enabled_mask=capture ? KNTWR_BATCH64 : KNTWR_AI_ASYNC;
+        config.gameplay_flags=capture ? KNTWR_CRASH_DUMPS : 0;
+        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"start crash diagnostic cycle");
+        if(failures) return 1;
+        HandledFault(code);
+        if(!capture) {
+            bool zero=true;
+            for(U word:state->crash_words) if(word) zero=false;
+            Check(zero && dumpDirectories==cycle/2 && dumpOpens==cycle/2,"AI alone neither installs capture nor records or dumps a fault");
+        } else {
+            const LONG count=cycle/2+1;
+            Check(words[0]==1 && words[2]==code && ((words[7]>>12)&3)==2 && dumpOpens==count && DumpHasException(code),
+                  "opt-in without AI writes a minidump containing the faulting thread and exception");
+            if(dumpReader) { CloseHandle(dumpReader); dumpReader=nullptr; }
+            HandledFault(code);
+            Check(words[0]==2 && (words[7]&(1u<<11)) && dumpOpens==count,"repeat signature records without another dump");
+            if(count==2) {
+                HandledFault(EXCEPTION_IN_PAGE_ERROR);
+                Check(words[0]==3 && ((words[7]>>12)&15)==8 && dumpOpens==2,"two-dump quota survives runtime restarts");
+            }
+        }
+        Check(stop(nullptr)==0,"stop crash diagnostic cycle");
+    }
+    return failures ? 1 : 0;
+}
 static int AllocatorFailureFixture(bool ai,U faultMode,kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
     Put(model,0xB0,A(armyManager));
     root[0x2829c]=ai ? 1 : 0;
     config.enabled_mask=KNTWR_VISUAL|(ai ? KNTWR_AI_ASYNC : 0);
+    if(!IsolateDumps()) return 1;
+    config.gameplay_flags=KNTWR_CRASH_DUMPS;
     config.workers=2;
     U* visual=nullptr;
     Check(VisualHits(&visual)==1 && visual,"allocator refusal fixture finds the visual slot");
@@ -1296,7 +1381,7 @@ static int AllocatorFailureFixture(bool ai,U faultMode,kntwr_start_fn start,kntw
           snapshot.allocator_words[row*KNTWR_ALLOCATOR_ROW_WORDS+4]==EXCEPTION_ACCESS_VIOLATION,
           "allocator stage and exception survive failed startup unwind");
     if(!ai && EffectiveWorkers(config.workers)>=2) Check(snapshot.allocator_words[KNTWR_ALLOCATOR_ROW_WORDS]==result,"every created pool worker reports its failed probe");
-    Check(!snapshot.crash_words[0],"caught admission fault is not reported as a gameplay crash");
+    Check(!snapshot.crash_words[0] && !dumpOpens,"caught admission fault is not reported or dumped with capture enabled");
     Check(stop(nullptr)==0,"failed allocator admission joins its workers");
     printf("native host lifecycle (allocator %s refusal): checks=%u failures=%u\n",ai ? "AI" : "pool",checks,failures);
     return failures ? 1 : 0;
@@ -7018,6 +7103,10 @@ int main(int argc,char** argv) {
     U* import=ModuleImport(dll,"GetModuleHandleW");
     if(!import) { fprintf(stderr,"main-module identity import not found\n"); return 2; }
     const U originalImport=*import;
+    if(child && !strcmp(argv[3],"--crash-dumps")) {
+        BindOwnedImage(import);
+        return failures ? 1 : CrashDumpFixture(start,stop,state,config);
+    }
     if(child && !strcmp(argv[3],"--effect-stop")) {
         BindOwnedImage(import);
         return failures ? 1 : EffectStopFixture(start,stop,state,config);
@@ -7206,7 +7295,7 @@ int main(int argc,char** argv) {
     // --drag-ladder: a standalone gameplay bit (no routed tick needed), known bits only.
     config.enabled_mask=KNTWR_AI_ASYNC; config.gameplay_flags=KNTWR_DRAG_LADDER;
     Check(start(&config)==2,"drag-ladder passes validation and refuses a foreign main image");
-    config.gameplay_flags=KNTWR_GAMEPLAY_FLAGS_VALID+1; Check(start(&config)==1,"drag-ladder unknown gameplay flag bit refused");
+    config.gameplay_flags=0x20000u; Check(start(&config)==1,"retired gameplay flag bit refused");
     config.gameplay_flags=0x80000000u; Check(start(&config)==1,"drag-ladder high gameplay flag bit refused");
     config.gameplay_flags=0;
     config.gameplay_flags=KNTWR_LARGE_BATTLE;

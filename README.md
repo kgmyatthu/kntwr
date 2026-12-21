@@ -24,7 +24,7 @@ worker threads. Nothing on disk is modified: your game files stay stock.
 (ordinary infantry spacing), cavalry orbit, and drag-out formations rounded down to multiples of 60 files
 above 60. Wounded animations for shot casualties are disabled.
 
-**Multiplayer requires every player to use the same KNTWR build and settings.** Stock replays can diverge.
+**Multiplayer requires every player to use the same KNTWR build and simulation settings.** Stock replays can diverge.
 Matching settings are necessary, not a guarantee of cross-machine determinism.
 
 The accepted performance optimizations run together with eight workers by default, including AI controller
@@ -51,6 +51,12 @@ no longer accepted. Run `KNTWR.exe --console --help` to see the available option
 | Streams | `--timer-stream PATH` and `--sample-ring PATH` require profiling and filenames `timers.ntt9` and `samples.nts1` respectively; the sample ring also requires a receipt |
 | Tracing | `--tick-digest[=end\|sites:N]` and `--unit-order-trace` require a receipt and write CSV files alongside it |
 | Rendering | `--render-diagnostics` records submission and draw counters, not pixels |
+| Crash diagnostics | `--crash-dumps` enables dump writing for this run only (off by default) |
+
+`--crash-dumps` can write up to two dumps per process to `F:\NTW2\translated_code\analysis\crashdumps`.
+Writing a dump can cause a hitch even if the game continues: qualifying first-chance exceptions trigger
+capture before the game can handle them. Multiplayer peers need not match this diagnostic setting.
+The receipt's `crash_dumps` field reports whether writing was enabled, not whether a dump was written.
 
 Profiling and render diagnostics are off by default. Both add work and can distort timings. Render diagnostics
 or `KNTWR_FRAME_PHASES=1` also disable impostor upload reuse; `KNTWR_EFFECT_ELIGIBILITY_TRACE=1` disables

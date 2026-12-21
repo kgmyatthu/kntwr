@@ -28,10 +28,11 @@ def main():
         assert options == set('''--help --version --game --setup --check --no-launch --replay --workers
             --no-steam --console --no-console --focus --allow-concurrent --receipt --tick-log --observe-seconds
             --exit-game-after-observe --inject-timeout --profile --profile-site --timer-stream --sample-ring
-            --tick-digest --render-diagnostics --va-watch --unit-order-trace'''.split()), help_text
+            --tick-digest --render-diagnostics --va-watch --unit-order-trace --crash-dumps'''.split()), help_text
         assert 'KNTWR ' in run(0, '--receipt', receipt, '--version')
         assert not receipt.exists()
-        run(2, '--check', '--receipt', receipt)
+        output = run(2, '--check', '--receipt', receipt)
+        assert 'crash dumps: OFF' in output
         data = json.loads(receipt.read_text(encoding='utf-8-sig'))
         assert data['pid'] == 0 and 'process_created' not in data
         assert data['workers'] == 8 and data['requested_mask'] == 0x1DF04318
@@ -41,6 +42,11 @@ def main():
         assert not {'formation_rank', 'formation_rank_admission_census', 'army_parallel', 'brain2'} & data.keys()
         assert data['ai_ctrl_flags'] == 0x906 and data['army_solver_flags'] == 0x30
         assert data['scheduling_flags'] == 0x40000000
+        assert data['crash_dumps'] is False and not data['gameplay_flags'] & 0x40000
+        output = run(2, '--check', '--crash-dumps', '--receipt', receipt)
+        assert 'crash dumps: ON' in output
+        enabled = json.loads(receipt.read_text(encoding='utf-8-sig'))
+        assert enabled['crash_dumps'] is True and enabled['gameplay_flags'] == data['gameplay_flags'] | 0x40000
         receipt.unlink()
 
         for removed in ('--features=all', '--large-battle', '--no-tick-pcore', '--ai-ctrl-histogram',

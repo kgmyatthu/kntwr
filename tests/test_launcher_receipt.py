@@ -104,6 +104,8 @@ def main():
             receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
             assert receipt['army_solver_flags'] == (0x200030 if flags else 0x30)
             assert receipt['scheduling_flags'] == (0x40000100 if flags else 0x40000000)
+            assert receipt['crash_dumps'] is bool(flags)
+            assert bool(receipt['gameplay_flags'] & 0x40000) == bool(flags)
             if flags:
                 import csv
                 trace = receipt['unit_order_trace']

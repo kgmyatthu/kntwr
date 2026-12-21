@@ -260,7 +260,7 @@ typedef struct Options {
     uint32_t mask;
     uint32_t workers;
     uint32_t profile_site;    /* 0 = sampler gated on the whole tick; else timed site index + 1 */
-    BOOL steam, va_watch, render_diagnostics, unit_order_trace;
+    BOOL steam, va_watch, render_diagnostics, unit_order_trace, crash_dumps;
     uint32_t observe_s;       /* 0 = until the game exits */
     uint32_t inject_timeout_s;
     BOOL validate_only;
@@ -3549,6 +3549,7 @@ static BOOL write_receipt(Run *r, int exit_code)
     sb_fmt(&b, "  \"va_floor_mib\": %lu,\n  \"va_hole_mib\": %lu,\n",
            (unsigned long)(KNTWR_MEMORY_MIN_AVAIL_VIRTUAL >> 20), (unsigned long)(KNTWR_MEMORY_MIN_LARGEST_HOLE >> 20));
     sb_fmt(&b, "  \"cavalry_orbit\": %s,\n", (r->opt.mask & KNTWR_CAVALRY_ORBIT) ? "true" : "false");
+    sb_fmt(&b, "  \"crash_dumps\": %s,\n", (r->cfg.gameplay_flags & KNTWR_CRASH_DUMPS) ? "true" : "false");
     sb_fmt(&b, "  \"armed\": %s,\n  \"reached_full_activation\": %s,\n  \"remote_thread_outstanding\": %s,\n",
            r->ever_armed ? "true" : "false", r->ever_full ? "true" : "false", r->remote_leaked ? "true" : "false");
     sb_fmt(&b, "  \"game_exited\": %s,\n  \"game_exit_code\": %lu,\n", r->game_exited ? "true" : "false",
@@ -5949,6 +5950,8 @@ static void usage(void)
         L"  --tick-digest[=end|sites:N]  write a tick digest CSV beside --receipt\n"
         L"  --unit-order-trace    write unit orders to CSV beside --receipt\n"
         L"  --va-watch            sample process address space once per second\n"
+        L"  --crash-dumps         write up to two dumps per process on qualifying\n"
+        L"                        first-chance exceptions (default OFF; can cause hitches)\n"
         L"  --render-diagnostics  collect renderer counters; disables impostor stream reuse\n"
         L"  KNTWR_FRAME_PHASES=1 also disables impostor stream reuse.\n"
         L"  KNTWR_EFFECT_ELIGIBILITY_TRACE=1 disables effect compaction.\n\n"
@@ -6007,6 +6010,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(a, L"--profile")) o->mask |= KNTWR_PROFILE;
         else if (!wcscmp(a, L"--render-diagnostics")) o->render_diagnostics = TRUE;
         else if (!wcscmp(a, L"--va-watch")) o->va_watch = TRUE;
+        else if (!wcscmp(a, L"--crash-dumps")) o->crash_dumps = TRUE;
         else if (!wcscmp(a, L"--unit-order-trace")) o->unit_order_trace = TRUE;
         else if (!wcscmp(name, L"--tick-digest")) {
             o->digest_sites = 0;
@@ -6141,7 +6145,8 @@ static void configure_runtime(Run *r)
                               (r->opt.sample_stream[0] ? KNTWR_SAMPLE_STREAM : 0u);
     r->cfg.ai_ctrl_flags = KNTWR_AI_CTRL_HISTOGRAM | KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CLAIM_ONCE | KNTWR_AI_TARGET_CULL;
     r->cfg.ai_prepass_flags = KNTWR_AI_POLY | KNTWR_AI_RECORD_TEST;
-    r->cfg.gameplay_flags = KNTWR_DRAG_LADDER | KNTWR_LARGE_BATTLE;
+    r->cfg.gameplay_flags = KNTWR_DRAG_LADDER | KNTWR_LARGE_BATTLE |
+                            (r->opt.crash_dumps ? KNTWR_CRASH_DUMPS : 0u);
 }
 
 /* Everything after console acquisition and argument parsing; wmain wraps it for the quiet-failure MessageBox. */
@@ -6169,6 +6174,7 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         L"  mounted officer: ON (infantry-spacing radius)\n");
     say(L"  drag ladder: ON (GAMEPLAY change: files-per-row laddered at source, drag-out frontage snaps down to 60-file steps above 60 files; all multiplayer peers must use the same setting)\n");
     say(L"  wounded: OFF (0%%)\n");
+    say(L"  crash dumps: %ls\n", r->cfg.gameplay_flags & KNTWR_CRASH_DUMPS ? L"ON (may cause hitches)" : L"OFF");
     if (r->opt.render_diagnostics) say(L"  render diagnostics: ON (non-image counters; timings include diagnostic overhead)\n");
     if (!(r->opt.mask & KNTWR_IMPOSTOR_STREAM_REUSE))
         say(L"  impostor stream reuse: OFF (%ls)\n", r->opt.render_diagnostics ? L"--render-diagnostics" : L"KNTWR_FRAME_PHASES=1");
