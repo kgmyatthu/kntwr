@@ -3,8 +3,7 @@
 //    hand-built frame, their engine callees (0x10D3140, 0xF548D0, 0x80B670, 0x531E30, 0x59EED0, 0x655B20, 0x444B40, 0xFF7EF0) redirected to scripted fakes.  They run on
 //    a one-man unit copy with [unit+0x34] = 1 and [unit+0x30] = 1, the path the engine itself takes for a general's horse (one rider, one mount).  The host Gate runs
 //    the same fakes on the real infantry-shaped unit ([unit+0x34] = 0, several men, resolved references) and must produce: the same call trace (callee and every
-//    argument), the same entity serial, the same equipment and member vectors (capacity, count, data, growth allocation sequence) and, with the widen sub-switch,
-//    the same radius; without it the radius is untouched.  Randomised over vector capacity/count states, radii and men counts.
+//    argument), the same entity serial, equipment and member vectors. Infantry spacing must remain untouched.
 //  * Predicates: mounts > 0, unresolved references (row / entity / animation key), officer not first, empty men: unit bytes and fakes untouched, counted by kind;
 //    an unreadable unit is a counted fault, never an exception.
 //  * Redirect: Install writes exactly the four displacement bytes of the call 0x531340, refuses modified bytes, Remove restores the original bytes bit-exactly.
@@ -164,14 +163,14 @@ static Snapshot Capture(U serialOut) {
     return s;
 }
 static void Reset() { trace.clear(); mountIndex=0; vecIndex=0; }
-static void CompareUnits(const Snapshot& a,const Snapshot& b,bool radius,const char* what) {
+static void CompareUnits(const Snapshot& a,const Snapshot& b,const char* what) {
     Require(a.events==b.events,what);
     Require(a.serial==b.serial,"entity serial identical");
     Require(a.equip==b.equip && a.member==b.member,"equipment and member vector contents identical");
     // every unit byte except the men count (the stock copy holds one man), the radius (compared separately) and the vector data pointers (blocks differ per run)
     for(U off=0;off<kUnitBytes;off+=4) {
         if(off==mo::kUnitMenCount || off==mo::kUnitMenPerMount || off==mo::kUnitMounts) continue;
-        if(off==mo::kUnitRadius && !radius) continue;
+        if(off==mo::kUnitRadius) continue;
         if(off==mo::kUnitEquipVec+8 || off==mo::kUnitMemberVec+8) continue;
         U x,y; std::memcpy(&x,&a.unit[off],4); std::memcpy(&y,&b.unit[off],4);
         if(x!=y) { std::fprintf(stderr,"unit byte difference at +0x%X: %08X vs %08X (%s)\n",off,x,y,what); Require(false,"unit bytes identical"); }
@@ -180,7 +179,7 @@ static void CompareUnits(const Snapshot& a,const Snapshot& b,bool radius,const c
 
 static void Equivalence() {
     Rng rng{12345u};
-    mo::Configure(true,FakeTargets());
+    mo::Configure(FakeTargets());
     for(U iter=0;iter<4000;++iter) {
         Shape s{1+rng.Next()%7,0,0,0,0,0.0f};
         const U caps[]={0,1,2,4,8}; s.equipCap=caps[rng.Next()%5]; s.equipCount=s.equipCap ? rng.Next()%(s.equipCap+1) : 0;
@@ -192,22 +191,17 @@ static void Equivalence() {
         Shape one=s; one.menCount=1;
         Build(one); Put(fx.unit,mo::kUnitMounts,1); Put(fx.unit,mo::kUnitMenPerMount,1);
         Reset(); RunOriginalLoop(A(fx.unit),arg1,serial); const Snapshot stock=Capture(gSerialOut);
-        // host: the real shape, [unit+0x34] = 0, widen
+        // host: the real shape, [unit+0x34] = 0
         Build(s); Reset(); U slot=serial; mo::Gate(A(fx.unit),arg1,&slot); const Snapshot host=Capture(slot);
         Require(stock.events.size()>=6,"stock loop ran the one-mount body");
-        CompareUnits(stock,host,true,"host gate call trace equals the original loop body");
-        // widen off: radius untouched, everything else identical
-        mo::Configure(false,FakeTargets());
-        Build(s); Reset(); slot=serial; mo::Gate(A(fx.unit),arg1,&slot); const Snapshot plain=Capture(slot);
-        CompareUnits(stock,plain,false,"non-widening gate equals the original loop body");
+        CompareUnits(stock,host,"host gate call trace equals the original loop body");
         Require(GetF(fx.unit,mo::kUnitRadius)==s.radius,"default keeps the infantry spacing");
-        mo::Configure(true,FakeTargets());
     }
 }
 
 static void Predicates() {
     const Shape s{5,4,2,4,3,0.4f};
-    mo::Configure(true,FakeTargets());
+    mo::Configure(FakeTargets());
     auto run=[&](const char* what,bool refs,bool officer,U mounts,U men,bool expectMount) {
         Shape t=s; t.menCount=men; Build(t,refs,officer,mounts);
         const std::vector<B> before(fx.unit,fx.unit+kUnitBytes); Reset(); U slot=7;

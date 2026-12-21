@@ -36,51 +36,34 @@ def check_render(receipt, requested):
     assert render['unknown']['single']['draw_last_failed_primitives'] == 1212
 
 
-def check_brain_stage(receipt, requested, mapped):
-    if not requested:
-        assert 'brain_stage_census' not in receipt and 'brain_stage_words' not in receipt['last_status']
-        return
-    stage = receipt['brain_stage_census']
-    raw = receipt['last_status']['brain_stage_words']
-    assert stage['have_status'] and stage['supported'] and len(raw) == 71 and stage['version'] == 2 and stage['cadence'] == 64
-    fields = ('version generation calls attempts completed partial last_complete_tick last_complete_model saturated '
-              'occurrences skipped direct_entry move_node route4 route5').split()
-    fields.extend('reason_' + reason for reason in (
-        'local_quiet unreadable foreign_entry foreign_slot unknown_kind type6 inactive agent_active effects_active '
-        'foreign_attachment missing_unit wrong_node wrong_route phase driver watcher order changed_order labels_changed '
-        'reset terrain_unknown terrain_blocked gather unlink controller singleton cold_stats cold_classes bonus_row '
-        'timer_due unresolved_command unresolved_queue').split())
-    fields.extend(f'quiet_{driver}_{commit}' for driver in ('zero_direct', 'zero_watcher', 'nonzero_phase')
-                  for commit in ('no_commit', 'commit'))
-    fields.extend(('quiet_timer_present runs_1 runs_2_3 runs_4_7 runs_8_15 runs_16_63 runs_64_plus actor_barriers '
-                   'timer_barriers capacity_barriers quiet_callback_qpc_lo quiet_callback_qpc_hi other_callback_qpc_lo '
-                   'other_callback_qpc_hi guard_qpc_lo guard_qpc_hi list_changes stale').split())
-    assert [stage[k] for k in fields] == raw
-    assert stage['qpc_frequency'] > 0
-    for i, key in enumerate(('quiet_callback', 'other_callback', 'guard')):
-        assert stage[key + '_qpc_ticks'] == raw[63 + 2*i] | (raw[64 + 2*i] << 32)
-    if not mapped:
-        assert stage['quiet_callback_qpc_ticks'] == (5 << 32) + 123 and stage['guard_qpc_ticks'] == 17
-        assert stage['quiet_zero_watcher_commit'] == stage['quiet_timer_present'] == 1
-        return
-    assert raw[2:7] == [129, 3, 2, 1, 770] and stage['stale'] == 1
-    assert raw[9:12] == [6, 3, 0] and stage['reason_foreign_entry'] == 3 and stage['list_changes'] == 1
-    assert stage['quiet_callback_qpc_ticks'] == 0 and stage['other_callback_qpc_ticks'] > 0 and stage['guard_qpc_ticks'] > 0
-
-
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        paths = [Path(directory) / name for name in ('inactive.json', 'active.json', 'unsupported.json')]
+        paths = [Path(directory) / name for name in ('inactive.json', 'active.json')]
         status = []
         if len(sys.argv) > 2:
-            status = [Path(directory) / name for name in ('status.bin', 'stage.bin')]
-            for option, output in zip(('--ai-ctrl-status', '--brain-stage-census'), status):
-                subprocess.run([*sys.argv[2:], option, output], check=True, timeout=15)
+            status = [Path(directory) / 'status.bin']
+            subprocess.run([*sys.argv[2:], '--ai-ctrl-status', *status], check=True, timeout=15)
         subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
         probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         solo = json.loads(Path(str(paths[0]) + '.solo').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert solo['requested'] == ['effect-erase'] and solo['requested_mask'] == 0x800000
         assert solo['effect_erase'] == dict(requested=True, have_status=False, installed=None)
+        assert solo['effect_compact'] == dict(requested=False, have_status=False, installed=None)
+        assert solo['far_cull'] == dict(requested=False, have_status=False, installed=None)
+        cull_counts = dict(requested=True, have_status=True, version=1, checks=(3 << 32) + 15,
+                           culled=(2 << 32) + 0x80000001, restored=9, stock_hidden=6,
+                           state_resets=7, refusals=8, failures=4, last_refusal=13)
+        assert 'far-cull' not in probe['requested'] and not probe['requested_mask'] & 0x10000000
+        assert 'far_cull_words' not in probe['last_status']
+        assert probe['far_cull'] == dict(dict.fromkeys(cull_counts, 0), requested=False, have_status=True, installed=False)
+        compact = json.loads(Path(str(paths[0]) + '.compact').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        assert compact['requested'] == ['effect-compact'] and compact['requested_mask'] == 0x08000000
+        assert compact['effect_compact'] == dict(requested=True, have_status=False, installed=None)
+        assert compact['effect_erase'] == dict(requested=False, have_status=False, installed=None)
+        compact_counts = dict(requested=True, have_status=True, version=1, installed=True, scopes=77, uses=31,
+                              logical_erases=106, bypassed_words=(4 << 32) + 0x80000001, materialized_words=(2 << 32) + 9,
+                              normalizations=5, native_fallbacks=46, unknown_owners=7, busy_stops=3, failures=2, last_refusal=13)
+        assert probe['effect_compact'] == compact_counts
         reuse = json.loads(Path(str(paths[0]) + '.reuse').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert reuse['requested'] == ['impostor-stream-reuse'] and reuse['requested_mask'] == 0x01000000
         assert reuse['impostor_stream_reuse'] == dict(requested=True, have_status=False, installed=None)
@@ -91,6 +74,12 @@ def main():
         assert probe['impostor_stream_reuse'] == dict(counters, installed=False, last_refusal=13)
         assert 'effect-erase' not in probe['requested'] and not probe['requested_mask'] & 0x800000
         assert 'effect_erase_words' not in probe['last_status']
+        assert solo['actor_frame'] == dict(requested=False, have_status=False, installed=None)
+        assert 'actor-frame' not in probe['requested'] and not probe['requested_mask'] & 0x04000000
+        assert 'actor_frame_words' not in probe['last_status']
+        assert probe['actor_frame'] == dict(requested=False, have_status=True, version=0, installed=False,
+                                           installed_mask=0, publication_uses=0, publication_fallbacks=0,
+                                           rope_uses=0, rope_fallbacks=0, failures=0, last_refusal=0)
         assert probe['effect_erase'] == dict(requested=False, have_status=True, version=0, installed=False,
                                              large_attempts=0, uses=0, refusals=0, shifted_words=0, last_refusal=0)
         clocks = probe['tick_clocks']
@@ -111,30 +100,10 @@ def main():
         rejected.update({name: (1 << 32) + i for name, i in watchers.items()})
         assert probe['soldier_tail']['rejected'] == rejected
         assert probe['soldier_tail']['idle_abandoned'] == rejected['idle_rng']
-        modes = probe['soldier_tail']['modes']
-        assert modes == {
-            'stock': dict(stages=1, stage_us=5000000000),
-            'two_phase': dict(stages=2, stage_us=5001000000, admitted=(1 << 32) + 1,
-                              phase_a_us=1000000, duplicate_check_us=2000000, phase_b_us=3000000, phase_c_us=4000000)
-        }, modes
-        assert probe['soldier_tail']['phase'] == modes['two_phase']
-        node = dict(enabled=False, uses=21, fallbacks=5)
-        for k, part in enumerate(('grid', 'neighbors', 'reach', 'path', 'roster', 'finish')):
-            node[part] = dict(samples=k + 1, us=(5000 + k) * 1000000, items=(1 << 32) + k)
-        assert probe['soldier_node_1333e3c'] == node
-        assert not probe['soldier_search_workers']['enabled'] and not probe['soldier_span_cache']['enabled']
-        assert not probe['soldier_linked_begin']['enabled']
-        assert not any(probe['soldier_commit'][key] for key in ('approach', 'reuse', 'leaves'))
-        assert not probe['soldier_batch']['enabled']
-        assert not probe['soldier_compact']['enabled']
-        assert not probe['soldier_melee']['enabled']
-        assert not probe['soldier_paths']['enabled']
-        assert not probe['soldier_links']['enabled']
-        old = json.loads(paths[2].read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
-        assert old['brain_stage_census'] == dict(have_status=True, version=1, supported=False)
-        assert old['last_status']['brain_stage_words'][0] == 1
         for path, flags in zip(paths, (0, 1)):
             receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+            assert receipt['army_solver_flags'] == (0x200030 if flags else 0x30)
+            assert receipt['scheduling_flags'] == (0x40000100 if flags else 0x40000000)
             if flags:
                 import csv
                 trace = receipt['unit_order_trace']
@@ -149,38 +118,38 @@ def main():
             else:
                 assert 'unit_order_trace' not in receipt
             raw = Path(str(path) + '.bin').read_bytes()
-            stride = 972 if flags else 944
-            assert struct.unpack_from('<8sIII', raw) == (b'NTW2TLOG', 9 if flags else 8, stride, 2)
+            stride = 944
+            assert struct.unpack_from('<8sIII', raw) == (b'NTW2TLOG', 8, stride, 2)
             assert len(raw) == 20 + 2 * stride
             assert [struct.unpack_from('<I', raw, 20 + i * stride)[0] for i in range(2)] == [88, 89]
             assert [row['tick'] for row in receipt['tick_log_summary']] == [88, 89]
             clocks = receipt['tick_clocks']
-            if flags:
-                assert clocks == {'enabled': False}
-            else:
-                assert clocks['median_cycles_per_us'] == 2000 and clocks['calibration_ticks'] == 2
-                assert clocks['thread'] == dict(id=7, priority=-1, boost_disabled=False, process_priority_class=32, changed=True)
-                assert clocks['totals'] == dict(ticks=2, wall_us=250000, cycles=475000000, off_cpu_us=37500,
-                                               page_faults=12, cycle_samples=2, fault_samples=2, ticks_with_faults=1)
-                assert clocks['over_100ms']['ticks'] == clocks['at_or_under_100ms']['ticks'] == 1
-                assert clocks['over_100ms']['off_cpu_us'] == clocks['off_cpu_excess_with_faults_us'] == 37500
-                assert clocks['at_or_under_100ms']['off_cpu_us'] == 0 and clocks['excess_us'] == 50000
-                assert clocks['off_cpu_ms'] == {'under_1': 1, '1_to_5': 0, '5_to_20': 0, '20_to_50': 1, '50_plus': 0}
-                slow, fast = clocks['worst']
-                assert (slow['tick'], slow['page_faults'], fast['tick'], fast['page_faults']) == (89, 12, 88, 0)
-                assert slow['stages']['site18'] == dict(wall_us=22000, cycles=14000000, off_cpu_us=15000)
-                assert slow['stages']['avoidance']['off_cpu_us'] == 5200 and slow['stages']['site6'] is None
-            if flags:
-                assert receipt['tick_log']['abi'] == 9
-                assert [struct.unpack_from('<I', raw, 20 + i * stride + 944)[0] for i in range(2)] == [23, 42]
-            else:
-                assert 'abi' not in receipt['tick_log']
+            assert clocks['median_cycles_per_us'] == 2000 and clocks['calibration_ticks'] == 2
+            assert clocks['thread'] == dict(id=7, priority=-1, boost_disabled=False, process_priority_class=32, changed=True)
+            assert clocks['totals'] == dict(ticks=2, wall_us=250000, cycles=475000000, off_cpu_us=37500,
+                                           page_faults=12, cycle_samples=2, fault_samples=2, ticks_with_faults=1)
+            assert clocks['over_100ms']['ticks'] == clocks['at_or_under_100ms']['ticks'] == 1
+            assert clocks['over_100ms']['off_cpu_us'] == clocks['off_cpu_excess_with_faults_us'] == 37500
+            assert clocks['at_or_under_100ms']['off_cpu_us'] == 0 and clocks['excess_us'] == 50000
+            assert clocks['off_cpu_ms'] == {'under_1': 1, '1_to_5': 0, '5_to_20': 0, '20_to_50': 1, '50_plus': 0}
+            slow, fast = clocks['worst']
+            assert (slow['tick'], slow['page_faults'], fast['tick'], fast['page_faults']) == (89, 12, 88, 0)
+            assert slow['stages']['site18'] == dict(wall_us=22000, cycles=14000000, off_cpu_us=15000)
+            assert slow['stages']['avoidance']['off_cpu_us'] == 5200 and slow['stages']['site6'] is None
+            assert 'abi' not in receipt['tick_log']
+            assert receipt['alloc_fix'] == dict(version=1, enabled=1, mode=2, hook_faults=3,
+                                                 fix_freed_blocks=37, fix_freed_bytes=512, fix_active_sites=4)
             check_render(receipt, bool(flags))
             assert receipt['cloth_stream_reuse'] == dict(
                 requested=True, have_status=True, version=1, installed=not flags, renderers=9,
                 cloth_calls=40, reused_uploads=30, native_fill_requests=10, unsupported_calls=2,
                 invalidated_renderers=3, failures=4, bytes_avoided=(2 << 32) + 17, last_refusal=0)
             assert receipt['last_status']['cloth_stream_words'] == [1, 1 - flags, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0]
+            assert 'actor-frame' in receipt['requested'] and receipt['requested_mask'] & 0x04000000
+            assert receipt['actor_frame'] == dict(requested=True, have_status=True, version=2, installed=not flags,
+                                                  installed_mask=3 - 2 * flags, publication_uses=41, publication_fallbacks=5,
+                                                  rope_uses=17, rope_fallbacks=3, failures=2 * flags, last_refusal=13 * flags)
+            assert receipt['last_status']['actor_frame_words'] == [2, 3 - 2 * flags, 41, 5, 17, 3, 2 * flags, 13 * flags]
             assert ('impostor-stream-reuse' in receipt['requested']) == (not flags)
             assert bool(receipt['requested_mask'] & 0x01000000) == (not flags)
             if flags:
@@ -196,21 +165,25 @@ def main():
                 requested=True, have_status=True, version=1, installed=not flags,
                 large_attempts=47, uses=45, refusals=2, shifted_words=(3 << 32) + 13, last_refusal=13)
             assert receipt['last_status']['effect_erase_words'] == [1, 1 - flags, 47, 45, 2, 13, 3, 13]
-            check_brain_stage(receipt, bool(flags), bool(status))
+            assert 'effect-compact' in receipt['requested'] and receipt['requested_mask'] & 0x08000000
+            assert receipt['effect_compact'] == dict(compact_counts, installed=not flags)
+            assert 'far-cull' in receipt['requested'] and receipt['requested_mask'] & 0x10000000
+            assert receipt['far_cull'] == dict(cull_counts, installed=not flags)
+            assert receipt['last_status']['far_cull_words'] == [
+                1, 1 - flags, 15, 3, 0x80000001, 2, 9, 6, 7, 8, 4, 13]
+            assert receipt['last_status']['effect_compact_words'] == [
+                1, 1 - flags, 77, 31, 106, 0x80000001, 4, 9, 2, 5, 46, 7, 3, 2, 13, 0]
             phases = receipt['collide']['phases']
-            assert phases['dense_redistribution'] is (not flags) and phases['validation_workers'] is (not flags)
             names = ('registry_us owned_cache_us rank_us plan_dispatch_us overlap_redistribute_us deferred_us '
                      'dense_stages dense_contacts validation_batches validation_rows validation_refusals '
                      'tracker_batches tracker_ops remainders deferred_rows').split()
             assert [phases[name] for name in names] == receipt['last_status']['collide_phase_words'] == list(range(71, 86))
             effects = receipt['collide']['effects']
-            assert effects['enabled'] is (not flags) and effects['fused_gather'] is (not flags)
             names = ('uses fallbacks serial_contacts tracker_only soldier_writes avoidance different_team '
                      'opaque unsupported unplanned runs fused_gathers unfused_gathers').split()
             assert [effects[name] for name in names] == receipt['last_status']['collide_effect_words'] == list(range(91, 104))
             assert effects['per_solver_tick'] == {name: None if flags else effects[name] / 4 for name in names}
             pipeline = receipt['collide']['pipeline']
-            assert pipeline['enabled'] is (not flags) and pipeline['stream_enabled'] is (not flags)
             names = ('uses fallbacks order_hits order_lookups packet_reservations rank_rejects dispatches dispatch_us '
                      'barrier_us between_us validation_us drain_us tracker_dispatch_us worker_tracker_rows '
                      'owner_tracker_rows extra_chunks stream_uses stream_fallbacks fused_validations cross_host_rows '
@@ -221,7 +194,7 @@ def main():
             assert [pipeline[name] for name in names] == receipt['last_status']['collide_pipeline_words'] == list(range(111, 182))
             assert pipeline['per_solver_tick'] == {name: None if flags else pipeline[name] / 4 for name in names}
             tail = receipt['collide']['tail']
-            assert tail['enabled'] is (not flags) and tail['slow_above_us'] == 18000
+            assert tail['slow_above_us'] == 18000
             names = ('repair_uses repair_fallbacks repair_records repair_cells repair_geometry repair_membership '
                      'refused_identity refused_topology enemy_last_uses enemy_last_fallbacks enemy_last_rows '
                      'balance_uses balance_fallbacks packet_mean_us packet_longest_us packet_tail_us '
@@ -232,7 +205,6 @@ def main():
             names.extend(f'slow_owner_{p}_us' for p in 'registry bin rank order fold scatter stores walk drain other'.split())
             assert [tail[name] for name in names] == receipt['last_status']['collide_tail_words'] == list(range(182, 240))
             order = receipt['collide']['slot_order']
-            assert order['enabled'] is (not flags)
             names = ['uses', 'fallbacks', 'records']
             names.extend(f'{p}_cpu_us' for p in 'gather audit cache classify packet incoming reduce commit labels plan bucket validation run'.split())
             assert [order[name] for name in names] == receipt['last_status']['collide_order_words'] == list(range(240, 256))
@@ -244,20 +216,18 @@ def main():
                     for key in names]
             assert rows == receipt['last_status']['collide_stall_words'] == list(range(610, 922))
             assert stalls['slow']['packet']['helperless'] == 7
-            assert receipt['collide']['fold'] == dict(enabled=not flags, uses=19, fallbacks=20, contacts=21, scatter_us=22)
-            assert receipt['collide']['reciprocal'] == dict(enabled=not flags, uses=31, fallbacks=32,
+            assert receipt['collide']['fold'] == dict(uses=19, fallbacks=20, contacts=21, scatter_us=22)
+            assert receipt['collide']['reciprocal'] == dict(uses=31, fallbacks=32,
                 reverse_omitted=33, linked_uses=34, linked_fallbacks=35)
-            assert receipt['collide']['projection'] == dict(enabled=not flags, uses=46, fallbacks=47,
+            assert receipt['collide']['projection'] == dict(uses=46, fallbacks=47,
                 records=48, recomputed=49, plans=50)
             assert receipt['last_status']['collide_projection_words'] == list(range(46, 51))
             packet = receipt['collide']['packet_rows']
-            assert packet['enabled'] is (not flags)
             assert (packet['uses'], packet['fallbacks'], packet['middle_stages']) == (400, 401, 402)
             assert packet['packet'] == dict(dispatches=415, wall_us=416, cpu_us=417)
             assert packet['run'] == dict(dispatches=439, wall_us=440, cpu_us=441)
             assert stalls['worst'][0]['prefix'] == [dict(phase='packet', helpers=0, wall_us=16000, chunks=32)]
             ai = receipt['ai_planner_inline']
-            assert (ai['uses'], ai['fallbacks'], ai['inline_us'], ai['max_us']) == (10, 3, 2700, 800)
             assert ai['worst'][0]['tick'] == 2825 and ai['worst'][0]['barrier_us'] == 74226
             parts = ('entry call_6063c0 model_c8 model_cc call_6f73c0 spatial_817d20 call_6f3d00 call_600910 '
                      'curve_57e052 curve_57e0a4 cavalry_scan cavalry_sweep reclaim ai_start ai_publish final_hold '
@@ -268,19 +238,14 @@ def main():
             assert receipt['last_status']['tick_remainder_words'][::6] == list(range(len(parts)))
             avoidance = receipt['avoidance']
             groups = avoidance['groups']
-            assert groups['enabled'] is (not flags) and groups['prepared'] == 10 and groups['combat_serial'] == 14
-            combat = avoidance['combat_strata']
-            assert avoidance['combat_visits'] == dict(enabled=not flags, uses=40, fallbacks=41,
+            assert groups['prepared'] == 10 and groups['combat_serial'] == 14
+            assert avoidance['combat_visits'] == dict(uses=40, fallbacks=41,
                 active_units=42, visits=43, repeated=44, original=45)
             assert receipt['last_status']['contact_batch_words'] == list(range(31, 46))
-            assert combat['0-1001']['shapes'] == []
-            assert combat['4002+']['shapes'] == [dict(mask=15, groups=2 << 32, us=1000000)]
-            assert combat['4002+']['limit_28_last_ge7'] == [0, 0, 0, 0, 0, 91, 0, 0]
-            assert receipt['last_status']['combat_strata_words'][-6] == 91
             assert groups['windows'][2]['first_tick'] == 4002 and groups['windows'][2]['model_cc']['sum_us'] == 1000000
-            assert avoidance['enabled'] is (not flags) and avoidance['uses'] == 7 << 32
+            assert avoidance['uses'] == 7 << 32
             names = 'uses fallbacks hosts worker_rows owner_rows unit_pairs growth_stops'.split()
-            assert avoidance['trackers'] == dict(enabled=not flags, **{key: (2 << 32)+j for j, key in enumerate(names)})
+            assert avoidance['trackers'] == dict(**{key: (2 << 32)+j for j, key in enumerate(names)})
             assert receipt['last_status']['avoidance_tracker_words'][::2] == list(range(len(names)))
             reasons = ('image manager_table manager_slots group_slots pending active_no_workers active_small '
                        'active_limit active_group active_member active_identity').split()
@@ -294,34 +259,27 @@ def main():
             loco = receipt['loco']
             phase = loco['owned']['phase']
             detail = loco['owned']['detail']['metrics']
-            assert phase['split_replay'] is (not flags)
             assert loco['owned']['worker_stores'] == dict(
-                enabled=not flags, worker_stored_records=0 if flags else 37, tick_thread_commits=31,
+                worker_stored_records=0 if flags else 37, tick_thread_commits=31,
                 grid_relinks_performed=17, grid_relinks_skipped=0 if flags else 19,
                 dispatch_us=0 if flags else 50, tick_pass_us=81,
                 dispatch_us_per_stage=0 if flags else 12.5, tick_pass_us_per_stage=20.25)
             tick = loco['owned']['tick_pass']
-            assert tick['tile_relinks'] is (not flags) and tick['parked_workers']
             assert (tick['parked_direct'], tick['parked_wrap']) == (119, 120)
             assert loco['owned']['fusion'] == dict(
-                enabled=not flags, stored=201, fallbacks=202, restored=203, relocating_parents=204, early_children=205,
-                tick_commits=dict(guarded=206, duplicate=207, relocating=208, child=209, other=210))
-            assert loco['owned']['repeat'] == dict(
-                enabled=False, hits=301, misses=302, grid_reused=303, pool_us=304,
-                barrier_us=305, join_us=306, fold_us=307, participant_cpu_us=308)
-            assert loco['owned']['narrow_stores'] == dict(enabled=not flags, uses=309, fallbacks=310)
-            assert loco['owned']['grid_fusion'] == dict(
-                enabled=not flags and loco['grid_build']['incremental'], uses=311, fallbacks=312, worker_records=313, late_records=314,
-                world_candidates=321, late_by_reason=dict(child=322, inactive=323, uncommitted=324, invalid=325))
+                stored=201, fallbacks=202, restored=203, relocating_parents=204, early_children=205,
+                tick_commits=dict(guarded=206, duplicate=207, relocating=208, child=209, other=210),
+                pool_us=304, barrier_us=305, join_us=306, fold_us=307, participant_cpu_us=308)
+            assert loco['owned']['narrow_stores'] == dict(uses=309, fallbacks=310)
             assert loco['owned']['ordinal_map'] == dict(
-                enabled=not flags and loco['grid_build']['incremental'], uses=326, fallbacks=327, identity=328)
-            assert loco['owned']['batch_heads'] == dict(enabled=not flags, uses=333, fallbacks=334, changed=335)
-            assert loco['owned']['batch_tiles'] == dict(enabled=not flags, uses=411, fallbacks=412, crossings=413)
-            assert loco['owned']['empty_geometry'] == dict(enabled=not flags, uses=1506, fallbacks=504,
+                uses=326, fallbacks=327, identity=328)
+            assert loco['owned']['batch_heads'] == dict(uses=333, fallbacks=334, changed=335)
+            assert loco['owned']['batch_tiles'] == dict(uses=411, fallbacks=412, crossings=413)
+            assert loco['owned']['empty_geometry'] == dict(uses=1506, fallbacks=504,
                                                           sweeps=501, resolves=502, environments=503)
-            assert loco['owned']['compact_walk'] == dict(enabled=not flags, uses=505, fallbacks=506,
+            assert loco['owned']['compact_walk'] == dict(uses=505, fallbacks=506,
                                                         skipped_committed=507, rescans=508, wide_rows=509)
-            assert loco['owned']['ground_step'] == dict(enabled=not flags, uses=1043, fallbacks=523,
+            assert loco['owned']['ground_step'] == dict(uses=1043, fallbacks=523,
                                                        moving=521, stationary=522, reused_rects=524, recomputed_rects=525)
             stalls = loco['owned']['stalls']
             ranked = stalls['worst_stages']
@@ -330,24 +288,11 @@ def main():
             assert ranked[0]['records'] == 127713 and ranked[0]['child_relocations'] == 6075
             assert ranked[0]['phases']['kernel'] == dict(wall_us=59300, tick_cycles=(1 << 32) + 77)
             assert ranked[0]['phases']['cleanup']['wall_us'] == 9
-            assert loco['owned']['steady_move'] == dict(enabled=not flags, uses=531, fallbacks=532, retained_rows=533, checked_rows=534)
+            assert loco['owned']['steady_move'] == dict(uses=531, fallbacks=532, retained_rows=533, checked_rows=534)
             stream = loco['owned']['stream_move']
-            assert stream['enabled'] is (not flags) and stream['recovered_stages'] == 553
+            assert stream['recovered_stages'] == 553
             assert stream['groups']['children'] == 556 and stream['groups']['fallbacks'] == sum(range(557, 564))
-            probe = receipt['pool_stall_probe']
-            assert probe['enabled'] is bool(flags) and len(probe['rows']) == int(bool(flags))
-            if flags:
-                row = probe['rows'][0]
-                assert (row['tick'], row['callback'], row['chunk'], row['hard_fault_delta']) == (4873, 'locoown', 387, 2)
-                assert row['samples'][0]['state'] == 'Waiting' and row['samples'][0]['reason'] == 'WrPageIn'
-                assert row['samples'][1]['state'] == 'Ready' and row['module'] == 'ntdll'
-                assert row['lock_owner'] == 1000 and row['lock_role'] == 'visual'
-                assert row['samples'][0]['phase'] == 'chunk'
-                wait = row['samples'][1]
-                assert (wait['phase'], wait['outstanding'], wait['drained_mask']) == ('wait', 0, 3)
-                assert wait['ready_mask'] == wait['releasing_mask'] == 2 and wait['waiting_mask'] == 1
             tail = receipt['pool_tail']
-            assert tail['enabled'] is (not flags) and not tail['chunk_clocks']
             top, other = tail['rows']
             assert top['callback'] == 'locoown' and top['tick'] == 1886 and top['wall_us'] == 78000
             assert top['owner_cycles'] == (1 << 32) + 71 and top['last_lane'] == 8
@@ -355,7 +300,7 @@ def main():
             assert top['last_chunk'] == dict(index=82, start_us=400, finish_us=77929, cycles=(3 << 32) + 73)
             assert other['last_chunk'] is None
             busy = receipt['pool_busy']
-            assert busy['rejoin_enabled'] is (not flags) and busy['uses'] == 2 and busy['fallbacks'] == 1
+            assert busy['uses'] == 2 and busy['fallbacks'] == 1
             assert busy['rows'] == [dict(caller='locoown', caller_rva=1000, last_caller_thread=33, caller_is_tick=True,
                                         holder='visual', holder_rva=2000, holder_thread=22, holder_is_tick=False,
                                         same_thread=False, busy_fallbacks=3, inline_chunks=12, inline_us=950,
@@ -391,58 +336,28 @@ def main():
             assert detail['final_pass_records'] == (0 if flags else 41)
             assert detail['list_change_rescans'] == (0 if flags else 43)
             assert loco['metrics']['list_rescan_records'] == (0 if flags else 47)
-            if flags:
-                phases = ('lookup guard count fields unlink_grid unlink_owner insert_owner insert_grid '
-                          'children bookkeeping clock control profiled').split()
-                assert receipt['loco']['replay_phases'] == {
-                    name: dict(records=(1 << 32) + i, us=(5000 + i) * 1000000) for i, name in enumerate(phases)
-                }
-            else:
-                assert 'replay_phases' not in receipt['loco']
-            if flags:
-                names = ('command_pop command_check preparation post_preparation fsm commands driver_remove formations '
-                         'attachment_remove unit_flags controller_dc8 controller_dcc engagement bookkeeping other').split()
-                prep = ('regroup bounds candidates controller_c78 transition controller_c00 reset_formation '
-                        'order command attachment other').split()
-                forms = ('list_ab4 list_ad0 infantry dirty_a dirty_b aggregate fsm command_predicate '
-                         'command_constructor queue tail recorder geometry queue_r2 queue_command_fsm queue_order '
-                         'queue_other queue_assign queue_limited queue_unlimited queue_relayout aggregate_gather '
-                         'queue_relayout_forced r2_path r2_generate r2_assign r2_rebuild r2_distance r2_free '
-                         'r2_periodic r2_finished r2_other').split()
-                def rows(labels, start):
-                    return {name: dict(calls=(1 << 32) + i, us=(5000 + i) * 1000000, max_us=(1 + i) * 1000000)
-                            for i, name in enumerate(labels, start)}
-                expected = rows(names, 0)
-                expected['preparation'].update(rows(prep, len(names)))
-                expected['formations'].update(rows(forms, len(names) + len(prep)))
-                assert receipt['unit_update_phases'] == expected
-            else:
-                assert 'unit_update_phases' not in receipt
-            if flags:
-                assert 'soldier_tail' not in receipt and 'soldier_node_1333e3c' not in receipt
-            else:
-                assert receipt['soldier_node_1333e3c'] == dict(enabled=True, uses=21, fallbacks=5)
-                assert receipt['soldier_search_workers'] == dict(enabled=True, uses=(1 << 32) + 17, fallbacks=4)
-                assert receipt['soldier_span_cache'] == dict(enabled=True, uses=32, fallbacks=2)
+            if not flags:
+                assert receipt['soldier_node_1333e3c'] == dict(uses=21, fallbacks=5)
+                assert receipt['soldier_search_workers'] == dict(uses=(1 << 32) + 17, fallbacks=4)
+                assert receipt['soldier_span_cache'] == dict(uses=32, fallbacks=2)
                 batch = receipt['soldier_batch']
-                assert batch['enabled'] and batch['light']['folded'] == 7 << 32 and batch['heavy']['fallbacks'] == 33
+                assert batch['light']['folded'] == 7 << 32 and batch['heavy']['fallbacks'] == 33
                 assert batch['light']['a_cpu_us'] == 5432 and batch['heavy']['prioritized'] == 654
                 compact = receipt['soldier_compact']
-                assert compact['enabled'] and compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
+                assert compact['skipped'] == 2 << 32 and compact['b_other_cycles'] == 1234
                 melee = receipt['soldier_melee']
                 assert melee['uses'] == 3 << 32 and melee['unchanged'] == 207
-                assert receipt['soldier_links'] == dict(enabled=True, link_uses=3 << 32, link_fallbacks=97)
+                assert receipt['soldier_links'] == dict(link_uses=3 << 32, link_fallbacks=97)
                 routes = receipt['soldier_paths']
-                assert routes['enabled'] and routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
+                assert routes['light']['children'] == 4 << 32 and routes['heavy']['root'] == 209
                 bursts = receipt['soldier_bursts']
                 assert bursts['light']['fire_uses'] == 5 << 32
                 windows = receipt['soldier_windows']
-                assert windows['enabled'] and windows['2502-4001']['cache_refreshed'] == 6 << 32
+                assert windows['2502-4001']['cache_refreshed'] == 6 << 32
                 assert windows['4002+']['melee_us'] == 71
                 assert windows['4002+']['rider_uses'] == 3 << 32 and windows['4002+']['fire_turns'] == 53
                 assert windows['4002+']['fire_reject_ray'] == 7
-                assert not receipt['soldier_ordered']['diagnostic']
-                assert receipt['soldier_ordered']['2502-4001']['driver_phase'] == dict(steps=7 << 32, us=91)
+                assert receipt['soldier_ordered']['2502-4001']['active_uses'] == dict(steps=7 << 32, us=91)
                 assert receipt['soldier_ordered']['2502-4001']['lost_uses'] == 43
                 assert receipt['soldier_ordered']['4002+']['release_fallbacks'] == 12
                 assert receipt['soldier_gates']['2502-4001']['attack_order'] == dict(steps=3 << 32, us=73)
@@ -450,15 +365,11 @@ def main():
                                                        move_uses=105, move_fallbacks=106, terminal_uses=107, terminal_fallbacks=108)
                 detail = receipt['soldier_detail']
                 assert detail['4002+']['active_wait']['steps'] == 73
-                selected, = detail['selected']
-                assert selected['tick'] == 5069 and selected['gates']['begin_attack']['steps'] == 3789
-                assert selected['detail']['active_wait']['us'] == 129
                 worst, = bursts['worst']
                 assert worst['tick'] == 2721 and worst['b_participants'] == 7
                 assert worst['classes']['watcher_begin'] == {'steps': 197, 'us': 14231}
                 assert worst['work']['fresh_uses'] == 357
                 commit = receipt['soldier_commit']
-                assert all(commit[key] for key in ('approach', 'reuse', 'leaves'))
                 assert commit['dead'] == 4 and commit['approach_uses'] == 1 << 32
                 assert commit['linked_transaction_us'] == 3000000
                 assert commit['roster_us'] == 3000000 and commit['roster_members'] == 1 << 32
@@ -470,7 +381,7 @@ def main():
                           'released succeeded pending failed no_submission uses fallbacks').split()
                 def linked(row):
                     return {name: (1 << 32) + row * len(fields) + i for i, name in enumerate(fields)}
-                assert receipt['soldier_linked_begin'] == dict(linked(0), enabled=True, heavy=linked(1), last=linked(2))
+                assert receipt['soldier_linked_begin'] == dict(linked(0), heavy=linked(1), last=linked(2))
                 after = dict(uses=13, fallbacks=7)
                 for i, name in enumerate(('validate', 'path', 'visited', 'contacts', 'continuation')):
                     after[name] = dict(samples=i + 1, us=(i + 2)*1000000, items=(1 << 32) + i)
@@ -486,13 +397,13 @@ def main():
                     light['serial'][name] = dict(samples=i + 1, us=(i + 1) * 1000000)
                 assert receipt['soldier_tail'] == dict(stages=2, admitted=2049, idle_abandoned=rejected['idle_rng'],
                     rejected=rejected, heavy=heavy, light=light,
-                    phase=dict(modes['two_phase'], admitted=2049, stage_us=10000000))
-            assert receipt['army_queue_pack'] == dict(enabled=True, uses=147 * flags, fallbacks=23 * flags)
-            assert receipt['army_queue_slots'] == dict(enabled=True, precomputed=141 * flags, consumed=128 * flags,
+                    phase=dict(stages=2, stage_us=10000000, admitted=2049, phase_a_us=1000000,
+                               duplicate_check_us=2000000, phase_b_us=3000000, phase_c_us=4000000))
+            assert receipt['army_queue_pack'] == dict(uses=147 * flags, fallbacks=23 * flags)
+            assert receipt['army_queue_slots'] == dict(precomputed=141 * flags, consumed=128 * flags,
                 mismatched=3 * flags, unused=10 * flags, fallbacks=6 * flags, forced_uses=7 * flags, forced_fallbacks=2 * flags)
             if not flags:
                 summaries = receipt['army_samples']
-                assert summaries['enabled']
                 for j, part in enumerate(('bounds', 'fatigue', 'aggregate', 'r2_distance', 'path_assignment')):
                     assert summaries[part] == dict(uses=2*j+1, fallbacks=2*j+2)
                 assert summaries['peak_other'] == dict(vtable=11, men=12, slot=13, solve_us=18, iterations=19,
@@ -503,24 +414,20 @@ def main():
                     tick=32, command_type_va=33, total_us=34, outside_solver_us=35, child_va=64, child_us=65)
                 for j, name in enumerate(('under_100us', '100us_to_1ms', '1_to_10ms', '10_to_50ms', '50ms_plus')):
                     assert summaries['unit_update'][name] == dict(calls=36+3*j, sum_us=((38+3*j)<<32)+(37+3*j))
-                assert summaries['search'] == dict(enabled=True, uses=51, fallbacks=52)
-                assert summaries['r2_limited'] == dict(enabled=True, uses=53, fallbacks=54)
+                assert summaries['search'] == dict(uses=51, fallbacks=52)
+                assert summaries['r2_limited'] == dict(uses=53, fallbacks=54)
                 assert summaries['r2_distance_misses'] == dict(no_vector=55, order=56, environment=57)
-                assert summaries['targets'] == dict(enabled=True, uses=58, fallbacks=59)
-                assert summaries['indexed_search'] == dict(enabled=True, uses=60, fallbacks=61)
-                assert summaries['planner_corridor'] == dict(enabled=receipt['large_battle_requested'], uses=155, fallbacks=4)
-                trace=summaries['generation_trace']
-                assert summaries['planner_objectives']==dict(enabled=receipt['large_battle_requested'], uses=24, fallbacks=25,
+                assert summaries['targets'] == dict(uses=58, fallbacks=59)
+                assert summaries['indexed_search'] == dict(uses=60, fallbacks=61)
+                assert summaries['planner_corridor'] == dict(uses=155, fallbacks=4)
+                assert summaries['planner_objectives']==dict(uses=24, fallbacks=25,
                     prefix_hits=12, prefix_misses=13, corridor_hits=14, corridor_misses=15, enemy_scans=16, native_scans=17,
                     melee_rejects=18, melee_native=19, missile_rejects=20, missile_native=21, group_lookups=22, group_reuses=23,
                     native_generators=104, storage_bytes=105, code_bytes=106)
-                assert trace['enabled'] and trace['code_bytes']==20 and trace['pin_mask']==21
-                assert trace['times']['792440']==dict(calls=40, us=41) and trace['times']['exact_polygon']==dict(calls=54, us=55)
-                assert summaries['planner_generation']==dict(enabled=receipt['large_battle_requested'], uses=22, fallbacks=21,
+                assert summaries['planner_generation']==dict(uses=22, fallbacks=21,
                     endpoint_hits=20, endpoint_misses=19, same_cell=18, route_searches=17, collectors=16,
                     endpoint_us=15, route_us=14, collector_us=13)
-                # The fixture does not install the memo/slots prerequisites in cfg.
-                assert summaries['r2_generation']==dict(enabled=False, prepared=12, uses=11, fallbacks=10,
+                assert summaries['r2_generation']==dict(prepared=12, uses=11, fallbacks=10,
                     unused=9, forced_prepared=8, forced_uses=7, first_misses=6, repeat_misses=5,
                     outside_r2=100, issued_r2=101, existing_r2=102, unprojected_r2=103)
                 assert summaries['formation_joint_seed']['uses']==9 and summaries['formation_joint_seed']['fallbacks']==28
@@ -536,7 +443,7 @@ def main():
                 assert summaries['far_forced']['uses']==31 and summaries['far_forced']['fallbacks']==4
                 assert summaries['far_forced']['seam']==29 and summaries['far_forced']['rows']==16
                 assert summaries['terminal_slots']['uses']==20 and summaries['flank_lists']['uses']==18
-                assert summaries['compact_pairs']==dict(enabled=False, uses=97, fallbacks=3)
+                assert summaries['compact_pairs']==dict(uses=97, fallbacks=3)
                 assert summaries['officer_rows']['prepared']==87 and summaries['officer_rows']['uses']==85 and summaries['officer_rows']['fallbacks']==4
                 assert summaries['terminal_cursor']==dict(installed=True, uses=96, fallbacks=2, pin_failures=1)
                 assert summaries['slow_ticks'][0]['forced_ring']==5 and summaries['slow_ticks'][0]['far_published']==2
@@ -554,14 +461,14 @@ def main():
                 base = 65 + 2 * 16 * 7
                 assert summaries['under_1ms_us']['other'] == (base + 17) + ((base + 18) << 32)
                 assert summaries['reissue'] == dict(calls=base+19,men=base+20,sum_us=base+21+((base+22)<<32),requests=base+23)
-                assert summaries['batch'] == dict(enabled=True, uses=base+24, fallbacks=base+25)
-                assert summaries['solver_rows'] == dict(enabled=True, uses=base+28, fallbacks=base+29)
+                assert summaries['batch'] == dict(uses=base+24, fallbacks=base+25)
+                assert summaries['solver_rows'] == dict(uses=base+28, fallbacks=base+29)
                 assert summaries['target_misses']['too_large'] == base+33
                 assert summaries['target_max_rows'] == base+42
                 for i, name in enumerate(('batch_units','formation_seed','target_seed','nearby','nearest','cursor','regions')):
-                    assert summaries[name] == dict(enabled=True, uses=base+43+2*i, fallbacks=base+44+2*i)
+                    assert summaries[name] == dict(uses=base+43+2*i, fallbacks=base+44+2*i)
                 for i, name in enumerate(('stage_rows','bid_scores','steep_search','bid_resolver')):
-                    assert summaries[name] == dict(enabled=True, uses=1+2*i, fallbacks=2+2*i)
+                    assert summaries[name] == dict(uses=1+2*i, fallbacks=2+2*i)
                 assert summaries['under_1ms_detail'][0] == dict(va=9, units=10, sum_us=(12<<32)+11)
                 assert summaries['planner']==dict(calls=27,sum_us=(29<<32)+28,max_us=30,reset_us=21,generate_us=22,locked_us=23,resolve_us=24,validate_us=25,orders_us=26)
                 assert summaries['flank_misses']['changed']==4 and summaries['stage_row_misses']['role']==7
@@ -574,20 +481,11 @@ def main():
             assert regroup == dict(invocations=24 * flags, optimized_components=0xffffffff * flags,
                                    native_components=7 * flags, saturated=bool(flags)), regroup
             assert regroup['saturated'] is bool(flags)
-            census = receipt['ai_prepass_census']
-            assert (census['requested_flags'], census['flags']) == (72, flags), census
-            phases = receipt['ai_ctrl_phases']
             if not flags:
                 assert receipt['ai_ctrl_score'] == dict(enabled=True, uses=2, fallbacks=3)
-                assert receipt['ai_score_run'] == dict(enabled=False, uses=27, fallbacks=11)
-                assert receipt['ai_score_terms'] == dict(enabled=False, uses=22, fallbacks=16)
-                assert receipt['ai_score_range'] == dict(enabled=False, uses=36, fallbacks=37, shared_rosters=38, cold_rosters=39)
-                assert phases['enabled'] and phases['ticks'] == 6 and phases['moved_pairs'] == 10
-                for j, name in enumerate(('rebuild', 'greedy', 'scorer', 'top_two', 'assignment')):
-                    base = 13 + 4*j
-                    assert phases[name] == dict(calls=base, samples=base+1, sample_qpc=((base+3) << 32) | (base+2))
-            else:
-                assert phases is None
+                assert receipt['ai_score_run'] == dict(enabled=True, uses=27, fallbacks=11)
+                assert receipt['ai_score_terms'] == dict(enabled=True, uses=22, fallbacks=16)
+                assert receipt['ai_score_range'] == dict(enabled=True, uses=36, fallbacks=37, shared_rosters=38, cold_rosters=39)
             geometry = receipt['ai_ctrl_geometry']
             if not flags or not status:
                 assert geometry is None, geometry

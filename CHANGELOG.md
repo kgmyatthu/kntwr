@@ -4,6 +4,24 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- Run `KNTWR.exe` without flags for large battles, eight workers, mounted officers with normal infantry spacing,
+  cavalry orbit and drag-out formation rounding. Wounded animations for shot casualties are disabled.
+  AI controller histogram and geometry optimizations are on; KNTWR no longer pins the tick to a performance core.
+  Multiplayer requires matching builds and settings. Remove old presets and individual feature switches from
+  shortcuts: the launcher rejects them, including opt-outs mentioned in earlier entries below. See
+  [Launcher options](README.md#launcher-options) for the remaining controls. Profiling and render diagnostics
+  add overhead; render diagnostics disable impostor upload reuse automatically.
+- KNTWR now falls back below 128 MiB of free virtual address space or 64 MiB in the largest contiguous block
+  for two consecutive samples. Optimizations return automatically once enough space stays available.
+- Removed retired experiments and their receipt fields. The launcher no longer requires army-parallel probe
+  exports from the runtime DLL. `--profile-site` accepts sites 0–105; sites 106–109 belonged to
+  the retired collision census. Gameplay defaults are unchanged.
+- Large battles now reserve 262,144 impostor submission tasks instead of 65,536, preventing crowd-dependent
+  omissions at the old limit. This adds 8.25 MiB per manager; range capacity is unchanged.
+- Oversized impostor batches are split into index-safe draws instead of wrapping 16-bit indices and repeating
+  earlier soldiers in place of later ones.
+- `visual` and `all` now hide individual actors beyond 1400 world units from the camera and allow them to
+  reappear below 1330 units. Use `--no-far-cull` to opt out.
 - Identical impostor vertex uploads are now reused within a frame by default with `VISUAL` or `--features all`.
   Use `--no-impostor-stream-reuse` to opt out or run frame or render diagnostics. One fixed replay measured 1.78%
   lower average frame time (27.34 → 26.85 ms); outliers remain. See the README for measurement limits.

@@ -1,6 +1,6 @@
 #ifndef KNTWR_AI_CTRL_BATCH_H
 #define KNTWR_AI_CTRL_BATCH_H
-// --ai-ctrl-*: the controller's node-scoring batch (analysis/native-ai-controller-plan.md sections 1-4).
+// The controller's node-scoring batch (analysis/native-ai-controller-plan.md sections 1-4).
 //
 // A batch is the interval inside the cloned assignment loop 0x749090 that starts right after one node's native refresh
 // (N->vt+0x30 at 0x749137) and ends at the next refresh, the assignment publish (0x7CF3F0), a foreign scorer/callback or the
@@ -10,7 +10,7 @@
 // valid only while `open` and the epoch is unchanged. Owner (tick) thread only: no worker ever calls into this module, native
 // call order is preserved, nothing reads a clock.
 #include <stdint.h>
-#include "kntwr_runtime.h" // KNTWR_AI_CTRL_{CENSUS,HISTOGRAM,GEOMETRY,VERIFY}
+#include "kntwr_runtime.h"
 
 struct AiCtrlBatch {
     uint32_t epoch; // increments at every begin AND every end (odd = open)
@@ -24,8 +24,6 @@ struct AiCtrlBatch {
     uint32_t roster; // continuous native refreshes only, never crosses 7CF3F0
 };
 enum AiCtrlEnd { AI_CTRL_END_ASSIGN = 1, AI_CTRL_END_REFRESH = 2, AI_CTRL_END_CALLBACK = 3, AI_CTRL_END_EXIT = 4 };
-// Modes are kntwr_config::ai_ctrl_flags (KNTWR_AI_CTRL_*): CENSUS is shadow-only, HISTOGRAM serves the seven counters from a private
-// per-batch copy, GEOMETRY is the geometry slice, VERIFY recomputes native for every served value (mismatch -> native value, latch off).
 
 const AiCtrlBatch* ai_ctrl_batch_current(void);
 void ai_ctrl_batch_begin(void* P, void* N, void* C);
@@ -33,11 +31,10 @@ void ai_ctrl_batch_end(int reason);
 // Retire callbacks run at every end of an open batch with the batch's BEGIN epoch (before the epoch increments).
 void ai_ctrl_batch_register_retire(void (*fn)(uint32_t epoch));
 void ai_ctrl_batch_set_region(void* R);
-uint32_t ai_ctrl_batch_flags(void); // KNTWR_AI_CTRL_* currently live (latched-off features removed)
 
 namespace kntwr_ai_ctrl {
 typedef uint32_t U;
-// Status words 0..15 here, 16..19 cull, 20..23 jitter, 24..31 claim. Geometry has a separate eight-word tail.
+// Status words 0..15 here, 16..19 cull, 20..23 tracker, 24..31 claim.
 enum Word : U {
     WBatches, WScorerCalls, WEligible, WHistCalls, WHistServed, WHistMismatch, WTransitions, WRepeatChanged,
     WEndAssign, WEndRefresh, WEndCallback, WEndExit, WMaxScorerBatch, WHistOutside, WHistFirst, WFlags,

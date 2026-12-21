@@ -6,7 +6,7 @@
 #include <string.h>
 #include "kntwr_runtime.h"
 #include "worker/native_worker_dispatch.h"
-#include "worker/kntwr_pool_census.h"
+#include "worker/kntwr_pool_observer.h"
 #include "collision/native_contact.h"
 #include "collision/native_query_identity.h"
 #include "collision/native_exclusion_identity.h"
@@ -111,21 +111,13 @@ struct GroupStats {
 };
 static GroupStats groupStats;
 static GroupWindow warmup;
-// --soldier-ordered only. Keep combinations, not just marginal totals:
-// an animation can be both running and a two-member group with no reserves.
-struct CombatStrata {
-    struct Sample { Q groups,ticks; } shape[65]; // 64: unknown virtual
-    Q limit[8]; // [group+28], last bin is >=7
-};
-static CombatStrata combatStrata[4];
-static bool combatTiming;
 static bool compactCombat;
 struct CombatTotals { U uses,fallbacks,unitHits,visits,repeated,original; };
 static CombatTotals combatTotals;
-inline void EnableCombat(bool selected) {
+inline void EnableCombat() {
     static constexpr Span spans[]={{0x66C3B0,0x254},{0x566A70,0x11C},{0x55AC40,0x18}};
     static constexpr U reloc[]={0x66C436,0x66C480,0x66C48F,0x66C518,0x66C52E,0x66C5DA,0x66C5E6,0};
-    compactCombat=selected && authenticated && Verify(spans,_countof(spans),reloc,0xa760111fu);
+    compactCombat=authenticated && Verify(spans,_countof(spans),reloc,0xa760111fu);
     combatTotals={};
 }
 static bool fastGroups;
@@ -133,7 +125,6 @@ static void __fastcall PreparePairs(void*,U);
 inline GroupWindow& Window(U tick) {
     return tick<1002 ? warmup : groupStats.windows[tick>=4002 ? 2 : tick>=2502 ? 1 : 0];
 }
-static bool batchTrackers;
 static volatile U sequence;
 inline Q Now() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 inline void Charge(Phase phase,U count,Q& start) {
@@ -145,10 +136,9 @@ inline void Charge(Phase phase,U count,Q& start) {
     start=end;
 }
 template<bool move> static void __fastcall Work(void* context,U chunk);
-inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWorkers) {
-    kntwr_pool_census::Name(&Work<false>,"avcheck");
-    kntwr_pool_census::Name(&Work<true>,"avmove");
-    batchTrackers=trackerWorkers;
+inline void Reset(U imageDelta,U team,U workerCount,bool selected) {
+    kntwr_pool_observer::Name(&Work<false>,"avcheck");
+    kntwr_pool_observer::Name(&Work<true>,"avmove");
     delta=imageDelta; pool=team; workers=workerCount; enabled=selected;
     authenticated=enabled && ImageMatches();
     memset(&totals,0,sizeof totals);
@@ -156,14 +146,11 @@ inline void Reset(U imageDelta,U team,U workerCount,bool selected,bool trackerWo
     trackerStats={};
     groupStats={};
     warmup={};
-    memset(combatStrata,0,sizeof combatStrata);
-    wchar_t diagnostic[2];
-    combatTiming=GetEnvironmentVariableW(L"KNTWR_SOLDIER_ORDERED",diagnostic,2)==1 && diagnostic[0]==L'1';
     fastGroups=false;
 }
-inline void EnableGroups(bool selected) {
-    fastGroups=selected && authenticated && PairImageMatches();
-    if(fastGroups) kntwr_pool_census::Name(&PreparePairs,"avbirth");
+inline void EnableGroups() {
+    fastGroups=authenticated && PairImageMatches();
+    if(fastGroups) kntwr_pool_observer::Name(&PreparePairs,"avbirth");
 }
 inline void Snapshot(volatile U* dst,volatile U* reasons,volatile U* trackers,volatile U* groups) {
     static_assert(sizeof(GroupStats)==4*KNTWR_GROUP_WORDS);
@@ -463,7 +450,7 @@ inline void Active(U manager,Q& start) {
             }
             surviving+=!p.retire;
         }
-        if(eligible && batchTrackers) job.hosts=LinkTrackers(n);
+        if(eligible) job.hosts=LinkTrackers(n);
         Charge(active_check,n,start);
     } else if(n) {
         if(!workers) ++refused.active_no_workers;
@@ -596,22 +583,12 @@ inline bool CombatStep(U g,bool full) {
        float(At(At(At(g,4),8),0x58))*step>=At<float>(g,0xA4)) Native<Method>(0x62E2A0)(g);
     return false;
 }
-inline void ActiveCombat(U manager,U tick) {
+inline void ActiveCombat(U manager) {
     const bool full=kntwr_query_identity::FullSerials();
-    CombatStrata& sample=combatStrata[tick>=4002 ? 3 : tick>=2502 ? 2 : tick>=1002 ? 1 : 0];
     // 6792B0 reloads both vector and count after the release virtual.
     U& count=At(manager,0x74);
     for(U i=count-1;i<count;--i) {
         const U group=At<U*>(manager,0x78)[i],table=At(group);
-        U mask=64;
-        if(combatTiming && table==V(0x1334250)) {
-            mask=(At(group,0x64)!=0) | ((At<Byte>(group,0x9C)!=0)<<1) |
-                 ((At(group,0x38)==2)<<2) | ((At(group,0x48)==0)<<3) |
-                 ((At<Byte>(group,0x3F4)==1)<<4) | ((At<Byte>(group,0x3EE)!=0)<<5);
-            const U limit=At(group,0x28);
-            ++sample.limit[limit<7 ? limit : 7];
-        }
-        const Q begin=combatTiming?Now():0;
         const bool direct=compactCombat && table==V(0x1334250) && At(table,0xC)==V(0x66C3B0) && At(group,0x38)==2;
         if(direct) ++combatTotals.uses; else ++combatTotals.fallbacks;
         if(direct ? CombatStep(group,full) : At<Predicate>(table,0xC)(group)==1) {
@@ -620,20 +597,7 @@ inline void ActiveCombat(U manager,U tick) {
             groups[i]=groups[count-1];
             --count;
         }
-        if(combatTiming) {
-            sample.shape[mask].ticks+=Now()-begin;
-            ++sample.shape[mask].groups;
-        }
     }
-}
-inline void SnapshotCombat(volatile U* words) {
-    const U before=sequence;
-    if(before&1) return;
-    _ReadWriteBarrier();
-    CombatStrata copy[4];
-    memcpy(copy,combatStrata,sizeof copy);
-    _ReadWriteBarrier();
-    if(before==sequence) memcpy(const_cast<U*>(words),copy,sizeof copy);
 }
 inline bool Combat(U manager,U tick) {
     if(!fastGroups) return false;
@@ -659,7 +623,7 @@ inline bool Combat(U manager,U tick) {
     window.c8Pairs+=count;
     window.c8Groups+=At(manager,0x74);
     const Q active=Now();
-    ActiveCombat(manager,tick);
+    ActiveCombat(manager);
     const Q end=Now();
     window.c8Ticks+=end-start; window.c8ActiveTicks+=end-active;
     _ReadWriteBarrier();

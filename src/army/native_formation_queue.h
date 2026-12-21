@@ -31,15 +31,6 @@
 // exits by exception (SEH/C++) propagates through Run exactly as natively (no cleanup of Q: iterating/index stay as they are)
 // and produces no observation; an exception from the erase/destructors likewise leaves the already delivered observation.
 // The probe hooks MUST NOT touch native memory or call back into Run.
-//
-// Optional private route (census only, Probe::routePrivate != 0): the callback address is read from the live table exactly like
-// the native walk ([vtbl+slot] after [cmd], one read, kept as the class identity). Only when that raw value equals
-// Probe::routeNative (the relocated native callback) AND probe->begin accepts, the same call (ECX = command, EDX = vtable, no
-// stack argument, plain ret) goes to Probe::routePrivate instead, a private copy of routeNative; every other callback runs the
-// raw table value untouched. begin runs before the first QPC read and must not read QPC itself; `frame` (the address of the
-// dispatching frame's return address) is the same value for begin and end of one callback, deeper (numerically lower) for nested
-// walks, so the receiver can tell a scope whose frame was unwound by an exception from a live enclosing one. The private
-// callback may call back into native code that runs another Run (reentrancy): begin/end then nest strictly.
 namespace kntwr_formation_queue {
 using U = uint32_t;
 
@@ -50,16 +41,12 @@ constexpr U kSlotOther = 8;            // [vtbl+8]: every other entry
 
 // Relocated native 0x56D990: ECX = Q, EDX unused (null), one stack argument (the index), callee pops it, plain EAX.
 using EraseFn = U (__fastcall*)(void* queue, void* edx, U index);
-// One command callback returned normally: `slot` is kSlotLast or kSlotOther, qpcTicks the QPC delta around the callback only,
-// `routed` whether probe->begin accepted it and routePrivate ran in place of the table's callback.
+// One command callback returned normally; qpcTicks spans the callback only.
 struct Probe {
-    U routeNative;    // relocated native callback whose live table value selects the private route (0: never)
-    U routePrivate;   // private copy of routeNative with the same ABI; 0 disables routing (begin is then never called)
-    bool (*begin)(U vtable, U slot, U frame);
-    void (*end)(U vtable, U slot, unsigned long long qpcTicks, bool routed, U frame);
-    U (*timedEntry)(U callback) = nullptr; // Optional private timing copy, independent of the census route.
+    void (*end)(U vtable, U slot, unsigned long long qpcTicks);
+    U (*timedEntry)(U callback) = nullptr; // Optional private timing copy.
 };
 
-// Runs 0x581E80 on Q (= F+0x20). `erase` (non-null) is the relocated 0x56D990; `probe` may be null (no observation, no route).
+// Runs 0x581E80 on Q (= F+0x20). `erase` (non-null) is the relocated 0x56D990; `probe` may be null (no observation).
 void Run(void* queue, EraseFn erase, const Probe* probe);
 } // namespace kntwr_formation_queue

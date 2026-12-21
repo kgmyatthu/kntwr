@@ -51,7 +51,7 @@
 #include "native_path_runtime.h"
 #include "native_path_workspace.h"
 #include "native_worker_dispatch.h"
-#include "../worker/kntwr_pool_census.h"
+#include "../worker/kntwr_pool_observer.h"
 
 extern "C" {
 ntw_u32 __stdcall ntw_pool_init(ntw_pool* pool, const ntw_pool_config* cfg);
@@ -1095,14 +1095,13 @@ extern "C" uint32_t __stdcall npr_initialize(void* config) {
         pc.api.wait_single = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&WaitForSingleObject));
         pc.api.create_thread = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&CreateThread));
         pc.api.worker_entry = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&ntw_pool_worker_start));
-        pc.census_enabled = kntwr_pool_census::Enabled();
         const ntw_u32 pr = ntw_pool_init(OwnPool(), &pc);
         if (pr != NTW_POOL_OK) { VirtualFree(mem, 0, MEM_RELEASE); return fail(Err(NPR_E_POOL, pr)); }
-        kntwr_pool_census::Pool(OwnPool(), true);
+        kntwr_pool_observer::Pool(OwnPool(), true);
         poolOwn = true;
         poolUser = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(OwnPool()));
     }
-    kntwr_pool_census::Name(&AdvanceBody, "path");
+    kntwr_pool_observer::Name(&AdvanceBody, "path");
 
     // slots
     Slot* const ctl = reinterpret_cast<Slot*>(mem);
@@ -1128,7 +1127,7 @@ extern "C" uint32_t __stdcall npr_initialize(void* config) {
     if (!ok) {
         for (uint32_t i = 0; i < built; ++i) ctl[i].ws.Shutdown();
         if (poolOwn) {
-            kntwr_pool_census::Pool(OwnPool(), false);
+            kntwr_pool_observer::Pool(OwnPool(), false);
             const ntw_u32 sr = ntw_pool_shutdown(OwnPool());
             if (sr != NTW_POOL_OK) return fail(Err(NPR_E_POOL, sr));   // team that cannot be joined keeps the memory it may touch
         }
@@ -1191,7 +1190,7 @@ extern "C" uint32_t __stdcall npr_stop(void*) {
     if (Cas(&g_owner, kStopToken, 0) != 0) { Xchg(&g_life, kLifeReady); return Err(NPR_E_BUSY, 0); }   // a tick is active: call again later
     PublishStats();
     if (g_poolOwn) {
-        kntwr_pool_census::Pool(OwnPool(), false);
+        kntwr_pool_observer::Pool(OwnPool(), false);
         const ntw_u32 r = ntw_pool_shutdown(OwnPool());
         if (r != NTW_POOL_OK) {
             Xchg(&g_owner, 0);   // stays disabled; the team is never used again

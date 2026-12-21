@@ -292,7 +292,7 @@ int main() {
     Require(At(DrawSite)[0] == 0xFF && At(BindSite)[0] == 0xE8 && !Install(base, Size), "resident restart");
     Snapshot(snapshot);
     Require(snapshot[installed] && !single[draw_calls], "restart retained prior generation");
-    for (U reason : {0u, 1u, 2u}) {
+    for (U reason : {0u, 1u, 2u, 3u}) {
         Run(DrawSite, 7, failure);
         Require(!Remove(), "detach populated generation");
         Snapshot(snapshot);
@@ -302,6 +302,10 @@ int main() {
             Require(Install(base, Size) == BindSite, "foreign restart");
             CheckRefusal(BindSite, false);
             At(BindSite)[0] = 0xE8;
+        } else if (reason == 3) {
+            Require(Install(base, Size, 0x1163480) == 0x1163480 && At(SubmitSite)[0] == 0xFF && At(DrawSite)[0] == 0xFF,
+                    "draw prerequisite refusal must not publish diagnostic hooks");
+            CheckRefusal(0x1163480, false);
         } else {
             Require(Install(reason == 1 ? base : base + 0x1000, reason == 1 ? 1 : Size) == SubmitSite, "wrong image accepted");
             CheckRefusal(SubmitSite, false);

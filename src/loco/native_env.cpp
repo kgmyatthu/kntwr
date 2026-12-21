@@ -4,42 +4,13 @@
 #include <xmmintrin.h>
 #include <emmintrin.h>
 #include <cstring>
-#include <cfenv>
-#include <mutex>
 #include <algorithm>
-#include <new>
 #include "native_env.h"
 #pragma fenv_access(on)
 namespace kntwr_env {
 namespace {
 using U = uint32_t; using B = uint8_t;
 static_assert(sizeof(void*) == 4, "environment adapter is x86");
-Binding binding{}; U words[WordCount]{}, owner_thread, depth; bool pending;
-// Separate from legacy shadow ownership: only the ordered DOD seam may authorize
-// a context. The lock spans real native interactions, so competing entry refuses
-// and lifecycle teardown cannot invalidate geometry during an executing call.
-SRWLOCK owned_lock = SRWLOCK_INIT;
-bool owned_enabled = false;
-U owned_delta = 0, owned_generation = 0, owned_thread = 0, owned_build = 0;
-uint64_t owned_lifecycle = 1, owned_sequence = 0, owned_token = 0;
-WorkerContext* owned_context = nullptr;
-const kntwr_sweep::WorkerScene* owned_scene = nullptr;
-volatile LONG owned_call_thread = 0;
-bool PreparedOwned(const WorkerContext& c) {
- return owned_enabled && c.owner_lifecycle==owned_lifecycle && c.scene &&
-  c.scene->built && c.build==c.scene->build && c.image_delta==owned_delta &&
-  c.scene->image_delta==owned_delta && c.scene->generation==owned_generation;
-}
-void BeforeOpaqueOwnedCall(WorkerContext& c) {
- ++c.mutation_epoch;
-}
-bool ReplayNativeEvent(const Event&,void*,WorkerContext*);
-Agent* original; AgentView saved{}; Scene scene; WorkerScratch scratch; Result predicted;
-LARGE_INTEGER frequency{}; LONGLONG capture_ticks;
-unsigned long long shadow_ticks; // Cumulative QPC ticks; Sample publishes microseconds.
-fenv_t input_fp;
-struct TargetCount { U target, count; }; std::vector<TargetCount> targets[3];
-std::mutex target_mutex;
 U Address(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 void* Pointer(U p) { return reinterpret_cast<void*>(p); }
 template<class T> T Load(U p, U off) { T v; std::memcpy(&v, static_cast<const B*>(Pointer(p)) + off, sizeof(v)); return v; }
@@ -54,28 +25,10 @@ float Neg(float a) { U u; std::memcpy(&u,&a,4); u ^= 0x80000000u; std::memcpy(&a
 float Abs(float a) { __asm { fld a
  fabs
  fstp a } return a; }
-void Record(U kind, U target) {
- const std::lock_guard<std::mutex> lock(target_mutex);
- const U va = target >= binding.image_delta + 0x400000u && target < binding.image_delta + 0x1900000u ? target - binding.image_delta : target;
- for (auto& t : targets[kind]) if (t.target == va) { ++t.count; return; }
- targets[kind].push_back({va,1});
-}
-U Policy(Scene& s, U receiver, U target, bool pointer = false, U kind = ~0u) {
- if (s.capture_policies) {
-  if (owner_thread != GetCurrentThreadId()) RaiseException(0xE0425301,0,0,nullptr);
-  if (kind != ~0u) Record(kind,target);
-  const U v = pointer ? reinterpret_cast<U(__thiscall*)(void*)>(target)(Pointer(receiver)) : reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver));
-  PolicyRead read{receiver,target,v,{}};
-  if(pointer && v) for(U i=0;i<3;++i) read.position[i]=Load<U>(v,0x48+i*4);
-  s.policies.push_back(read); ++s.policy_cursor; ++words[PolicyCalls]; return v;
- }
- if (s.policy_cursor >= s.policies.size()) { ++words[PolicyReplayFaults]; RaiseException(0xE0425302,0,0,nullptr); }
- const auto& p = s.policies[s.policy_cursor++];
- if (p.receiver != receiver || p.target != target) { ++words[PolicyReplayFaults]; RaiseException(0xE0425302,0,0,nullptr); }
- return p.value;
-}
 struct Point { float x,z; };
+#ifdef KNTWR_LOCO_ORACLE
 Point ReadPoint(U edge) { return {Load<float>(edge,0xC),Load<float>(edge,0x10)}; }
+#endif
 bool SidePoints(Point a,Point b,Point p) {
  const bool swap = a.x > b.x || (a.x == b.x && a.z > b.z);
  if (swap) { const Point tmp=a; a=b; b=tmp; }
@@ -83,6 +36,7 @@ bool SidePoints(Point a,Point b,Point p) {
  const float cross=Sub(Mul(dx,pz),Mul(dz,px));
  return swap ? 0.0f >= cross : cross > 0.0f;
 }
+#ifdef KNTWR_LOCO_ORACLE
 bool Side(U edge,Point p) { return SidePoints(ReadPoint(edge),ReadPoint(Load<U>(edge,8)),p); }
 bool Inside(U owner, Point p) {
  const U first=Load<U>(owner,8); U edge=first;
@@ -90,6 +44,7 @@ bool Inside(U owner, Point p) {
  return true;
 }
 float Height(U owner, const AgentView& a) { return Neg(Div(Add(Add(Mul(Load<float>(owner,0x38),a.z),Mul(a.x,Load<float>(owner,0x30))),Load<float>(owner,0x3C)),Load<float>(owner,0x34))); }
+#endif
 float Speed(const AgentView& a) { return Sqrt(Add(Mul(a.dz,a.dz),Mul(a.dx,a.dx))); }
 void EventAt(Result& r, const AgentView& a, EventKind kind, U receiver, U target) {
  Event& e=r.events[r.event_count++]; e={}; e.kind=kind; e.receiver=receiver; e.target=target; e.owner=a.owner; e.b4=a.b4; e.b5=a.b5;
@@ -145,8 +100,10 @@ float SampleTerrain(U terrain,float x,float z,bool secondary) {
  return Add(Add(Add(a,b),c),d);
 }
 namespace {
-// Shadow tape policy: owner-thread only, identical call order to the recorded path.
-struct ShadowPolicy {
+#ifdef KNTWR_LOCO_ORACLE
+struct ReferencePolicy {
+ static constexpr bool notifications = true;
+ static U Byte(U receiver,U target) { return reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver)); }
  Scene& s;
  U count() const { return static_cast<U>(s.candidates.size()); }
  U candidate(U i) const { return s.candidates[i]; }
@@ -160,22 +117,22 @@ struct ShadowPolicy {
  bool Outside(U e,Point p) const { return Side(e,p); }
  bool Contains(U o,Point p) const { return Inside(o,p); }
  float PlaneHeight(U o,const AgentView& a) const { return Height(o,a); }
- U Eligible(U o) { return Policy(s,o,Target(o,0x24),false,0); }
- U Active(U o) { return Policy(s,o+0x1C,Target(o+0x1C,0),false,1); }
+ U Eligible(U o) { return Byte(o,Target(o,0x24)); }
+ U Active(U o) { return Byte(o+0x1C,Target(o+0x1C,0)); }
  U Identity(const AgentView& a,U pos[3]) {
-  const U identity=Policy(s,a.entity,a.identity_target,true);
-  if(identity) for(U i=0;i<3;++i) pos[i]=s.policies[s.policy_cursor-1].position[i];
+  const U identity=reinterpret_cast<U(__thiscall*)(void*)>(a.identity_target)(Pointer(a.entity));
+  if(identity) for(U i=0;i<3;++i) pos[i]=Load<U>(identity,0x48+i*4);
   return identity;
  }
- void Notified(const AgentView& a) { if(s.capture_policies) Record(2,a.notification_target); }
- U Capable(const AgentView& a) { return Policy(s,a.entity,a.policy_target); }
+ U Capable(const AgentView& a) { return Byte(a.entity,a.policy_target); }
 };
+#endif
 template<class Pol> void RunCore(AgentView& a,Pol& pol,WorkerScratch& work,Result& r) {
- r={}; a.candidate_index=~0u; const Point p{a.x,a.z};
+ r={}; const Point p{a.x,a.z};
  if(!a.b4) {
   if(!a.owner) {
    for(U i=0;i<pol.count();++i) {
-    const U o=pol.candidate(i); a.candidate_index=i;
+    const U o=pol.candidate(i);
     const float speed=Speed(a), delta=Sub(pol.PlaneHeight(o,a),a.y), denominator=speed>0.1f?speed:0.1f;
     const U eligible=pol.Eligible(o);
     if((eligible==1 || 2.0f>=Div(delta,denominator) || 0.25f>delta) && pol.Contains(o,p)) { a.owner=o; return; }
@@ -203,7 +160,7 @@ template<class Pol> void RunCore(AgentView& a,Pol& pol,WorkerScratch& work,Resul
   }
   U selected=exact?exact:best;
   if(!selected) for(U i=0;i<pol.count();++i) {
-   const U o=pol.candidate(i); a.candidate_index=i; const float slope=Div(Sub(pol.PlaneHeight(o,a),a.y),Max(Speed(a),0.1f));
+   const U o=pol.candidate(i); const float slope=Div(Sub(pol.PlaneHeight(o,a),a.y),Max(Speed(a),0.1f));
    if(2.0f>=slope && slope>=-0.5f && pol.Contains(o,p)) { selected=o; break; }
   }
   if(!selected) { EventAt(r,a,EventKind::Leave,a.entity,a.transition_targets[0]); a.b4=1; }
@@ -211,7 +168,7 @@ template<class Pol> void RunCore(AgentView& a,Pol& pol,WorkerScratch& work,Resul
  }
  if(a.b5) return;
  for(U i=0;i<pol.count();++i) {
-  const U o=pol.candidate(i); a.candidate_index=i; const float h=pol.PlaneHeight(o,a);
+  const U o=pol.candidate(i); const float h=pol.PlaneHeight(o,a);
   if(h>=a.y && Sub(a.y,a.dy)>=h && pol.Contains(o,p)) { a.owner=o; break; }
  }
  if(a.owner) { a.b4=0; EventAt(r,a,EventKind::Land,a.entity,a.transition_targets[1]); return; }
@@ -220,12 +177,14 @@ template<class Pol> void RunCore(AgentView& a,Pol& pol,WorkerScratch& work,Resul
  if(surface>ground && surface>=a.y) {
   crossed=true;
   if(Sub(a.y,a.dy)>surface) {
-   U position[3]{}; const U identity=pol.Identity(a,position);
-   if(identity) {
-    EventAt(r,a,EventKind::Notification,a.notification,a.notification_target);
-    Event& e=r.events[r.event_count-1]; e.args[0]=identity;
-    for(U i=0;i<3;++i) e.args[i+1]=position[i];
-    pol.Notified(a);
+   if constexpr (!Pol::notifications) RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr);
+   else {
+    U position[3]{}; const U identity=pol.Identity(a,position);
+    if(identity) {
+     EventAt(r,a,EventKind::Notification,a.notification,a.notification_target);
+     Event& e=r.events[r.event_count-1]; e.args[0]=identity;
+     for(U i=0;i<3;++i) e.args[i+1]=position[i];
+    }
    }
   }
  }
@@ -238,6 +197,7 @@ template<class Pol> void RunCore(AgentView& a,Pol& pol,WorkerScratch& work,Resul
 // Worker policy: only recovered closed byte getters execute, against the participant
 // copy; any other target is refused before the caller can observe a result.
 struct WorkerPolicy {
+ static constexpr bool notifications = false;
  U delta, copy, n, list;
  const kntwr_sweep::WorkerScene& scene;
  mutable const kntwr_sweep::WorkerOwner* cachedOwner = nullptr;
@@ -287,14 +247,6 @@ struct WorkerPolicy {
  }
  U Eligible(U o) const { return Pure(o,Target(o,0x24)); }
  U Active(U o) const { return Pure(o+0x1C,Target(o+0x1C,0)); }
- // 4470B0 is `mov eax,ecx; ret`: the identity is the original receiver and the
- // position words are the private copy's x/y/z (+0x48..+0x50).
- U Identity(const AgentView& a,U pos[3]) const {
-  if(a.identity_target-delta!=0x4470B0) RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr);
-  for(U i=0;i<3;++i) pos[i]=Load<U>(copy,0x48+i*4);
-  return a.entity;
- }
- void Notified(const AgentView&) const { RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr); }
  U Capable(const AgentView& a) const {
   if(!kntwr_sweep::PureAgentTarget(copy,a.policy_target,delta)) RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr);
   return reinterpret_cast<B(__thiscall*)(void*)>(a.policy_target)(Pointer(copy));
@@ -333,33 +285,25 @@ bool WorkerEnvImpl(WorkerContext& c,U p,U identity,U scratch,Result& out) {
  return true;
 }
 }
+#ifdef KNTWR_LOCO_ORACLE
 void Run(AgentView& a,Scene& s,WorkerScratch& work,Result& r) {
- s.policy_cursor=0; ShadowPolicy pol{s}; RunCore(a,pol,work,r);
+ ReferencePolicy pol{s}; RunCore(a,pol,work,r);
 }
 void Capture(Agent* agent,Scratch* input,AgentView& a,Scene& s) {
- if(!depth) owner_thread=GetCurrentThreadId();
  const U p=Address(agent); FillView(p,p,a);
  const U list=Load<U>(Address(input),0), n=Load<U>(list,0xC), data=Load<U>(list,0x10);
  s.candidates.resize(n); if(n) std::memcpy(s.candidates.data(),Pointer(data),n*4);
- s.policies.clear(); s.capture_policies=true;
- AgentView probe=a; Result ignored; Run(probe,s,scratch,ignored); s.capture_policies=false;
 }
+#endif
 bool PrepareWorker(WorkerContext& c,const kntwr_sweep::WorkerScene& s) {
- if(InterlockedCompareExchange(&owned_call_thread,0,0)) return false;
- AcquireSRWLockExclusive(&owned_lock);
- __try {
-  if(owned_context==&c) return false;
-  c.owner_lifecycle=0;
-  c.fp=kntwr_sweep::CaptureFp();
-  if(!s.built) return false;
-  if(c.scene!=&s || c.build!=s.build) {
-   c.image_delta=s.image_delta;
-   c.scratch.Prepare(s.owners.size()); c.view={};
-   c.scene=&s; c.build=s.build;
-  }
-  c.owner_lifecycle=owned_enabled?owned_lifecycle:0;
-  return true;
- } __finally { ReleaseSRWLockExclusive(&owned_lock); }
+ c.fp=kntwr_sweep::CaptureFp();
+ if(!s.built) return false;
+ if(c.scene!=&s || c.build!=s.build) {
+  c.image_delta=s.image_delta;
+  c.scratch.Prepare(s.owners.size()); c.view={};
+  c.scene=&s; c.build=s.build;
+ }
+ return true;
 }
 size_t HeapBytes(const WorkerContext& c) {
  return c.scratch.fifo.capacity()*sizeof(U)+c.scratch.touched.capacity()*sizeof(uint16_t)+c.scratch.fullVisited.HeapBytes();
@@ -378,188 +322,18 @@ bool WorkerEnv(WorkerContext& c,void* agent,U identity,void* scratch,Result& out
  }
  return ok;
 }
-uint64_t BeginOwned(WorkerContext& c) noexcept {
- if(InterlockedCompareExchange(&owned_call_thread,0,0)) return 0;
- AcquireSRWLockExclusive(&owned_lock);
- uint64_t token=0;
- if(!owned_context && PreparedOwned(c)) {
-  if(!++owned_sequence) ++owned_sequence;
-  owned_context=&c; owned_scene=c.scene; owned_build=c.build;
-  owned_thread=GetCurrentThreadId(); owned_token=token=owned_sequence;
- }
- ReleaseSRWLockExclusive(&owned_lock); return token;
-}
-void EndOwned(WorkerContext& c,uint64_t token) noexcept {
- if(InterlockedCompareExchange(&owned_call_thread,0,0)) return;
- AcquireSRWLockExclusive(&owned_lock);
- if(token && owned_context==&c && owned_token==token && owned_thread==GetCurrentThreadId()) {
-  owned_context=nullptr; owned_scene=nullptr; owned_build=owned_thread=0; owned_token=0;
- }
- ReleaseSRWLockExclusive(&owned_lock);
-}
-uint64_t OwnedMutationEpoch(const WorkerContext& c) noexcept {
- if(static_cast<U>(InterlockedCompareExchange(&owned_call_thread,0,0))==GetCurrentThreadId())
-  return c.mutation_epoch;
- AcquireSRWLockShared(&owned_lock);
- const uint64_t epoch=c.mutation_epoch;
- ReleaseSRWLockShared(&owned_lock); return epoch;
-}
-bool EnvOwned(WorkerContext& c, void* agent, const std::vector<U>& candidates, Result& out) {
- if(InterlockedCompareExchange(&owned_call_thread,0,0)) return false;
- AcquireSRWLockExclusive(&owned_lock);
- __try {
- if(owned_context!=&c || !owned_token || owned_thread!=GetCurrentThreadId() ||
-    !PreparedOwned(c) || owned_scene!=c.scene || owned_build!=c.build) return false;
- InterlockedExchange(&owned_call_thread,static_cast<LONG>(GetCurrentThreadId()));
- const U p=Address(agent); FillView(p,p,c.view);
- struct NativePolicy : WorkerPolicy {
-  WorkerContext& context;
-  U Getter(U receiver,U slot) const {
-   const U target=Target(receiver,slot);
-   if(!kntwr_sweep::PureByteTarget(target,delta)) BeforeOpaqueOwnedCall(context);
-   return reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver));
-  }
-  U Eligible(U o) const { return Getter(o,0x24); }
-  U Active(U o) const { return Getter(o+0x1C,0); }
-  U Identity(const AgentView& a,U pos[3]) const {
-   if(a.identity_target-delta!=0x4470B0) BeforeOpaqueOwnedCall(context);
-   const U identity=reinterpret_cast<U(__thiscall*)(void*)>(a.identity_target)(Pointer(a.entity));
-   if(identity) for(U i=0;i<3;++i) pos[i]=Load<U>(identity,0x48+i*4);
-   return identity;
-  }
-  void Notified(const AgentView&) const {}
-  U Capable(const AgentView& a) const {
-   if(!kntwr_sweep::PureAgentTarget(a.entity,a.policy_target,delta)) BeforeOpaqueOwnedCall(context);
-   return reinterpret_cast<B(__thiscall*)(void*)>(a.policy_target)(Pointer(a.entity));
-  }
- };
- NativePolicy pol{{c.image_delta,p,static_cast<U>(candidates.size()),Address(candidates.data()),*c.scene},c};
- RunCore(c.view,pol,c.scratch,out);
- std::memcpy(static_cast<B*>(agent)+0x10,&c.view.owner,4);
- static_cast<B*>(agent)[0xB4]=c.view.b4; static_cast<B*>(agent)[0xB5]=c.view.b5;
- for(U i=0;i<out.event_count;++i) if(!ReplayNativeEvent(out.events[i],agent,&c)) return false;
- return true;
- } __finally {
-  InterlockedExchange(&owned_call_thread,0);
-  ReleaseSRWLockExclusive(&owned_lock);
- }
-}
-namespace {
-bool ReplayNativeEvent(const Event& e,void* liveAgent,WorkerContext* context) {
+bool ReplayEvent(const Event& e,void* liveAgent) {
  const U p=Address(liveAgent);
  const bool transition=e.kind==EventKind::Leave||e.kind==EventKind::Land||e.kind==EventKind::Secondary;
  if(!e.target || (!transition && e.kind!=EventKind::Notification) || (transition && e.receiver!=p)) return false;
  std::memcpy(static_cast<B*>(liveAgent)+0x10,&e.owner,4); static_cast<B*>(liveAgent)[0xB4]=e.b4; static_cast<B*>(liveAgent)[0xB5]=e.b5;
  if(e.kind==EventKind::Notification) {
   U packet[4]={e.args[0],e.args[1],e.args[2],e.args[3]};
-  if(context) BeforeOpaqueOwnedCall(*context);
   reinterpret_cast<void(__thiscall*)(void*,void*)>(e.target)(Pointer(e.receiver),packet);
  } else {
-  if(context) BeforeOpaqueOwnedCall(*context);
   reinterpret_cast<void(__thiscall*)(void*)>(e.target)(Pointer(e.receiver));
  }
  if(e.kind==EventKind::Leave) { static_cast<B*>(liveAgent)[0xB4]=1; const U none=0; std::memcpy(static_cast<B*>(liveAgent)+0x10,&none,4); }
  return true;
 }
-}
-bool ReplayEvent(const Event& e,void* liveAgent) {
- return ReplayNativeEvent(e,liveAgent,nullptr);
-}
-namespace {
-void Finish() {
- AgentView actual=saved; Run(actual,scene,scratch,predicted);
- const U p=Address(original), expected[3]={Load<U>(p,0x10),Load<B>(p,0xB4),Load<B>(p,0xB5)}, got[3]={actual.owner,actual.b4,actual.b5};
- ++words[Compared]; bool mismatch=false;
- for(U i=0;i<3;++i) if(expected[i]!=got[i]) {
-  ++words[MismatchOwner+i]; mismatch=true;
-  if(!words[FirstCall]) { words[FirstEntity]=p; words[FirstCall]=words[Calls]; words[FirstField]=i; words[FirstExpected]=expected[i]; words[FirstActual]=got[i]; words[FirstOwner]=saved.owner; words[FirstFlags]=saved.b4|(saved.b5<<8); words[FirstCandidate]=actual.candidate_index; }
- }
- if(mismatch) ++words[Mismatches];
- EventKind inferred{}; U inferred_count=0;
- if(!saved.b4 && expected[1]) { inferred=EventKind::Leave; inferred_count=1; }
- else if(saved.b4 && !saved.b5 && !expected[1]) { inferred=EventKind::Land; inferred_count=1; }
- else if(saved.b4 && !saved.b5 && expected[2]) { inferred=EventKind::Secondary; inferred_count=1; }
- U transition_count=0; EventKind transition{};
- for(U i=0;i<predicted.event_count;++i) {
-  const auto kind=predicted.events[i].kind;
-  if(kind==EventKind::Notification) { ++words[NotificationPredicted]; ++words[NotificationUnobserved]; }
-  else { transition=kind; ++transition_count; ++words[kind==EventKind::Leave?LeavePredicted:kind==EventKind::Land?LandPredicted:SecondaryPredicted]; }
- }
- words[EventsPredicted]+=predicted.event_count; words[EventsInferred]+=inferred_count;
- if(transition_count!=inferred_count || (transition_count && transition!=inferred)) ++words[MismatchEvent];
- if(mismatch && (predicted.event_count || inferred_count)) ++words[CallbackImplied];
- if(predicted.event_count || !scene.policies.empty()) ++words[OwnerRequired];
-}
-}
-bool Start(const Binding& b) {
- Stop();
- const std::lock_guard<std::mutex> lock(target_mutex);
- for(auto& t:targets) t.clear();
- binding=b; std::memset(words,0,sizeof(words));
- shadow_ticks=0;
- // The optional live shadow has no frozen graph bound; owned workers do and
- // never allocate this legacy maximum-sized scratch.
- if(b.shadow) {
-  try { scratch.Prepare(262176); }
-  catch(const std::bad_alloc&) { binding={}; return false; }
- }
- if(b.enabled) { words[Version]=1; words[Enabled]=1; words[Generation]=b.generation; }
- QueryPerformanceFrequency(&frequency);
- AcquireSRWLockExclusive(&owned_lock);
- owned_delta=b.image_delta; owned_generation=b.generation; owned_enabled=b.enabled;
- ReleaseSRWLockExclusive(&owned_lock);
- return true;
-}
-void Stop() {
- // Teardown from another thread waits for an executing callback. Teardown from
- // that callback cannot wait on itself or free its borrowed scene underneath it.
- if(static_cast<U>(InterlockedCompareExchange(&owned_call_thread,0,0))==GetCurrentThreadId()) {
-  RaiseException(kntwr_sweep::WorkerRefusal,0,0,nullptr); return;
- }
- AcquireSRWLockExclusive(&owned_lock);
- owned_enabled=false; owned_context=nullptr; owned_scene=nullptr;
- owned_thread=owned_build=0; owned_token=0;
- if(!++owned_lifecycle) ++owned_lifecycle;
- ReleaseSRWLockExclusive(&owned_lock);
- pending=false; owner_thread=depth=0; original=nullptr; binding={}; words[Enabled]=0;
- scratch=WorkerScratch{}; scene=Scene{};
-}
-void Sample(U out[WordCount],U histogram[64]) {
- if(out) {
-  std::memcpy(out,words,sizeof(words));
-  if(frequency.QuadPart) out[ShadowUs]=static_cast<U>(shadow_ticks*1000000ull/static_cast<unsigned long long>(frequency.QuadPart));
- }
- if(!histogram) return; std::memset(histogram,0,64*4);
- const std::lock_guard<std::mutex> lock(target_mutex);
- // Exact top eight from all distinct observed targets, stable ties by first observation.
- for(U kind=0;kind<3;++kind) { U selected[8]{}; U used=0;
-  for(U rank=0;rank<8;++rank) { U best=~0u;
-   for(U i=0;i<targets[kind].size();++i) { bool seen=false; for(U j=0;j<used;++j) if(selected[j]==i) seen=true;
-    if(!seen && (best==~0u || targets[kind][i].count>targets[kind][best].count)) best=i;
-   }
-   if(best==~0u) break; selected[used++]=best; histogram[kind*16+rank*2]=targets[kind][best].target; histogram[kind*16+rank*2+1]=targets[kind][best].count;
-  }
-  histogram[48+kind]=static_cast<U>(targets[kind].size()); for(const auto& t:targets[kind]) histogram[51+kind]+=t.count;
- }
-}
-void ShadowBefore(Agent* agent,Scratch* input) {
- if(!binding.enabled || !binding.shadow) return;
- const U thread=GetCurrentThreadId(); if(!depth) owner_thread=thread;
- if(owner_thread!=thread) { ++words[Reentry]; return; } if(++depth!=1) { ++words[Reentry]; return; }
- ++words[Calls]; original=agent; LARGE_INTEGER begin{},end{}; QueryPerformanceCounter(&begin);
- fegetenv(&input_fp);
- __try { Capture(agent,input,saved,scene); pending=true; } __except(EXCEPTION_EXECUTE_HANDLER) { ++words[Faults]; pending=false; scratch.Clear(); }
- fesetenv(&input_fp);
- QueryPerformanceCounter(&end); capture_ticks=end.QuadPart-begin.QuadPart;
-}
-void ShadowAfter() {
- if(owner_thread!=GetCurrentThreadId() || !depth) return; if(depth>1) { --depth; return; }
- LARGE_INTEGER begin{},end{}; QueryPerformanceCounter(&begin);
- fenv_t post_fp; fegetenv(&post_fp); fesetenv(&input_fp);
- if(pending) { __try { Finish(); } __except(EXCEPTION_EXECUTE_HANDLER) { ++words[Faults]; scratch.Clear(); } }
- fesetenv(&post_fp);
- pending=false; depth=0; QueryPerformanceCounter(&end);
- shadow_ticks+=static_cast<unsigned long long>(capture_ticks+end.QuadPart-begin.QuadPart);
-}
-void Abandon() { if(pending || depth) ++words[Faults]; pending=false; depth=0; scratch.Clear(); }
 }

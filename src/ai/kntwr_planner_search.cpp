@@ -240,10 +240,8 @@ unsigned char __fastcall Gate(void* shape, void*, void* polygon) {
     const bool alt = kntwr_record_test::InScope();
     if (!alt) Bump(2);
     unsigned char fast = 0; uint32_t v = 0;
-    const bool shadow = alt ? kntwr_record_test::Shadow() : gMode == ModeShadow;
-    // Shadow samples every served call; live samples every 32nd served call (by count, never by time): both start from the identical FP
-    // state, native runs last on the sampled call and is compared; live then restores the fast path's state and returns the fast AL.
-    const bool sample = shadow || (((alt ? kntwr_record_test::NextServedIndex() : gServedCount) + 1) & 31u) == 0;
+    // Compare every 32nd served call from identical FP state, then restore the fast result.
+    const bool sample = (((alt ? kntwr_record_test::NextServedIndex() : gServedCount) + 1) & 31u) == 0;
     alignas(16) unsigned char initial[512], afterFast[512], afterNative[512];
     if (sample) _fxsave(initial);
     const unsigned __int64 t0 = __rdtsc();
@@ -278,7 +276,6 @@ unsigned char __fastcall Gate(void* shape, void*, void* polygon) {
         gSampledNative += t3 - t2; gSampledFast += t1 - t0; ++gSampled;
         Publish();
     }
-    if (shadow) return native;
     _fxrstor(afterFast);
     return fast;
 }

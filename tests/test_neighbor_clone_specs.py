@@ -85,9 +85,30 @@ class NeighborMetadataTests(unittest.TestCase):
                 calls[ins.address] = gen.branch_target(actual)
         self.assertEqual(calls.pop(0x50748A), gate)
         self.assertEqual(set(calls.values()), {0x10D3140 + delta})
-        # The complete previous proof must upgrade without changing any other operation.
-        previous = self.prior.replace('KNTWR_BIND_AVOID_MODEL_ALLOC', 'KNTWR_BIND_AVOID_ALLOC', 1)
-        self.assertEqual(self.emit(previous), self.prior)
+
+    def test_controller_and_observer_calls_resolve_inside_the_private_arena(self):
+        bases = {name: 0x30000000 + k * 0x10000 for k, name in enumerate(self.clones)}
+        bindings = {name: 0x40000000 + k * 0x100 for k, name in enumerate(self.bindings)}
+        delta = 0x200000
+        materializer = gen.Materializer(self.image, self.registry.items, self.plans, delta, bases, bindings)
+        for name, calls in {
+            'AI_CONTROLLER': {0x7C8C5A: 'AI_CTRL_REBUILD', 0x7C8C83: 'AI_CTRL_REBUILD'},
+            'PS_6A95A0': {0x6A994F: 'PS_6C71D0'},
+            'PS_6C71D0': {0x6C7316: 'PS_6CC730', 0x6C7410: 'PS_6CC730', 0x6C77E2: 'PS_6CC730',
+                          0x6C79A8: 'PS_7FCA40'},
+            'PS_7FCA90': {0x7FCC59: 'PS_808040', 0x7FCD47: 'PS_808040'},
+            'PS_808040': {0x808492: 'PS_WALK'},
+            'PS_WALK': {0x7F1E5A: 'PS_POLY'},
+            'TICK': {0x57DFDF: 0x817D20 + delta},
+            'ARMY_UNIT': {0x581FFB: 'ARMY_PREP', 0x58202E: 0x582530 + delta, 0x5820DE: 0x585D50 + delta},
+        }.items():
+            plan = self.plans[name]
+            code = materializer.build(plan)
+            for site, expected in calls.items():
+                off = plan.mapping[site]
+                call = next(gen.ENGINE.disasm(code[off:off + 5], bases[name] + off))
+                self.assertEqual(call.mnemonic, 'call')
+                self.assertEqual(gen.branch_target(call), bases.get(expected, bindings.get(expected, expected)), hex(site))
 
     def test_bounds_prefix_preserves_setup_and_resumes_native_preparation(self):
         plan = self.plans['ARMY_PREP_BOUNDS']
@@ -155,7 +176,8 @@ class NeighborMetadataTests(unittest.TestCase):
             ('malformed', 'not an emitted image\n'),
             ('truncated', self.prior[:-128] + '\n'),
             ('reader extent', self.prior.replace('0x53C060u, 0x53C180u', '0x53C060u, 0x53C181u', 1)),
-            ('corrupted edge inventory', self.prior.replace('kntwr_grid_edge_count = 27u', 'kntwr_grid_edge_count = 0u', 1)),
+            ('corrupted edge inventory', self.prior.replace('kntwr_grid_edge_count = ', 'kntwr_grid_edge_count = 0u; // ', 1)),
+            ('wrong model allocator', self.prior.replace('KNTWR_BIND_AVOID_MODEL_ALLOC', 'KNTWR_BIND_AVOID_ALLOC', 1)),
         ):
             with self.subTest(case=case), self.assertRaises(gen.GenerationError):
                 self.emit(prior)

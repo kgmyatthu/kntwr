@@ -14,23 +14,6 @@
 static_assert(sizeof(void*) == 4, "sweep uses the native x86 identity ABI");
 namespace kntwr_sweep {
 namespace {
-U words[WordCount];
-struct TargetCount { U target, calls; };
-enum PredicateKind : U { OwnerActivity, EdgePredicate, Payload20Activity, OtherOwnerActivity, PredicateKinds };
-TargetCount targets[PredicateKinds][256];
-U targetCount[PredicateKinds], skippedDepth;
-Binding binding;
-Scene scene;
-Work* work;
-LARGE_INTEGER frequency;
-unsigned long long shadowTicks; // Convert the cumulative QPC total only at publication.
-bool pending, evaluating;
-AgentView input;
-Aabb box;
-U queryMode, headers[3], counts[3];
-U inputMxcsr;
-unsigned short inputControl;
-U queryCall;
 inline U D(U a) { return *reinterpret_cast<const U*>(a); }
 inline float F(U a) { return *reinterpret_cast<const float*>(a); }
 inline uint8_t B(U a) { return *reinterpret_cast<const uint8_t*>(a); }
@@ -39,30 +22,16 @@ float Mul(float a,float b) { return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a),_mm_s
 float Add(float a,float b) { return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(a),_mm_set_ss(b))); }
 float Sub(float a,float b) { return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(a),_mm_set_ss(b))); }
 float Div(float a,float b) { return _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(a),_mm_set_ss(b))); }
-uint8_t Predicate(PredicateKind kind,U receiver,U slot,const SelectedPredicates* selected) {
-    // Load once: histogram and invocation consume the identical code pointer.
-    // Only Sample normalizes it; never relocate the pointer used for dispatch.
+#ifdef KNTWR_LOCO_ORACLE
+uint8_t Predicate(U receiver,U slot) {
     const U target=D(D(receiver)+slot);
-    // Selected production traffic must not mutate legacy shadow diagnostics.
-    if(!selected) {
-        U& count=targetCount[kind];
-        U i=0;
-        for(;i<count;++i) if(targets[kind][i].target==target) break;
-        if(i==count && count<256) targets[kind][count++]={target,0};
-        if(i<256) ++targets[kind][i].calls;
-        else ++words[8]; // A full histogram invalidates the capture rather than hiding targets.
-    }
-    if(selected && !PureByteTarget(target,selected->image_delta))
-        selected->before_opaque(selected->context);
-    const uint8_t result=reinterpret_cast<uint8_t(__thiscall*)(void*)>(target)(reinterpret_cast<void*>(receiver));
-    if(selected) ApplyFp({0x1F80,0x027F});
-    return result;
+    return reinterpret_cast<uint8_t(__thiscall*)(void*)>(target)(reinterpret_cast<void*>(receiver));
 }
-bool Eligible(U type,U owner,const SelectedPredicates* selected) {
+bool Eligible(U type,U owner) {
     switch(type) {
-    case 0x40: case 0x80: return Predicate(OwnerActivity,owner+0x1C,0,selected) != 0;
-    case 0x20: return Predicate(Payload20Activity,D(owner+0x3C)+0xC,0,selected) != 0;
-    case 0x10: case 0x100: return Predicate(OtherOwnerActivity,owner+0xC,0,selected) != 0;
+    case 0x40: case 0x80: return Predicate(owner+0x1C,0) != 0;
+    case 0x20: return Predicate(D(owner+0x3C)+0xC,0) != 0;
+    case 0x10: case 0x100: return Predicate(owner+0xC,0) != 0;
     case 8: return B(owner+0x30) != 0;
     case 0x200: return B(owner+0x1C54) != 0;
     default: return true;
@@ -75,6 +44,7 @@ bool Plane(U owner,const AgentView& a) {
     float delta = Sub(Mul(sum,factor),a.y);
     return a.extent > std::fabs(delta);
 }
+#endif
 Aabb OwnerBounds(U owner) { return {F(owner+0x44),F(owner+0x4C),F(owner+0x50),F(owner+0x58)}; }
 bool Overlap(const Aabb& a,const Aabb& b) {
     // JA rejects ordered greater only; NaNs do not reject.
@@ -90,6 +60,7 @@ U Coordinate(float value,const Scene& s) {
     U result=static_cast<U>(rounded>>1)+s.bias;
     return result<s.upper ? result:s.upper;
 }
+#ifdef KNTWR_LOCO_ORACLE
 bool Mark(Work& w,U set,U owner,U offset) {
     if(w.fullSerials) return w.fullVisited[set].Mark(D(owner+offset),true);
     uint16_t id=static_cast<uint16_t>(D(owner+offset));
@@ -98,6 +69,7 @@ bool Mark(Work& w,U set,U owner,U offset) {
     if(w.touchedCount[set]==w.touched[set].size()) RaiseException(WorkerRefusal,0,0,nullptr);
     word|=bit; w.touched[set][w.touchedCount[set]++]=id; return true;
 }
+#endif
 void Clear(Work& w,U set) {
     w.fullVisited[set].Clear();
     for(U i=0;i<w.touchedCount[set];++i) w.visited[set][w.touched[set][i]>>5]=0;
@@ -214,52 +186,6 @@ void Hits(const Scene& s,U index,const Aabb& b,Work& w,bool contained) {
     if(s.child[0][index]!=UINT32_MAX)
         for(U i=0;i<4;++i) Hits(s,s.child[i][index],b,w,contained);
 }
-void BeforeImpl(Agent* agent,Scratch* scratch,const Aabb* bounds,U mode) {
-    ++words[3];
-    if(pending || evaluating) { ++words[8]; ++skippedDepth; return; }
-    queryCall=words[3];
-    U a=Address(agent),model=D(D(a+0x28)+8);
-    Activate(model);
-    if(!work || scene.model!=model) { ++words[8]; return; }
-    input={a,D(a+0x10),F(a+0x48),F(a+0x4C),F(a+0x50),F(a+0x54)};
-    box=*bounds; queryMode=mode;
-    inputMxcsr=_mm_getcsr();
-    __asm { fnstcw inputControl }
-    for(U i=0;i<3;++i) {
-        headers[i]=D(Address(scratch)+4*i);
-        counts[i]=D(headers[i]+(i?8:12));
-        work->output[i].clear();
-    }
-    pending=true;
-}
-void AfterImpl() {
-    if(skippedDepth) { --skippedDepth; return; }
-    if(!pending) return;
-    pending=false; evaluating=true;
-    _mm_setcsr(inputMxcsr);
-    __asm { fldcw inputControl }
-    Run(scene,input,box,queryMode,*work);
-    for(U list=0;list<3;++list) {
-        U after=D(headers[list]+(list?8:12));
-        U data=D(headers[list]+(list?12:16));
-        U actual=static_cast<U>(work->output[list].size());
-        U expected=after>=counts[list] ? after-counts[list]:UINT32_MAX;
-        U first=UINT32_MAX,ev=expected,av=actual;
-        U common=(expected<actual ? expected:actual);
-        for(U i=0;i<common;++i) if(D(data+4*(counts[list]+i))!=work->output[list][i]) {
-            first=i; ev=D(data+4*(counts[list]+i)); av=work->output[list][i]; break;
-        }
-        if(first==UINT32_MAX && actual!=expected) first=common;
-        if(first!=UINT32_MAX) {
-            ++words[5+list];
-            if(!words[10]) { words[9]=input.identity; words[10]=queryCall; words[11]=list;
-                words[12]=first; words[13]=ev; words[14]=av; }
-        }
-    }
-    ++words[4];
-    if((queryMode&8) && input.owner) ++words[2];
-    evaluating=false;
-}
 }
 void CandidateCapacities(const Scene& s,size_t ownerCapacity,size_t output[3]) {
     // IDs are live, so count distinct owner addresses, not their activation-time
@@ -285,15 +211,15 @@ void Work::Prepare(const Scene& s,size_t ownerCapacity,size_t prefixCapacity) {
     }
     memset(visited,0,sizeof(visited)); memset(touchedCount,0,sizeof(touchedCount));
 }
+#ifdef KNTWR_LOCO_ORACLE
 bool Capture(Scene& s,U model,U generation) { return CaptureImpl(s,model,generation,nullptr); }
-namespace {
-void RunImpl(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w,const SelectedPredicates* selected) {
+void Run(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w) {
     w.fullSerials=kntwr_query_identity::FullSerials();
     U z0=Coordinate(b.minZ,s),x0=Coordinate(b.minX,s);
     U z1=Coordinate(b.maxZ,s)+1,x1=Coordinate(b.maxX,s)+1;
     if(mode&0x15) Grid(s,x0,x1,z0,z1,[&](U n) {
             U type=s.type[n],owner=s.owner[n];
-            if(!Eligible(type,owner,selected)) return;
+            if(!Eligible(type,owner)) return;
             if(type==0x40 && (mode&1)) {
                 if(Mark(w,0,owner,0x2C) && Plane(owner,a)) Append(w.output[0],owner);
             } else if(type==0x20 && (mode&4)) {
@@ -305,7 +231,7 @@ void RunImpl(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w,cons
         Hits(s,0,b,w,false);
         for(U index:w.hits) for(U link=s.treeHead[index];link!=UINT32_MAX;link=s.linkNext[link]) {
             const U n=s.linkNode[link];
-            if(s.type[n]==0x80 && Predicate(OwnerActivity,s.owner[n]+0x1C,0,selected)==1 && Plane(s.owner[n],a))
+            if(s.type[n]==0x80 && Predicate(s.owner[n]+0x1C,0)==1 && Plane(s.owner[n],a))
                 Append(w.output[0],s.owner[n]);
         }
         w.hits.clear();
@@ -319,26 +245,19 @@ void RunImpl(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w,cons
                 U neighbor=0,records=D(edge+0x48);
                 for(U i=0;i<D(edge+0x44);++i) {
                     U candidate=D(records+8*i);
-                    if(Predicate(OwnerActivity,candidate+0x1C,0,selected)==1) { neighbor=candidate; break; }
+                    if(Predicate(candidate+0x1C,0)==1) { neighbor=candidate; break; }
                 }
                 if(neighbor && Overlap(b,OwnerBounds(neighbor)) && Mark(w,2,neighbor,0x2C))
                     w.queue[end++]=neighbor;
-                if(Predicate(EdgePredicate,edge,0x14,selected)==0) anyFalse=true;
+                if(Predicate(edge,0x14)==0) anyFalse=true;
                 edge=D(edge+8);
             } while(edge!=head);
-            if(anyFalse && Predicate(OwnerActivity,owner+0x1C,0,selected)==1 && Plane(owner,a)) Append(w.output[0],owner);
+            if(anyFalse && Predicate(owner+0x1C,0)==1 && Plane(owner,a)) Append(w.output[0],owner);
         }
         Clear(w,2);
     }
 }
-}
-void Run(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w) {
-    RunImpl(s,a,b,mode,w,nullptr);
-}
-void RunSelected(const Scene& s,const AgentView& a,const Aabb& b,U mode,Work& w,const SelectedPredicates& selected) {
-    ApplyFp({0x1F80,0x027F});
-    RunImpl(s,a,b,mode,w,&selected);
-}
+#endif
 bool PureByteTarget(U target,U delta) {
     const U va=target-delta;
     return va==0x54E920 || va==0x462CB0 || va==0x447880;
@@ -632,66 +551,5 @@ bool WorkerSweep(WorkerContext& c,const void* agent,U identity,void* scratch,con
     }
     __except(RefusalFilter(GetExceptionCode())) { ok=false; }
     return ok;
-}
-bool Start(const Binding& b) {
-    Stop(); binding=b; memset(words,0,sizeof(words));
-    shadowTicks=0;
-    memset(targets,0,sizeof(targets)); memset(targetCount,0,sizeof(targetCount)); skippedDepth=0;
-    if(!b.enabled) return true;
-    words[0]=2; words[1]=1;
-    if(!QueryPerformanceFrequency(&frequency)) return false;
-    work=new(std::nothrow) Work;
-    return work!=nullptr;
-}
-void Abandon() {
-    if(pending || evaluating || skippedDepth) ++words[8];
-    pending=evaluating=false; skippedDepth=0;
-}
-void Stop() { Abandon(); delete work; work=nullptr; scene=Scene{}; binding.enabled=false; }
-void Sample(U* destination) {
-    memcpy(destination,words,sizeof(words));
-    if(frequency.QuadPart) destination[15]=static_cast<U>(shadowTicks*1000000ull/static_cast<unsigned long long>(frequency.QuadPart));
-    // Two highest-frequency targets per kind. Stable first-observed ties.
-    // Preferred-image VAs are raw loaded pointers minus the actual image delta.
-    for(U kind=0;kind<PredicateKinds;++kind) for(U i=0;i<targetCount[kind];++i) {
-        const U begin=16+4*kind,end=begin+4;
-        U slot=begin;
-        while(slot<end && destination[slot] && destination[slot+1]>=targets[kind][i].calls) slot+=2;
-        if(slot==end) continue;
-        if(slot==begin) { destination[begin+2]=destination[begin]; destination[begin+3]=destination[begin+1]; }
-        destination[slot]=targets[kind][i].target-binding.image_delta;
-        destination[slot+1]=targets[kind][i].calls;
-    }
-}
-void Activate(U model) {
-    if(!binding.enabled || !work || scene.model==model) return;
-    LARGE_INTEGER started,end; QueryPerformanceCounter(&started);
-    __try {
-        if(Capture(scene,model,binding.generation)) work->Prepare(scene);
-        else ++words[8];
-    } __except(EXCEPTION_EXECUTE_HANDLER) { ++words[8]; scene.model=0; }
-    QueryPerformanceCounter(&end);
-    shadowTicks+=static_cast<unsigned long long>(end.QuadPart-started.QuadPart);
-}
-void ShadowBefore(Agent* a,Scratch* r,const Aabb* b,U mode) {
-    if(!binding.enabled) return;
-    const unsigned long long priorTicks=shadowTicks;
-    LARGE_INTEGER started; QueryPerformanceCounter(&started);
-    __try { BeforeImpl(a,r,b,mode); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { ++words[8]; pending=false; }
-    LARGE_INTEGER end; QueryPerformanceCounter(&end);
-    shadowTicks=priorTicks+static_cast<unsigned long long>(end.QuadPart-started.QuadPart);
-}
-void ShadowAfter() {
-    if(!binding.enabled) return;
-    const unsigned long long priorTicks=shadowTicks;
-    LARGE_INTEGER started; QueryPerformanceCounter(&started);
-    __try { AfterImpl(); }
-    __except(EXCEPTION_EXECUTE_HANDLER) {
-        ++words[8]; pending=evaluating=false; skippedDepth=0;
-        if(work) { for(U i=0;i<3;++i) Clear(*work,i); work->hits.clear(); }
-    }
-    LARGE_INTEGER end; QueryPerformanceCounter(&end);
-    shadowTicks=priorTicks+static_cast<unsigned long long>(end.QuadPart-started.QuadPart);
 }
 }

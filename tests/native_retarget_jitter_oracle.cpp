@@ -1,15 +1,9 @@
-// Oracle for src/brain/kntwr_retarget_jitter.{h,cpp} (--brain-retarget-jitter and the 0x6671A0 host mirror) on a private relocated mapping of the owned image.
-//  * flag OFF: the mirror (TrackerTick) is bit-identical to the ORIGINAL bytes of 0x6671A0 running in the private mapping with its six call sites
+// Oracle for the 0x6671A0 host mirror on a private relocated mapping.
+//  * The mirror (TrackerTick) is bit-identical to the ORIGINAL bytes of 0x6671A0 running in the private mapping with its six call sites
 //    (0x6795A0, 0x63CE00, 0x553420, 0x553220, 0x6C6910, 0x662960) redirected to the same scripted fakes: return value, all 0x20 tracker bytes, the
 //    target agents' +0x474 counters (the real 0x63CE00 / 0x662960 bytes run inside the fakes) and the full call trace (callee, every argument incl. the
 //    zero-extended +0xC byte pushed to 0x6C6910) are compared over a randomized scenario space (valid/invalid held target, keys +0/+4/+8, cooldowns, agent ids,
-//    search results);
-//  * flag ON: against an independent model of the lever -- a held target found invalid with cooldown 0 and agent+0x2C & 0xF = d != 0 is cleared, +0x14 = d,
-//    no search that tick (trace = valid, clear), counters losses/jittered/delay_sum; every other state (valid target, no held target = periodic or per-tick
-//    clear before the tick, cooldown still running, d == 0) equals the native result;
-//  * sequences (all 16 ids): the delayed search runs at tick t + d exactly once; a failed delayed search sets the native (id & 0xF) + 0x28 cooldown; a forced
-//    target (0x662960) or a periodic clear (0x63CE00 on an empty tracker) inside the delay leaves the native behaviour; a periodic clear on a held valid
-//    target is not a loss (immediate native search).
+//    search results).
 // No running game or installed file is modified; the image is mapped privately and its call sites patched in the private copy only.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -119,8 +113,8 @@ static Result RunNative(const Scenario& s) {
     Setup(s);
     return Capture(reinterpret_cast<U(__fastcall*)(U,U,U)>(A(At(0x6671A0)))(A(trackerMem),0,A(agentMem)));
 }
-static Result RunMirror(const Scenario& s,bool jitter) {
-    rj::Configure(jitter,MirrorTargets());
+static Result RunMirror(const Scenario& s) {
+    rj::Configure(MirrorTargets());
     Setup(s);
     return Capture(rj::TrackerTick(A(trackerMem),0,A(agentMem)));
 }
@@ -136,20 +130,6 @@ static Scenario Random() {
     return s;
 }
 
-// The lever's independent model (flag ON), expressed on top of the native result.
-static bool Delays(const Scenario& s,U* delay) {
-    const U cooldown=s.cooldown ? s.cooldown-1 : 0;           // the native decrement
-    const U d=s.id&0xF;
-    *delay=d;
-    return !s.valid && s.held && cooldown==0 && d!=0;
-}
-static Result Expected(const Scenario& s,const Result& native,U d) {
-    Result e=native;
-    e.events.clear(); e.events.push_back({FValid,A(trackerMem),A(agentMem),0}); e.events.push_back({FClear,A(trackerMem),0,0});
-    e.ret=0; Put(e.tracker,0x10,0); Put(e.tracker,0x14,d);
-    for(U i=0;i<kTargets;++i) e.counter[i]=s.counter[i]; e.counter[0]=s.counter[0]-1;
-    return e;
-}
 static void Describe(const Scenario& s,const char* what) {
     std::fprintf(stderr,"scenario: key=%08x second=%08x third=%08x flag=%08x held=%d cd=%u id=%08x valid=%d found=%u/%u/%u (%s)\n",s.key,s.second,s.third,s.flagWord,s.held,s.cooldown,s.id,s.valid,
                  s.found[0],s.found[1],s.found[2],what);
@@ -158,43 +138,27 @@ static void Describe(const Scenario& s,const char* what) {
 // ---------------------------------------------------------------------------------------------------------------------- equivalence
 static void RandomEquivalence() {
     constexpr U kScenarios=400000;
-    U lostDelayed=0, lostImmediate=0, noHeld=0, validCount=0, searches[3]={}, assigns=0, cooldowns=0;
+    U losses=0, noHeld=0, validCount=0, searches[3]={}, assigns=0, cooldowns=0;
     for(U n=0;n<kScenarios;++n) {
         const Scenario s=Random();
         const Result native=RunNative(s);
-        // OFF: bit-identical to the original instruction stream, counters aside.
-        rj::ResetRow();
-        const Result off=RunMirror(s,false);
-        if(!(off==native)) { Describe(s,"OFF mismatch"); Require(false,"flag off: mirror equals the original bytes"); }
+        const Result mirror=RunMirror(s);
+        if(!(mirror==native)) { Describe(s,"tracker mismatch"); Require(false,"mirror equals the original bytes"); }
         ++checks;
-        U expectLoss=(!s.valid && s.held) ? 1 : 0;
-        if(rj::words[rj::WTrackerCalls]!=1 || rj::words[rj::WLosses]!=expectLoss || rj::words[rj::WJittered] || rj::words[rj::WDelaySum]) { Describe(s,"OFF census"); Require(false,"flag off: census counts calls and losses, never delays"); }
-        // ON: the model.
-        rj::ResetRow();
-        const Result on=RunMirror(s,true);
-        U d=0; const bool delayed=Delays(s,&d);
-        const Result want=delayed ? Expected(s,native,d) : native;
-        if(!(on==want)) { Describe(s,"ON mismatch"); Require(false,"flag on: result equals the model"); }
-        ++checks;
-        if(rj::words[rj::WTrackerCalls]!=1 || rj::words[rj::WLosses]!=expectLoss || rj::words[rj::WJittered]!=(delayed?1u:0u) || rj::words[rj::WDelaySum]!=(delayed?d:0u)) {
-            Describe(s,"ON census"); Require(false,"flag on: census words");
-        }
-        ++checks;
-        if(delayed) ++lostDelayed; else if(expectLoss) ++lostImmediate;
+        if (!s.valid && s.held) ++losses;
         if(!s.held) ++noHeld;
         if(s.valid) ++validCount;
         for(const Event& e:native.events) { if(e.fn==FSearch) ++searches[0]; else if(e.fn==FSecond) ++searches[1]; else if(e.fn==FThird) ++searches[2]; else if(e.fn==FAssign) ++assigns; }
         cooldowns+=Get(native.tracker,0x14)>=0x28;
     }
-    std::printf("random equivalence: %u scenarios, lost+delayed %u, lost+immediate %u, no held target %u, valid %u, searches %u/%u/%u, assigns %u, fail cooldowns %u\n",
-                kScenarios,lostDelayed,lostImmediate,noHeld,validCount,searches[0],searches[1],searches[2],assigns,cooldowns);
-    Require(lostDelayed>10000 && lostImmediate>1000 && noHeld>10000 && validCount>10000 && searches[0]>1000 && searches[1]>1000 && searches[2]>1000 && assigns>1000 && cooldowns>1000,"scenario space coverage");
+    std::printf("random equivalence: %u scenarios, losses %u, no held target %u, valid %u, searches %u/%u/%u, assigns %u, fail cooldowns %u\n",
+                kScenarios,losses,noHeld,validCount,searches[0],searches[1],searches[2],assigns,cooldowns);
+    Require(losses>11000 && noHeld>10000 && validCount>10000 && searches[0]>1000 && searches[1]>1000 && searches[2]>1000 && assigns>1000 && cooldowns>1000,"scenario space coverage");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------- sequences
 struct Tick { U ret; std::vector<Event> events; };
-static Tick StepOn(bool jitter) {
-    rj::Configure(jitter,MirrorTargets()); // keep the tracker; Configure only resets the census row and the targets
+static Tick Step() {
     trace.clear();
     Tick t; t.ret=rj::TrackerTick(A(trackerMem),0,A(agentMem)); t.events=trace; return t;
 }
@@ -204,54 +168,33 @@ static void SeqSetup(U id,U key,bool held) {
     Setup(s);
 }
 static void Sequences() {
+    rj::Configure(MirrorTargets());
     for(U id=0x70;id<0x80;++id) {
         const U d=id&0xF;
-        // S1: target lost at tick 0, the search succeeds when it runs: it runs at tick d exactly once.
+        // A lost target is replaced immediately.
         SeqSetup(id,0xAAAA0001u,true); scriptValid=false; scriptFound[0]=A(targetMem[1]);
         U searchTick=~0u, searches=0;
         for(U t=0;t<40;++t) {
-            const Tick k=StepOn(true);
-            if(SearchCount(k)) { searchTick=t; ++searches; Require(k.ret==A(targetMem[1]),"S1 the successful delayed search returns the new target"); scriptValid=true; }
-            if(t<d) { Require(SearchCount(k)==0,"S1 no search before the delay ends"); Require(k.ret==0,"S1 target-less during the delay"); }
+            const Tick k=Step();
+            if(SearchCount(k)) { searchTick=t; ++searches; Require(k.ret==A(targetMem[1]),"S1 the successful search returns the new target"); scriptValid=true; }
         }
-        Require(searches==1 && searchTick==d,"S1 exactly one search at tick d");
+        Require(searches==1 && searchTick==0,"S1 exactly one search at tick zero");
         Require(Get(trackerMem,0x10)==A(targetMem[1]) && Get(trackerMem,0x14)==0,"S1 target assigned, cooldown 0");
         Require(Get(targetMem[0],0x474)==4 && Get(targetMem[1],0x474)==6,"S1 the old target's counter fell once, the new one's rose once");
-        // S2: the delayed search fails: the native (id & 0xF) + 0x28 cooldown follows; the next search is that many ticks later.
+        // The native cooldown applies only after a failed search.
         SeqSetup(id,0xAAAA0001u,true); scriptValid=false; scriptFound[0]=0;
         std::vector<U> ticks;
-        for(U t=0;t<200;++t) { const Tick k=StepOn(true); if(SearchCount(k)) ticks.push_back(t); }
-        Require(ticks.size()>=3 && ticks[0]==d && ticks[1]==d+d+0x28 && ticks[2]==d+2*(d+0x28),"S2 failed search: delay once, then the native 40..55 tick cooldown");
-        // S2 flag OFF reference: the first search is immediate.
-        SeqSetup(id,0xAAAA0001u,true); scriptValid=false; scriptFound[0]=0; ticks.clear();
-        for(U t=0;t<200;++t) { const Tick k=StepOn(false); if(SearchCount(k)) ticks.push_back(t); }
-        Require(ticks.size()>=3 && ticks[0]==0 && ticks[1]==d+0x28 && ticks[2]==2*(d+0x28)+0,"S2 flag off: immediate search then the native cooldown");
-        // S3: a forced target (the step's 0x662960 before the tick) inside the delay: no search, no leftover cooldown; a later loss delays again.
-        if(d>=2) {
-            SeqSetup(id,0xAAAA0001u,true); scriptValid=false; scriptFound[0]=A(targetMem[1]);
-            Tick k=StepOn(true); Require(SearchCount(k)==0 && Get(trackerMem,0x14)==d,"S3 delay started");
-            reinterpret_cast<AssignFn>(A(At(0x662960)))(A(trackerMem),0,A(targetMem[2])); // the step's forced melee target
-            Require(Get(trackerMem,0x10)==A(targetMem[2]) && Get(trackerMem,0x14)==0,"S3 the forced target clears the cooldown");
-            scriptValid=true; k=StepOn(true); Require(SearchCount(k)==0 && k.ret==A(targetMem[2]),"S3 forced target kept, no search");
-            scriptValid=false; k=StepOn(true); Require(SearchCount(k)==0 && Get(trackerMem,0x14)==d && k.ret==0,"S3 the next loss delays again");
-        }
-        // S4: a periodic clear on the EMPTY tracker inside the delay changes nothing: the delayed search still runs at tick d.
-        if(d>=2) {
-            SeqSetup(id,0xAAAA0001u,true); scriptValid=false; scriptFound[0]=A(targetMem[1]);
-            StepOn(true);
-            reinterpret_cast<ClearFn>(A(At(0x63CE00)))(A(trackerMem),0);
-            U t=1; for(;t<40;++t) if(SearchCount(StepOn(true))) break;
-            Require(t==d,"S4 periodic clear inside the delay leaves the delayed search tick unchanged");
-        }
-        // S5: a periodic clear on a HELD valid target (before the tick) is not a loss: the native immediate search runs with the flag on.
+        for(U t=0;t<200;++t) { const Tick k=Step(); if(SearchCount(k)) ticks.push_back(t); }
+        Require(ticks.size()>=3 && ticks[0]==0 && ticks[1]==d+0x28 && ticks[2]==2*(d+0x28)+0,"S2: immediate search then the native cooldown");
+        // A periodic clear before the tick does not count as a loss.
         SeqSetup(id,0xAAAA0001u,true); scriptValid=true; scriptFound[0]=A(targetMem[1]);   // valid for as long as the tracker holds the target
         reinterpret_cast<ClearFn>(A(At(0x63CE00)))(A(trackerMem),0);                         // the step's 0x677599 / 0x6775B9 clear
-        rj::ResetRow(); const Tick k5=StepOn(true);
-        Require(SearchCount(k5)==1 && k5.ret==A(targetMem[1]) && rj::words[rj::WLosses]==0 && rj::words[rj::WJittered]==0,"S5 periodic clear: immediate native re-search, no loss, no delay");
+        const Tick k5=Step();
+        Require(SearchCount(k5)==1 && k5.ret==A(targetMem[1]),"S5 periodic clear: immediate native re-search");
         // S6: never had a target (cooldown 0): immediate native search, no loss.
         SeqSetup(id,0xAAAA0001u,false); scriptValid=false; scriptFound[0]=A(targetMem[1]);
-        rj::ResetRow(); const Tick k6=StepOn(true);
-        Require(SearchCount(k6)==1 && rj::words[rj::WLosses]==0,"S6 no held target: immediate native search");
+        const Tick k6=Step();
+        Require(SearchCount(k6)==1 && k6.ret==A(targetMem[1]),"S6 no held target: immediate native search");
     }
 }
 

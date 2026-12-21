@@ -32,9 +32,7 @@
 
 static_assert(NTW_POOL_ABI == 4 && NTW_POOL_BYTES == 0xF80 && NTW_POOL_CONFIG_BYTES == 0x38,
               "shipped worker pool ABI/config contract");
-static_assert(sizeof(ntw_pool_slot) == 64 && sizeof(ntw_pool_census_row) == 64 &&
-                  offsetof(ntw_pool, census_rows) == 0x900 && offsetof(ntw_pool, census_epoch) == 0xF48,
-              "shipped census storage contract");
+static_assert(sizeof(ntw_pool_slot) == 64 && offsetof(ntw_pool, reserved) == 0x900);
 
 static void require(bool ok, const char* what, unsigned long long detail = 0) {
     if (!ok) {
@@ -336,11 +334,6 @@ static void verify_plain(const Plain& p, const char* what) {
         require(p.hits[i] == 1, "chunk must run exactly once", i);
         require(p.out[i] == mix(p.seed, i), "chunk output", i);
     }
-}
-
-static void __fastcall body_unbalanced(void* ctx, uint32_t chunk) {
-    body_plain(ctx, chunk);
-    spin_us(chunk == 0 ? 2000 : 10);
 }
 
 struct Rdv {
@@ -710,7 +703,6 @@ struct Rejoin {
     Rdv team{5};
     HANDLE released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     DWORD owner = 0;
-    bool disabled;
 };
 static ntw_pool_busy observed;
 static void __stdcall observe_busy(ntw_pool_busy* event, uint32_t finished) {
@@ -720,41 +712,37 @@ static void __stdcall observe_busy(ntw_pool_busy* event, uint32_t finished) {
 static void __fastcall body_rejoin(void* ctx, uint32_t i) {
     auto& job = *static_cast<Rejoin*>(ctx);
     body_plain(&job.plain, i);
-    if (i < 3 || job.disabled)
+    if (i < 3)
         require(GetCurrentThreadId() == job.plain.main_tid, "prefix not executed inline");
     if (i == 2) {
         job.held.other_done = true;
         require(WaitForSingleObject(job.released, 15000) == WAIT_OBJECT_0, "holder did not return");
-    } else if (i > 2 && !job.disabled) body_rdv(&job.team, i - 3);
+    } else if (i > 2) body_rdv(&job.team, i - 3);
 }
 static void test_rejoin() {
-    for (bool disabled : {false, true}) {
-        reset_counters();
-        pool_init_ok(4);
-        P->no_rejoin = disabled;
-        P->busy_observer = reinterpret_cast<uint32_t>(&observe_busy);
-        Rejoin job;
-        job.disabled = disabled;
-        job.plain.main_tid = GetCurrentThreadId();
-        std::thread holder([&] {
-            job.owner = GetCurrentThreadId();
-            run(&job.held, body_hold, 5);
-            SetEvent(job.released);
-        });
-        require(WaitForSingleObject(job.held.started, 15000) == WAIT_OBJECT_0, "holder did not start");
-        run(&job, body_rejoin, 8);
-        holder.join();
-        verify_plain(job.plain, "prefix and suffix completion");
-        require(observed.start == 123 && observed.holder_thread == job.owner &&
-                observed.holder == reinterpret_cast<uint32_t>(&body_hold) &&
-                observed.caller == reinterpret_cast<uint32_t>(&body_rejoin) &&
-                observed.inline_chunks == (disabled ? 8u : 3u) && observed.acquired == !disabled &&
-                observed.chunks == 8 && !observed.strict, "busy observation and suffix range");
-        require(P->st_inline == disabled && P->st_team == (disabled ? 1u : 2u), "rejoin accounting");
-        CloseHandle(job.held.started);
-        CloseHandle(job.released);
-        pool_shutdown_clean(4);
-    }
+    reset_counters();
+    pool_init_ok(4);
+    P->busy_observer = reinterpret_cast<uint32_t>(&observe_busy);
+    Rejoin job;
+    job.plain.main_tid = GetCurrentThreadId();
+    std::thread holder([&] {
+        job.owner = GetCurrentThreadId();
+        run(&job.held, body_hold, 5);
+        SetEvent(job.released);
+    });
+    require(WaitForSingleObject(job.held.started, 15000) == WAIT_OBJECT_0, "holder did not start");
+    run(&job, body_rejoin, 8);
+    holder.join();
+    verify_plain(job.plain, "prefix and suffix completion");
+    require(observed.start == 123 && observed.holder_thread == job.owner &&
+            observed.holder == reinterpret_cast<uint32_t>(&body_hold) &&
+            observed.caller == reinterpret_cast<uint32_t>(&body_rejoin) &&
+            observed.inline_chunks == 3 && observed.acquired &&
+            observed.chunks == 8 && !observed.strict, "busy observation and suffix range");
+    require(P->st_inline == 0 && P->st_team == 2, "rejoin accounting");
+    CloseHandle(job.held.started);
+    CloseHandle(job.released);
+    pool_shutdown_clean(4);
 }
 
 static void test_abi_state_preservation() {
@@ -793,8 +781,6 @@ static void test_abi_state_preservation() {
 }
 
 // ---------------------------------------------------------------------------------------- deterministic scheduling policy
-// The copied helper runs against scripted Win32 calls and owned pool storage. No actual event can
-// race a zero-time poll; successful waits consume precisely the one scripted wake.
 namespace {
 enum class SyntheticAction { None, Job, Stop, Complete };
 struct SyntheticWait {
@@ -829,7 +815,7 @@ DWORD WINAPI synthetic_wait(HANDLE handle, DWORD timeout) {
     const SyntheticWait step = s.waits[s.consumed++];
     const uint32_t h = reinterpret_cast<uint32_t>(handle);
     require(h == kSyntheticWake || h == kSyntheticDone, "synthetic wait handle");
-    require(timeout == step.timeout, "exact scripted timeout: poll versus original blocking wait", timeout);
+    require(timeout == step.timeout, "blocking event wait", timeout);
     s.calls.push_back({h, timeout, true});
     switch (step.action) {
     case SyntheticAction::Job:
@@ -849,14 +835,12 @@ DWORD WINAPI synthetic_wait(HANDLE handle, DWORD timeout) {
     return step.result;
 }
 
-void synthetic_setup(SyntheticPool& s, uint32_t barrier, uint32_t polls) {
+void synthetic_setup(SyntheticPool& s) {
     g_synthetic = &s;
     s.pool.state = NTW_POOL_S_READY;
     s.pool.abi = NTW_POOL_ABI;
     s.pool.workers = 1;
     s.pool.done = kSyntheticDone;
-    s.pool.spin_barrier = barrier;
-    s.pool.spin_worker_polls = polls;
     s.pool.api.set_event = reinterpret_cast<uint32_t>(&synthetic_set);
     s.pool.api.wait_single = reinterpret_cast<uint32_t>(&synthetic_wait);
     s.pool.slots[0].pool = reinterpret_cast<uint32_t>(&s.pool);
@@ -873,9 +857,9 @@ void expect_calls(const SyntheticPool& s, const std::vector<SyntheticCall>& expe
     }
 }
 
-void test_synthetic_dispatch(uint32_t budget, bool hit) {
+void test_synthetic_dispatch() {
     SyntheticPool s;
-    synthetic_setup(s, budget, 0);
+    synthetic_setup(s);
     Plain p(7, 0x5181u);
     ntw_pool expectedPool = s.pool;
     expectedPool.body = reinterpret_cast<uint32_t>(&body_plain);
@@ -886,31 +870,8 @@ void test_synthetic_dispatch(uint32_t budget, bool hit) {
     expectedPool.st_team = 1;
     expectedPool.st_woken = 1;
     expectedPool.st_main_chunks = 7;
-    expectedPool.st_barrier_spins_entered = budget != 0 ? 1u : 0u;
-    expectedPool.st_barrier_spin_hits = hit ? 1u : 0u;
-    if (!hit) s.waits.push_back({INFINITE, WAIT_OBJECT_0, SyntheticAction::Complete});
-    std::atomic<bool> ready{false};
-    std::thread release;
-    if (hit) {
-        release = std::thread([&] {
-            ready = true;
-            // The worker token cannot disappear before the caller has released its own token AND
-            // entered the spin path. A full-width budget permits this handshake, not a timed sleep.
-            const ULONGLONG start = GetTickCount64();
-            while (InterlockedCompareExchange(
-                       reinterpret_cast<volatile LONG*>(&s.pool.st_barrier_spins_entered), 0, 0) == 0) {
-                require(GetTickCount64() - start < 15000, "caller never entered barrier spin");
-                SwitchToThread();
-            }
-            require(InterlockedCompareExchange(
-                        reinterpret_cast<volatile LONG*>(&s.pool.outstanding), 0, 0) == 1,
-                    "caller token released before spin entry");
-            InterlockedExchange(reinterpret_cast<volatile LONG*>(&s.pool.outstanding), 0);
-        });
-        while (!ready.load()) SwitchToThread();
-    }
+    s.waits.push_back({INFINITE, WAIT_OBJECT_0, SyntheticAction::Complete});
     g.dispatch(reinterpret_cast<uint32_t>(&s.pool), reinterpret_cast<uint32_t>(&body_plain), p.n, &p);
-    if (hit) release.join();
     verify_plain(p, "synthetic dispatch output unchanged");
     require(s.pool.state == NTW_POOL_S_READY && s.pool.outstanding == 0 && s.pool.next == p.n + 1,
             "synthetic dispatch returns ready with exhausted claims and drained barrier");
@@ -918,25 +879,19 @@ void test_synthetic_dispatch(uint32_t budget, bool hit) {
                 s.pool.st_woken == 1 && s.pool.st_main_chunks == p.n && s.pool.st_wake_fail == 0 &&
                 s.pool.st_inline == 0 && s.pool.slots[0].wakes == 0 && s.pool.slots[0].chunks == 0,
             "legacy dispatch state/counters unchanged");
-    require(s.pool.st_barrier_spins_entered == (budget != 0 ? 1u : 0u) &&
-                s.pool.st_barrier_spin_hits == (hit ? 1u : 0u) &&
-                s.pool.st_worker_poll_hits == 0 && s.pool.st_worker_poll_fallbacks == 0,
-            "barrier telemetry only when enabled and outstanding reaches zero");
     require(std::memcmp(&s.pool, &expectedPool, sizeof(expectedPool)) == 0,
-            "complete dispatch pool bytes match legacy state plus only enabled telemetry");
+            "complete dispatch state after the barrier");
     std::vector<SyntheticCall> expected = {{kSyntheticWake, 0, false}};
-    if (!hit) expected.push_back({kSyntheticDone, INFINITE, true});
+    expected.push_back({kSyntheticDone, INFINITE, true});
     expect_calls(s, expected);
 }
 
-void test_synthetic_worker(uint32_t polls, std::vector<SyntheticWait> waits,
-                           uint32_t hits, uint32_t fallbacks, bool dead, bool job, bool census = false) {
+void test_synthetic_worker(std::vector<SyntheticWait> waits, bool dead, bool job) {
     SyntheticPool s;
-    synthetic_setup(s, 0, polls);
-    s.pool.census_enabled = census ? 1u : 0u;
+    synthetic_setup(s);
     s.waits = std::move(waits);
     Plain p(3, 0xA11CEu);
-    s.pool.body = reinterpret_cast<uint32_t>(census ? &body_unbalanced : &body_plain);
+    s.pool.body = reinterpret_cast<uint32_t>(&body_plain);
     s.pool.ctx = reinterpret_cast<uint32_t>(&p);
     s.pool.chunks = p.n;
     s.pool.outstanding = 1;  // startup token, released before the first wake wait
@@ -953,24 +908,6 @@ void test_synthetic_worker(uint32_t polls, std::vector<SyntheticWait> waits,
         for (uint32_t i = 0; i < p.n; ++i)
             require(p.hits[i] == 0 && p.out[i] == 0, "stopped/dead worker leaves job output untouched", i);
     }
-    require(s.pool.st_worker_poll_hits == hits && s.pool.st_worker_poll_fallbacks == fallbacks &&
-                s.pool.st_barrier_spins_entered == 0 && s.pool.st_barrier_spin_hits == 0,
-            "exact worker polling counters, no barrier telemetry");
-    if (census && job) {
-        const ntw_pool_slot& slot = s.pool.slots[0];
-        require(slot.dispatch_chunk_count == 3 && slot.dispatch_chunk_sum > 0 &&
-                    slot.dispatch_chunk_max > 0 && slot.dispatch_chunk_max <= slot.dispatch_chunk_sum,
-                "production worker publishes per-dispatch chunk count/sum/maximum");
-        require(slot.dispatch_chunk_max > slot.dispatch_chunk_sum / 2,
-                "unbalanced production worker chunks retain the straggler rather than the average");
-    } else {
-        require(s.pool.slots[0].dispatch_chunk_count == 0 &&
-                    s.pool.slots[0].dispatch_chunk_sum == 0 && s.pool.slots[0].dispatch_chunk_max == 0,
-                "disabled census leaves per-slot measurements zero");
-    }
-    require(s.pool.census_row_count == 0 && s.pool.census_epoch == 0 &&
-                all_zero(s.pool.census_rows, sizeof(s.pool.census_rows)),
-            "workers never mutate dispatcher-owned census table");
     std::vector<SyntheticCall> expected = {{kSyntheticDone, 0, false}};
     for (const auto& step : s.waits) {
         expected.push_back({kSyntheticWake, step.timeout, true});
@@ -980,64 +917,26 @@ void test_synthetic_worker(uint32_t polls, std::vector<SyntheticWait> waits,
     if (dead) {
         // A failed original wait still retires the slot; a later dispatch must not signal it.
         s.calls.clear();
-        s.pool.spin_barrier = 31;  // even enabled spinning must be skipped when no worker token survives
         Plain after(4, 19);
         g.dispatch(reinterpret_cast<uint32_t>(&s.pool), reinterpret_cast<uint32_t>(&body_plain), after.n, &after);
         verify_plain(after, "dead worker dispatch remains exact once");
-        require(s.calls.empty() && s.pool.st_woken == 0 && s.pool.state == NTW_POOL_S_READY &&
-                    s.pool.st_barrier_spins_entered == 0 && s.pool.st_barrier_spin_hits == 0,
-                "dispatcher skips dead worker and unnecessary spin without syscalls");
+        require(s.calls.empty() && s.pool.st_woken == 0 && s.pool.state == NTW_POOL_S_READY,
+                "dispatcher skips dead worker without syscalls");
     }
 }
 }  // namespace
 
-static void test_spin_scheduling_policy() {
-    // Zero knobs pin the old syscall path exactly; a one-iteration budget deterministically falls
-    // through, while the handshake holds the worker token until a full-width spin has been entered.
-    test_synthetic_dispatch(0, false);
-    test_synthetic_dispatch(1, false);
-    test_synthetic_dispatch(0xFFFFFFFFu, true);
+static void test_event_waits() {
+    test_synthetic_dispatch();
     using A = SyntheticAction;
-    test_synthetic_worker(0, {{INFINITE, WAIT_OBJECT_0, A::Job}, {INFINITE, WAIT_OBJECT_0, A::Stop}},
-                          0, 0, false, true);
-    test_synthetic_worker(0, {{INFINITE, WAIT_OBJECT_0, A::Job}, {INFINITE, WAIT_OBJECT_0, A::Stop}},
-                          0, 0, false, true, true);
-    test_synthetic_worker(3, {{0, WAIT_TIMEOUT}, {0, WAIT_OBJECT_0, A::Job}, {0, WAIT_OBJECT_0, A::Stop}},
-                          2, 0, false, true);
-    test_synthetic_worker(3, {{0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT}, {0, WAIT_OBJECT_0, A::Job},
-                              {0, WAIT_OBJECT_0, A::Stop}}, 2, 0, false, true);
-    test_synthetic_worker(3, {{0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT},
-                              {INFINITE, WAIT_OBJECT_0, A::Job},
-                              {0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT},
-                              {INFINITE, WAIT_OBJECT_0, A::Stop}}, 0, 2, false, true);
-    test_synthetic_worker(3, {{0, WAIT_FAILED}, {INFINITE, WAIT_OBJECT_0, A::Job},
-                              {0, WAIT_ABANDONED_0}, {INFINITE, WAIT_OBJECT_0, A::Stop}},
-                          0, 2, false, true);
-    test_synthetic_worker(3, {{0, WAIT_FAILED}, {INFINITE, WAIT_FAILED}}, 0, 1, true, false);
-    test_synthetic_worker(0, {{INFINITE, WAIT_FAILED}}, 0, 0, true, false);
-    test_synthetic_worker(3, {{0, WAIT_OBJECT_0, A::Stop}}, 1, 0, false, false);
-    test_synthetic_worker(3, {{0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT}, {0, WAIT_TIMEOUT},
-                              {INFINITE, WAIT_OBJECT_0, A::Stop}}, 0, 1, false, false);
-
-    reset_counters();
-    ntw_pool_config cfg = make_cfg(0);
-    cfg.spin_barrier = 20000;
-    cfg.spin_worker_polls = 96;
-    require(g.init(P, &cfg) == NTW_POOL_OK && P->spin_barrier == 20000 && P->spin_worker_polls == 96,
-            "init copies appended config budgets exactly");
-    Plain serial(4, 31);
-    run(&serial, body_plain, serial.n);
-    verify_plain(serial, "caller-only pool with spin knobs");
-    require(P->st_barrier_spins_entered == 0 && P->st_barrier_spin_hits == 0 &&
-                P->st_worker_poll_hits == 0 && P->st_worker_poll_fallbacks == 0,
-            "serial path never enters spin or poll telemetry");
-    pool_shutdown_clean(0);
+    test_synthetic_worker({{INFINITE, WAIT_OBJECT_0, A::Job}, {INFINITE, WAIT_OBJECT_0, A::Stop}}, false, true);
+    test_synthetic_worker({{INFINITE, WAIT_FAILED}}, true, false);
+    test_synthetic_worker({{INFINITE, WAIT_OBJECT_0, A::Stop}}, false, false);
     g_synthetic = nullptr;
-    std::puts("ok: zero-knob exact syscall/state/output parity; barrier hit/fallback; worker poll hit/exhaust/error/dead/stop");
 }
 
 struct EdgeTrace {
-    struct Lane { uint32_t enters, leaves, begins, ends, chunks, last; } lanes[3]{};
+    struct Lane { uint32_t enters, leaves, chunks; } lanes[3]{};
     uint32_t started, joined;
 };
 static void __stdcall observe_edges(void* ctx, ntw_u32 lane, ntw_u32 edge, ntw_u32 value) {
@@ -1046,8 +945,6 @@ static void __stdcall observe_edges(void* ctx, ntw_u32 lane, ntw_u32 edge, ntw_u
     auto& l = t.lanes[lane];
     if (edge == NTW_POOL_BEGIN) t.started = value;
     else if (edge == NTW_POOL_ENTER) { require(t.started == 3, "dispatch precedes every lane"); ++l.enters; }
-    else if (edge == NTW_POOL_CHUNK_BEGIN) { ++l.begins; l.last = value; }
-    else if (edge == NTW_POOL_CHUNK_END) { require(value == l.last, "same chunk closes on its own lane"); ++l.ends; }
     else if (edge == NTW_POOL_LEAVE) { ++l.leaves; l.chunks = value; }
     else if (edge == NTW_POOL_JOIN) {
         for (const auto& row : t.lanes)
@@ -1056,151 +953,17 @@ static void __stdcall observe_edges(void* ctx, ntw_u32 lane, ntw_u32 edge, ntw_u
     }
 }
 static void test_dispatch_edges() {
-    for (uint32_t mode : {0u, 1u, 2u, 3u}) {
-        const uint32_t census = mode & 1;
-        reset_counters();
-        ntw_pool_config cfg = make_cfg(2);
-        cfg.census_enabled = census;
-        require(g.init(P, &cfg) == NTW_POOL_OK, "observed pool init");
-        EdgeTrace trace{};
-        P->observation = &trace;
-        P->observe = observe_edges;
-        P->observe_owner = mode >> 1;
-        Rdv job(3);
-        run(&job, body_rdv, 3);
-        require(trace.joined == reinterpret_cast<uint32_t>(&body_rdv), "joined callback identity");
-        uint32_t mask = 0;
-        for (const auto& row : trace.lanes) {
-            const uint32_t sampled = census || (P->observe_owner && &row == trace.lanes);
-            require(row.begins == sampled && row.ends == sampled, "uncensused probes observe the owner chunk only");
-            mask |= 1u << row.last;
-        }
-        require(!census || mask == 7, "each last chunk has its own lane");
-        require(g.shutdown(P) == NTW_POOL_OK, "observed pool shutdown");
-    }
-}
-static void test_pool_census() {
-    // Disabled measurement must leave every census byte zero even after both serial and team work.
-    reset_counters();
-    pool_init_ok(2);
-    Plain off(19, 41);
-    run(&off, body_plain, off.n);
-    verify_plain(off, "disabled census team output");
-    Plain offSerial(1, 42);
-    run(&offSerial, body_plain, offSerial.n);
-    require(P->census_enabled == 0 && P->census_row_count == 0 && P->census_epoch == 0 &&
-                all_zero(P->census_rows, sizeof(P->census_rows)),
-            "flag-off census table and epoch remain zero");
-    for (uint32_t i = 0; i < P->workers; ++i) {
-        require(P->slots[i].dispatch_chunk_count == 0 && P->slots[i].dispatch_chunk_sum == 0 &&
-                    P->slots[i].dispatch_chunk_max == 0,
-                "flag-off team leaves chunk measurements zero");
-    }
-    pool_shutdown_clean(2);
-
     reset_counters();
     ntw_pool_config cfg = make_cfg(2);
-    cfg.census_enabled = 1;
-    require(g.init(P, &cfg) == NTW_POOL_OK && P->census_enabled == 1, "census config copied");
-    Plain team(32, 43);
-    run(&team, body_unbalanced, team.n);
-    verify_plain(team, "measured unbalanced team output");
-    const ntw_pool_census_row teamRow = P->census_rows[0];
-    require(P->census_row_count == 1 && P->census_epoch == 2 && teamRow.dispatches == 1 &&
-                teamRow.body == reinterpret_cast<uint32_t>(&body_unbalanced) && teamRow.chunks == 32 &&
-                teamRow.min_chunks == 32 && teamRow.max_chunks == 32,
-            "one keyed row, exact dispatch/chunk accounting and completed epoch");
-    require(teamRow.wall_sum > 0 && teamRow.wall_max == teamRow.wall_sum &&
-                teamRow.chunk_sum > 0 && teamRow.straggler_sum > 0 &&
-                teamRow.straggler_max == teamRow.straggler_sum &&
-                teamRow.straggler_max <= teamRow.chunk_sum,
-            "raw timing sums/maxima include the measured slow chunk");
-    uint32_t workerChunks = 0;
-    ntw_u64 workerSum = 0;
-    for (uint32_t i = 0; i < P->workers; ++i) {
-        workerChunks += P->slots[i].dispatch_chunk_count;
-        workerSum += P->slots[i].dispatch_chunk_sum;
-        require(P->slots[i].dispatch_chunk_max <= teamRow.straggler_max,
-                "aggregate straggler includes every worker maximum");
-    }
-    require(workerChunks + P->st_main_chunks == 32 && workerSum <= teamRow.chunk_sum,
-            "aggregate accounts for worker and dispatcher-local chunks");
-    Plain single(1, 44);
-    run(&single, body_unbalanced, single.n);
-    verify_plain(single, "measured single chunk output");
-    require(P->census_rows[0].dispatches == 2 && P->census_rows[0].chunks == 33 &&
-                P->census_rows[0].min_chunks == 1 && P->census_rows[0].max_chunks == 32 &&
-                P->census_rows[0].chunk_sum > teamRow.chunk_sum &&
-                P->census_rows[0].straggler_sum > teamRow.straggler_sum,
-            "serial dispatch updates the same keyed row without reusing stale worker totals");
-    const ntw_pool_census_row saved = P->census_rows[0];
-    require(g.shutdown(P) == NTW_POOL_OK && P->state == NTW_POOL_S_UNINIT &&
-                P->census_enabled == 1 && P->census_row_count == 1 && P->census_epoch == 4 &&
-                std::memcmp(&saved, &P->census_rows[0], sizeof(saved)) == 0,
-            "shutdown retains census diagnostics after joining every worker");
-    require(live_of(1) == 0 && live_of(2) == 0, "measured shutdown releases all handles");
-
-    // Distinct executable entry addresses, all forwarding to the same real body, exercise the
-    // shipped body's key lookup and its fixed overflow row rather than pre-populating test rows.
-    auto* entries = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 26 * 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    require(entries != nullptr, "allocate census body entries");
-    for (uint32_t i = 0; i < 26; ++i) {
-        unsigned char* entry = entries + i * 16;
-        entry[0] = 0xB8; // mov eax, body_plain; jmp eax (preserves fastcall ECX/EDX)
-        const uint32_t target = reinterpret_cast<uint32_t>(&body_plain);
-        std::memcpy(entry + 1, &target, sizeof(target));
-        entry[5] = 0xFF;
-        entry[6] = 0xE0;
-    }
-    require(FlushInstructionCache(GetCurrentProcess(), entries, 26 * 16) != 0, "flush census body entries");
-    reset_counters();
-    cfg = make_cfg(0);
-    cfg.census_enabled = 1;
-    require(g.init(P, &cfg) == NTW_POOL_OK && P->census_row_count == 0 && P->census_epoch == 0 &&
-                all_zero(P->census_rows, sizeof(P->census_rows)),
-            "reinit clears retained census rows");
-    for (uint32_t i = 0; i < 26; ++i) {
-        Plain keyed(1, i);
-        g.dispatch(reinterpret_cast<uint32_t>(P), reinterpret_cast<uint32_t>(entries + i * 16), 1, &keyed);
-        verify_plain(keyed, "distinct keyed census body output");
-    }
-    Plain overflow(3, 51);
-    g.dispatch(reinterpret_cast<uint32_t>(P), reinterpret_cast<uint32_t>(entries + 24 * 16), 3, &overflow);
-    verify_plain(overflow, "overflow repeat body output");
-    Plain first(4, 52);
-    g.dispatch(reinterpret_cast<uint32_t>(P), reinterpret_cast<uint32_t>(entries), 4, &first);
-    verify_plain(first, "first keyed body reused after overflow");
-    require(P->census_row_count == 25 && P->census_epoch == 56, "bounded keyed rows plus overflow");
-    for (uint32_t i = 0; i < 24; ++i) {
-        const auto& row = P->census_rows[i];
-        require(row.body == reinterpret_cast<uint32_t>(entries + i * 16) &&
-                    row.dispatches == (i == 0 ? 2u : 1u) && row.chunks == (i == 0 ? 5u : 1u) &&
-                    row.min_chunks == 1 && row.max_chunks == (i == 0 ? 4u : 1u),
-                "full table retains keyed identity and dispatch size bounds", i);
-    }
-    const auto& excess = P->census_rows[24];
-    require(excess.body == 0 && excess.dispatches == 3 && excess.chunks == 5 &&
-                excess.min_chunks == 1 && excess.max_chunks == 3 && excess.wall_sum > 0 &&
-                excess.chunk_sum > 0 && excess.straggler_max > 0,
-            "more than 24 bodies accumulate into fixed overflow row");
-    const ntw_pool snapshot = *P;
-    g.dispatch(reinterpret_cast<uint32_t>(P), reinterpret_cast<uint32_t>(entries), 0, nullptr);
-    require(std::memcmp(P, &snapshot, sizeof(snapshot)) == 0, "zero chunks never mutate census");
-    require(g.shutdown(P) == NTW_POOL_OK && P->census_row_count == 25, "overflow survives shutdown");
-    Plain fallback(2, 53);
-    g.dispatch(reinterpret_cast<uint32_t>(P), reinterpret_cast<uint32_t>(entries), 2, &fallback);
-    verify_plain(fallback, "post-shutdown serial fallback output");
-    require(P->census_epoch == 56 && std::memcmp(P->census_rows, snapshot.census_rows,
-                                               sizeof(P->census_rows)) == 0,
-            "unowned fallback never writes retained census rows");
-    require(VirtualFree(entries, 0, MEM_RELEASE) != 0, "release census body entries");
-    reset_counters();
-    pool_init_ok(0);
-    pool_shutdown_clean(0);
-    std::puts("ok: census off parity; production chunk timing; keyed totals, bounds, overflow, retained diagnostics");
+    require(g.init(P, &cfg) == NTW_POOL_OK, "observed pool init");
+    EdgeTrace trace{};
+    P->observation = &trace;
+    P->observe = observe_edges;
+    Rdv job(3);
+    run(&job, body_rdv, 3);
+    require(trace.joined == reinterpret_cast<uint32_t>(&body_rdv), "joined callback identity");
+    require(g.shutdown(P) == NTW_POOL_OK, "observed pool shutdown");
 }
-
 // ---------------------------------------------------------------------------------------- startup callback
 namespace {
 struct InitProbe {
@@ -1472,8 +1235,7 @@ int wmain(int argc, wchar_t** argv) {
     g_expected_entry = g.worker_entry;
     Sleep(250);  // let loader-owned startup threads settle before the thread/handle baselines are taken
     test_static_contract();
-    test_spin_scheduling_policy();
-    test_pool_census();
+    test_event_waits();
     test_dispatch_edges();
     test_partial_init();
     test_lifecycle_and_idle();

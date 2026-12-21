@@ -1,7 +1,5 @@
 #include "native_contact.h"
 #include "native_query_identity.h"
-#include "../battle/native_battle_intent.h"
-#include "../battle/native_battle_schedule.h"
 #include <atomic>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -9,10 +7,7 @@
 #include <xmmintrin.h>
 #include <string.h>
 
-// Legacy arithmetic is an exact transcription of the decided part of 0x64CAD0 and its pure
-// callees. Selected battle stages reuse these decisions with shared fixed-SSE2 atan/full-turn
-// conversion and owned oriented radii instead of x87 FPATAN. The enclosing battle schedule
-// owns canonical controls and resets them after ordered native callbacks.
+// Contact decisions follow 0x64CAD0 and its pure callees under the caller’s native FP controls.
 #pragma float_control(precise, on, push)
 namespace kntwr_contact {
 namespace {
@@ -23,9 +18,6 @@ U delta, mode;
 static_assert(std::atomic<U>::is_always_lock_free && sizeof(std::atomic<U>) == sizeof(U),
     "contact metrics require lock-free word loads and stores");
 std::atomic<U> words[WordCount]{};
-ULONGLONG portTicks, ownerTicks;
-LARGE_INTEGER frequency;
-U stageNumber;
 constexpr U kEnlargedSlots = 16;
 volatile LONG enlargedBlocks[kEnlargedSlots];
 volatile LONG avoidAllocs, avoidFrees, avoidSerialRefusals, avoidActiveBytes;
@@ -170,35 +162,8 @@ int Quantize(float angle, float scale) {
     __asm { fistp result }
     return result;
 }
-uint16_t OwnedAngle(float x, float z) {
-    // atan2(x,z): +Z=0, +X=16384, -Z=32768, -X=49152. Exact binary32 full-turn scale
-    // (stock 0x4622F983), then CVTSS2SI nearest-even under the owned canonical MXCSR.
-    const float radians = kntwr_battle::ComputeBattleAtanRadians(x, z);
-    const __m128 scale = _mm_castsi128_ps(_mm_cvtsi32_si128(0x4622F983));
-    return static_cast<uint16_t>(_mm_cvtss_si32(_mm_mul_ss(_mm_set_ss(radians), scale)));
-}
 U ContactAngle(const Stage& st, float x, float z) {
-    return st.ownedArithmetic ? OwnedAngle(x, z) : static_cast<U>(Quantize(Angle(x, z), st.angleScale));
-}
-bool ShapeThresholdAngle(uint16_t bias, float& threshold, U shapeR, U shapeS,
-    U angle, float rr, float rs, U headingR, U headingS) {
-    if (!shapeR && !shapeS) return false;
-    if (shapeR) {
-        const U index = static_cast<uint16_t>(angle - headingR) >> 8;
-        rr = Mul(L<float>(L<U>(shapeR, 0x18), index * 4), rr);
-    }
-    if (shapeS) {
-        const U index = static_cast<uint16_t>(static_cast<uint16_t>(angle - headingS) + bias) >> 8;
-        rs = Mul(L<float>(L<U>(shapeS, 0x18), index * 4), rs);
-    }
-    const float sum = Add(rr, rs);
-    threshold = Mul(sum, sum);
-    return true;
-}
-bool ShapeThreshold(uint16_t bias, float& threshold, U shapeR, U shapeS,
-    float dx, float dz, float rr, float rs, U headingR, U headingS) {
-    if (!shapeR && !shapeS) return false;
-    return ShapeThresholdAngle(bias, threshold, shapeR, shapeS, OwnedAngle(dx, dz), rr, rs, headingR, headingS);
+    return static_cast<U>(Quantize(Angle(x, z), st.angleScale));
 }
 float AbsX87(float value) {
     __asm { fld value }
@@ -209,8 +174,6 @@ float AbsX87(float value) {
 void Bump(U word, U amount = 1) {
     words[word].store(words[word].load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
-ULONGLONG Clock() { LARGE_INTEGER v; QueryPerformanceCounter(&v); return static_cast<ULONGLONG>(v.QuadPart); }
-U Micros(ULONGLONG ticks) { return frequency.QuadPart ? static_cast<U>(ticks * 1000000 / frequency.QuadPart) : 0; }
 
 // 0x7FA690: low 16 bits of the difference -> |int16| (0x8000 stays +32768) -> one - 2*(n*factor).
 float FacingImpl(const Stage& st, U difference) {
@@ -228,29 +191,22 @@ U StubResult(const Stage& st, U slot, U self, bool& supported) {
     if (slot == st.stubFalse) return 0;
     if (slot == st.stubTrue) return 1;
     if (slot == st.stubOwner) return L<U>(self, 0x67C) != 0;
-    if (st.ownedArithmetic && st.ownerCapabilities) {
-        using Predicate = B (__thiscall*)(void*);
-        ++*st.replayNativeCallbacks;
-        const U result = reinterpret_cast<Predicate>(slot)(reinterpret_cast<void*>(self));
-        kntwr_battle::EstablishBattleFp();
-        return result;
-    }
     supported = false;
     return 0;
 }
 U ManagerBit(U bits, U serial, U serialCap = kStockAvoidSerialCap) {
     return serial < serialCap ? ((L<U>(bits, (serial >> 5) * 4) >> (serial & 31)) & 1) : 0;
 }
-bool ContactSerialsFit(const Stage& st, U r, U s, const Plan* plan, U* native_callbacks = nullptr) {
+bool ContactSerialsFit(const Stage& st, U r, U s, const Plan& plan, U* native_callbacks = nullptr) {
     __try {
-        const bool foreign = plan && (plan->kind == KindForeign || plan->kind == KindFault);
+        const bool foreign = plan.kind == KindForeign || plan.kind == KindFault;
         if (ResidentAddress(st.avoidBits)) {
             if (!ResidentBinding(st.avoidBits, st.model, st.avoid, st.combat)) return false;
             if (foreign) return true; // Neither foreign nor faulted plans authorize LAND reads.
             const U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
             const U manager = L<U>(st.model, 0xb0);
             return st.avoidSerialCap == kAvoidSerialCap && sr < kAvoidSerialCap && ss < kAvoidSerialCap &&
-                (!plan || (sr == plan->keyR && ss == plan->keyS)) &&
+                sr == plan.keyR && ss == plan.keyS &&
                 L<U>(L<U>(r, 0x28), 8) == st.model && L<U>(L<U>(s, 0x28), 8) == st.model &&
                 (!manager || L<U>(manager, 0x1f0) <= kAvoidSerialCap);
         }
@@ -430,10 +386,7 @@ bool Overlap(const Stage& st, U r, U s) {
     float rr = L<float>(r, 0x58), rs = L<float>(s, 0x58);
     float sum = Add(rr, rs);
     float threshold = Mul(sum, sum);
-    const bool shaped = st.ownedArithmetic
-        ? ShapeThreshold(st.headingBias, threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
-                         L<uint16_t>(r, 0x64), L<uint16_t>(s, 0x64))
-        : reinterpret_cast<Radius>(st.leaf)(&threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
+    const bool shaped = reinterpret_cast<Radius>(st.leaf)(&threshold, L<U>(r, 0x60), L<U>(s, 0x60), dx, dz, rr, rs,
                                           L<uint16_t>(r, 0x64), L<uint16_t>(s, 0x64)) != 0;
     if (shaped) {
         if (!Greater(threshold, Add(Mul(dx, dx), Mul(dz, dz)))) return false;
@@ -519,11 +472,8 @@ void PredictBody(const Stage& st, Plan& p, U r, U s, bool deferFrames) {
     if (L<U>(r, 0x1f0)) flags |= FlagRUnit;
     if (L<U>(s, 0x1f0)) flags |= FlagSUnit;
     if (L<U>(r, 0x44) != L<U>(s, 0x44)) {
-        // Distance flags serve legacy Shadow/oracle diagnostics only; owned replay runs the native trackers.
-        if (!st.ownedArithmetic) {
-            if (TrackerDistance(st, r, s)) flags |= FlagDistR;
-            if (TrackerDistance(st, s, r)) flags |= FlagDistS;
-        }
+        if (TrackerDistance(st, r, s)) flags |= FlagDistR;
+        if (TrackerDistance(st, s, r)) flags |= FlagDistS;
         p.flags = flags; p.kind = KindDiffTeam; return;
     }
     PredictDecisions(st, p, r, s, flags);
@@ -558,41 +508,6 @@ bool Track(U tracker, U serial, U& native_callbacks) {
     auto* bank = kntwr_query_identity::FullSerials()
         ? &kntwr_query_identity::OwnerBank(reinterpret_cast<const U*>(tracker + 0x20)) : nullptr;
     return TrackBound(tracker, serial, bank, native_callbacks);
-}
-void Mismatch(U index, U kind, U r, U s) {
-    Bump(Mismatches);
-    if (!words[FirstMismatchKind].load(std::memory_order_relaxed)) {
-        words[FirstMismatchStage].store(stageNumber, std::memory_order_relaxed);
-        words[FirstMismatchContact].store(index, std::memory_order_relaxed);
-        words[FirstMismatchR].store(r - delta, std::memory_order_relaxed);
-        words[FirstMismatchS].store(s - delta, std::memory_order_relaxed);
-        words[FirstMismatchKind].store(kind, std::memory_order_relaxed);
-    }
-}
-enum MismatchBit : U { MissWriteR = 1, MissWriteS = 2, MissAvoid = 4, MissTracker = 8, MissPair = 0x10 };
-// One 0x52EDB0 side as observed around the original callback.
-struct Side {
-    U tracker, a, b, word, before, count, pairs, unit, slot, slotCount, key;
-    B fiveEc; bool active, seen;
-};
-void CaptureSide(Side& side, U tracker, U a, U b, U key) {
-    side = {};
-    side.tracker = tracker; side.a = a; side.b = b;
-    side.key = kntwr_query_identity::FullSerials() ? key : static_cast<uint16_t>(key);
-    side.active = tracker != 0;
-    if (!tracker) return;
-    side.word = tracker + 0x20 + ((key & 0xFFFFu) >> 5) * 4;
-    side.before = L<U>(side.word, 0);
-    side.seen = kntwr_query_identity::FullSerials()
-        ? kntwr_query_seen(reinterpret_cast<const U*>(tracker + 0x20), key, 0) != 0
-        : (side.before & (1u << (key & 31))) != 0;
-    side.count = L<U>(tracker, 0x2024 + 8);
-    side.pairs = L<U>(tracker, 8);
-    side.fiveEc = L<B>(a, 0x5ec);
-    side.unit = L<U>(b, 0x1f0);
-    side.slot = 0xffffffffu;
-    U data = L<U>(tracker, 0xc);
-    for (U n = 0; n < side.pairs; ++n) if (L<U>(data, n * 12) == side.unit) { side.slot = n; side.slotCount = L<U>(data, n * 12 + 4); break; }
 }
 }
 
@@ -761,16 +676,12 @@ void Start(U image_delta, U requested) {
     for (auto& word : words) word.store(0, std::memory_order_relaxed);
     words[Version].store(kVersion, std::memory_order_relaxed);
     words[ModeWord].store(requested, std::memory_order_relaxed);
-    portTicks = ownerTicks = 0; stageNumber = 0;
-    QueryPerformanceFrequency(&frequency);
 }
-U CurrentMode() { return mode; }
-static bool BeginStageCore(Stage& st, void* modelPointer, bool owned) {
-    if ((!owned && !mode) || !modelPointer) return false;
-    ++stageNumber; Bump(Stages);
+bool BeginStage(Stage& st, void* modelPointer) {
+    if (mode != ModeWorkers || !modelPointer) return false;
+    Bump(Stages);
     memset(&st, 0, sizeof(st));
     st.delta = delta;
-    st.ownedArithmetic = owned;
     st.model = static_cast<U>(reinterpret_cast<uintptr_t>(modelPointer));
     ObserveAvoidSerials(st.model);
     __try {
@@ -779,20 +690,16 @@ static bool BeginStageCore(Stage& st, void* modelPointer, bool owned) {
         st.avoid = L<U>(st.model, 0xcc); st.combat = L<U>(st.model, 0xc8);
         if (!st.avoid) return false;
         st.avoidBits = L<U>(st.avoid, 0x90);
-        if (owned && !st.avoidBits) return false;
         const bool resident = ResidentAddress(st.avoidBits);
         if (resident && !ResidentBinding(st.avoidBits, st.model, st.avoid, st.combat)) return false;
         bool enlarged = resident || EnlargedBitset(st.avoidBits, nullptr);
         st.avoidSerialCap = enlarged ? kAvoidSerialCap : kStockAvoidSerialCap;
         _InterlockedExchange(&avoidActiveBytes, static_cast<LONG>(enlarged ? kAvoidBitsetBytes : (st.avoidBits ? kStockAvoidBitsetBytes : 0u)));
         U table = L<U>(st.avoid, 0);
-        if (owned && (!table || !L<U>(table, 0x14))) return false;
         words[AvoidVtable].store(table - delta, std::memory_order_relaxed);
         words[AvoidSlot14].store(L<U>(table, 0x14) - delta, std::memory_order_relaxed);
         words[CombatVtable].store(st.combat ? L<U>(st.combat, 0) - delta : 0, std::memory_order_relaxed);
-        // Legacy shadow pins the observable queue implementation. The selected owner invokes
-        // the actual manager virtual as a capability; a different virtual never changes math.
-        if (!owned && (table != Va(0x1334234) || L<U>(table, 0x14) != Va(0x629140))) { Bump(IdentityRefusals); return false; }
+        if (table != Va(0x1334234) || L<U>(table, 0x14) != Va(0x629140)) { Bump(IdentityRefusals); return false; }
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     st.callback40 = Va(0x64cad0); st.thunk44 = Va(0x64cc70);
     st.stubFalse = Va(0x462cb0); st.stubTrue = Va(0x447880); st.stubOwner = Va(0x5db820); st.leaf = Va(0x81a670);
@@ -805,22 +712,10 @@ static bool BeginStageCore(Stage& st, void* modelPointer, bool owned) {
     st.dominance = L<float>(Va(0x1325cf8), 0); st.lead = L<float>(Va(0x1325d24), 0);
     return true;
 }
-bool BeginStage(Stage& st, void* model) { return BeginStageCore(st, model, false); }
-bool BeginOwnedStage(Stage& st, void* model) {
-    return BeginStageCore(st, model, true);
-}
-bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
-    float dx, float dz, float rr, float rs, U headingR, U headingS) noexcept {
-    if (!shapeR && !shapeS) return false;
-    return ShapeThreshold(L<uint16_t>(0x150fbc4u + image_delta, 0), threshold,
-                          shapeR, shapeS, dx, dz, rr, rs, headingR, headingS);
-}
 void EndStage(Stage& st, U contacts) {
     if (L<uint16_t>(Va(0x150fbc4), 0) != st.headingBias || L<uint16_t>(Va(0x14d0844), 0) != st.angleGate) Bump(GlobalsChanged);
     if (contacts > words[MaxContacts].load(std::memory_order_relaxed))
         words[MaxContacts].store(contacts, std::memory_order_relaxed);
-    words[PortCallbackUs].store(Micros(portTicks), std::memory_order_relaxed);
-    words[OwnerCallbackUs].store(Micros(ownerTicks), std::memory_order_relaxed);
 }
 void Predict(const Stage& st, Plan& p, void* r, void* s, bool deferFrames) {
     p = {};
@@ -845,114 +740,6 @@ void CountPlan(const Plan& p) {
 }
 void AddPlanTime(U wallUs, U threadUs) { Bump(PlanUs, wallUs); Bump(PlanThreadUs, threadUs); }
 
-bool Shadow(const Stage& st, const Plan& p, U index, void* rp, void* sp, Original original, void* context) {
-    if (p.kind == KindSerialOutOfBounds) return false;
-    U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
-    if (!ContactSerialsFit(st, r, s, &p)) return false;
-    Side sides[2];
-    B before13R = 0, before13S = 0;
-    U avoidQueued = 0, combatQueued = 0;
-    // Foreign/faulted plans are never compared: their records are not read at all.
-    bool captured = p.kind != KindForeign && p.kind != KindFault;
-    if (captured) { __try {
-        CaptureSide(sides[0], p.trackerR, r, s, p.keyS);
-        CaptureSide(sides[1], p.trackerS, s, r, p.keyR);
-        before13R = L<B>(r, 0x13c); before13S = L<B>(s, 0x13c);
-        // 0x629240 appends one {R, S, d2} record pointer to the queue at manager +0x10/+0x14/+0x18.
-        avoidQueued = L<U>(st.avoid, 0x14);
-        combatQueued = st.combat ? L<U>(st.combat, 0x14) : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { captured = false; } }
-    ULONGLONG start = Clock();
-    bool ok = original(context, sp, rp);
-    ULONGLONG elapsed = Clock() - start;
-    if (p.kind == KindPort) { portTicks += elapsed; Bump(PortCallbacks); }
-    else { ownerTicks += elapsed; Bump(OwnerKindCallbacks); }
-    if (!ok) { Bump(CallbackFaults); return false; }
-    if (!captured) return true;
-    Bump(Compared);
-    U miss = 0;
-    __try {
-        // Sequential 0x52EDB0 expectation over the two sides (they may share one tracker).
-        bool diff = p.kind == KindDiffTeam;
-        U expectedCount[2] = { sides[0].count, sides[1].count };
-        U simulated[2] = { sides[0].before, sides[1].before };
-        bool appended[2] = {};
-        for (U k = 0; k < 2; ++k) {
-            Side& side = sides[k];
-            if (!side.active) continue;
-            bool unit = (k == 0 ? (p.flags & FlagSUnit) : (p.flags & FlagRUnit)) != 0;
-            if (k == 1 && sides[0].active && sides[0].tracker == side.tracker) {
-                expectedCount[1] = expectedCount[0];
-                if (sides[0].word == side.word) simulated[1] = simulated[0];
-            }
-            if (!unit) continue;
-            U bit = 1u << (side.key & 31);
-            const bool priorSameKey = k == 1 && sides[0].active && sides[0].tracker == side.tracker &&
-                sides[0].key == side.key && appended[0];
-            if (!side.seen && !priorSameKey) {
-                simulated[k] |= bit; appended[k] = true; ++expectedCount[k];
-                Bump(PredictedTrackerAppends);
-                if (k == 0 && sides[1].active && sides[1].tracker == side.tracker) {
-                    expectedCount[1] = expectedCount[0];
-                    if (sides[1].word == side.word) simulated[1] = simulated[0];
-                }
-            }
-        }
-        for (U k = 0; k < 2; ++k) {
-            Side& side = sides[k];
-            if (!side.active) continue;
-            bool shared = sides[0].active && sides[1].active && sides[0].tracker == sides[1].tracker;
-            U finalCount = shared ? expectedCount[1] : expectedCount[k];
-            U finalWord = (shared && sides[0].word == sides[1].word) ? simulated[1] : simulated[k];
-            if (L<U>(side.word, 0) != finalWord || L<U>(side.tracker, 0x2024 + 8) != finalCount) miss |= MissTracker;
-            if (appended[k]) {
-                U data = L<U>(side.tracker, 0x2024 + 0xc);
-                U position = (shared && k == 0 && appended[1]) ? finalCount - 2 : finalCount - 1;
-                if (L<uint16_t>(data, position * 2) != static_cast<uint16_t>(side.key)) miss |= MissTracker;
-            }
-            bool distance = (k == 0 ? (p.flags & FlagDistR) : (p.flags & FlagDistS)) != 0;
-            bool pairEvent = diff && appended[k] && distance;
-            B fiveEc = L<B>(side.a, 0x5ec);
-            if (pairEvent ? fiveEc != 1 : fiveEc != side.fiveEc) miss |= MissPair;
-            if (!shared) {
-                U pairs = L<U>(side.tracker, 8), data = L<U>(side.tracker, 0xc);
-                if (!pairEvent) { if (pairs != side.pairs) miss |= MissPair; }
-                else if (side.slot != 0xffffffffu) {
-                    if (pairs != side.pairs || L<U>(data, side.slot * 12 + 4) != side.slotCount + 1) miss |= MissPair;
-                } else if (pairs != side.pairs + 1 || L<U>(data, side.pairs * 12) != side.unit ||
-                           L<U>(data, side.pairs * 12 + 4) != 1 || L<U>(data, side.pairs * 12 + 8) != 0) miss |= MissPair;
-            }
-        }
-        B after13R = L<B>(r, 0x13c), after13S = L<B>(s, 0x13c);
-        U avoidCount = L<U>(st.avoid, 0x14), avoided = avoidCount - avoidQueued;
-        if (p.kind == KindPort) {
-            if (before13R) Bump(Unobservable13C);
-            else if ((after13R == 1) != ((p.flags & FlagWriteR) != 0) || after13R > 1) miss |= MissWriteR;
-            if (before13S) Bump(Unobservable13C);
-            else if ((after13S == 1) != ((p.flags & FlagWriteS) != 0) || after13S > 1) miss |= MissWriteS;
-            U expected = (p.flags & FlagAvoid) ? 1u : 0u;
-            if (avoided != expected) miss |= MissAvoid;
-            else if (expected) {
-                U entry = L<U>(L<U>(st.avoid, 0x18), (avoidCount - 1) * 4);
-                if (L<U>(entry, 0) != r || L<U>(entry, 4) != s) miss |= MissAvoid;
-            }
-        } else {
-            if ((!before13R && after13R) || (!before13S && after13S)) Bump(OwnerWrites13C);
-            Bump(OwnerAvoidCalls, avoided);
-            if (st.combat) Bump(CombatQueueAppends, L<U>(st.combat, 0x14) - combatQueued);
-        }
-        Bump(AvoidCalls, avoided);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { miss |= MissTracker; }
-    if (miss) {
-        if (miss & MissWriteR) Bump(MismatchWriteR);
-        if (miss & MissWriteS) Bump(MismatchWriteS);
-        if (miss & MissAvoid) Bump(MismatchAvoid);
-        if (miss & MissTracker) Bump(MismatchTracker);
-        if (miss & MissPair) Bump(MismatchContactPair);
-        Mismatch(index, miss, r, s);
-    }
-    return true;
-}
 namespace {
 void PublishTail(const Stage& st, const Plan& p, void* rp, void* sp,U& native_callbacks) {
     if (p.flags & FlagWriteR) static_cast<volatile B*>(rp)[0x13c] = 1;
@@ -961,190 +748,22 @@ void PublishTail(const Stage& st, const Plan& p, void* rp, void* sp,U& native_ca
         using Slot = U (__thiscall*)(void*, void*, void*);
         ++native_callbacks;
         reinterpret_cast<Slot>(L<U>(L<U>(st.avoid, 0), 0x14))(reinterpret_cast<void*>(st.avoid), rp, sp);
-        if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
     }
 }
 bool PublishPlan(const Stage& st, const Plan& p, void* rp, void* sp, bool trackers,U& native_callbacks) {
     __try {
         if (trackers && p.trackerR && (p.flags & FlagSUnit)) {
             if (Track(p.trackerR, p.keyS,native_callbacks)) Bump(TrackerReplays);
-            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
         }
         if (trackers && p.trackerS && (p.flags & FlagRUnit)) {
             if (Track(p.trackerS, p.keyR,native_callbacks)) Bump(TrackerReplays);
-            if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
         }
         PublishTail(st,p,rp,sp,native_callbacks);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (st.ownedArithmetic) kntwr_battle::EstablishBattleFp();
         Bump(ReplayFaults); return false;
     }
     Bump(Replays);
     return true;
-}
-U OwnerObject(const Stage& st,U slot, U self) {
-    using Get = U (__thiscall*)(void*);
-    ++*st.replayNativeCallbacks;
-    const U value = reinterpret_cast<Get>(slot)(reinterpret_cast<void*>(self));
-    kntwr_battle::EstablishBattleFp();
-    return value;
-}
-bool RelationshipFallback(const Stage& st,U r) {
-    const U owner = OwnerObject(st,L<U>(L<U>(r, 0), 0x9c), r);
-    if (!owner) return false;
-    const U count = L<U>(owner, 0x66c), items = L<U>(owner, 0x670);
-    for (U i = 0; i < count; ++i) if (L<B>(L<U>(items, i * 4), 0xec) == 1) return false;
-    return true;
-}
-// 0x62F750: unit membership and slot/owner virtuals are ordered capabilities. All
-// direction/projection/oriented-radius decisions stay on the selected SSE2 backend.
-bool OwnedRelationship(const Stage& st, U r, U s) {
-    const U unit = L<U>(r, 0x1f0);
-    if (!unit) return RelationshipFallback(st,r);
-    using Membership = B (__thiscall*)(void*, void*, void*);
-    ++*st.replayNativeCallbacks;
-    const U member = reinterpret_cast<Membership>(Va(0x535af0))(reinterpret_cast<void*>(unit + 0xa80),
-        reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
-    kntwr_battle::EstablishBattleFp();
-    if (member != 1) return RelationshipFallback(st,r);
-    const float rx = L<float>(r, 0x48), rz = L<float>(r, 0x50);
-    const float sx = L<float>(s, 0x48), sz = L<float>(s, 0x50);
-    float vx, vz, reach;
-    U slot = 0;
-    if (L<B>(r, 0x35b) == 1 && L<B>(r, 0x2e4) == 0) {
-        const U node = OwnerObject(st,Va(0x7ff390), r + 0x2cc);
-        slot = OwnerObject(st,L<U>(L<U>(node, 0), 0x3c), node);
-        if (!slot) slot = OwnerObject(st,L<U>(L<U>(node, 0), 0x40), node);
-    }
-    if (slot) {
-        const port::XZ q = port::SlotPosition(slot);
-        vx = Sub(q.x, rx); vz = Sub(q.z, rz); reach = L<float>(slot, 0x20);
-    } else if (!L<B>(r, 0x117)) {
-        const port::XZ q = port::SlotPosition(r + 0x160);
-        vx = Sub(q.x, rx); vz = Sub(q.z, rz); reach = L<float>(r, 0x148);
-    } else {
-        if (!port::Gate(r)) return RelationshipFallback(st,r);
-        const U heading = L<uint16_t>(r, 0x64);
-        vx = L<float>(Va(0x176cff8), heading * 8); vz = L<float>(Va(0x176cffc), heading * 8);
-        reach = L<float>(r, 0x148);
-    }
-    bool supported = true;
-    if (StubResult(st, L<U>(L<U>(r, 0), 0xf0), r, supported) == 1 &&
-        StubResult(st, L<U>(L<U>(s, 0), 0xf0), s, supported) == 0) return true;
-    float svx = L<float>(Va(0x14d0848), 0), svz = L<float>(Va(0x14d084c), 0), sreach = 0;
-    bool sgate = false;
-    if (!L<B>(s, 0x117)) {
-        sgate = true;
-        const port::XZ q = port::SlotPosition(s + 0x160);
-        svx = Sub(q.x, sx); svz = Sub(q.z, sz); sreach = L<float>(s, 0x148);
-    } else if (port::Gate(s)) {
-        sgate = true;
-        const U heading = L<uint16_t>(s, 0x64);
-        svx = L<float>(Va(0x176cff8), heading * 8); svz = L<float>(Va(0x176cffc), heading * 8);
-        sreach = L<float>(s, 0x148);
-    }
-    const float dx = Sub(rx, sx), dz = Sub(rz, sz);
-    if (!Greater(Add(Mul(vx, dx), Mul(vz, dz)), 0) &&
-        StubResult(st, L<U>(L<U>(r, 0), 0xf0), r, supported) != 1) {
-        // The native projection is onto the forward ray, not a clamped segment.
-        const float qx = Sub(Add(rx, vx), rx), qz = Sub(Add(rz, vz), rz);
-        const float length = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(Add(Mul(qx, qx), Mul(qz, qz)))));
-        float t = 0;
-        if (Greater(length, 0)) {
-            const float inverse = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(st.one), _mm_set_ss(length)));
-            t = Add(Mul(Mul(inverse, qx), Mul(inverse, Sub(sx, rx))),
-                    Mul(Mul(inverse, qz), Mul(inverse, Sub(sz, rz))));
-            if (Greater(0, t)) t = 0;
-        }
-        const float ax = Sub(sx, Add(rx, Mul(t, qx))), az = Sub(sz, Add(rz, Mul(t, qz)));
-        const float rr = L<float>(r, 0x58), rs = L<float>(s, 0x58), sum = Add(rr, rs);
-        float threshold = Mul(sum, sum);
-        const U shapeR = L<U>(r, 0x60), shapeS = L<U>(s, 0x60);
-        if (shapeR || shapeS) {
-            const U angle = OwnedAngle(ax, az);
-            // 62FBA4 stores the quantized angle in [esp+2c]; 62FC15 subtracts that
-            // same value for R's shape (index zero). Preserve this native quirk.
-            ShapeThresholdAngle(L<uint16_t>(Va(0x14d0650), 0), threshold, shapeR, shapeS,
-                angle, rr, rs, angle, L<uint16_t>(s, 0x64));
-        }
-        if (!Greater(Add(Mul(ax, ax), Mul(az, az)), threshold)) return RelationshipFallback(st,r);
-    }
-    if (!sgate || GreaterEqual(0, Add(Mul(svx, dx), Mul(svz, dz))) || GreaterEqual(reach, sreach)) return true;
-    return RelationshipFallback(st,r);
-}
-bool RebindOwnedStage(Stage& live, U model) {
-    if (!model) return false;
-    live.model = model; live.avoid = L<U>(model, 0xcc); live.combat = L<U>(model, 0xc8);
-    if (!live.avoid) return false;
-    live.avoidBits = L<U>(live.avoid, 0x90);
-    if (!live.avoidBits || !L<U>(live.avoid, 0) || !L<U>(L<U>(live.avoid, 0), 0x14)) return false;
-    live.avoidSerialCap = ResidentAddress(live.avoidBits) || EnlargedBitset(live.avoidBits,live.replayNativeCallbacks)
-        ? kAvoidSerialCap : kStockAvoidSerialCap;
-    const U manager = L<U>(model, 0xb0);
-    return !manager || L<U>(manager, 0x1f0) <= kAvoidSerialCap;
-}
-// Only Replay grants virtual execution. Worker Predict merely identifies an owner continuation.
-// Rebind/replan before any tracker/agent/queue effect; never switch to the old contact algorithm.
-bool ReplayOwnedContinuation(const Stage& entry, U r, U s, Original original, void* context,U& native_callbacks) {
-    __try {
-        if (L<U>(L<U>(s, 0), 0x44) != entry.thunk44 || L<U>(L<U>(r, 0), 0x40) != entry.callback40) {
-            if (ResidentAddress(entry.avoidBits) &&
-                !ResidentBinding(entry.avoidBits, entry.model, entry.avoid, entry.combat)) return false;
-            Bump(OwnerCallbacks);
-            ++native_callbacks;
-            const bool ok = original(context, reinterpret_cast<void*>(s), reinterpret_cast<void*>(r));
-            kntwr_battle::EstablishBattleFp();
-            return ok;
-        }
-        Stage live = entry;
-        live.replayNativeCallbacks = &native_callbacks;
-        if (ResidentAddress(entry.avoidBits)) {
-            // A continuation may replan against changed bits, never against a new slot or model.
-            if (!ContactSerialsFit(live, r, s, nullptr, &native_callbacks) ||
-                !L<U>(live.avoid, 0) || !L<U>(L<U>(live.avoid, 0), 0x14)) return false;
-        } else if (!RebindOwnedStage(live, L<U>(L<U>(r, 0x28), 8)) ||
-            !ContactSerialsFit(live, r, s, nullptr, &native_callbacks)) return false;
-        live.ownerCapabilities = true;
-        const bool different = L<U>(r, 0x44) != L<U>(s, 0x44);
-        if (different && !live.combat) return false;
-        Plan fresh{};
-        if (!different) {
-            // Trackers precede opaque predicate virtuals in 0x64CAD0.
-            U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
-            if (tr && L<U>(s, 0x1f0)) { if (Track(tr + 0x74c, L<U>(s, 0x2c),native_callbacks)) Bump(TrackerReplays); kntwr_battle::EstablishBattleFp(); }
-            if (ts && L<U>(r, 0x1f0)) { if (Track(ts + 0x74c, L<U>(r, 0x2c),native_callbacks)) Bump(TrackerReplays); kntwr_battle::EstablishBattleFp(); }
-        } else {
-            // Ordered tracker/unit-pair append and shared combat-witness capabilities.
-            using Tracker = void (__thiscall*)(void*, void*, void*);
-            U tr = L<U>(r, 0x388), ts = L<U>(s, 0x388);
-            if (tr) { ++native_callbacks; reinterpret_cast<Tracker>(Va(0x52edb0))(reinterpret_cast<void*>(tr + 0x74c), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s)); kntwr_battle::EstablishBattleFp(); }
-            if (ts) { ++native_callbacks; reinterpret_cast<Tracker>(Va(0x52edb0))(reinterpret_cast<void*>(ts + 0x74c), reinterpret_cast<void*>(s), reinterpret_cast<void*>(r)); kntwr_battle::EstablishBattleFp(); }
-            using Witness = B (__thiscall*)(void*, void*, void*);
-            ++native_callbacks;
-            const U combat = reinterpret_cast<Witness>(Va(0x664100))(reinterpret_cast<void*>(live.combat), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
-            kntwr_battle::EstablishBattleFp();
-            if (combat == 1) {
-                using Queue = void (__thiscall*)(void*, void*, void*);
-                ++native_callbacks;
-                reinterpret_cast<Queue>(Va(0x629240))(reinterpret_cast<void*>(live.combat), reinterpret_cast<void*>(r), reinterpret_cast<void*>(s));
-                kntwr_battle::EstablishBattleFp(); Bump(Replays); return true;
-            }
-            bool supported = true;
-            bool sameArm = StubResult(live, L<U>(L<U>(r, 0), 0xec), r, supported) == 1 ||
-                StubResult(live, L<U>(L<U>(s, 0), 0xec), s, supported) == 1 ||
-                StubResult(live, L<U>(L<U>(r, 0), 0xe8), r, supported) == 1 ||
-                StubResult(live, L<U>(L<U>(s, 0), 0xe8), s, supported) == 1;
-            if (!sameArm) {
-                sameArm = OwnedRelationship(live, r, s) || OwnedRelationship(live, s, r);
-            }
-            if (!sameArm) { Bump(Replays); return true; }
-        }
-        PredictDecisions(live, fresh, r, s, 0);
-        if (fresh.kind != KindPort) return false;
-        return PublishPlan(live, fresh, reinterpret_cast<void*>(r), reinterpret_cast<void*>(s), false,native_callbacks);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        kntwr_battle::EstablishBattleFp(); Bump(ReplayFaults); return false;
-    }
 }
 }
 bool BindTracker(Tracker& t, U address, bool full) {
@@ -1178,12 +797,12 @@ static bool AvailabilityMatches(const Stage& st, const Plan& p, U sr, U ss, U ca
         ManagerBit(bits, ss, cap) == ((p.flags & FlagBitS) ? 1u : 0u);
 }
 bool CanValidateOnWorkers(const Stage& st) {
-    return !st.ownedArithmetic && (st.avoidSerialCap == kStockAvoidSerialCap || ResidentAddress(st.avoidBits));
+    return st.avoidSerialCap == kStockAvoidSerialCap || ResidentAddress(st.avoidBits);
 }
 bool CanBatch(const Stage& st, const Plan& p, void* rp, void* sp) {
-    if (p.kind != KindPort || st.ownedArithmetic) return false;
+    if (p.kind != KindPort) return false;
     const U r = reinterpret_cast<U>(rp), s = reinterpret_cast<U>(sp);
-    if (!ContactSerialsFit(st, r, s, &p)) return false;
+    if (!ContactSerialsFit(st, r, s, p)) return false;
     // The pinned 629140 -> 629240 queue only reads availability. Any other
     // callback, including stale-plan recovery, must see the drained prefix.
     __try {
@@ -1197,7 +816,7 @@ bool CanBatch(const Stage& st, const Plan& p, void* rp, void* sp) {
 void PredictEnemyArm(const Stage& st, Plan& p, void* rp, void* sp) {
     __try {
         const U r=reinterpret_cast<U>(rp),s=reinterpret_cast<U>(sp);
-        if (st.ownedArithmetic || !st.combat || L<U>(L<U>(r,0),0xec)!=st.stubTrue ||
+        if (!st.combat || L<U>(L<U>(r,0),0xec)!=st.stubTrue ||
             L<U>(st.model,0xc8)!=st.combat || L<U>(st.model,0xcc)!=st.avoid ||
             L<U>(Va(0x664100),0)!=0x8b575653 || L<U>(st.combat,0x90)!=st.avoidBits ||
             !L<U>(st.combat,4) || L<U>(L<U>(st.combat,4),8)!=st.model) return;
@@ -1354,24 +973,16 @@ bool ApplyEffects(const Stage& st,const EffectRow* rows,const EffectRun* runs,co
 }
 bool Replay(const Stage& st, const Plan& p, void* rp, void* sp, Original original, void* context,U& native_callbacks) {
     native_callbacks = 0;
-    if (st.ownedArithmetic && (st.callback40 != Va(0x64cad0) || st.thunk44 != Va(0x64cc70))) return false;
     U r = static_cast<U>(reinterpret_cast<uintptr_t>(rp)), s = static_cast<U>(reinterpret_cast<uintptr_t>(sp));
-    if (st.ownedArithmetic && p.kind != KindPort) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
-    if (st.ownedArithmetic && !ResidentAddress(st.avoidBits) && (L<U>(L<U>(r, 0x28), 8) != st.model ||
-        L<U>(st.model, 0xcc) != st.avoid || L<U>(st.model, 0xc8) != st.combat))
-        return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
     if (p.kind == KindSerialOutOfBounds) return false;
-    if (!ContactSerialsFit(st, r, s, &p, &native_callbacks)) return false;
+    if (!ContactSerialsFit(st, r, s, p, &native_callbacks)) return false;
     if (p.kind != KindPort) { Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp); }
-    // Only the unselected legacy path may reuse the old body for a stale plan.
-    // Selected replay rebinds/replans before effects; no out-of-contract native write is permitted.
     if (p.flags & FlagUsedAvail) {
         U cap = st.avoidSerialCap ? st.avoidSerialCap : kStockAvoidSerialCap;
         U sr = L<U>(r, 0x2c), ss = L<U>(s, 0x2c);
         if (sr >= cap || ss >= cap) return false;
         if (!AvailabilityMatches(st, p, sr, ss, cap)) {
             Bump(ReplayRevalidated);
-            if (st.ownedArithmetic) return ReplayOwnedContinuation(st, r, s, original, context,native_callbacks);
             Bump(OwnerCallbacks); ++native_callbacks; return original(context, sp, rp);
         }
     }

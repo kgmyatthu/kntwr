@@ -106,20 +106,18 @@ int main() {
     s.site_hits[40] = 1; s.site_us[40] = 4; // stock synchronous AI route family
     s.enabled_mask |= KNTWR_BRAIN;
     s.site_hits[46] = 1; s.site_us[46] = 5; // BRAIN family
-    s.collision_census = 1;
-    s.site_hits[106] = 1; s.site_us[106] = 6; // collision-census family
     n = kntwr_timer_encode_data_v9(&s, frame, sizeof frame);
     r = row(frame, n, 40);
     assert(u64(r + 24) == 1 && u64(r + 32) == 4 && u32(r + 16) == 2);
     r = row(frame, n, 46);
     assert(u64(r + 24) == 1 && u64(r + 32) == 5 && u32(r + 16) == 3);
     r = row(frame, n, 106);
-    assert(u64(r + 24) == 1 && u64(r + 32) == 6 && u32(r + 16) == 4);
+    assert(u32(r + 4) == 0 && u32(r + 8) == 0 && u32(r + 16) == 0); // reserved
 
     // Explicit loss is distinct from a completed zero-duration measurement.
-    s.site_lost[106] = 2;
+    s.site_lost[46] = 2;
     n = kntwr_timer_encode_data_v9(&s, frame, sizeof frame);
-    r = row(frame, n, 106);
+    r = row(frame, n, 46);
     assert(u64(r + 40) == 2 && (u32(r + 12) & KNTWR_TIMER_QUALITY_PARTIAL));
 
     // Phase/body rows are explicit and retain hit counts; disabled routes remain rows, not omissions.

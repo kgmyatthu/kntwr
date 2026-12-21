@@ -64,7 +64,7 @@ void Loop(U obs, U list, U controller, U memoWord, bool& saved, U& original, U& 
         if (!Claimable(row)) continue;
         const bool tails = Tails(row);
         bool mask = false;
-        if (mode == ModeOnce && tails && LaterTail(list, i + 1)) {
+        if (tails && LaterTail(list, i + 1)) {
             const U last = saved ? original : ReadU(memoWord);
             U tick, stateObject;
             const bool latched = *reinterpret_cast<const volatile unsigned char*>(static_cast<uintptr_t>(controller + 0x75D)) != 0; // byte, as 0x826EF4 tests it

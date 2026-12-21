@@ -24,7 +24,6 @@ using Ctor = U(__fastcall*)(U, U, U, U, U, U, U, U, U, U);
 using Attach = void(__fastcall*)(U, U, U);
 
 Targets target;
-bool widenRadius;
 U patchedBytes;
 
 inline U Rd(U address) { return *reinterpret_cast<const volatile U*>(static_cast<uintptr_t>(address)); }
@@ -94,11 +93,6 @@ void GateImpl(U unit, U ctorArg, U* serialSlot) {
     if (!Rd(mount + kMountRiders)) Bump(WAttachFailures);
     PushBack(t, unit + kUnitEquipVec, mount);
     PushBack(t, unit + kUnitMemberVec, mount);
-    if (widenRadius) {  // MAXSS xmm0 = [mount+0x58], [unit+0x2EC]: the second operand wins ties and NaNs
-        const float mine = *reinterpret_cast<const volatile float*>(static_cast<uintptr_t>(mount + kMountRadius));
-        const float current = *reinterpret_cast<const volatile float*>(static_cast<uintptr_t>(unit + kUnitRadius));
-        *reinterpret_cast<volatile float*>(static_cast<uintptr_t>(unit + kUnitRadius)) = mine > current ? mine : current;
-    }
     Bump(WMountsCreated);
 }
 } // namespace
@@ -106,12 +100,11 @@ void GateImpl(U unit, U ctorArg, U* serialSlot) {
 void ResetRow() {
     for (U i = 0; i < kWords; ++i) words[i] = 0;
 }
-void Configure(bool widen, const Targets& targets) {
+void Configure(const Targets& targets) {
     ResetRow();
     target = targets;
-    widenRadius = widen;
     words[WVersion] = kVersion;
-    words[WFlags] = 1u | (widen ? 2u : 0u);
+    words[WFlags] = 1u;
 }
 void Snapshot(volatile U* out) {
     for (U i = 0; i < kWords; ++i) out[i] = words[i];

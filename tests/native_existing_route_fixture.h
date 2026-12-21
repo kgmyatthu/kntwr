@@ -1,24 +1,315 @@
 #pragma once
-#define main static unused_hot_step_oracle_main
-#include "native_brain_hot_step_oracle.cpp"
-#undef main
+#define NOMINMAX
+#include "support/native_image_relocation.h"
+#include <bcrypt.h>
+#include <xmmintrin.h>
 #include <algorithm>
+#include <cstdlib>
 #include <new>
+#include <array>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <vector>
 
+#pragma comment(lib, "bcrypt.lib")
+
+extern "C" DWORD _tls_index;
 
 namespace {
-struct Shared : World {
+
+using U = uint32_t;
+using B = uint8_t;
+using W16 = uint16_t;
+
+static B* image = nullptr;
+static uintptr_t delta = 0;
+
+inline void* At(U va) {
+    return image + (va - 0x400000);
+}
+
+inline U A(const void* ptr) {
+    return static_cast<U>(reinterpret_cast<uintptr_t>(ptr));
+}
+
+template <typename T>
+inline T Get(const void* base, size_t offset) {
+    T val{};
+    std::memcpy(&val, static_cast<const B*>(base) + offset, sizeof(T));
+    return val;
+}
+
+template <typename T>
+inline void Put(void* base, size_t offset, const T& val) {
+    std::memcpy(static_cast<B*>(base) + offset, &val, sizeof(T));
+}
+
+struct FpState {
+    W16 x87_cw;
+    W16 x87_sw;
+    B x87_tag;
+    U mxcsr;
+};
+
+inline FpState CaptureFp() {
+    alignas(16) B snapshot[512];
+    __asm {
+        lea eax, snapshot
+        fxsave [eax]
+    }
+    FpState s{};
+    s.x87_cw = Get<W16>(snapshot, 0);
+    s.x87_sw = Get<W16>(snapshot, 2);
+    s.x87_tag = snapshot[4];
+    s.mxcsr = Get<U>(snapshot, 24);
+    return s;
+}
+
+inline void ResetFp() {
+    __asm {
+        fninit
+        push 0x27F
+        fldcw [esp]
+        add esp, 4
+    }
+    _mm_setcsr(0x1F80);
+}
+
+inline void CompareFp(const FpState& expected, const FpState& actual, const char* label) {
+    if (expected.x87_cw != actual.x87_cw || expected.x87_sw != actual.x87_sw ||
+        expected.x87_tag != actual.x87_tag || expected.mxcsr != actual.mxcsr) {
+        std::cerr << "[FAIL] FP mismatch in " << label
+                  << ": CW exp=0x" << std::hex << expected.x87_cw
+                  << " act=0x" << actual.x87_cw
+                  << " SW exp=0x" << expected.x87_sw << " act=0x" << actual.x87_sw
+                  << " TAG exp=0x" << static_cast<U>(expected.x87_tag)
+                  << " act=0x" << static_cast<U>(actual.x87_tag)
+                  << " MXCSR exp=0x" << expected.mxcsr
+                  << " act=0x" << actual.mxcsr << std::dec << "\n";
+        std::exit(1);
+    }
+}
+
+void CompareBytes(const void* exp, const void* act, size_t size, const char* label) {
+    const B* e = static_cast<const B*>(exp);
+    const B* a = static_cast<const B*>(act);
+    for (size_t i = 0; i < size; ++i) {
+        if (e[i] != a[i]) {
+            std::cerr << "[FAIL] Mismatch in " << label << " at offset 0x"
+                      << std::hex << i << ": expected 0x" << static_cast<int>(e[i])
+                      << " actual 0x" << static_cast<int>(a[i]) << std::dec << "\n";
+            std::exit(1);
+        }
+    }
+}
+
+void Map(const char* path, const char* expectedImage = "44880ec1770f600163a336eec83b4366901484c5cceec83dc326e2932f02a054") {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        std::cerr << "[FAIL] Failed to open image at " << path << "\n";
+        std::exit(1);
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::rewind(f);
+    if (size <= 0 || size > 256 * 1024 * 1024) {
+        std::cerr << "[FAIL] Invalid image file size\n";
+        std::exit(1);
+    }
+    std::vector<B> bytes(static_cast<size_t>(size));
+    if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+        std::cerr << "[FAIL] Failed to read complete image\n";
+        std::exit(1);
+    }
+    std::fclose(f);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+        std::cerr << "[FAIL] BCryptOpenAlgorithmProvider failed\n";
+        std::exit(1);
+    }
+
+    B imageHash[32];
+    if (BCryptHash(alg, nullptr, 0, bytes.data(), static_cast<ULONG>(bytes.size()), imageHash, 32) != 0) {
+        std::cerr << "[FAIL] BCryptHash failed for image\n";
+        std::exit(1);
+    }
+
+    char hex[65];
+    for (U i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", imageHash[i]);
+    if (std::strcmp(hex, expectedImage) != 0) {
+        std::cerr << "[FAIL] Unsupported oracle image SHA-256: " << hex << "\n";
+        std::exit(1);
+    }
+
+    // Verify raw un-relocated 2236-byte target step span from .text section (raw offset 0x26C200)
+    BCRYPT_HASH_HANDLE stepHash = nullptr;
+    if (BCryptCreateHash(alg, &stepHash, nullptr, 0, nullptr, 0, 0) != 0) {
+        std::cerr << "[FAIL] BCryptCreateHash failed\n";
+        std::exit(1);
+    }
+    if (BCryptHashData(stepHash, const_cast<UCHAR*>(bytes.data() + 0x26C200), 2236, 0) != 0) {
+        std::cerr << "[FAIL] BCryptHashData failed for step span\n";
+        std::exit(1);
+    }
+    B stepDigest[32];
+    if (BCryptFinishHash(stepHash, stepDigest, sizeof(stepDigest), 0) != 0) {
+        std::cerr << "[FAIL] BCryptFinishHash failed for step span\n";
+        std::exit(1);
+    }
+    BCryptDestroyHash(stepHash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    const B expectedStepHash[32] = {
+        0x84, 0xa2, 0x91, 0x21, 0x80, 0x8e, 0xfb, 0x0c,
+        0x35, 0x87, 0xe9, 0x3d, 0x22, 0x2b, 0x15, 0x5f,
+        0x81, 0x3d, 0x12, 0xac, 0x81, 0x67, 0x43, 0x73,
+        0xc9, 0x36, 0xc8, 0xa5, 0xda, 0x08, 0xf8, 0xf8
+    };
+
+    if (std::memcmp(stepDigest, expectedStepHash, sizeof(stepDigest)) != 0) {
+        std::cerr << "[FAIL] 0x66CE00 un-relocated 2236-byte span SHA-256 does not match authority\n";
+        std::exit(1);
+    }
+    std::cout << "[PASS] 0x66CE00 2236-byte raw span pinned against stock SHA-256 authority\n";
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(bytes.data());
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(bytes.data() + dos->e_lfanew);
+    if (nt->OptionalHeader.ImageBase != 0x400000) {
+        std::cerr << "[FAIL] Expected image base 0x400000\n";
+        std::exit(1);
+    }
+
+    image = static_cast<B*>(VirtualAlloc(nullptr, nt->OptionalHeader.SizeOfImage,
+                                         MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!image) {
+        std::cerr << "[FAIL] VirtualAlloc failed for image\n";
+        std::exit(1);
+    }
+    delta = A(image) - 0x400000;
+
+    std::memcpy(image, bytes.data(), nt->OptionalHeader.SizeOfHeaders);
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (U i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        std::memcpy(image + sections[i].VirtualAddress, bytes.data() + sections[i].PointerToRawData,
+                    (std::min)(sections[i].SizeOfRawData, sections[i].Misc.VirtualSize));
+    }
+
+    if (!RelocateNativeImage(image, nt->OptionalHeader.SizeOfImage,
+                             reinterpret_cast<IMAGE_NT_HEADERS32*>(image + dos->e_lfanew), delta)) {
+        std::cerr << "[FAIL] RelocateNativeImage failed\n";
+        std::exit(1);
+    }
+
+    Put(At(0x1841BB8), 0, static_cast<U>(_tls_index));
+}
+
+struct Shared {
+    std::array<B, 0x28200> root{};
+    std::array<B, 0x2C> environment{};
+    std::array<B, 0x1000> model{};
+    std::array<B, 0x100> terrain{};
+    float terrainData[32]{};
+    std::array<B, 0x40> query{};
+    std::array<B, 0x40> collisionGrid{};
+    std::array<B, 0x54> emptyRegions{};
+    std::array<B, 0x10> boundsOwner{};
+    std::array<B, 0x84> boundsBuffer{};
+    std::array<B, 0x2800> manager{};
+    std::array<B, 0x100> state{};
+    std::array<B, 0x100> stateTable{};
+    std::array<B, 0x100> stateEntry{};
+    std::array<B, 0x100> animationOwner{};
+    std::array<B, 0x1000> animation{};
+    std::array<B, 0x1000> warmStats{};
+    std::array<B, 0x1000> warmClasses{};
+    std::array<U, 1> warmClassPointers{};
+    std::array<B, 0x24> warmClassRow{};
+    std::array<B, 0x1000> group{};
+    std::array<B, 0x600> followerData{};
+    std::array<B, 0x40> followerObject{};
+    std::array<U, 0x20> followerVt{};
+    std::array<B, 0x100> clip{};
+    std::array<B, 0x100> clipData{};
+    std::array<std::array<B, 0x18>, 2> motionKeys{};
+    std::array<U, 2> motionKeyPointers{};
     B grid[0x50]{}, field[0x28]{}, surface[0x20]{}, stats[0x100]{}, modifier[0x14]{};
     B speed[0x24]{}, subject[0x8C]{}, db[0x30]{}, rows[0x840]{}, slot[8]{};
     U surfaces[25]{}, cells[256]{}, slots[0x360]{}, animations[5]{};
     float samples[512]{};
 
     Shared() {
-        // Never call InitFixture (VirtualA8/E8/EC/F0/108/1A8 hooks). Remove World's
-        // FollowerResult, HolderVirtual18, VirtualKind, MountedF0 and dummy node methods.
-        followerVt.fill(0); holderVt.fill(0); relatedVt.fill(0); mountedVt.fill(0); nodeMethods.fill(0);
-        Put(followerData.data(), 0x460, 0u);
-        Put(environment.data(), 0x28, 0u); // Positive Y selects the finalizer's new 19C, not constant 0C.
+        Put(root.data(), 0x08, A(model.data()));
+        Put(root.data(), 0x2804C, A(animationOwner.data()));
+        Put(root.data(), 0x281AC, A(environment.data()));
+
+        Put(model.data(), 0x00, A(root.data()));
+        Put(model.data(), 0x58, 100);
+        Put(model.data(), 0x64, A(terrain.data()));
+        Put(model.data(), 0xB0, A(manager.data()));
+        Put(model.data(), 0xB4, A(query.data()));
+        Put(model.data(), 0xB8, A(collisionGrid.data()));
+        Put(collisionGrid.data(), 0x38, A(boundsOwner.data()));
+        Put(collisionGrid.data(), 0x3C, A(emptyRegions.data()));
+        Put(boundsOwner.data(), 0x08, A(boundsBuffer.data()));
+        Put(boundsBuffer.data(), 0x74, 1000.0f);
+        Put(boundsBuffer.data(), 0x78, 1000.0f);
+        Put(boundsBuffer.data(), 0x7C, 1001.0f);
+        Put(boundsBuffer.data(), 0x80, 1001.0f);
+
+        Put(terrain.data(), 0x00, A(terrainData));
+        Put(terrain.data(), 0x08, static_cast<U>(1));
+        Put(terrain.data(), 0x10, static_cast<U>(1));
+        Put(terrain.data(), 0x14, static_cast<U>(1));
+        Put(terrain.data(), 0x1C, 1.0f);
+        Put(terrain.data(), 0x20, 1.0f);
+        Put(terrain.data(), 0x24, 1.0f);
+
+        Put(query.data(), 0x00, A(root.data()));
+
+        Put(manager.data(), 0x198, A(state.data()));
+        Put(state.data(), 0x10, A(stateTable.data()));
+        Put(stateTable.data(), 0x00, A(stateEntry.data()));
+        Put(stateEntry.data(), 0x10, 1);
+
+        Put(animationOwner.data(), 0x10, A(animation.data()));
+        Put(animation.data(), 0x6C0, A(warmStats.data()));
+        Put(animation.data(), 0x2C0, A(warmClasses.data()));
+        Put(warmClasses.data(), 0x0C, static_cast<U>(warmClassPointers.size()));
+        Put(warmClasses.data(), 0x10, A(warmClassPointers.data()));
+        warmClassPointers[0] = A(warmClassRow.data());
+        Put(warmClassRow.data(), 0x20, static_cast<U>(3));
+
+        for (size_t i = 0; i < warmStats.size(); i += 4) Put(warmStats.data(), i, 4);
+        Put(warmStats.data(), 0x850 + 0x5C, 0);
+        Put(warmStats.data(), 0xA90 + 0x5C, 100000);
+
+        Put(group.data(), 0xC00, A(root.data()));
+        Put(group.data(), 0x14, A(root.data()));
+        Put(group.data(), 0xADC, A(followerData.data()));
+        Put(followerData.data(), 0x420, A(followerObject.data()));
+        Put(followerObject.data(), 0, A(followerVt.data()));
+
+        Put(clip.data(), 0x44, A(clipData.data()));
+        Put(clip.data(), 0x50, 100);
+
+        Put(clipData.data(), 0x48, 1.0f);
+        Put(clipData.data(), 0x88, static_cast<U>(2));
+        Put(clipData.data(), 0x8C, A(motionKeyPointers.data()));
+        for (U i = 0; i != 2; ++i) {
+            motionKeyPointers[i] = A(motionKeys[i].data());
+            Put(motionKeys[i].data(), 0x0C, 1.0f + 2.0f * i);
+            Put(motionKeys[i].data(), 0x10, 0.0f);
+            Put(motionKeys[i].data(), 0x14, 2.0f + 2.0f * i);
+        }
+        Put(clipData.data(), 0x4C, 0.5f);
+
         Put(group.data(), 0x2C, A(stats)); Put<B>(group.data(), 0xDA4, 1);
         Put(stats, 0xE4, A(modifier)); Put(modifier, 0x10, 1.0f);
         Put(speed, 0x20, 2.5f); Put(subject, 0x88, 73u);

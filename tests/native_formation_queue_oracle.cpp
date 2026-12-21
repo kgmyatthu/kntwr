@@ -1,13 +1,11 @@
 // Differential oracle for the 0x581E80 command-queue port (src/army/native_formation_queue.*).
 // Executes the untouched pinned image's 0x581E80 (and its erase 0x56D990) against controlled queue fixtures, then replays the
-// identical fixture through kntwr_formation_queue::Run with the probe off (null), with the probe on (no route), with the private route
-// accepted / refused / absent from the table, and with a call-through erase.
+// identical fixture through kntwr_formation_queue::Run with the probe off and on, and with a call-through erase.
 // Commands, their [vtbl+4]/[vtbl+8] callbacks and their deleting destructors are controlled inputs that record receivers, EDX,
 // the queue words at every call and mutate the queue (count shrink/grow, entry replacement, dirty/stop flags, own vtable,
 // erase request byte, reentrant native erase, appended entries, exceptions); they are not an emulation of the walk under test.
 // Every case compares exception outcome, the full event log and the entire fixture (queue, commands, vtables, guards) byte for
-// byte; the probe runs additionally check one end per normally returned callback with the pre-callback class, that begin runs once
-// per route-matching callback before its body with the same frame as its end, and that only accepted callbacks reach the private twin.
+// byte; the probe additionally checks one end per normally returned callback with the pre-callback class.
 // No game process, installed-file writes, code detours, import calls or TLS setup are needed.
 // Usage: native_formation_queue_oracle.exe <pinned Napoleon.exe>
 #define _CRT_SECURE_NO_WARNINGS
@@ -224,29 +222,13 @@ U __fastcall Dtor(void* self, void* /*edx*/, U flag) {
 }
 
 // ---- Probe and erase recorders (port modes) ---------------------------------------------------------------------------------
-struct Obs { U vtable, slot; unsigned long long ticks; bool routed; U frame, count, iterating, dirty, index; };
+struct Obs { U vtable, slot; unsigned long long ticks; U count, iterating, dirty, index; };
 Obs obs[kMaxEvents];
 U obsCount;
-void End(U vtable, U slot, unsigned long long ticks, bool routed, U frame) {
+void End(U vtable, U slot, unsigned long long ticks) {
     Require(obsCount < kMaxEvents, "bounded observations");
-    obs[obsCount++] = Obs{vtable, slot, ticks, routed, frame, Dw(kCountOff), By(kIterOff), By(kDirtyOff), Dw(kIndexOff)};
+    obs[obsCount++] = Obs{vtable, slot, ticks, Dw(kCountOff), By(kIterOff), By(kDirtyOff), Dw(kIndexOff)};
 }
-// Begin hook: runs before the callback (and before its first QPC read); records the log position so the oracle can prove it ran
-// first, and the dispatching frame so end can be matched to it.
-struct Beg { U vtable, slot, frame, logCount; };
-Beg begins[kMaxEvents];
-U beginCount;
-bool beginAccept = true;
-bool Begin(U vtable, U slot, U frame) {
-    Require(beginCount < kMaxEvents, "bounded begins");
-    begins[beginCount++] = Beg{vtable, slot, frame, gLog.count};
-    return beginAccept;
-}
-U privateCalls;
-// Private twins of the fixture callbacks: same ABI (ECX = command, EDX = vtable, plain ret) and identical scripted behaviour; only
-// the call counter tells which copy ran.
-template <U C> U __fastcall PrivateLastCb(void* self, void* edx) { ++privateCalls; return Callback(self, edx, kSlotLast, C); }
-template <U C> U __fastcall PrivateOtherCb(void* self, void* edx) { ++privateCalls; return Callback(self, edx, kSlotOther, C); }
 struct EraseCall { U queue, index; };
 EraseCall eraseCalls[64];
 U eraseCount;
@@ -257,17 +239,6 @@ U __fastcall RecordingErase(void* queue, void* edx, U index) {
 }
 unsigned long long wallTicks;
 
-// Route configurations: which live table value selects the private copy (class/slot of the native callback and its twin).
-struct RouteCfg { const char* name; U slot, cls; U native, privateTwin; };
-const RouteCfg kRoute[] = {
-    {"route class 1 slot 4", kSlotLast, 1, Fn(&LastCb<1>), Fn(&PrivateLastCb<1>)},
-    {"route class 2 slot 8", kSlotOther, 2, Fn(&OtherCb<2>), Fn(&PrivateOtherCb<2>)},
-    {"route target absent from the table", kSlotLast, 0, 0x00DEAD00u, Fn(&PrivateLastCb<0>)}, // never matches: begin must never run
-};
-const RouteCfg* routeCfg = &kRoute[0];
-Probe probeOn() { return Probe{0, 0, &Begin, &End}; }
-Probe probeRoute() { return Probe{routeCfg->native, routeCfg->privateTwin, &Begin, &End}; }
-
 void RunNative() { reinterpret_cast<Native>(static_cast<uintptr_t>(nativeQueue))(fx.q); }
 void RunPortOff() { fq::Run(fx.q, reinterpret_cast<EraseFn>(static_cast<uintptr_t>(nativeErase)), nullptr); }
 void RunPortProbe(const Probe& p) {
@@ -277,8 +248,7 @@ void RunPortProbe(const Probe& p) {
     QueryPerformanceCounter(&b);
     wallTicks = static_cast<unsigned long long>(b.QuadPart - a.QuadPart);
 }
-void RunPortOn() { const Probe p = probeOn(); RunPortProbe(p); }
-void RunPortRoute() { const Probe p = probeRoute(); RunPortProbe(p); }
+void RunPortOn() { RunPortProbe(Probe{&End}); }
 void RunPortRecording() { fq::Run(fx.q, &RecordingErase, nullptr); }
 // SEH stays in this POD-only frame; the walk's own frames are discarded exactly as on a native exception.
 DWORD Guarded(void (*run)()) {
@@ -314,11 +284,11 @@ void Script(U cmd, U slot, U k, U action, U a = 0, U b = 0) { fx.cmd[cmd].step[s
 struct Result { Fixture fx; Log log; DWORD code; };
 Result nat, port;
 U matrix[kClasses][2];
-U totalCallbacks, totalObservations, totalErases, totalThrowCases, totalRouteBegins, totalRouteCalls;
+U totalCallbacks, totalObservations, totalErases, totalThrowCases;
 constexpr U S(U id, U slot) { return id * 16 + slot; }
 
 void Exec(Result& r, void (*run)()) {
-    gLog.count = 0; obsCount = 0; eraseCount = 0; wallTicks = 0; beginCount = 0; privateCalls = 0;
+    gLog.count = 0; obsCount = 0; eraseCount = 0; wallTicks = 0;
     r.code = Guarded(run);
     r.fx = fx; r.log = gLog;
 }
@@ -352,11 +322,10 @@ void Compare(const char* name, const std::vector<U>* expectSeq = nullptr, const 
     Exec(port, &RunPortOff);
     Same(nat, port);
 
-    mode = "port probe (no route)";
+    mode = "port probe";
     fx = initial;
     Exec(port, &RunPortOn);
     Same(nat, port);
-    Require(beginCount == 0 && privateCalls == 0, "no private route configured: begin never runs and no private copy is called");
     U k = 0;
     unsigned long long sum = 0;
     for (U i = 0; i < nat.log.count; ++i) {
@@ -367,7 +336,6 @@ void Compare(const char* name, const std::vector<U>* expectSeq = nullptr, const 
         Require(o.vtable == e.edx && o.vtable == e.vtableAtEntry && o.slot == e.slot,
                 "observation carries the pre-callback class and the dispatched slot");
         Require(ClassOf(o.vtable) == e.cls, "the callback that ran belongs to the observed pre-callback class");
-        Require(!o.routed && o.frame != 0, "unrouted observation, dispatching frame identity present");
         Require(o.count == e.endCount && o.iterating == e.endIterating && o.dirty == e.endDirty && o.index == e.endIndex,
                 "observer runs right after the callback returned, before the walk touches the queue again");
         Require(o.ticks >= e.spin, "elapsed ticks cover the callback body");
@@ -377,50 +345,6 @@ void Compare(const char* name, const std::vector<U>* expectSeq = nullptr, const 
     Require(k == obsCount, "no observation for a callback that threw or did not run");
     if (!port.code) Require(sum <= wallTicks, "observed ticks lie inside the enclosing call");
     totalObservations += obsCount;
-
-    // Private route: accepted (the twin runs in place of the raw table value), refused (native runs, begin still counted) and a
-    // configuration whose native address never appears in the table (begin never runs).
-    for (const RouteCfg& cfg : kRoute) {
-        routeCfg = &cfg;
-        for (U accept = 0; accept < 2; ++accept) {
-            if (accept == 0 && &cfg != &kRoute[0]) continue; // refusal is checked once; acceptance for every configuration
-            beginAccept = accept != 0;
-            mode = accept ? "port route accepted" : "port route refused";
-            fx = initial;
-            Exec(port, &RunPortRoute);
-            Same(nat, port);
-            U expectBegins = 0, expectEnds = 0, b = 0;
-            k = 0;
-            for (U i = 0; i < nat.log.count; ++i) {
-                const Event& e = nat.log.e[i];
-                if (e.kind != KCallback) continue;
-                const U table = e.slot == kSlotLast ? kLast[e.cls] : kOther[e.cls];
-                const bool match = cfg.native == table;
-                if (match) {
-                    ++expectBegins;
-                    Require(b < beginCount, "begin runs for every callback whose raw table value is the native route target");
-                    const Beg& g = begins[b++];
-                    Require(g.logCount == i, "begin ran before the callback body (no callback event yet) and after the previous work");
-                    Require(g.vtable == e.vtableAtEntry && g.vtable == e.edx && g.slot == e.slot, "begin carries the pre-call class and slot");
-                    Require(g.frame != 0, "begin frame identity present");
-                }
-                if (!e.done) continue;
-                ++expectEnds;
-                Require(k < obsCount, "one observation per returned callback");
-                const Obs& o = obs[k++];
-                Require(o.vtable == e.edx && o.slot == e.slot && ClassOf(o.vtable) == e.cls, "route observation carries the pre-call class and slot");
-                Require(o.routed == (match && accept != 0), "routed flag is set exactly when begin accepted a matching callback");
-                if (match) Require(o.frame == begins[b - 1].frame, "end repeats the begin frame of the same callback");
-                Require(o.count == e.endCount && o.iterating == e.endIterating && o.dirty == e.endDirty && o.index == e.endIndex,
-                        "route observer runs right after the callback returned");
-            }
-            Require(b == beginCount && beginCount == expectBegins, "no begin for a callback that does not match the route target");
-            Require(k == obsCount && obsCount == expectEnds, "ends only for callbacks that returned");
-            Require(privateCalls == (accept ? expectBegins : 0), "the private twin runs exactly for accepted matching callbacks");
-            totalRouteBegins += beginCount; totalRouteCalls += privateCalls;
-        }
-    }
-    beginAccept = true; routeCfg = &kRoute[0];
 
     mode = "port recording erase";
     fx = initial;
@@ -578,7 +502,6 @@ void Coverage() {
     Require(mutations != 0, "scripted own-vtable mutation actions ran");
     Require(nativeErases != 0, "scripted reentrant native erase actions ran");
     Require(throws != 0, "scripted exception actions ran");
-    Require(totalRouteBegins != 0 && totalRouteCalls != 0 && totalRouteCalls < totalRouteBegins, "route accepted (twin ran) and refused (native ran) callbacks both exercised");
 }
 } // namespace
 
@@ -600,8 +523,7 @@ int main(int argc, char** argv) {
     Coverage();
     Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
     std::printf("PASS formation queue native-equivalence cases=%u (hand %u) checks=%u callbacks=%u observations=%u erases=%u "
-                "exception-cases=%u route-begins=%u route-twin-calls=%u (581E80 native vs port: observer off/on, private route "
-                "accepted/refused/absent, call-through erase)\n",
-                cases, handCases, checks, totalCallbacks, totalObservations, totalErases, totalThrowCases, totalRouteBegins, totalRouteCalls);
+                "exception-cases=%u (581E80 native vs port: observer off/on, call-through erase)\n",
+                cases, handCases, checks, totalCallbacks, totalObservations, totalErases, totalThrowCases);
     return 0;
 }

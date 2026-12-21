@@ -9,7 +9,7 @@
 #include "loco/native_owned_grid.h"
 #include "native_contact.h"
 #include "native_query_identity.h"
-#include "../worker/kntwr_pool_census.h"
+#include "../worker/kntwr_pool_observer.h"
 
 #pragma float_control(precise, on, push)
 namespace kntwr_collide {
@@ -152,13 +152,13 @@ void* AllocateContacts(U bytes) {
     return binding.allocate_contacts?binding.allocate_contacts(bytes):
         VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 }
-bool CapacityLimits(const kntwr_workload::Capacity& capacity,Limits& limits) {
+bool CapacityLimits(const kntwr_workload::Capacity& capacity,Limits& limits,U workers) {
     if (capacity.primary>131072 || capacity.records<capacity.primary || capacity.records>262144 ||
         !capacity.cells || capacity.cells>1048576 ||
         capacity.memberships>2097152) return false;
     limits.primary=capacity.primary; limits.records=capacity.records; limits.cells=capacity.cells;
     limits.members=capacity.memberships; limits.pairs=capacity.pairs;
-    limits.lanes=(std::min)(kChunks-1,binding.workers)+1;
+    limits.lanes=(std::min)(kChunks-1,workers)+1;
     limits.hash=1; while (limits.hash<2*limits.records) limits.hash<<=1;
     // Modest activation seed only. A complete read-only overflow traversal measures
     // accepted demand before an owner-boundary replacement, never a fixed multiplier cap.
@@ -2189,10 +2189,7 @@ void ApplyRecord(Job& j,U i,bool& continuedAfterFault,U& contactIndex) {
                     (plan.flags&(FlagWriteR|FlagWriteS))?WriteContacts:TrackerOnly];
             else ++effectWords[plan.kind==KindDiffTeam?EnemyContacts:plan.kind==KindForeign?OpaqueContacts:UnsupportedContacts];
             std::uint32_t native_callbacks=0;
-            if (binding.contact_mode==kntwr_contact::ModeShadow) {
-                ++effectWords[SerialContacts];
-                completed=kntwr_contact::Shadow(*j.contact,plan,contactIndex,r,s,&ContactOriginal,&j);
-            } else if (pending) {
+            if (pending) {
                 batch.pending[batch.pendingCount++]={&plan,r,s};
                 if (batch.pendingCount==kBatchRows) DrainPending(j,continuedAfterFault);
                 completed=true;
@@ -2543,37 +2540,63 @@ bool Start(const Binding& value) {
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
     QueryPerformanceFrequency(&frequency);
-    kntwr_pool_census::Name(&Chunk, "contact");
+    kntwr_pool_observer::Name(&Chunk, "contact");
     return true;
 }
 U EstimateActivationBytes(const kntwr_workload::Capacity& capacity) {
     Limits limits;
-    if (!CapacityLimits(capacity,limits)) return 0xffffffffu;
+    if (!CapacityLimits(capacity,limits,binding.workers)) return 0xffffffffu;
     U base=ReservationBytes(limits),contacts=ContactReservationBytes(limits.contacts,binding.contact_mode!=0);
     return RoundedReservation(static_cast<ULONGLONG>(base)+contacts);
+}
+static bool AllocateArena(void* manager,const Limits& limits,bool plans,bool (*admit)(U)) {
+    const U bytes=ReservationBytes(limits), contacts=ContactReservationBytes(limits.contacts,plans);
+    const U total=RoundedReservation(static_cast<ULONGLONG>(bytes)+contacts);
+    if (total==UINT32_MAX || (admit && !admit(total))) return false;
+    B* base=static_cast<B*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    if (!base) return false;
+    B* packets=contacts ? static_cast<B*>(AllocateContacts(contacts)) : nullptr;
+    if (contacts && !packets) { VirtualFree(base,0,MEM_RELEASE); return false; }
+    memset(base,0,bytes);
+    if (packets) memset(packets,0,contacts);
+    if (admit && !admit(0)) {
+        if (packets) VirtualFree(packets,0,MEM_RELEASE);
+        VirtualFree(base,0,MEM_RELEASE);
+        return false;
+    }
+    if (arena) Stop();
+    kPrimary=limits.primary; kRecords=limits.records; kCells=limits.cells;
+    kMembers=limits.members; kPairs=limits.pairs; kLanes=limits.lanes;
+    kHash=limits.hash; kContacts=limits.contacts;
+    allocation=base; contactAllocation=packets;
+    contactPlansReserved=plans; contactBytes=contacts;
+    Layout(storage,allocation,limits);
+    ContactLayout(storage,contactAllocation,limits.contacts,plans);
+    storageBytes=total; arena=&storage; activationManager=manager;
+    return true;
 }
 bool Activate(void* manager,const kntwr_workload::Capacity& capacity) {
     Stop();
     Limits limits;
-    if (!manager || !CapacityLimits(capacity,limits)) return false;
-    U bytes=ReservationBytes(limits);
-    if (bytes==0xffffffffu) return false;
-    kPrimary=limits.primary; kRecords=limits.records; kCells=limits.cells;
-    kMembers=limits.members; kPairs=limits.pairs; kLanes=limits.lanes;
-    kHash=limits.hash; kContacts=limits.contacts;
-    allocation=static_cast<B*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    if (!allocation) return false;
-    memset(allocation,0,bytes);
-    Layout(storage,allocation,limits);
-    contactPlansReserved=binding.contact_mode!=0;
-    contactBytes=ContactReservationBytes(limits.contacts,contactPlansReserved);
-    if (contactBytes) {
-        contactAllocation=static_cast<B*>(AllocateContacts(contactBytes));
-        if (!contactAllocation) { Stop(); return false; }
-        memset(contactAllocation,0,contactBytes);
-    }
-    ContactLayout(storage,contactAllocation,limits.contacts,contactPlansReserved);
-    storageBytes=bytes+contactBytes; arena=&storage; activationManager=manager;
+    return manager && CapacityLimits(capacity,limits,binding.workers) &&
+        AllocateArena(manager,limits,binding.contact_mode!=0,nullptr);
+}
+bool ResumeFromOwnerAudit(void* manager,const Binding& requested,const kntwr_workload::Capacity& capacity,
+                          bool (*admit)(U)) {
+    Limits limits;
+    if (!manager || (arena && manager!=activationManager) || faulted ||
+        !CapacityLimits(capacity,limits,requested.workers)) return false;
+    const bool plans=requested.contact_mode!=0, addPlans=plans && !contactPlansReserved;
+    if (!arena || limits.primary>kPrimary || limits.records>kRecords || limits.cells>kCells ||
+        limits.members>kMembers || limits.pairs>kPairs || limits.lanes>kLanes || addPlans) {
+        // Keep the measured contact high-water mark when restoring lanes after audit-only growth.
+        if (arena) limits.contacts=(std::max)(limits.contacts,kContacts);
+        if (!AllocateArena(manager,limits,plans,admit)) return false;
+        if (addPlans) kntwr_contact::Start(requested.image_delta,requested.contact_mode);
+    } else if (!admit(0)) return false;
+    registryMap=RegistryMapCache{};
+    previousPrimary=0;
+    binding=requested;
     return true;
 }
 U StorageBytes() { return storageBytes; }

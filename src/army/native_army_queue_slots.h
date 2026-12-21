@@ -888,11 +888,9 @@ inline U __fastcall Distance(void* formation, void* edx, U vector, U threshold) 
     return reinterpret_cast<decltype(&Distance)>(delta + 0x557C80)(formation, edx, vector, threshold);
 }
 inline U __fastcall Forced(void* self, void* edx, U container, U width, U flag, U selected) {
-    kntwr_army_solver::CensusSnapshot before, after;
-    kntwr_army_solver::ReadCensus(&before);
+    const auto before = kntwr_army_solver::SolvedCount();
     const U result = reinterpret_cast<decltype(&Forced)>(forcedHelper)(self, edx, container, width, flag, selected);
-    kntwr_army_solver::ReadCensus(&after);
-    Add(after.solvedKernel != before.solvedKernel ? ForcedUses : ForcedFallbacks);
+    Add(kntwr_army_solver::SolvedCount() != before ? ForcedUses : ForcedFallbacks);
     return result;
 }
 } // namespace kntwr_army_queue_slots

@@ -342,7 +342,7 @@ void Fatal(U detail) {
     ExitProcess(intact ? 42 : 43);
 }
 void __fastcall UnexpectedSystem(void*, void*) { ExitProcess(44); }
-bool Install() { return hooks::StartObservers(base, Fatal, UnexpectedSystem, false); }
+bool Install() { return hooks::StartObservers(base, Fatal, UnexpectedSystem); }
 void FailureCase(const char* mode) {
     Arena arena; Attach(arena);
     failingArena = &arena;

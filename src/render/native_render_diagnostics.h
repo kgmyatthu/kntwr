@@ -35,7 +35,8 @@ constexpr U Row(Renderer renderer, Mode mode) { return HeaderWords + (U(renderer
 constexpr U Words = HeaderWords + U(RendererCount) * ModeCount * RowWords;
 
 // Returns zero or the first refused preferred VA. The host pins the DLL before install.
-U Install(U imageBase, U imageSize);
+// A refused draw prerequisite starts a fresh refused generation without patching sites.
+U Install(U imageBase, U imageSize, U drawRefusal = 0);
 U Remove();
 void Snapshot(volatile U* destination);
 }

@@ -1,4 +1,4 @@
-// --brain-target-cull[-shadow]: reordered mirror of the melee target search 0x553420 / 0x553590 (contract and proof: kntwr_target_cull.h).
+// Reordered mirror of the melee target search 0x553420 / 0x553590 (contract and proof: kntwr_target_cull.h).
 // Every impure native step (static guard, vt+0xB4 scratch push, scratch reset, 0x659480 flag test) runs exactly as native; the pure conjuncts
 // are reordered cheapest first.  The float arithmetic uses SSE intrinsics to match the native SSE2 sequence bit for bit.
 #define WIN32_LEAN_AND_MEAN
@@ -15,7 +15,6 @@ volatile U words[kWords];
 
 namespace {
 using U8 = unsigned char;
-using NativeLoop = U(__stdcall*)(U, U, float, float*, U);
 using NativeSearch = U(__fastcall*)(U, U, U, U);
 using FlagState = U(__fastcall*)(U, U, U);
 using Pred1 = U8(__fastcall*)(U, U);
@@ -28,7 +27,6 @@ using GuardFn = U(__cdecl*)(U);
 
 Targets t;
 Mode mode;
-NativeLoop nativeLoop;
 FlagState flagState;
 Pred1 alive;
 Pred2 reach;
@@ -36,11 +34,10 @@ Score score;
 Kind kindDist;
 
 // Per-run census accumulators; published by Publish() once per Search so the hot loop touches only locals.
-struct Census { U calls, candidates, predicates, flagCalls, mmResult, mmScore, mmScratch; };
+struct Census { U calls, candidates, predicates, flagCalls; };
 Census census;
 kntwr_soldier_work* tick;
 int64_t searchQpc;
-inline U Bits(float f) { return *reinterpret_cast<U*>(&f); }
 inline U Rd(U address) { return *reinterpret_cast<const U*>(static_cast<uintptr_t>(address)); }
 inline void Wr(U address, U value) { *reinterpret_cast<U*>(static_cast<uintptr_t>(address)) = value; }
 inline U Sat(U a, U b) { const U s = a + b; return s < a ? 0xFFFFFFFFu : s; }
@@ -51,7 +48,7 @@ void Publish() {
     words[WCalls] = census.calls;
     words[WCandidates] = census.candidates;
     words[WPredicates] = census.predicates;
-    words[WPacked] = Sat8(census.mmResult) | (Sat8(census.mmScore) << 8) | (Sat8(census.mmScratch) << 16) | (Sat8(census.flagCalls) << 24);
+    words[WPacked] = Sat8(census.flagCalls) << 24;
 }
 
 // 0x5536B0..0x5536C9 / 0x55370B..0x553723: float(u32 v) = (float)((double)(int)v + table[v >> 31]).
@@ -171,12 +168,10 @@ U __stdcall Loop(U agent, U unit, float maxDist, float* outScore, U flag) {
 }
 
 namespace {
-// One entry's search: live runs the mirror, shadow runs native then mirror and compares (the answer is native's).  cached >= 0: the search's candidate cache.
+// A negative cache size selects the per-entry fallback.
 inline U Entry(U agent, U targetUnit, float maxDist, float* outScore, bool flag, int cached) {
     Local local = {0, 0};
-    float nativeScore = F(0x7F7FFFFFu), mirrorScore = F(0x7F7FFFFFu);
-    const U nativeResult = mode == ModeShadow ? nativeLoop(agent, targetUnit, maxDist, &nativeScore, flag ? 1u : 0u) : 0;
-    const U mirrorResult = cached >= 0 ? ScanCached(agent, static_cast<U>(cached), maxDist, &mirrorScore, local) : LoopImpl(agent, targetUnit, maxDist, &mirrorScore, flag, local);
+    const U mirrorResult = cached >= 0 ? ScanCached(agent, static_cast<U>(cached), maxDist, outScore, local) : LoopImpl(agent, targetUnit, maxDist, outScore, flag, local);
     census.candidates = Sat(census.candidates, local.candidates);
     census.predicates = Sat(census.predicates, local.predicates);
     ++census.calls;
@@ -184,15 +179,7 @@ inline U Entry(U agent, U targetUnit, float maxDist, float* outScore, bool flag,
         if (cached >= 0) tick->cached_visits += local.candidates;
         tick->predicates += local.predicates;
     }
-    if (mode == ModeLive) {
-        *outScore = mirrorScore;
-        return mirrorResult;
-    }
-    if (nativeResult != mirrorResult) ++census.mmResult;
-    if (Bits(nativeScore) != Bits(mirrorScore)) ++census.mmScore;
-    if (Rd(t.scratch + 0xC) != 0) ++census.mmScratch;
-    *outScore = nativeScore;
-    return nativeResult;
+    return mirrorResult;
 }
 }
 
@@ -218,7 +205,6 @@ U __fastcall Search(U list, U, U agent, U targetUnit) {
     }
     if (flag) ++census.flagCalls;
     int cached = -2;       // -2 not gathered yet, -1 overflow (per-entry loops), >= 0 candidate count
-    bool unlimitedSeen = false;
     for (U entry = Rd(list + 0x10); entry != Rd(list + 0xC) * 16u + Rd(list + 0x10); entry += 16) {
         const U kind = Rd(entry + 4);
         if (kind != 0 && kind != 4) {
@@ -232,22 +218,20 @@ U __fastcall Search(U list, U, U agent, U targetUnit) {
                 if (!(ranges & bit)) ++tick->distinct_ranges;
             }
             // The same ordered cache yields the same integer score; the outer strict best can only decrease.
-            if (mode == ModeLive && cached >= 0 && (ranges & bit)) continue;
+            if (cached >= 0 && (ranges & bit)) continue;
             ranges |= bit;
             const float maxDist = entryId == targetId ? F(Rd(t.maxFloat)) : kindDist(kind);
             if (cached == -2) { U n = 0; cached = Gather(agent, targetUnit, flag, n) ? static_cast<int>(n) : -1; }
             float entryScore = F(0x7F7FFFFFu);
             const U r = Entry(agent, targetUnit, maxDist, &entryScore, flag, cached);
             const bool replaced = r != 0 && _mm_comigt_ss(_mm_set_ss(ToFloat(bestInt)), _mm_set_ss(entryScore));
-            if (unlimitedSeen && mode == ModeShadow && replaced) ++census.mmResult; // the skip theorem below must hold
             if (replaced) {
                 bestInt = static_cast<U>(_mm_cvttss_si32(_mm_set_ss(entryScore)));
                 bestCandidate = r;
             }
             // An entry with maxDist = FLT_MAX scans a superset of every later entry's candidates (kind ranges are <= 100) with identical per-candidate scores, so a later
-            // entry's best score is >= this one's and can never pass `score < float(u32 trunc(best))`; live skips them, shadow runs and checks them.
-            if (maxDist == F(Rd(t.maxFloat))) unlimitedSeen = true;
-            if (unlimitedSeen && mode == ModeLive) break;
+            // entry's best score is >= this one's and can never pass `score < float(u32 trunc(best))`.
+            if (maxDist == F(Rd(t.maxFloat))) break;
         }
     }
     Publish();
@@ -276,7 +260,6 @@ void ResetRow() {
 void Configure(Mode m, const Targets& targets) {
     t = targets;
     mode = m;
-    nativeLoop = reinterpret_cast<NativeLoop>(static_cast<uintptr_t>(t.loop));
     flagState = reinterpret_cast<FlagState>(static_cast<uintptr_t>(t.flagState));
     alive = reinterpret_cast<Pred1>(static_cast<uintptr_t>(t.alive));
     reach = reinterpret_cast<Pred2>(static_cast<uintptr_t>(t.reach));

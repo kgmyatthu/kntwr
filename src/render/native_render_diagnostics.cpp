@@ -299,9 +299,9 @@ U Swap(bool install) {
 }
 } // namespace
 
-U Install(U imageBase, U imageSize) {
-    U refused = sites[0].va;
-    if (!owned && imageSize >= RigidTable + 0xC0 - Base && (!submitNext || delta == imageBase - Base)) {
+U Install(U imageBase, U imageSize, U drawRefusal) {
+    U refused = drawRefusal ? drawRefusal : sites[0].va;
+    if (!drawRefusal && !owned && imageSize >= RigidTable + 0xC0 - Base && (!submitNext || delta == imageBase - Base)) {
         if (!submitNext) {
             delta = imageBase - Base;
             for (const auto& site : sites) *site.next = site.va + delta + site.size;

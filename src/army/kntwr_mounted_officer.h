@@ -2,7 +2,7 @@
 #define KNTWR_MOUNTED_OFFICER_H
 #include <stdint.h>
 
-// --mounted-officer (kntwr_config::va_watch_flags KNTWR_MOUNTED_OFFICER / KNTWR_MOUNTED_OFFICER_WIDEN; analysis/native-mounted-officer.md): an infantry unit whose
+// --mounted-officer (kntwr_config::va_watch_flags KNTWR_MOUNTED_OFFICER; analysis/native-mounted-officer.md): an infantry unit whose
 // unit_stats_land row names a mount (mount_model / mount_entity / mount_animations_table, `horse` = 0) gets exactly ONE mount agent for its officer.  USER-APPROVED
 // GAMEPLAY FEATURE (implied by --features all unless --no-mounted-officer; replays desync vs vanilla).  Data decides which units qualify: there is no class list here.
 //
@@ -19,14 +19,14 @@
 //   alloc 0x69C (0x10D3140); serial = [ESP+0x5C]++ (the entity-counter slot of the constructor frame); anim ctx = 0xF548D0(ECX = [unit+0x88]+0xC, [[unit+0x14]+8]+0x50);
 //   pose = 0x80B670(); model ctx = 0x531E30(ECX = constructor argument 1); mount = 0x59EED0(ECX = memory; model ctx, [unit+0x8C], unit, &unit+0x90, pose, anim ctx,
 //   serial, men-per-mount 1); attach 0x655B20(ECX = officer; mount); append the mount to the equipment vector (+0x228/+0x22C/+0x230) and the member vector
-//   (+0x2C8/+0x2CC/+0x2D0) with the stock grow policy; radius MAXSS [unit+0x2EC] <- [mount+0x58] ONLY with the widen sub-switch (default: the infantry spacing is kept).
+//   (+0x2C8/+0x2CC/+0x2D0) with the stock grow policy, keeping infantry spacing.
 // Gate: [unit+0x34] == 0, [unit+0x38] == 0 (no guns: artillery rows carry horse-team mount columns with horse = 0), [unit+0x204] > 0, men[0] is the unit's first personality ([unit+0x27C] > 0 and [[unit+0x280]] == men[0]: the officer, spawned first by
 // 0x5307E0), and the references are RESOLVED: [unit+0x88] != 0, [unit+0x8C] != 0, anim table key length in 1..0xFFF with a non-null character pointer.  Everything
 // else is counted and left native.  The loader's own validity rule is "empty column => 0; non-empty column with an unknown key => logged, reference 0"
 // (0xEDB6A0/0xEDB700 return 0), and a non-empty mount_model with an unknown key makes the whole unit row fail (0xEDBC42); both are covered by the predicate.
 namespace kntwr_mounted_officer {
 // mounted_officer_words (kntwr_status::mounted_officer_words, KNTWR_MOUNTED_OFFICER_LABELS):
-//  0 version  1 flags (bit0 gate armed, bit1 widen, bit2 placement hook, bit3 infantry visual gate)  2 units_seen  3 units_eligible ([unit+0x34]==0 and men>0)  4 officer_first (eligible with men[0] == first
+//  0 version  1 flags (bit0 gate armed, bit2 placement hook, bit3 infantry visual gate)  2 units_seen  3 units_eligible ([unit+0x34]==0 and men>0)  4 officer_first (eligible with men[0] == first
 //  personality)  5 skipped_has_mounts ([unit+0x34]>0, stock loop)  6 skipped_no_refs (eligible, references unresolved)  7 skipped_no_officer (resolved, men[0] is not
 //  the first personality)  8 mounts_created  9 attach_failures (mount has no rider after 0x655B20)  10 alloc_failures  11 serial_last  12 last_rider_vtable
 //  13 skipped_has_guns ([unit+0x38] > 0: artillery; their mount columns name the gun-team horses, the engine section uses them)  14 faults (SEH, the unit was left native)  15 patch_installed (the 0x531340 redirect is live)
@@ -41,7 +41,7 @@ extern volatile uint32_t words[kWords];
 constexpr uint32_t kUnitEnv = 0x14, kUnitMenPerMount = 0x30, kUnitMounts = 0x34, kUnitGuns = 0x38, kUnitMountRow = 0x88, kUnitMountEntity = 0x8C, kUnitMountStats = 0x90, kUnitMountAnimPtr = 0x98,
                    kUnitMenCap = 0x200, kUnitMenCount = 0x204, kUnitMenData = 0x208, kUnitPersCount = 0x27C, kUnitPersData = 0x280, kUnitRadius = 0x2EC,
                    kUnitEquipVec = 0x228, kUnitMemberVec = 0x2C8;
-constexpr uint32_t kMountRadius = 0x58, kMountRiders = 0x66C, kMountBytes = 0x69C;
+constexpr uint32_t kMountRiders = 0x66C, kMountBytes = 0x69C;
 
 struct Targets {
     uint32_t alloc;     // 0x10D3140 cdecl (bytes) -> memory or 0
@@ -83,8 +83,8 @@ constexpr uint32_t kUnitClass = 0x2C, kClassCategory = 0x1C, kCategoryInfantry =
 bool InstallVisual(uint32_t delta);
 bool RemoveVisual(uint32_t delta);
 
-// Arms the gate (targets are image-relocated VAs); `widen` also raises the unit radius.  Zeroes the row, then sets version/flags/widen.
-void Configure(bool widen, const Targets& targets);
+// Arms the gate with image-relocated targets and resets the status row.
+void Configure(const Targets& targets);
 void ResetRow();                        // monitor start: zero the row before any poll of the new session
 void Snapshot(volatile uint32_t* out);  // out[kWords]
 // The inserted gate (__stdcall, three arguments, callee pops 12): unit = EBP, ctorArg = the constructor's first argument, serialSlot = &[ESP+0x5C].

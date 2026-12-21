@@ -31,14 +31,12 @@ static Scenario Phase2Mixed(bool battle, OwnedPlan& plan) {
 }
 static void Phase2Cases() {
     StageGatherPatch gather;
-    for (const U mode : {2u, 1u}) for (const bool battle : {false, true}) {
+    for (const bool battle : {false, true}) {
         std::vector<U> reference;
         for (U lanes : {1u, 4u, 8u}) for (bool reversed : {false, true}) {
-            currentCase = mode == 2 ? "class wrappers phase 2: World agent children live on workers, owner replays 80BAC0"
-                                    : "class wrappers phase 2 shadow: workers compute, native runs and compares";
-            OwnedPlan plan; plan.lanes = lanes; plan.concurrent = lanes > 1; plan.reversed = reversed; plan.cw = mode;
+            currentCase = "class wrappers phase 2: World agent children live on workers, owner replays 80BAC0";
+            OwnedPlan plan; plan.lanes = lanes; plan.concurrent = lanes > 1; plan.reversed = reversed; plan.cw = 2;
             const Scenario sc = Phase2Mixed(battle, plan);
-            if (mode == 1) for (U w : {9u, 12u, 15u, 18u, 20u}) plan.owner[w] = plan.attempted[w] = true;
             const auto result = OwnedStageOnce(sc, plan);
             if (reference.empty()) reference = result;
             else Require(result == reference, "phase 2 result is identical across lane counts and chunk orders");

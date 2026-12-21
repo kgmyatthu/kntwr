@@ -16,7 +16,6 @@
 #include "ai/kntwr_ai_ctrl_batch.h"
 #include "clones/kntwr_clones.h"
 #include "ai/kntwr_ai_ctrl_geometry.h"
-#include "ai/kntwr_ai_ctrl_phases.h"
 #include "native_ai_ctrl_stage.h"
 #pragma comment(lib,"bcrypt.lib")
 #pragma fenv_access(on)
@@ -253,7 +252,7 @@ static void Counters(G::Status& s) { U w[G::kStatusWords]; G::FillStatus(w); std
 
 static void TestPose() {
     BuildWorld();
-    G::Configure(false, true, false); G::Reset();
+    G::Configure(true); G::Reset();
     ai_ctrl_batch_begin(nullptr, nullptr, listObj);
     U served = 0;
     for (U i = 0; i < kList; ++i) {
@@ -273,7 +272,7 @@ static void TestPose() {
 }
 static void TestLiveTables() {
     BuildWorld();
-    G::Configure(false, true, false); G::Reset();
+    G::Configure(true); G::Reset();
     ai_ctrl_batch_begin(nullptr, nullptr, listObj);
     U totalDists = 0;
     for (U c = 0; c < kCand; ++c) totalDists += Pass(c);
@@ -284,7 +283,6 @@ static void TestLiveTables() {
     Require(s.dist_served == s.dist_calls - s.distinct_rv, "every repeat of an (R,V) key is served");
     Require(s.pose_served == s.dist_served, "pose served == distance hits (single R)");
     Require(s.id_served > 0 && s.id_served < s.id_calls, "identity served after first gather");
-    Require(s.dist_mismatch == 0 && !G::Latched(), "no mismatch");
     // Served from the table: mutating the pose mid-batch is invisible (contract: nothing mutates inside a batch).
     U v0 = 0, vi = 0; for (U i = 0; i < kList; ++i) if (RefId(listPtrs[i] + 0x10) != RefId(A(cand[0].raw) + 0x10)) { vi = i; v0 = listPtrs[i]; break; }
     const U before = CallDistance(v0, A(region.raw), vi);
@@ -322,50 +320,10 @@ static void TestLiveTables() {
     Require(CallDistance(listPtrs[3], A(region.raw), G::kCapacity + 5) == RefDist(listPtrs[3], A(region.raw)), "index >= capacity: native");
     ai_ctrl_batch_end(AI_CTRL_END_EXIT);
 }
-static void TestVerify() {
-    BuildWorld();
-    G::Configure(false, true, true); G::Reset();
-    ai_ctrl_batch_begin(nullptr, nullptr, listObj);
-    for (U c = 0; c < kCand; ++c) Pass(c);
-    G::Status s; Counters(s);
-    Require(s.dist_mismatch == 0 && !G::Latched() && s.dist_served > 0, "verify: clean run serves and matches");
-    U vi = 0; for (U i = 0; i < kList; ++i) if (RefId(listPtrs[i] + 0x10) != RefId(A(cand[0].raw) + 0x10)) { vi = i; break; }
-    SetPose(list[vi], 1234.f, 4321.f);   // forbidden mutation inside a batch: verify must catch it
-    const U got = CallDistance(listPtrs[vi], A(region.raw), vi);
-    Require(got == RefDist(listPtrs[vi], A(region.raw)), "verify: mismatch returns the native value");
-    Counters(s);
-    Require(s.dist_mismatch == 1 && G::Latched(), "verify: mismatch counted and feature latched off");
-    SetPose(list[vi], -5.f, 6.f);
-    Require(CallDistance(listPtrs[vi], A(region.raw), vi) == RefDist(listPtrs[vi], A(region.raw)), "latched: native");
-    Counters(s); Require(s.dist_mismatch == 1, "latched: nothing further counted as served mismatch");
-    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
-    // identity mismatch (identity word changes inside a batch) is also caught
-    BuildWorld(); G::Configure(false, true, true); G::Reset();
-    ai_ctrl_batch_begin(nullptr, nullptr, listObj);
-    (void)Pass(0);
-    Put(list[1].raw, 4, 31337);
-    const IdResult id = CallIdentity(listPtrs[1], A(cand[0].raw) + 0x10, 1, A(region.raw));
-    Require(id.idV == 31337 && G::Latched(), "verify: identity mismatch returns native and latches");
-    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
-}
-static void TestCensus() {
-    BuildWorld();
-    G::Configure(true, false, false); G::Reset();
-    ai_ctrl_batch_begin(nullptr, nullptr, listObj);
-    U dists = 0;
-    for (U c = 0; c < 3; ++c) dists += Pass(c);
-    (void)Pass(0);                                   // repeated (R, U) pair
-    G::Status s; Counters(s);
-    Require(s.id_calls == 4 * kList && s.id_served == 0 && s.dist_served == 0 && s.pose_served == 0, "census: nothing served");
-    Require(s.dist_calls > 0 && s.distinct_rv > 0 && s.distinct_rv <= kList, "census: distinct (R,V)");
-    Require(s.boundary_repeat == 1, "census: one repeated (R, U) region-boundary pair");
-    // native executes: a mutated pose is visible immediately
-    U vi = 0; for (U i = 0; i < kList; ++i) if (RefId(listPtrs[i] + 0x10) != RefId(A(cand[0].raw) + 0x10)) { vi = i; break; }
-    SetPose(list[vi], 77.f, 78.f);
-    Require(CallDistance(listPtrs[vi], A(region.raw), vi) == RefDist(listPtrs[vi], A(region.raw)), "census: native value");
-    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
+static void TestDisabled() {
+    G::Status s;
     // flags off: pure native, nothing counted
-    BuildWorld(); G::Configure(false, false, false); G::Reset();
+    BuildWorld(); G::Configure(false); G::Reset();
     ai_ctrl_batch_begin(nullptr, nullptr, listObj);
     (void)Pass(0);
     Counters(s);
@@ -396,13 +354,13 @@ static void BuildClones(U* bindings) {
     Require(!kntwr_build_clones(A(image), bindings, &memo, &detail), "same scorer with only rank disabled");
 }
 
-static void Configure(U scorer, bool verify = false) {
-    AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM | (verify ? KNTWR_AI_CTRL_VERIFY : 0), delta, scorer);
-    G::Configure(false, true, verify);
+static void Configure(U scorer) {
+    AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, scorer);
+    G::Configure(true);
     G::Reset();
 }
-static void World(U n, bool verify = false) {
-    Configure(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], verify);
+static void World(U n) {
+    Configure(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER]);
     region = {};
     Put(region.raw, 0x34, Bits(1.f)); Put(region.raw, 0x40, Bits(1.f)); // identity rectangle axes; zero extents
     regionPtr = A(region.raw);
@@ -483,7 +441,7 @@ static U Score(U target) {
             (!occupied || Bits(h_fp) == Bits(1.f)), "x87 control, depth and sentinel");
     return h_eax;
 }
-enum Path { Scan, Hit, Either };
+enum Path { Scan, Hit };
 static U Compare(U c, Path path) {
     scoreUnit = A(cand[c].raw);
     G::Status before, after; Counters(before);
@@ -601,12 +559,6 @@ static void TestScorer() {
         SetPose(list[3], 3.f, 0);
         Require(Score(A(At(0x7B1270))) == actual, "getter mutation visible to following pose");
     }
-    World(8, true); Compare(0, Scan); Compare(1, Scan); Compare(0, Scan);
-    Require(!G::Latched(), "verify agrees with native rank");
-    slots[2] = A(list[12].raw); // same ID, new pointer: leaf is a miss; only the predicted rank is wrong
-    Compare(0, Either);
-    Require(G::Latched(), "verify rejects stale rank and retains native result");
-    Compare(1, Either);
     ai_ctrl_batch_end(AI_CTRL_END_EXIT);
 }
 
@@ -684,58 +636,39 @@ template<class Fn> static void Redirect(U va, Fn fn) {
 static U __cdecl Backup(U n, U) { return A(HeapAlloc(GetProcessHeap(), 0, n * sizeof(U))); }
 static void __cdecl ReleaseBackup(void* p) { Require(HeapFree(GetProcessHeap(), 0, p) != 0, "release planner backup"); }
 static void TestRebuild(bool bench) {
-    namespace P = kntwr_ai_ctrl_phases;
     Redirect(0x453680, &ctrl_stage::Allocate);
     Redirect(0x453A60, &ctrl_stage::Release);
     Redirect(0x444B40, &Backup);
     Redirect(0xFF7EF0, &ReleaseBackup);
     const U n = bench ? ctrl_stage::kUnits : 24, passes = bench ? 12 : 4;
-    U status[KNTWR_AI_CTRL_SCORE_WORDS] = {};
+    U status[3] = {};
     const U clone = ranked.entries[KNTWR_CLONE_AI_CTRL_REBUILD];
-    P::Reset();
-    auto bad = ranked;
-    bad.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] += 1;
-    P::Build(bad, delta);
-    P::Snapshot(status);
-    Require(!status[3] && status[4] == 1 && P::Rebuild(clone) == clone, "unmatched greedy target installs nothing");
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    for (bool clocks : {true, false}) for (U route : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+    for (U route : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
         const bool nativeRefresh=route>=5;
         const bool reuse = route != 0, run = route >= 2;
-        if (run && clocks) continue;
-        P::Reset();
-        if (clocks) P::Build(ranked, delta);
         G::Reset();
         G::ScoreTerms(route>=3);
         G::ScoreRange(route>=4);
         const U scorer = G::Scorer(ranked.entries[KNTWR_CLONE_AI_CTRL_SCORER], reuse,
                                    run ? ranked.entries[KNTWR_CLONE_AI_CTRL_ASSIGN] : 0);
-        AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, P::Scorer(scorer));
+        AC::Reset(KNTWR_AI_CTRL_GEOMETRY | KNTWR_AI_CTRL_HISTOGRAM, delta, scorer);
         AC::ShareRoster(route==6);
-        G::Configure(false, true, false);
-        const U target = P::Rebuild(clone);
+        G::Configure(true);
         uint64_t elapsed = 0;
         for (U t = 0; t < passes; ++t) {
             ctrl_stage::Result expected, actual;
             Require(ctrl_stage::Run(delta, A(At(0x7492F0)), t, n, expected,nativeRefresh), "native moving planner rebuild");
-            P::Tick();
             LARGE_INTEGER begin, end;
             QueryPerformanceCounter(&begin);
-            const bool ok = ctrl_stage::Run(delta, target, t, n, actual,nativeRefresh);
+            const bool ok = ctrl_stage::Run(delta, clone, t, n, actual,nativeRefresh);
             QueryPerformanceCounter(&end);
             elapsed += end.QuadPart - begin.QuadPart;
             Require(ok && ctrl_stage::Equal(expected, actual), "moving planner matches every winner, assignment and top-two score");
         }
-        G::ScoreCounts(status); P::Snapshot(status);
+        G::ScoreCounts(status);
         Require(status[0] == U(reuse) && (reuse ? status[1] && status[2] : !status[1] && !status[2]), "memo uses and cold fallbacks");
-        const U pairs = ctrl_stage::kNodes * n, scores = pairs * (n + 1) / 2;
-        if (clocks) {
-            Require(status[3] && !status[4] && status[5] == passes && status[6] == pairs * passes &&
-                    status[7] == pairs * (passes - 1) && status[8] && status[9] && !status[10] && !status[11], "first score and movement per pair per tick");
-            Require(status[12] == passes && status[16] == passes && status[20] == scores * passes &&
-                    status[24] == scores * passes && status[28] == n * passes, "all five native phase counts");
-        } else Require(!status[3] && !status[12] && target == clone, "diagnostic-free clone restored");
         U runs[2];
         G::ScoreRunCounts(runs);
         U terms[2]; G::ScoreTermCounts(terms);
@@ -749,12 +682,8 @@ static void TestRebuild(bool bench) {
         Require((runs[0] != 0) == run && runs[0] + runs[1] == status[1] + status[2],
                 "only an uninterrupted assignment hit run reuses the floating-point proof");
         if (bench) {
-            std::printf("stage n=%u ticks=%u clocks=%u reuse=%u run=%u ms/tick=%.4f hits=%u misses=%u pairs=%u retained=%u changed=%u moved=%u\n",
-                        n, passes, clocks, reuse, runs[0], 1000. * elapsed / freq.QuadPart / passes, status[1], status[2], status[6], status[7], status[8], status[9]);
-            if (clocks) for (U i = 12; i < 32; i += 4) {
-                const double ns = 1.e9 * (status[i+2] + 4294967296. * status[i+3]) / freq.QuadPart / status[i+1];
-                std::printf("  phase=%u calls=%u samples=%u ns/call=%.2f ms/tick=%.4f\n", (i - 12) / 4, status[i], status[i+1], ns, ns * status[i] / passes / 1.e6);
-            }
+            std::printf("stage n=%u ticks=%u reuse=%u run=%u ms/tick=%.4f hits=%u misses=%u\n",
+                        n, passes, reuse, runs[0], 1000. * elapsed / freq.QuadPart / passes, status[1], status[2]);
         }
     }
 }
@@ -850,8 +779,7 @@ int main(int argc, char** argv) {
     TestKernel();
     TestPose();
     TestLiveTables();
-    TestVerify();
-    TestCensus();
+    TestDisabled();
     BuildClones(bindings);
     TestScorer();
     TestScoreMemo();

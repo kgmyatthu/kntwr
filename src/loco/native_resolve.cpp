@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <unordered_map>
 #include "native_resolve.h"
-#include "../battle/native_battle_intent.h"
 #pragma fenv_access(on)
 
 namespace kntwr_resolve {
@@ -14,22 +13,6 @@ namespace {
 static_assert(sizeof(void*) == 4, "native resolve is x86 only");
 using U = uint32_t;
 using B = uint8_t;
-Binding binding{};
-U words[WordCount]{};
-U frame_words[FrameWordCount]{};
-volatile LONG owner_thread;
-U previous_owner;
-bool pending, have_inout;
-U shadow_depth;
-B observed_inout;
-Agent* original;
-AgentView saved{};
-Candidates captured;
-Aabb saved_box;
-LARGE_INTEGER frequency{};
-LONGLONG capture_ticks;
-unsigned long long shadow_ticks; // Cumulative QPC ticks; Sample publishes microseconds.
-
 U Address(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 void* Pointer(U p) { return reinterpret_cast<void*>(p); }
 template<class T> T Load(const void* p, size_t off) {
@@ -66,38 +49,14 @@ int Angle(float y, float x) {
         fistp result }
     return result;
 }
-int OwnedAngle(float y, float x) {
-    // FPATAN's operands above are atan2(y,x), while the shared yaw helper
-    // names that same orientation atan2(x,z). Preserve native binary32 scale;
-    // canonical MXCSR makes CVTSS2SI nearest-even before full-turn wrapping.
-    const float radians = kntwr_battle::ComputeBattleAtanRadians(y, x);
-    const __m128 scaled = _mm_mul_ss(_mm_set_ss(radians), _mm_set_ss(Float(0x4622F983)));
-    return static_cast<uint16_t>(_mm_cvtss_si32(scaled));
-}
 int SignedAngle(int a) { const uint16_t s = static_cast<uint16_t>(a); return s == 0x8000 ? 32768 : static_cast<int16_t>(s); }
 Point ReadPoint(U p, U off) { return {Load<float>(p, off), Load<float>(p, off + 4)}; }
 U Target(U receiver, U slot) { return Load<U>(Load<U>(receiver, 0), slot); }
-void Record(U target) {
-    // Store preferred image VAs; host oracle callbacks remain host addresses.
-    const U va = target >= binding.image_delta + 0x400000u && target < binding.image_delta + 0x1900000u
-        ? target - binding.image_delta : target;
-    for (U i = Target0; i <= Target2; i += 2) {
-        if (!words[i]) words[i] = va;
-        if (words[i] == va) { ++words[i + 1]; return; }
-    }
-    ++words[OtherTargetCalls];
-}
-void RequireOwner() {
-    const U thread = GetCurrentThreadId();
-    // The native tick owner may migrate while no shadow frame is active.
-    // Public Capture/Run are also used directly by the mapped-image oracle.
-    const U active = static_cast<U>(owner_thread);
-    if (active && active != thread) RaiseException(0xE0425202, 0, 0, nullptr);
-}
+#ifdef KNTWR_LOCO_ORACLE
 B Predicate(U receiver, U target) {
-    Record(target);
     return reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver));
 }
+#endif
 
 // Projection matches the repeated SSE sequence, including its two inverse
 // length multiplications rather than a division by squared length.
@@ -115,20 +74,12 @@ Point ProjectedPoint(const Segment& s, Point p, bool clamp, bool direction_first
     return {Add(s.a.x, direction_first ? Mul(dx, t) : Mul(t, dx)),
         Add(s.a.z, direction_first ? Mul(dz, t) : Mul(t, dz))};
 }
-template<bool OwnedMath = false>
-float Radius(const AgentView& a, const Segment& s, bool ring, U receiver = 0) {
+float Radius(const AgentView& a, const Segment& s, bool ring) {
     const Point q = ProjectedPoint(s, {a.x, a.z}, true);
     const float y = Sub(q.x, a.x), x = Sub(q.z, a.z);
-    const int angle = OwnedMath ? OwnedAngle(y, x) : Angle(y, x);
-    const float* radii;
-    if constexpr (OwnedMath) {
-        const U shape = Load<U>(receiver, 0x60);
-        if (!shape) return a.radius;
-        radii = static_cast<const float*>(Pointer(Load<U>(shape, 0x18)));
-    } else {
-        if (!a.has_shape) return a.radius;
-        radii = a.live_shape_radii ? a.live_shape_radii : a.shape_radii;
-    }
+    const int angle = Angle(y, x);
+    if (!a.has_shape) return a.radius;
+    const float* radii = a.live_shape_radii ? a.live_shape_radii : a.shape_radii;
     const U index = static_cast<uint16_t>(angle - a.heading) >> 8;
     const float radius = radii[index];
     return ring ? Mul(a.radius, radius) : Mul(radius, a.radius);
@@ -211,7 +162,7 @@ void WallFlags(const Segment& s, float radius, Fields fields) {
 }
 // 808570 over the snapshot, including 559C10 and 10E7430 above. "raw" is the
 // candidate's unoffset point -> +8 point segment; movement is position -> +160.
-template<bool OwnedMath = false, class InsideTest, class Fields>
+template<class InsideTest, class Fields>
 void CandidateFlags(AgentView& a, const Segment& s, float radius,
     const Segment& raw, InsideTest inside, Fields fields) {
     if (fields.template Get<0x110>() & 0x2000) a.inout = 0;
@@ -235,8 +186,8 @@ void CandidateFlags(AgentView& a, const Segment& s, float radius,
         else {
             const float ny = Sub(raw.b.z, raw.a.z), nx = Neg(Sub(raw.b.x, raw.a.x));
             const float my = Sub(movement.b.x, movement.a.x), mx = Sub(movement.b.z, movement.a.z);
-            const int normal_angle = OwnedMath ? OwnedAngle(ny, nx) : Angle(ny, nx);
-            const int movement_angle = OwnedMath ? OwnedAngle(my, mx) : Angle(my, mx);
+            const int normal_angle = Angle(ny, nx);
+            const int movement_angle = Angle(my, mx);
             if (SignedAngle(normal_angle - movement_angle) > fields.AngleLimit()) test_crossing = false;
         }
     }
@@ -252,22 +203,6 @@ void CandidateFlags(AgentView& a, const Segment& s, float radius,
         fields.template Set<0x13C>(1); fields.template Set<0x1A8>(1);
     }
 }
-struct CompactResponses {
-    static float RadiusFor(const AgentView& a, const Segment& s, bool ring) {
-        return Radius(a, s, ring);
-    }
-    static Point ResponseTangent(U, Point frozen) { return frozen; }
-    static void ResponseWall(AgentView& a, const Segment& s, float radius) {
-        WallFlags(s, radius, SnapshotResponseFields{a});
-    }
-    template<class InsideTest>
-    static void ResponseCandidate(AgentView& a, const Segment& s, float radius,
-        U, U, const Segment& raw, InsideTest inside) {
-        CandidateFlags(a, s, radius, raw, inside, SnapshotResponseFields{a});
-    }
-};
-
-
 enum class ResponseKind { Wall, Capsule, Edge };
 bool Respond(AgentView& a, Point tangent, float distance, float radius, float approach,
     ResponseKind kind, Point incoming) {
@@ -292,7 +227,7 @@ bool Respond(AgentView& a, Point tangent, float distance, float radius, float ap
     }
     return true;
 }
-template<class Dispatch> bool WallResponse(AgentView& a, const Wall& w, const Dispatch& dispatch) {
+bool WallResponse(AgentView& a, const Wall& w) {
     const Segment& s = w.segment;
     const float sx = Sub(s.b.x, s.a.x), sz = Sub(s.b.z, s.a.z);
     const float inv = Div(1.0f, Sqrt(Add(Mul(sx, sx), Mul(sz, sz))));
@@ -308,13 +243,13 @@ template<class Dispatch> bool WallResponse(AgentView& a, const Wall& w, const Di
     if (!(positive ? 0.0f > vn : vn > 0.0f)) return false;
     const Point incoming{a.dx, a.dz};
     const float radius = a.radius; // native keeps this operand across vf60
-    dispatch.ResponseWall(a, s, radius);
+    WallFlags(s, radius, SnapshotResponseFields{a});
     const float r = Add(radius, 0.25f);
     if (!(r >= absolute) && !(Add(Add(approach, radius), 0.25f) > absolute)) return false;
     return Respond(a, {tx, tz}, absolute, r, approach, ResponseKind::Wall, incoming);
 }
 template<class Dispatch> bool CapsuleResponse(AgentView& a, const Capsule& c,
-    const std::vector<PolygonPoint>& points, const Dispatch& dispatch) {
+    const std::vector<PolygonPoint>& points, const Dispatch&) {
     Point start = c.point, end = c.b.point;
     const U endpointA=Dispatch::live ? c.endpoint_a:0, endpointB=Dispatch::live ? c.endpoint_b:0;
     const bool round_a = (Dispatch::live ? Load<U>(endpointA,0x38):c.a.type) == 2;
@@ -336,19 +271,19 @@ template<class Dispatch> bool CapsuleResponse(AgentView& a, const Capsule& c,
     if (!(Add(Mul(Sub(end.x, a.x), n1.z), Mul(n1.x, Sub(a.z, end.z))) >= 0.0f) && !span) return false;
     const float approach = Neg(Add(Mul(a.dx, c.normal.x), Mul(a.dz, c.normal.z)));
     if (!(approach > 0.0f)) return false;
-    const float r = dispatch.RadiusFor(a, {c.point, c.b.point}, false);
+    const float r = Radius(a, {c.point, c.b.point}, false);
     const Segment offset{{Add(Mul(r, n0.x), c.point.x), Add(Mul(r, n0.z), c.point.z)},
         {Add(Mul(r, n1.x), c.b.point.x), Add(Mul(r, n1.z), c.b.point.z)}};
     const CycleRange& polygon = c.polygon;
     const Segment raw{c.point, polygon.count > 1 ? points[polygon.Index(1)].point : c.point};
     const Point incoming{a.dx, a.dz};
-    dispatch.ResponseCandidate(a, offset, r, c.native, 0, raw, [&](Point p, float rr) {
+    CandidateFlags(a, offset, r, raw, [&](Point p, float rr) {
         return Inside(polygon.count, polygon.first, [&](U i) { return points[polygon.offset + i]; }, p, rr);
-    });
-    return Respond(a, dispatch.ResponseTangent(c.native, c.tangent),
+    }, SnapshotResponseFields{a});
+    return Respond(a, c.tangent,
         distance, r, approach, ResponseKind::Capsule, incoming);
 }
-template<class Dispatch> bool EdgeResponse(AgentView& a, const Edge& e, const Dispatch& dispatch) {
+bool EdgeResponse(AgentView& a, const Edge& e) {
     const float distance = Add(Mul(Sub(e.point.z, a.z), e.normal.z), Mul(Sub(e.point.x, a.x), e.normal.x));
     if (!(distance > 0.0f)) return false;
     const Point start{Sub(e.point.x, Mul(e.tangent.x, 0.1f)), Sub(e.point.z, Mul(e.tangent.z, 0.1f))};
@@ -361,64 +296,23 @@ template<class Dispatch> bool EdgeResponse(AgentView& a, const Edge& e, const Di
     const float approach = Add(Mul(a.dz, e.normal.z), Mul(a.dx, e.normal.x));
     if (!(approach > 0.0f)) return false;
     const float r = Min(Max(Sub(e.radius_cap, 0.25f), 0.1f),
-        dispatch.RadiusFor(a, {end, start}, true));
+        Radius(a, {end, start}, true));
     // 7F9E7F constructs end -> start. Its vf5C call passes cand=null,
     // other=edge; consequently the 10E7430/+13C branch is NOT taken.
     const Segment offset{{Sub(end.x, Mul(r, e.normal.x)), Sub(end.z, Mul(r, e.normal.z))},
         {Sub(start.x, Mul(r, e.normal.x)), Sub(start.z, Mul(r, e.normal.z))}};
     const Point incoming{a.dx, a.dz};
-    dispatch.ResponseCandidate(a, offset, r, 0, e.native, {e.point, e.next}, [](Point, float) { return false; });
-    return Respond(a, dispatch.ResponseTangent(e.native, e.tangent),
+    CandidateFlags(a, offset, r, {e.point, e.next}, [](Point, float) { return false; }, SnapshotResponseFields{a});
+    return Respond(a, e.tangent,
         distance, r, approach, ResponseKind::Edge, incoming);
 }
 
 Endpoint ReadEndpoint(U p) { return {ReadPoint(p, 0xC), ReadPoint(p, 0x24), Load<U>(p, 0x38), Load<B>(p, 0x2C)}; }
-void OutputBits(const AgentView& a, U out[10]) {
-    out[0] = Bits(a.dx); out[1] = Bits(a.dz); out[2] = a.flag13c;
-    out[3] = a.flag174; out[4] = a.flag175; out[5] = a.flag176;
-    out[6] = a.flag199; out[7] = a.flag1a8; out[8] = a.result; out[9] = a.inout;
-}
-void Compare(U field, U expected, U actual) {
-    if (expected == actual) return;
-    ++words[field];
-    if (!words[FirstCall]) {
-        words[FirstEntity] = saved.entity; words[FirstCall] = words[Calls]; words[FirstField] = field;
-        words[FirstExpected] = expected; words[FirstActual] = actual;
-        // Last value-changing port step for this field; not an assertion about
-        // an unobserved original intermediate divergence. ~0 means unchanged.
-        const U index = field == MismatchInout ? 9 : field - MismatchDx;
-        words[FirstCandidate] = saved.output_candidate[index]; words[FirstPass] = saved.output_pass[index];
-    }
-}
-void Finish(B original_return) {
-    Run(saved, captured, saved_box);
-    const U before = words[MismatchDx] + words[MismatchDz] + words[Mismatch13C] + words[Mismatch174] +
-        words[Mismatch175] + words[Mismatch176] + words[Mismatch199] + words[Mismatch1A8] + words[MismatchReturn] + words[MismatchInout];
-    Compare(MismatchDx, Load<U>(original, 0xD4), Bits(saved.dx));
-    Compare(MismatchDz, Load<U>(original, 0xDC), Bits(saved.dz));
-    const U offsets[] = {0x13C, 0x174, 0x175, 0x176, 0x199, 0x1A8};
-    const B flags[] = {saved.flag13c, saved.flag174, saved.flag175, saved.flag176, saved.flag199, saved.flag1a8};
-    for (U i = 0; i < 6; ++i) Compare(Mismatch13C + i, Load<B>(original, offsets[i]), flags[i]);
-    Compare(MismatchReturn, original_return, saved.result);
-    if (have_inout) Compare(MismatchInout, observed_inout, saved.inout); else ++words[Faults];
-    const U after = words[MismatchDx] + words[MismatchDz] + words[Mismatch13C] + words[Mismatch174] +
-        words[Mismatch175] + words[Mismatch176] + words[Mismatch199] + words[Mismatch1A8] + words[MismatchReturn] + words[MismatchInout];
-    if (after != before) ++words[Mismatches];
-    ++words[Compared];
-}
-}
-
-namespace {
-// The raw 7F08F0 receiver is not necessarily a full unit. Only base mover
-// operands are unconditional; extended response state is accessed lazily below.
-void LoadBaseFields(U p, U entity, AgentView& a) {
+void LoadFields(U p, U entity, AgentView& a, bool geometry=true, bool liveShape=false) {
     a.entity = entity; a.owner = Load<U>(p, 0x10); a.state18 = Load<U>(p, 0x18);
     a.x = Load<float>(p, 0x48); a.y = Load<float>(p, 0x4C); a.z = Load<float>(p, 0x50);
     a.radius = Load<float>(p, 0x58); a.radius_extra5c = Load<B>(p, 0x5C); a.heading = Load<uint16_t>(p, 0x64);
     a.dx = Load<float>(p, 0xD4); a.dy = Load<float>(p, 0xD8); a.dz = Load<float>(p, 0xDC);
-}
-void LoadFields(U p, U entity, AgentView& a, bool geometry=true, bool liveShape=false) {
-    LoadBaseFields(p, entity, a);
     a.flags110 = Load<U>(p, 0x110); a.flag117 = Load<B>(p, 0x117); a.flag13c = Load<B>(p, 0x13C);
     a.flag174 = Load<B>(p, 0x174); a.flag175 = Load<B>(p, 0x175); a.flag176 = Load<B>(p, 0x176);
     a.flag188 = Load<U>(p, 0x188); a.flag199 = Load<B>(p, 0x199); a.flag1a8 = Load<B>(p, 0x1A8);
@@ -434,108 +328,6 @@ void LoadFields(U p, U entity, AgentView& a, bool geometry=true, bool liveShape=
         else std::memcpy(a.shape_radii,radii,sizeof(a.shape_radii));
     }
 }
-void CanonicalFp() {
-    kntwr_sweep::ApplyFp({0x1F80, 0x027F});
-}
-B NativeByteCall(U receiver, U target) {
-    B result = 0;
-    __try {
-        result = reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(receiver));
-    } __finally { CanonicalFp(); }
-    return result; // native faults propagate; the initial value is never a fallback
-}
-void CommitMotion(U p, const AgentView& a) {
-    std::memcpy(Pointer(p + 0xD4), &a.dx, sizeof(a.dx));
-    std::memcpy(Pointer(p + 0xDC), &a.dz, sizeof(a.dz));
-}
-// Extended fields belong to the authenticated response body, not raw movers.
-// Access at each source branch, so an early return never probes a larger layout.
-struct NativeResponseFields {
-    U receiver, delta;
-    template<U Offset> U Get() const {
-        if constexpr (Offset == 0x110 || Offset == 0x188) return Load<U>(receiver, Offset);
-        else return Load<B>(receiver, Offset);
-    }
-    template<U Offset> void Set(B value) const {
-        static_cast<B*>(Pointer(receiver))[Offset] = value;
-    }
-    Point Transformed() const {
-        float transformed[3];
-        __try {
-            reinterpret_cast<void*(__thiscall*)(void*, float*)>(delta + 0x80E9D0)(
-                Pointer(receiver + 0x160), transformed);
-        } __finally { CanonicalFp(); }
-        return {transformed[0], transformed[2]};
-    }
-    int AngleLimit() const {
-        return SignedAngle(Load<uint16_t>(delta + 0x150FC9C, 0));
-    }
-};
-// Only ResolveOwned uses this policy. WorkerDispatch never calls native
-// response overrides or follows pointers from an unknown callback.
-struct NativeDispatch : CompactResponses {
-    static constexpr bool live = true, diagnostics = false;
-    U receiver, delta;
-    AgentView& view;
-    WorkerContext& context;
-    NativeDispatch(U p, U imageDelta, WorkerContext& c)
-        : receiver(p), delta(imageDelta), view(c.view), context(c) {}
-    void Refresh() const { LoadBaseFields(receiver, view.entity, view); }
-    float RadiusFor(const AgentView& a, const Segment& s, bool ring) const {
-        return Radius<true>(a, s, ring, receiver);
-    }
-    B operator()(U p, U slot, U) const {
-        const U target = Target(p, slot);
-        const bool pure = p == receiver && slot == 0x3C ?
-            kntwr_sweep::PureAgentTarget(p, target, delta) :
-            kntwr_sweep::PureByteTarget(target, delta);
-        // Authenticated integer getter closures cannot alter FP controls.
-        // Avoid an SEH frame and LDMXCSR/FLDCW for every candidate predicate.
-        if (pure) return reinterpret_cast<B(__thiscall*)(void*)>(target)(Pointer(p));
-        CommitMotion(receiver, view);
-        ++context.owned_mutation_epoch;
-        const B result = NativeByteCall(p, target);
-        Refresh();
-        return result;
-    }
-    void ResponseWall(AgentView& a, const Segment& s, float radius) const {
-        const U target = Target(receiver, 0x60);
-        if (target == delta + 0x7FFE30) {
-            WallFlags(s, radius, NativeResponseFields{receiver, delta}); return;
-        }
-        CommitMotion(receiver, a);
-        Segment segment = s;
-        // 7F9380: ECX=agent, RET 8, (segment*, binary32 radius).
-        __try {
-            ++context.owned_mutation_epoch;
-            reinterpret_cast<void(__thiscall*)(void*, Segment*, float)>(target)(
-                Pointer(receiver), &segment, radius);
-        } __finally { CanonicalFp(); }
-        Refresh();
-    }
-    template<class InsideTest>
-    void ResponseCandidate(AgentView& a, const Segment& s, float radius,
-        U candidate, U edge, const Segment& raw, InsideTest inside) const {
-        const U target = Target(receiver, 0x5C);
-        if (target == delta + 0x808570) {
-            CandidateFlags<true>(a, s, radius, raw, inside,
-                NativeResponseFields{receiver, delta}); return;
-        }
-        CommitMotion(receiver, a);
-        Segment segment = s;
-        // 7F9942/7F9E9D: RET 14h; candidate and edge are mutually exclusive.
-        // The virtual's return register is ignored by both native helpers.
-        __try {
-            ++context.owned_mutation_epoch;
-            reinterpret_cast<void(__thiscall*)(void*, Segment*, float, void*, void*, B*)>(target)(
-                Pointer(receiver), &segment, radius, Pointer(candidate), Pointer(edge), &a.inout);
-        } __finally { CanonicalFp(); }
-        Refresh();
-    }
-    // The native response tail reloads +14/+18 after vf5C, unlike its cached
-    // distance, radius, approach, and incoming displacement operands.
-    Point ResponseTangent(U native, Point) const { return ReadPoint(native, 0x14); }
-};
 // Activation/capture-only index. Distinct candidate identities on the same +8
 // cycle share storage, but retain different first indices. No index survives
 // publication, and workers only read the compact backing.
@@ -605,7 +397,8 @@ void CaptureWall(U native, Wall& w) {
     w.native = native;
     std::memcpy(&w.segment, Pointer(Load<U>(native, 0)), sizeof(w.segment));
 }
-struct OwnedSource {
+#ifdef KNTWR_LOCO_ORACLE
+struct SnapshotSource {
     const Candidates& c;
     size_t rings() const { return c.rings.size(); }
     size_t capsules() const { return c.capsules.size(); }
@@ -616,6 +409,7 @@ struct OwnedSource {
     const std::vector<Edge>& edges() const { return c.edges; }
     const std::vector<PolygonPoint>& points() const { return c.polygon_points; }
 };
+#endif
 struct SelectedSource {
     const WorkerCandidates& c;
     const Candidates& geometry;
@@ -628,14 +422,16 @@ struct SelectedSource {
     const std::vector<Edge>& edges() const { return geometry.edges; }
     const std::vector<PolygonPoint>& points() const { return geometry.polygon_points; }
 };
-struct OwnerDispatch : CompactResponses {
-    static constexpr bool live = false, diagnostics = true;
+#ifdef KNTWR_LOCO_ORACLE
+struct OwnerDispatch {
+    static constexpr bool live = false;
     B operator()(U receiver, U, U target) const { return Predicate(receiver,target); }
 };
+#endif
 // Worker policies read the current slot and getter input, never the catalog's
 // captured predicate result/target. These three leaf bodies have no FP effects.
-struct WorkerDispatch : CompactResponses {
-    static constexpr bool live = true, diagnostics = false;
+struct WorkerDispatch {
+    static constexpr bool live = true;
     U delta;
     explicit WorkerDispatch(U imageDelta) : delta(imageDelta) {}
     B operator()(U receiver, U slot, U) const {
@@ -650,8 +446,7 @@ struct WorkerDispatch : CompactResponses {
 template<class Source, class Dispatch>
 uint8_t RunCore(AgentView& a, const Source& c, const Aabb& box, Dispatch predicate, bool phaseOwner) {
     bool phase_a = !phaseOwner, phase_b = phaseOwner;
-    a.inout = 1; a.result = 0; a.candidate_index = ~0u;
-    if (Dispatch::diagnostics) for (U i = 0; i < 10; ++i) a.output_candidate[i] = a.output_pass[i] = ~0u;
+    a.inout = 1; a.result = 0;
     bool overlap = false;
     for (size_t ri = 0; ri < c.rings(); ++ri) {
         const Ring& ring = c.ring(ri);
@@ -667,20 +462,12 @@ uint8_t RunCore(AgentView& a, const Source& c, const Aabb& box, Dispatch predica
     }
     if (overlap) phase_a = phase_b = true;
     for (a.pass = 0; a.pass < 2; ++a.pass) {
-        U calls = 0, ordinal = 0; bool changed = false;
+        U calls = 0; bool changed = false;
         auto step = [&](auto response) {
-            a.candidate_index = ordinal;
-            U before[10], after[10]; if (Dispatch::diagnostics) OutputBits(a, before);
             const B old = a.inout;
             if (response()) a.result = 1;
             if (a.inout != old) changed = true;
             if (!a.pass) a.inout = 1;
-            if (Dispatch::diagnostics) {
-                OutputBits(a, after);
-                for (U i = 0; i < 10; ++i) if (before[i] != after[i]) {
-                    a.output_candidate[i] = ordinal; a.output_pass[i] = a.pass;
-                }
-            }
             ++calls;
         };
         for (size_t ci = 0; ci < c.capsules(); ++ci) {
@@ -693,19 +480,16 @@ uint8_t RunCore(AgentView& a, const Source& c, const Aabb& box, Dispatch predica
                         step([&] { return CapsuleResponse(a,v,c.points(),predicate); });
                 }
             }
-            ++ordinal;
         }
         for (size_t wi = 0; wi < c.walls(); ++wi) {
             const Wall& w = c.wall(wi);
-            if (phase_a) step([&] { return WallResponse(a, w, predicate); });
-            ++ordinal;
+            if (phase_a) step([&] { return WallResponse(a, w); });
         }
         for (size_t ri = 0; ri < c.rings(); ++ri) {
             const Ring& ring = c.ring(ri);
             for (U i = 0; i < ring.edges.count; ++i) {
                 const Edge& e = c.edges()[ring.edges.Index(i)];
-                if (phase_b && predicate(e.native,0x14,e.predicate_target) == 0) step([&] { return EdgeResponse(a, e, predicate); });
-                ++ordinal;
+                if (phase_b && predicate(e.native,0x14,e.predicate_target) == 0) step([&] { return EdgeResponse(a, e); });
             }
         }
         if (a.pass || !changed || calls < 2) break;
@@ -771,12 +555,11 @@ bool WorkerResolveImpl(WorkerContext& c, U p, U identity, U scratch, const Aabb&
     const bool geometry=n0 || n1 || n2;
     AgentView& a=c.view; LoadFields(p,identity,a,geometry,true);
     if (a.transform160 && !c.allow_foreign_transform) return false;
-    // Same two captured virtuals as the shadow path; any other class is refused.
     if (Target(p, 0x5C) != delta + 0x808570 || Target(p, 0x60) != delta + 0x7FFE30) return false;
     const U agentTarget = Target(p, 0x3C);
     if (!kntwr_sweep::PureAgentTarget(p, agentTarget, delta)) return false;
     a.agent_predicate = reinterpret_cast<B(__thiscall*)(void*)>(agentTarget)(Pointer(p));
-    a.inout = 1; a.result = 0; a.candidate_index = ~0u; a.pass = 0;
+    a.inout = 1; a.result = 0; a.pass = 0;
     // No response means no transform/shape-table geometry work in the native
     // closure. Keep the unconditional pure agent policy above, skip port overhead.
     if(!geometry) return true;
@@ -795,18 +578,18 @@ bool WorkerResolveImpl(WorkerContext& c, U p, U identity, U scratch, const Aabb&
 }
 }
 
-void Capture(Agent* agent, Scratch* scratch, AgentView& a, Candidates& c) {
-    RequireOwner();
+#ifdef KNTWR_LOCO_ORACLE
+void Capture(Agent* agent, Scratch* scratch, AgentView& a, Candidates& c, U imageDelta) {
     LoadFields(Address(agent), Address(agent), a);
     float transformed[3];
-    reinterpret_cast<void*(__thiscall*)(void*, float*)>(binding.image_delta + 0x80E9D0)(Pointer(a.entity + 0x160), transformed);
+    reinterpret_cast<void*(__thiscall*)(void*, float*)>(imageDelta + 0x80E9D0)(Pointer(a.entity + 0x160), transformed);
     a.transformed_x = transformed[0]; a.transformed_z = transformed[2];
-    a.angle_limit = SignedAngle(Load<uint16_t>(binding.image_delta + 0x150FC9C, 0));
+    a.angle_limit = SignedAngle(Load<uint16_t>(imageDelta + 0x150FC9C, 0));
     a.agent_predicate = Predicate(a.entity, Target(a.entity, 0x3C));
-    a.inout = 1; a.result = 0; a.candidate_index = ~0u; a.pass = 0;
+    a.inout = 1; a.result = 0; a.pass = 0;
     // Captured live classes share these exact virtuals. A different class must
     // be surfaced, not silently given the wrong byte side effects.
-    if (Target(a.entity, 0x5C) != binding.image_delta + 0x808570 || Target(a.entity, 0x60) != binding.image_delta + 0x7FFE30)
+    if (Target(a.entity, 0x5C) != imageDelta + 0x808570 || Target(a.entity, 0x60) != imageDelta + 0x7FFE30)
         RaiseException(0xE0425201, 0, 0, nullptr);
     const U l0 = Load<U>(scratch, 0), l1 = Load<U>(scratch, 4), l2 = Load<U>(scratch, 8);
     const U n0 = Load<U>(l0, 0xC), d0 = Load<U>(l0, 0x10);
@@ -823,9 +606,9 @@ void Capture(Agent* agent, Scratch* scratch, AgentView& a, Candidates& c) {
 }
 
 uint8_t Run(AgentView& a, const Candidates& c, const Aabb& box) {
-    RequireOwner();
-    return RunCore(a, OwnedSource{c}, box, OwnerDispatch{}, a.owner != 0);
+    return RunCore(a, SnapshotSource{c}, box, OwnerDispatch{}, a.owner != 0);
 }
+#endif
 bool PrepareCatalog(WorkerCatalog& k, const kntwr_sweep::WorkerScene& s) {
     if (!s.built) { k.prepared = false; return false; }
     bool ok = false;
@@ -833,53 +616,7 @@ bool PrepareCatalog(WorkerCatalog& k, const kntwr_sweep::WorkerScene& s) {
     __except (kntwr_sweep::RefusalFilter(GetExceptionCode())) { k.prepared = false; }
     return ok;
 }
-namespace {
-bool ResolveOwnedImpl(WorkerContext& c, void* agent, U identity,
-    const kntwr_sweep::Work& sweep, const Aabb& box, B& result) {
-    RequireOwner();
-    if (!c.catalog || !c.catalog->prepared || c.build != c.catalog->build) return false;
-    const WorkerCatalog& k = *c.catalog; const U p = Address(agent);
-    WorkerCandidates& s = c.selected;
-    if (sweep.output[0].size() > s.rings.capacity() ||
-        sweep.output[1].size() > s.capsules.capacity() ||
-        sweep.output[2].size() > s.walls.capacity()) return false;
-    s.rings.clear(); s.capsules.clear(); s.walls.clear();
-    for (U v : sweep.output[0]) { const Ring* r = Find(k.geometry.rings, v); if (!r) return false; s.rings.push_back(r); }
-    for (U v : sweep.output[1]) { const Capsule* r = Find(k.geometry.capsules, v); if (!r) return false; s.capsules.push_back(r); }
-    for (U v : sweep.output[2]) { const Wall* r = Find(k.geometry.walls, v); if (!r) return false; s.walls.push_back(r); }
-    AgentView& a = c.view;
-    LoadBaseFields(p, identity, a);
-    const bool phaseOwner = a.owner != 0; // native caches this before vf3C
-    const NativeDispatch dispatch{p, k.image_delta, c};
-    a.agent_predicate = dispatch(p, 0x3C, 0);
-    dispatch.Refresh();
-    RunCore(a, SelectedSource{s, k.geometry}, box, dispatch, phaseOwner);
-    CommitMotion(p, a);
-    if (a.result) static_cast<B*>(agent)[0xB6] = 1;
-    result = a.result;
-    return true;
-}
-}
-uint64_t OwnedMutationEpoch(const WorkerContext& c) noexcept {
-    return c.owned_mutation_epoch;
-}
-bool ResolveOwned(WorkerContext& c, void* agent, U identity,
-    const kntwr_sweep::Work& sweep, const Aabb& box, B& result) {
-    if (c.owned_active) return false;
-    const auto saved = kntwr_sweep::CaptureFp();
-    c.owned_active = true;
-    bool ok = false;
-    __try {
-        CanonicalFp();
-        ok = ResolveOwnedImpl(c, agent, identity, sweep, box, result);
-    } __finally {
-        c.owned_active = false;
-        kntwr_sweep::ApplyFp(saved);
-    }
-    return ok; // normal SEH fallthrough avoids an early-return local unwind
-}
 bool PrepareWorker(WorkerContext& c, const WorkerCatalog& k) {
-    if (c.owned_active) return false;
     c.fp = kntwr_sweep::CaptureFp();
     if (!k.prepared || !k.source || !k.source->built || k.build!=k.source->build) return false;
     if (c.catalog==&k && c.build==k.build) return true;
@@ -927,76 +664,5 @@ bool WorkerResolve(WorkerContext& c, void* agent, uint32_t identity, void* scrat
         result = a.result; (void)p;
     }
     return ok;
-}
-bool Start(const Binding& b) {
-    Stop(); binding = b; std::memset(words, 0, sizeof(words));
-    shadow_ticks = 0;
-    std::memset(frame_words, 0, sizeof(frame_words));
-    if (b.enabled) { words[Version] = 1; words[Enabled] = 1; }
-    QueryPerformanceFrequency(&frequency); return true;
-}
-void Stop() {
-    pending = have_inout = false; shadow_depth = previous_owner = 0;
-    InterlockedExchange(&owner_thread, 0);
-    original = nullptr; binding = {}; words[Enabled] = 0;
-    captured = Candidates{};
-}
-void Sample(U out[WordCount]) {
-    if (!out) return;
-    std::memcpy(out, words, sizeof(words));
-    if (frequency.QuadPart) out[ShadowUs] = static_cast<U>(shadow_ticks * 1000000ull / static_cast<unsigned long long>(frequency.QuadPart));
-}
-void SampleFrames(U out[FrameWordCount]) {
-    if (out) for (U i = 0; i < FrameWordCount; ++i)
-        out[i] = static_cast<U>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&frame_words[i]), 0, 0));
-}
-void ShadowBefore(Agent* agent, Scratch* scratch, const Aabb* box) {
-    if (!binding.enabled) return;
-    const U thread = GetCurrentThreadId();
-    const U active = static_cast<U>(InterlockedCompareExchange(&owner_thread, static_cast<LONG>(thread), 0));
-    if (active && active != thread) {
-        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&frame_words[OverlappingThreadCalls]));
-        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&words[Faults]));
-        return; // genuine overlap, not nesting; never consume the active owner's frame
-    }
-    if (!active) {
-        if (previous_owner && previous_owner != thread) ++frame_words[OwnerHandoffs];
-        previous_owner = thread;
-    }
-    ++shadow_depth;
-    if (shadow_depth > frame_words[MaxDepth]) frame_words[MaxDepth] = shadow_depth;
-    if (shadow_depth != 1) { ++words[Reentry]; ++frame_words[NestedCalls]; return; }
-    ++words[Calls]; have_inout = false; original = agent;
-    LARGE_INTEGER begin{}, end{}; QueryPerformanceCounter(&begin);
-    __try {
-        Capture(agent, scratch, saved, captured); saved_box = *box; pending = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { ++words[Faults]; pending = false; }
-    QueryPerformanceCounter(&end); capture_ticks = end.QuadPart - begin.QuadPart;
-}
-void ObserveOriginalInout(B value) {
-    if (pending && shadow_depth == 1 && owner_thread == GetCurrentThreadId()) {
-        observed_inout = value; have_inout = true;
-    }
-}
-void Abandon() {
-    const U active = static_cast<U>(owner_thread);
-    if (active && active != GetCurrentThreadId()) return;
-    if (pending || shadow_depth) ++words[Faults];
-    pending = have_inout = false; shadow_depth = 0;
-    InterlockedExchange(&owner_thread, 0);
-}
-void ShadowAfter(B original_return) {
-    if (owner_thread != GetCurrentThreadId() || !shadow_depth) return;
-    if (shadow_depth > 1) { --shadow_depth; return; }
-    LARGE_INTEGER begin{}, end{}; QueryPerformanceCounter(&begin);
-    if (pending) {
-        __try { Finish(original_return); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { ++words[Faults]; }
-    }
-    pending = false; shadow_depth = 0;
-    QueryPerformanceCounter(&end);
-    shadow_ticks += static_cast<unsigned long long>(capture_ticks + end.QuadPart - begin.QuadPart);
-    // Release only after every frame-owned read/write, including timing.
-    InterlockedExchange(&owner_thread, 0);
 }
 } // namespace kntwr_resolve

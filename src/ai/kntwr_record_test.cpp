@@ -13,7 +13,7 @@ volatile U scopeDepth;
 
 namespace {
 using Entry3 = U(__fastcall*)(U, U, U, U, U);
-U gMode, gEntry, gOriginal, gTscPerUs;
+U gEntry, gOriginal, gTscPerUs;
 bool gArmed;
 uint64_t gServedFast, gSampledNative, gSampledFast, gFallbackNative, gEntryTicks;
 U gSampled, gServedCount, gEntryMaxUs;
@@ -21,7 +21,7 @@ inline void Bump(Word w, U by = 1) { words[w] = words[w] + by; }
 }
 
 void Reset() {
-    gArmed = false; gMode = ModeOff; gEntry = 0; gOriginal = 0;
+    gArmed = false; gEntry = 0; gOriginal = 0;
     for (U i = 0; i < kWords; ++i) words[i] = 0;
     gServedFast = gSampledNative = gSampledFast = gFallbackNative = gEntryTicks = 0;
     gSampled = gServedCount = gEntryMaxUs = 0;
@@ -32,13 +32,12 @@ void Configure(U mode, U entry, U original, U tscPerUs) {
     Reset();
     gOriginal = original;
     if (mode == ModeOff || !entry) return;
-    gMode = mode; gEntry = entry; gTscPerUs = tscPerUs;
+    gEntry = entry; gTscPerUs = tscPerUs;
     words[WVersion] = 1; words[WMode] = mode; words[WTscPerUs] = tscPerUs;
     gArmed = true;
 }
 
 void NoteSlot(bool routed) { if (gArmed) Bump(routed ? WSlotRouted : WSlotUnrouted); }
-bool Shadow() { return gMode == ModeShadow; }
 U NextServedIndex() { return gServedCount; }
 
 void Account(U why, U vertices, unsigned char result) {

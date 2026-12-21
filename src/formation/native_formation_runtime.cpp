@@ -42,7 +42,7 @@
 #include "native_formation_batch.h"
 #include "native_formation_runtime.h"
 #include "native_worker_dispatch.h"
-#include "../worker/kntwr_pool_census.h"
+#include "../worker/kntwr_pool_observer.h"
 
 extern "C" {
 ntw_u32 __stdcall ntw_pool_init(ntw_pool* pool, const ntw_pool_config* cfg);
@@ -527,19 +527,18 @@ extern "C" uint32_t __stdcall nfr_initialize(void* config) {
     pc.api.wait_single = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&WaitForSingleObject));
     pc.api.create_thread = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&CreateThread));
     pc.api.worker_entry = static_cast<ntw_u32>(reinterpret_cast<uintptr_t>(&ntw_pool_worker_start));
-    pc.census_enabled = kntwr_pool_census::Enabled();
     const ntw_u32 pr = ntw_pool_init(Pool(), &pc);   // unwinds every thread / event it created on failure
     if (pr != NTW_POOL_OK) {
         dropNew();
         Xchg(&g_life, from);
         return Err(NFR_E_POOL, pr);
     }
-    kntwr_pool_census::Pool(Pool(), true);
+    kntwr_pool_observer::Pool(Pool(), true);
 
     const nb::Reason br = g_batch.Init(storage, bytes, bcfg);   // verifies the pinned image bytes at imageDelta; resets the batch state
     if (br != nb::kOk) {
         // Unpublished team: no epoch exists, so no dispatch ever handed a worker a pointer into any storage.
-        kntwr_pool_census::Pool(Pool(), false);
+        kntwr_pool_observer::Pool(Pool(), false);
         const ntw_u32 sr = ntw_pool_shutdown(Pool());
         (void)sr;
         dropNew();
@@ -592,7 +591,7 @@ extern "C" uint32_t __stdcall nfr_stop(void*) {
     if (Cas(&g_owner, NFR_STOP_OWNER_TOKEN, 0) != 0) { Xchg(&g_life, kLifeReady); return Err(NFR_E_BUSY, 0); }
     // 3. exclusive: snapshot the counters BEFORE the dispatcher clears them, then join the team
     PublishStats();
-    kntwr_pool_census::Pool(Pool(), false);
+    kntwr_pool_observer::Pool(Pool(), false);
     const ntw_u32 r = ntw_pool_shutdown(Pool());
     if (r != NTW_POOL_OK) {
         Xchg(&g_owner, 0);   // entries stay disabled; the pool is never used again (shutdown failures leave it unusable)

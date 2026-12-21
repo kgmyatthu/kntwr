@@ -458,6 +458,60 @@ const char *kntwr_gp_remalloc_stage_name(uint32_t stage)
     return stage < sizeof names / sizeof names[0] ? names[stage] : "unknown";
 }
 
+/* The canonical manager has 65536 range pairs followed by 65536 44-byte tasks. Only the
+   latter fills up in crowded views. Keep every range and task base, move the two trailing
+   dwords, and change both writers before the first manager can be allocated. */
+static int gp_expand_impostor_tasks(const uint8_t *stock, uint8_t *sections, gp_write *plan, uint32_t n, kntwr_gp_report *rep)
+{
+    enum {
+        ranges = 65536, tasks = 262144, range_count = 0xE8 + 8 * ranges, task_base = range_count + 4,
+        old_count = task_base + 44 * 65536, new_count = task_base + 44 * tasks,
+        stub = 0x14F4000, stock_size = 0x14EB000
+    };
+    /* Preferred operand VA, canonical value, installed value. The diff runs often cover
+       only byte 2 of a dword. Reassemble the whole operand from snapshot + planned bytes
+       so a foreign low/high byte outside the run cannot change the effective layout. */
+    static const struct { uint32_t va, before, after; } operands[] = {
+        {0x115B125, old_count + 8, new_count + 8}, /* allocation */
+        {0x11D1F8D, ranges, ranges}, {0x11D1FE8, range_count, range_count},
+        {0x11D1FEE, task_base, task_base}, {0x11D1FF3, 65536, tasks},
+        {0x11D200B, old_count, new_count}, {0x11D2011, old_count + 4, new_count + 4},
+        {0x11EBAD0, old_count + 8, new_count + 8}, /* sized free */
+        {0x11F4BF6, old_count, new_count}, {0x11F4C00, 65536, tasks}, /* reserve */
+        {0x11F4C0F, range_count, range_count}, {0x11F4C16, ranges, ranges},
+        {0x11F4C56, 65536, tasks}, {0x11F4C6A, task_base, task_base}, /* next row */
+        {0x11FBAF4, range_count, range_count}, {0x11FBAFE, old_count, new_count}, /* reset */
+        {0x121EDD7, ranges, ranges}, {0x121EDE5, task_base, task_base}, {0x121EDFE, range_count, range_count},
+        {0x1240046, old_count + 4, new_count + 4}, {0x1240416, old_count + 4, new_count + 4}
+    };
+    uint32_t i, j = 0;
+    uint8_t *writer = sections + (stub - stock_size);
+    for (i = 0; i < sizeof operands / sizeof operands[0]; ++i) {
+        const uint32_t rva = operands[i].va - 0x400000;
+        uint8_t word[4];
+        uint32_t k;
+        while (j < n && plan[j].rva + plan[j].len <= rva + 2) ++j;
+        if (j == n || plan[j].rva > rva + 2)
+            return gp_error(rep, KNTWR_GP_E_LAYOUT, "missing impostor operand at RVA %#x", (unsigned)rva);
+        for (k = 0; k < 4; ++k) {
+            const uint32_t at = rva + k - plan[j].rva;
+            word[k] = at < plan[j].len ? plan[j].data[at] : stock[rva + k];
+        }
+        if (rd32u(word) != operands[i].before) {
+            rep->fail_va = rep->image_base + rva;
+            return gp_error(rep, KNTWR_GP_E_STOCK, "unexpected impostor operand at RVA %#x", (unsigned)rva);
+        }
+        plan[j].data[rva + 2 - plan[j].rva] = (uint8_t)(operands[i].after >> 16);
+    }
+    /* Run 96 enters the appended writer. It checks range ID first, task cursor second. */
+    for (j = 0; j < n && plan[j].rva != 0xE22D33; ++j) {}
+    if (j == n || plan[j].len != 6 || plan[j].data[0] != 0xE9 || 0xE22D38 + rd32u(plan[j].data + 1) != stub ||
+        rd32u(writer + 0x0C) != ranges || rd32u(writer + 0x1E) != 65536 || rd32u(writer + 0x4C) != task_base)
+        return gp_error(rep, KNTWR_GP_E_LAYOUT, "unexpected appended impostor writer");
+    wr32u(writer + 0x1E, tasks);
+    return 0;
+}
+
 static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t preferred, const uint8_t *blob, uint32_t blob_size,
                          const kntwr_gp_filter *filter, kntwr_gp_report *rep)
 {
@@ -481,6 +535,21 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
 
     if ((rc = gp_parse_blob(blob, blob_size, &b, rep)) != 0) goto done;
     rep->runs_total = b.run_count;
+    if (filter && filter->large_battle) {
+        if (preferred != 0x400000u || blob_size != sizeof kntwr_gameplay_patch_napoleon ||
+            memcmp(blob, kntwr_gameplay_patch_napoleon, blob_size) != 0) {
+            rc = gp_error(rep, KNTWR_GP_E_BLOB, "large battles require the canonical Napoleon gameplay patch");
+            goto done;
+        }
+        for (i = 74; i <= 98; ++i) {
+            if ((i > 74 && i < 83) || i == KNTWR_GP_RUN_D3D9_FACTORY_B) continue;
+            if (!gp_run_selected(filter, i)) {
+                rep->fail_run = i;
+                rc = gp_error(rep, KNTWR_GP_E_LAYOUT, "large battles require impostor layout run %u", (unsigned)i);
+                goto done;
+            }
+        }
+    }
     /* The pinned runs ride with the Napoleon patch (runs_total keeps counting the blob's runs; the overlay is reported
        through runs_applied/bytes_applied and GP_RUN_PINNED in fail_run).  Inserted in file-offset
        order so the run list stays ordered (the oracle's whole-image comparison proves they do not collide with blob runs). */
@@ -538,6 +607,10 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
         rep->runs_header++;
     }
     if ((rc = gp_parse_header(hdr_new, sizeof hdr_new, &ph, rep, "patched header")) != 0) goto done;
+    if (filter && filter->large_battle && (sh.soi != 0x14EB000u || ph.soi != 0x14F5000u)) {
+        rc = gp_error(rep, KNTWR_GP_E_LAYOUT, "unexpected Napoleon image size for the impostor layout");
+        goto done;
+    }
 
     /* Layout contract: stock sections unchanged in place, appended sections tile the range above the stock image. */
     if (ph.nsec < sh.nsec || ph.soi < sh.soi || ph.reloc_rva != sh.reloc_rva || ph.reloc_size < sh.reloc_size) {
@@ -744,6 +817,7 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
             if ((rc = gp_mem_read(mem, base + done, imgbuf + done, n, rep, "the stock image")) != 0) goto done;
             done += n;
         }
+        if (filter && filter->large_battle && (rc = gp_expand_impostor_tasks(imgbuf, secbuf, plan, plan_n, rep)) != 0) goto done;
         memcpy(imgbuf, hdr_new, ph.soh);
         {
             kntwr_gp_remalloc_diag ra;

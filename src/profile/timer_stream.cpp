@@ -43,11 +43,8 @@ uint32_t coverage_id(uint16_t site) {
 bool ordinary_armed(const kntwr_timer_snapshot_v9& s, uint16_t site) {
     if (!(s.scheduling_flags & KNTWR_TIMER_STREAM) || !(s.enabled_mask & KNTWR_PROFILE)) return false;
     if (site <= 39 || (site >= 95 && site <= 105)) return true;
-    if (site >= 40 && site <= 45) return (s.enabled_mask & KNTWR_AI_ASYNC2) == 0;
-    if (site >= 46 && site <= 94)
-        return (s.enabled_mask & KNTWR_BRAIN) != 0 && (s.enabled_mask & KNTWR_BRAIN2) == 0 &&
-               (s.scheduling_flags & KNTWR_BATTLE_DOD) == 0;
-    if (site >= 106 && site <= 109) return s.collision_census != 0;
+    if (site >= 40 && site <= 45) return true;
+    if (site >= 46 && site <= 94) return (s.enabled_mask & KNTWR_BRAIN) != 0;
     return false;
 }
 
@@ -544,9 +541,6 @@ void base_snapshot(kntwr_timer_snapshot_v9& s) {
     s.qpc_frequency = g_timer_runtime.frequency;
     s.enabled_mask = g_timer_runtime.config.enabled_mask;
     s.scheduling_flags = g_timer_runtime.config.scheduling_flags;
-    s.brain_flags = g_timer_runtime.config.brain_flags;
-    s.collision_census = (g_timer_runtime.config.collide_lod_m & KNTWR_COLLIDE_CENSUS) != 0 &&
-                         (g_timer_runtime.config.enabled_mask & KNTWR_COLLIDE) == 0;
     s.route_state_valid = g_timer_runtime.route_state_valid ? 1u : 0u;
     if (s.route_state_valid) {
         std::memcpy(s.site_route, g_timer_runtime.site_route, sizeof s.site_route);
@@ -761,9 +755,6 @@ void PublishOwner(kntwr_timer_snapshot_v9& snapshot) {
     const kntwr_config& config = observation->config;
     snapshot.enabled_mask = config.enabled_mask;
     snapshot.scheduling_flags = config.scheduling_flags;
-    snapshot.brain_flags = config.brain_flags;
-    snapshot.collision_census = (config.collide_lod_m & KNTWR_COLLIDE_CENSUS) != 0 &&
-                                  (config.enabled_mask & KNTWR_COLLIDE) == 0;
     uint32_t route_override[110];
     std::memcpy(route_override, snapshot.site_route, sizeof route_override);
     if (!snapshot.route_state_valid) {

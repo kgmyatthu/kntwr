@@ -23,7 +23,7 @@ clone/binding addresses), decoded again, and compared instruction by instruction
 
 Usage:
   python generate_clone_specs.py [--image PATH] [--output PATH] [--header PATH] [--manifest PATH] [--grid-census PATH]
-                                 [--grid-report PATH] [--check]
+                                 [--grid-report PATH] [--preserve-capacity-inputs PATH.inc] [--check]
 Default output: <this tool>/../src/clones/kntwr_clone_specs.inc.  --check compares instead of writing (non-zero on drift).
 The generated tail embeds the reader ranges of analysis/native-grid-reader-census.json (--grid-census) plus every
 surviving direct `call` edge to a reader VA inside the emitted clones; --grid-report lists surviving edges, source
@@ -343,7 +343,6 @@ class Plan:
         self.external_calls = {}
         self.external_jumps = {}
         self.rets = {}
-        self.notes = []
         self.indirect_calls = []
         self.insn_patches = []  # (source VA, dest, old bytes, new bytes)
         self.rewrites = []      # (dest, pieces, source VA text, old bytes): whole-instruction-run replacement by a call
@@ -1113,10 +1112,7 @@ BRAIN_VIRTUAL_REWRITES = {
     0x66D43B: (bytes.fromhex('8bcfff9008010000'), Bind('SITE_CALL_94'), 2),   # [vt+0x108] post-brain hook
 }
 
-# BRAIN2 v2 uses exact owner-serial BRAIN_W clones. Every call (including
-# unresolved virtuals) forwards synchronously through one transparent gate.
-# No event, trap, elided body, speculative write or replay region remains.
-# Indirect call sites of the brain that stay original indirect calls in every clone of it (virtual predicates / getters above).
+# Original indirect calls outside the two profiled virtual sites.
 BRAIN_INDIRECT_CALLS = {0x66CE35, 0x66CE45, 0x66CE55, 0x66CEF5, 0x66D1E8, 0x66D1F8, 0x66D208, 0x66D309, 0x66D535,
                         0x66D58D, 0x66D59D, 0x66D5AD, 0x66D638, 0x66D646, 0x66D650, 0x66D65F, 0x66D669, 0x66D678,
                         0x66D682}
@@ -1134,342 +1130,9 @@ ARMY_UPDATE_CALLS = (
     (0x5803B4, 0x55CB50), (0x5803CE, 0x575AE0), (0x580409, 0x6D0750), (0x580423, 0x575720),
     (0x580458, 0x57FFE0), (0x580488, 0x57FD20), (0x5804C2, 0x581F30), (0x5804F4, 0x55AB80),
     (0x5804FF, 0x581F30), (0x58054E, 0x579AD0), (0x580598, 0x579AD0))
-# B0 (KNTWR_ARMY_UNIT_SHADOW): the per-unit update 0x581F30, cloned only to observe its unit FSM update call 58202E
-# (ECX = U+D68 -> 0x582530 -> 10FBBD0 query/leave/enter/step). Every other edge stays original.
-ARMY_UNIT_FSM_SITE, ARMY_UNIT_FSM_TARGET = 0x58202E, 0x582530
-# --army-storm-census: the preparation call 581FFB -> 57F070 and the formation update call 5820DE -> 585D50 (both ECX = U, no stack
-# argument, plain ret) are bound to inclusive timing brackets (ARMY_PREP / ARMY_FORMATION); the gates forward the original once.
-ARMY_UNIT_PREP_SITE, ARMY_UNIT_PREP_TARGET = 0x581FFB, 0x57F070
-ARMY_UNIT_FORMATION_SITE, ARMY_UNIT_FORMATION_TARGET = 0x5820DE, 0x585D50
+# Unit phases reuse this body. Only preparation enters the bounds-aware gate.
 ARMY_UNIT_CALLS = {0x55AC80, 0x56D8B0, 0x4A8A50, 0x56AC40, 0x5691F0, 0x5557E0, 0x582680, 0x56D910,
-                   0x52E840, 0x56E410, 0x601500, 0x600EF0, 0x53A9E0, 0x54C1F0}
-# --brain-s0 (S0 attribution, analysis/native-unit-compromise-plan.md section 5.3): private copies of the per-man step whose
-# candidate decision calls reach counting/timing gates (bindings S0_*). Every gate forwards exactly one original (or the
-# next BRAIN_S0 clone) with the original register/stack/RET contract; every other call or jump stays the original target.
-S0_ORDER_NODE_SITES = {
-    'BRAIN_S0_HOT_BEGIN': (0x816951,), 'BRAIN_S0_HOT_STEP': (0x819358,),
-    'BRAIN_S0_IDLE_STEP': (0x66DD52, 0x66DDB3, 0x66DDCE, 0x66DE48, 0x66DEBC, 0x66DEDE, 0x66DF4F, 0x66DF89, 0x66DFC3,
-                           0x66DFD7, 0x66DFEC),
-    'BRAIN_S0_ACTION_BEGIN': (0x8160CF, 0x8161C4), 'BRAIN_S0_ACTION_STEP': (0x81854B, 0x818586, 0x8185AD, 0x8185EE, 0x8187FF),
-    'BRAIN_S0_RELATED_BEGIN': (0x81601F,), 'BRAIN_S0_RELATED_STEP': (0x818353, 0x8183B4, 0x8183C7),
-}
-S0_NODE_GATES = {   # clone -> {site: (original callee, binding)} besides the 662E70 order sites above
-    'BRAIN_S0_HOT_BEGIN': {0x816909: (0x64F8F0, 'S0_ORDER_PREDICATE'), 0x816939: (0x66AE10, 'S0_ORDER_ADJUST'),
-                           0x81695B: (0x662E50, 'S0_STANCE')},
-    'BRAIN_S0_HOT_STEP': {0x819316: (0x64F8F0, 'S0_ORDER_PREDICATE'), 0x81934C: (0x66AE10, 'S0_ORDER_ADJUST')},
-    'BRAIN_S0_IDLE_STEP': {0x66DD94: (0x64F8F0, 'S0_ORDER_PREDICATE'), 0x66DECD: (0x66AE10, 'S0_ORDER_ADJUST')},
-    'BRAIN_S0_ACTION_BEGIN': {0x81608B: (0x64F8F0, 'S0_ORDER_PREDICATE'), 0x8160BC: (0x66AE10, 'S0_ORDER_ADJUST'),
-                              0x8160D9: (0x662E50, 'S0_STANCE'), 0x81611E: (0x57E1F0, 'S0_UNIT_ARRIVAL'),
-                              0x816129: (0x57E1F0, 'S0_UNIT_ARRIVAL')},
-    'BRAIN_S0_ACTION_STEP': {0x818509: (0x64F8F0, 'S0_ORDER_PREDICATE'),
-                             **{s: (0x66AE10, 'S0_ORDER_ADJUST') for s in (0x81853F, 0x81857A, 0x8185A1, 0x8185E2, 0x8187F3)}},
-    'BRAIN_S0_RELATED_BEGIN': {}, 'BRAIN_S0_RELATED_STEP': {},
-}
-S0_NODE_SOURCES = {'BRAIN_S0_HOT_BEGIN': 'BRAIN_W_HOT_BEGIN', 'BRAIN_S0_HOT_STEP': 'BRAIN_W_HOT_STEP',
-                   'BRAIN_S0_IDLE_STEP': 'BRAIN_W_IDLE_STEP', 'BRAIN_S0_ACTION_BEGIN': 'BRAIN_ACTION_BEGIN',
-                   'BRAIN_S0_ACTION_STEP': 'BRAIN_ACTION_STEP', 'BRAIN_S0_RELATED_BEGIN': 'BRAIN_ACTION_RELATED_BEGIN',
-                   'BRAIN_S0_RELATED_STEP': 'BRAIN_ACTION_RELATED_STEP'}
-S0_NODE_INDIRECT = {
-    'BRAIN_S0_HOT_BEGIN': set(), 'BRAIN_S0_HOT_STEP': set(),
-    'BRAIN_S0_IDLE_STEP': {0x66DD1F, 0x66DD65, 0x66DD84, 0x66DF18},
-    'BRAIN_S0_ACTION_BEGIN': set(),
-    'BRAIN_S0_ACTION_STEP': {0x81866A, 0x818683, 0x81868E, 0x8186A4, 0x8186BD, 0x8186CD, 0x8186D4, 0x8186E4, 0x8186EB,
-                             0x818705},
-    'BRAIN_S0_RELATED_BEGIN': {0x816008}, 'BRAIN_S0_RELATED_STEP': {0x818387, 0x8183A2},
-}
-S0_NODE_RETS = {   # every RET of the source (all plain C3)
-    'BRAIN_S0_HOT_BEGIN': (0x816A4A,), 'BRAIN_S0_HOT_STEP': (0x819377, 0x819388),
-    'BRAIN_S0_IDLE_STEP': (0x66DD5A, 0x66DE54, 0x66DEC8, 0x66DEEA, 0x66DF5B, 0x66DF95, 0x66DFCF, 0x66DFE3, 0x66DFF8,
-                           0x66E047),
-    'BRAIN_S0_ACTION_BEGIN': (0x8161BA, 0x8161D3, 0x8162CE), 'BRAIN_S0_ACTION_STEP': (0x81880D,),
-    'BRAIN_S0_RELATED_BEGIN': (0x816025,), 'BRAIN_S0_RELATED_STEP': (0x818359, 0x8183BA, 0x8183CD),
-}
-# Finalizer 6543D0: its activity switch and three posture switches are rebased behind the body (BRAIN_W_TABLES layout).
-S0_FINALIZE_TABLES = (('BRAIN_W_FINALIZE_TABLE', 0x6545AF), ('BRAIN_W_POSTURE0', 0x6545C1),
-                      ('BRAIN_W_POSTURE1', 0x6545ED), ('BRAIN_W_POSTURE2', 0x654644))
-# Exact pinned virtual-call runs the gates replace (the gate performs the run's movs itself, or they are kept).
-S0_SELECTOR_RUN = bytes.fromhex('8bcfff9008010000')       # 66D43B mov ecx,edi; call [eax+108] (keep the mov)
-S0_NODE_BEGIN_RUN = bytes.fromhex('8bcfff5004')            # 658F6E mov ecx,edi; call [eax+4]
-S0_NODE_STEP_RUN = bytes.fromhex('8bcfff5008')             # 658F7F mov ecx,edi; call [eax+8]
-S0_FINALIZE_RUN = bytes.fromhex('8bceff90a4010000')       # 658F99 mov ecx,esi; call [eax+1A4] (keep the mov)
-S0_POSTURE_NEXT_RUN = bytes.fromhex('8b4e048b01ff10')      # 10FBBD5 mov ecx,[esi+4]; mov eax,[ecx]; call [eax]
-S0_PROVIDER0_RUN = bytes.fromhex('8b068b00ffd0')           # 602E39 mov eax,[esi]; mov eax,[eax]; call eax
-S0_PROVIDER1_RUN = bytes.fromhex('8b4004ffd0')             # 602E65 mov eax,[eax+4]; call eax
-# Untouched calls from S0 clones into originals that other clones also copy (profiling TRIGGER and WATCHER, the NODE_PROJ
-# worker projection): the S0 family deliberately runs the ORIGINAL there, exactly as the native step does.
-S0_ORIGINAL_OK = {0x63C440, 0x7FD070, 0x66E780}
-
-
-def brain_s0_configs():
-    def rets(*sites, ret=b'\xc3'):
-        return {s: ret for s in sites}
-    configs = [
-        dict(clone='BRAIN_S0', source='BRAIN',
-             site_calls={0x66D3B1: Bind('S0_TARGET'), 0x66D3F9: Bind('S0_DRIVER'), 0x66D402: Bind('S0_DRIVER_ALT'),
-                         0x66D4FD: Bind('S0_TIMER')},
-             call_rewrites={0x66D43B: (S0_SELECTOR_RUN, Bind('S0_SELECTOR'), 2)},
-             indirect_ok={BRAIN_TABLE_JMP}, abs_expected=1,
-             abs_retarget=lambda value, site: (Clone('BRAIN_S0', BRAIN_TABLE_VA - 0x66CE00)
-                                               if value == BRAIN_TABLE_VA and site == BRAIN_TABLE_JMP + 3 else None),
-             indirect_calls=BRAIN_INDIRECT_CALLS | {0x66D433},
-             expect_rets=rets(0x66CE66, 0x66D6AE, 0x66D6BB)),
-        dict(clone='BRAIN_S0_602EB0', source='WRAP_602EB0', calls={0x6F50F0: (Clone('BRAIN_S0'), 1, [0x602EB6])},
-             indirect_calls=set(), expect_rets=rets(0x602F48)),
-        dict(clone='BRAIN_S0_5FCEB0', source='WRAP_5FCEB0', calls={0x6F50F0: (Clone('BRAIN_S0'), 1, [0x5FCF67])},
-             indirect_calls={0x5FCF02, 0x5FCF21}, expect_rets=rets(0x5FCFAA)),
-        dict(clone='BRAIN_S0_MOVEORDER', source='MOVEORDER',
-             call_rewrites={0x658F6E: (S0_NODE_BEGIN_RUN, Bind('S0_NODE_BEGIN')),
-                            0x658F7F: (S0_NODE_STEP_RUN, Bind('S0_NODE_STEP')),
-                            0x658F99: (S0_FINALIZE_RUN, Bind('S0_FINALIZE'), 2)},
-             indirect_calls={0x658DD7, 0x658E69, 0x658EBB, 0x658FF3, 0x659008, 0x65901E, 0x659090, 0x6590D8},
-             expect_rets=rets(0x65910D, 0x659122, ret=RET(4))),
-        dict(clone='BRAIN_S0_FINALIZE', source='BRAIN_W_FINALIZE',
-             site_calls={0x6543ED: Bind('S0_ORDER_FINAL'), 0x6544DB: Bind('S0_UNIT_MODIFIER'), 0x654513: Bind('S0_PATH')},
-             indirect_ok={jump for _, jump in S0_FINALIZE_TABLES}, abs_expected=len(S0_FINALIZE_TABLES),
-             abs_retarget=s0_finalize_abs_retarget, indirect_calls=set(),
-             expect_rets=rets(0x654575, 0x65459C, 0x6545D4, 0x6545E1, *range(0x654600, 0x654635, 0xD),
-                              *range(0x654657, 0x654735, 0xD))),
-        dict(clone='BRAIN_S0_PATH', source='S0_PATH', site_calls={0x819A01: Bind('S0_POSTURE')},
-             indirect_calls={0x8198AE, 0x819920, 0x819F96}, expect_rets=rets(0x8197A9, 0x819F85, 0x81A068, 0x81A0B4)),
-        dict(clone='BRAIN_S0_POSTURE', source='S0_POSTURE',
-             calls={0x10FBBD0: (Clone('BRAIN_S0_POSTURE_STEP'), 1, [0x10FC389])},
-             indirect_calls=set(), expect_rets=rets(0x10FC39F, 0x10FC3A5)),
-        dict(clone='BRAIN_S0_POSTURE_STEP', source='S0_POSTURE_STEP',
-             run_rewrites={0x10FBBD5: (S0_POSTURE_NEXT_RUN,
-                                       [b'\xe8', Fix('rel', Bind('S0_POSTURE_NEXT')), b'\x90\x90'])},
-             indirect_calls={0x10FBBE8, 0x10FBBF3, 0x10FBBFB, 0x10FBC02}, expect_rets=rets(0x10FBBFA, 0x10FBC0E)),
-        dict(clone='BRAIN_S0_TIMER', source='BRAIN_W_TIMER',
-             run_rewrites={0x602E39: (S0_PROVIDER0_RUN, [b'\xe8', Fix('rel', Bind('S0_TIMER_PROVIDER0')), b'\x90'])},
-             call_rewrites={0x602E65: (S0_PROVIDER1_RUN, Bind('S0_TIMER_PROVIDER1'))},
-             indirect_calls=set(), expect_rets=rets(0x602EA6)),
-    ]
-    for name, source in S0_NODE_SOURCES.items():
-        sites = {s: Bind('S0_ORDER_NODE') for s in S0_ORDER_NODE_SITES[name]}
-        sites.update({s: Bind(binding) for s, (_, binding) in S0_NODE_GATES[name].items()})
-        configs.append(dict(clone=name, source=source, site_calls=sites, indirect_calls=S0_NODE_INDIRECT[name],
-                            expect_rets=rets(*S0_NODE_RETS[name])))
-    return configs
-
-
-# --brain-unit-* (per-unit brain slices, src/brain2/native_unit_policy.h): BRAIN_U is the 66CE00 core of occurrences whose unit
-# admits a live mechanic. It differs from the original in exactly the routed calls: the fatigue virtual call 66D43D
-# (`mov ecx,edi` stays, `call [eax+108]` -> `call rel32 U_FATIGUE` + one NOP: the gate applies the unit pair or runs
-# [[A]+108] natively) and, once the posture/engage family exists, the driver calls 66D3F9 (-> Clone BRAIN_U_DRIVER) and
-# 66D402 (-> Bind U_DRIVER_ALT). Target acquisition 66D3B1 and the timer 66D4FD stay the original calls.
-# UnitPosture fills UNIT_CORE_SITE_CALLS = {0x66D3F9: Clone('BRAIN_U_DRIVER'), 0x66D402: Bind('U_DRIVER_ALT')}.
-UNIT_CORE_SITE_CALLS = {}
-U_CORE_DRIVER_SITES = {0x66D3F9: 0x658C50, 0x66D402: 0x64DE80}
-# Original callees reachable (untouched) from the BRAIN_U family: the S0 set plus the unrouted acquisition/timer/driver calls.
-U_ORIGINAL_OK = S0_ORIGINAL_OK | {0x6718F0, 0x602E00, 0x658C50, 0x64DE80}
-
-
-def unit_core_configs():
-    return [
-        dict(clone='BRAIN_U', source='BRAIN', site_calls=dict(UNIT_CORE_SITE_CALLS),
-             call_rewrites={0x66D43B: (S0_SELECTOR_RUN, Bind('U_FATIGUE'), 2)},
-             indirect_ok={BRAIN_TABLE_JMP}, abs_expected=1,
-             abs_retarget=lambda value, site: (Clone('BRAIN_U', BRAIN_TABLE_VA - 0x66CE00)
-                                               if value == BRAIN_TABLE_VA and site == BRAIN_TABLE_JMP + 3 else None),
-             indirect_calls=BRAIN_INDIRECT_CALLS | {0x66D433},
-             expect_rets={0x66CE66: b'\xc3', 0x66D6AE: b'\xc3', 0x66D6BB: b'\xc3'}),
-    ]
-
-
-def unit_core_expectations():
-    """(external call targets kept original, census) of BRAIN_U: S0's BRAIN_S0 minus nothing, plus the sites S0 gated."""
-    calls = set(S0_EXPECT_CALLS['BRAIN_S0']) | {0x6718F0, 0x602E00}
-    sites = 34 + 2   # S0's 34 ungated external call sites + the acquisition (66D3B1) and timer (66D4FD) calls
-    for site, callee in U_CORE_DRIVER_SITES.items():
-        if site not in UNIT_CORE_SITE_CALLS:
-            calls.add(callee); sites += 1
-    return calls, (578, 16, sites, 0)
-
-
-# The ONE original callee each direct-call gate forwards (mirrored by src/brain2/native_brain_s0.cpp kStaticGates): a gate
-# site whose original call targets anything else would forward the wrong function, so every site is pinned here.
-S0_GATE_CALLEE = {'S0_TARGET': 0x6718F0, 'S0_DRIVER': 0x658C50, 'S0_DRIVER_ALT': 0x64DE80, 'S0_TIMER': 0x602E00,
-                  'S0_ORDER_FINAL': 0x6631A0, 'S0_ORDER_NODE': 0x662E70, 'S0_ORDER_ADJUST': 0x66AE10,
-                  'S0_ORDER_PREDICATE': 0x64F8F0, 'S0_UNIT_ARRIVAL': 0x57E1F0, 'S0_UNIT_MODIFIER': 0x649520,
-                  'S0_STANCE': 0x662E50, 'S0_PATH': 0x819770, 'S0_POSTURE': 0x10FC370}
-
-
-def s0_extra_checks(image):
-    """Every S0 direct-call gate site is `call rel32` to its binding's pinned callee; every binding is reached."""
-    reached = set()
-    for cfg in brain_s0_configs():
-        for site, target in cfg.get('site_calls', {}).items():
-            callee = S0_GATE_CALLEE.get(target.ident)
-            if callee is None or image.read(site, 5) != b'\xe8' + u32((callee - site - 5) & 0xFFFFFFFF):
-                fail(f'{cfg["clone"]}: gate site {site:#x} ({target.ident}) is not a direct call of its pinned callee')
-            reached.add(target.ident)
-    if reached != set(S0_GATE_CALLEE):
-        fail(f'BRAIN_S0: direct gates {sorted(set(S0_GATE_CALLEE) - reached)} have no site')
-
-
-S0_EXPECT_CALLS = {
-    'BRAIN_S0': {0x444B60, 0x53EEE0, 0x55AC60, 0x55C2E0, 0x5B77A0, 0x62DFF0, 0x639200, 0x63C440, 0x659480, 0x663730,
-                 0x6666E0, 0x66B080, 0x66C160, 0x66EEB0, 0x679300, 0x679C50, 0x6E9DA0, 0x7EE750, 0x7FD070, 0x7FD9E0,
-                 0x805880, 0x80E9D0, 0xE5F760, 0x10F1160},
-    'BRAIN_S0_602EB0': {0x5B7B20, 0x5CB830},
-    'BRAIN_S0_5FCEB0': {0x5E52F0, 0x607540, 0x60CAC0, 0x610470},
-    'BRAIN_S0_MOVEORDER': {0x5AA400, 0x61DA90, 0x643C90, 0x6460E0, 0x663730, 0x66AD00, 0x66B080, 0x66E780, 0x6C4FE0,
-                           0x7E1D70, 0x7E1ED0, 0x7E2040, 0x80E9D0, 0x811870},
-    'BRAIN_S0_FINALIZE': {0x55AB90, 0x55ABF0, 0x55C1C0, 0x55C2A0, 0x643900, 0x659600, 0x663730, 0x66EE30},
-    'BRAIN_S0_PATH': {0x5574A0, 0x7F2220, 0x80E9D0, 0x814AA0, 0x10D0900},
-    'BRAIN_S0_POSTURE': set(),
-    'BRAIN_S0_POSTURE_STEP': set(),
-    'BRAIN_S0_TIMER': {0x5B7F20},
-    'BRAIN_S0_HOT_BEGIN': {0x63B3E0, 0x659520, 0x66AD00},
-    'BRAIN_S0_HOT_STEP': {0x63B3E0},
-    'BRAIN_S0_IDLE_STEP': {0x55AD60, 0x5FC070, 0x62DF10, 0x63B3E0, 0x664B40, 0x6666E0, 0x80E020},
-    'BRAIN_S0_ACTION_BEGIN': {0x61E9A0, 0x63B3E0, 0x659520, 0x66AD00, 0x66B9D0, 0x80E9D0},
-    'BRAIN_S0_ACTION_STEP': {0x45C180, 0x63B3E0, 0x659D50, 0x6669B0, 0x66AD00, 0x6ABC80, 0x80E9D0},
-    'BRAIN_S0_RELATED_BEGIN': set(),
-    'BRAIN_S0_RELATED_STEP': set(),
-}
-S0_EXPECT_CENSUS = {
-    'BRAIN_S0': (578, 16, 34, 0), 'BRAIN_S0_602EB0': (34, 1, 2, 0), 'BRAIN_S0_5FCEB0': (64, 0, 4, 1),
-    'BRAIN_S0_MOVEORDER': (282, 1, 17, 0), 'BRAIN_S0_FINALIZE': (243, 6, 8, 1), 'BRAIN_S0_PATH': (523, 29, 5, 0),
-    'BRAIN_S0_POSTURE': (30, 0, 0, 0), 'BRAIN_S0_POSTURE_STEP': (33, 0, 0, 0), 'BRAIN_S0_TIMER': (45, 4, 1, 0),
-    'BRAIN_S0_HOT_BEGIN': (88, 1, 3, 0), 'BRAIN_S0_HOT_STEP': (43, 0, 1, 0), 'BRAIN_S0_IDLE_STEP': (273, 5, 12, 0),
-    'BRAIN_S0_ACTION_BEGIN': (168, 1, 7, 0), 'BRAIN_S0_ACTION_STEP': (239, 3, 8, 0),
-    'BRAIN_S0_RELATED_BEGIN': (20, 0, 0, 0), 'BRAIN_S0_RELATED_STEP': (55, 0, 0, 0),
-}
-
-
-def s0_finalize_abs_retarget(value, site):
-    """The four finalizer switch tables, appended in S0_FINALIZE_TABLES order right behind the 0x380-byte body."""
-    offset = 0x654750 - 0x6543D0
-    for table, jump in S0_FINALIZE_TABLES:
-        va = next(s[1] for s in SOURCES if s[0] == table)
-        if value == va:
-            if site != jump + 3:
-                fail(f'BRAIN_S0_FINALIZE: table {table} referenced at {site:#x}')
-            return Clone('BRAIN_S0_FINALIZE', offset)
-        offset += next(s[2] - s[1] for s in SOURCES if s[0] == table)
-    return None
-
-
-# ---- per-unit posture / engage family (src/brain2/native_unit_posture_engage.h, analysis/checkpoints/UnitPostureEngage.md) ----
-# BRAIN_U_DRIVER / BRAIN_US_DRIVER are the 658C50 driver with inline gates at the engage-phase stores 658C62 / 658FDE / 6590FC,
-# the fire-latch stores 658DEF (+F1) / 658DFB (+619) and the per-man unit flag read 658FB8. Every gate reads the occurrence's
-# engage-values block through the data binding U_EVP (set once at the entry from g_occ: the admitted unit's slot, else the
-# native block), so a non-admitted occurrence stores exactly the native constants. EDX (and EAX where noted) are the only
-# registers used; every original store is replaced by a same-length NOP and its gate is inserted before it.
-# Entry:  edx = g_occ.entity; if (edx == A && g_occ.mask & 4) edx = g_occ.slot[Engage] else edx = native block; U_EVP = edx.
-U_OCC = lambda off: Fix('abs', Bind('U_OCC', off))
-U_EVP = Fix('abs', Bind('U_EVP'))
-U_CNT = lambda off: Fix('abs', Bind('U_ENGAGE_CNT', off))
-NOP7 = bytes.fromhex('0f1f8000000000')
-NOP10 = bytes.fromhex('0f1f840000000000' '6690')
-U_ENTRY_GATE = [b'\x8b\x15', U_OCC(0), b'\x3b\xd1', b'\x75\x11', b'\xf6\x05', U_OCC(8), b'\x04', b'\x74\x08',
-                b'\x8b\x15', U_OCC(24), b'\xeb\x06', b'\x8b\x15', U_CNT(60), b'\x89\x15', U_EVP]
-U_PHASE_GATE = lambda ev: [b'\xa1', U_EVP, b'\x8b\x00', b'\x89\x86\x24\x02\x00\x00'] if ev is None else \
-    [b'\x8b\x15', U_EVP, b'\x8b\x52' + bytes([ev]), b'\x89\x96\x24\x02\x00\x00']
-U_LATCH_GATE = lambda byte_off, and_off, or_off: [b'\xa1', U_EVP, b'\x8a\x96' + u32(byte_off), b'\x22\x50' + bytes([and_off]),
-                                                   b'\x0a\x50' + bytes([or_off]), b'\x88\x96' + u32(byte_off)]
-U_D9D_GATE = [b'\x8b\x15', U_EVP, b'\x83\x7a\x0c\x00', b'\x74\x0f', b'\xff\x05', U_CNT(24), b'\x80\x7a\x10\x00', b'\xe9',
-              Fix('rel', SrcRef(0x658FBF))]
-U_DRIVER_ORIG = {   # site: (original instruction bytes, replacement)
-    0x658C62: bytes.fromhex('c7862402000000000000'), 0x658DEF: bytes.fromhex('c686f100000001'),
-    0x658DFB: bytes.fromhex('c6861906000001'), 0x658FDE: bytes.fromhex('c7862402000006000000'),
-    0x6590FC: bytes.fromhex('c7862402000007000000')}
-U_DRIVER_INSERTS = {0x658C50: U_ENTRY_GATE, 0x658C62: U_PHASE_GATE(None), 0x658DEF: U_LATCH_GATE(0xF1, 0x14, 0x18),
-                    0x658DFB: U_LATCH_GATE(0x619, 0x1C, 0x20), 0x658FB8: U_D9D_GATE}
-U_DRIVER_PATCHES = {0x658C62: (U_DRIVER_ORIG[0x658C62], NOP10), 0x658DEF: (U_DRIVER_ORIG[0x658DEF], NOP7),
-                    0x658DFB: (U_DRIVER_ORIG[0x658DFB], NOP7)}
-# 658FDE / 6590FC: the branch distances around them leave no room for an inline gate. The store (plus the next instruction,
-# kept verbatim) becomes `call rel32 U_PHASEn` + 5 NOPs: the stub stores the occurrence's phase value (EDX only, plain RET;
-# ESI = A, the stack is untouched).
-U_PHASE6_RUN = U_DRIVER_ORIG[0x658FDE] + bytes.fromhex('c78424ac0000002a000000')
-U_PHASE7_RUN = U_DRIVER_ORIG[0x6590FC] + bytes.fromhex('5e')
-U_DRIVER_RUNS = {0x658FDE: (U_PHASE6_RUN, [b'\xe8', Fix('rel', Bind('U_PHASE6')), b'\x90' * 5, U_PHASE6_RUN[10:]]),
-                 0x6590FC: (U_PHASE7_RUN, [b'\xe8', Fix('rel', Bind('U_PHASE7')), b'\x90' * 5, U_PHASE7_RUN[10:]])}
-U_NODE_BEGIN_RUN, U_NODE_STEP_RUN = S0_NODE_BEGIN_RUN, S0_NODE_STEP_RUN
-U_NODE_SOURCES = {'BRAIN_U_HOT_BEGIN': 'BRAIN_S0_HOT_BEGIN', 'BRAIN_U_HOT_STEP': 'BRAIN_S0_HOT_STEP',
-                   'BRAIN_U_IDLE_STEP': 'BRAIN_S0_IDLE_STEP', 'BRAIN_U_ACTION_BEGIN': 'BRAIN_S0_ACTION_BEGIN',
-                   'BRAIN_U_ACTION_STEP': 'BRAIN_S0_ACTION_STEP', 'BRAIN_U_RELATED_BEGIN': 'BRAIN_S0_RELATED_BEGIN',
-                   'BRAIN_U_RELATED_STEP': 'BRAIN_S0_RELATED_STEP'}
-# Node-class sites whose callee is a pure function of the unit (served from the unit's frozen lookups): 64F8F0 -> U_ORDER_PREDICATE,
-# 57E1F0 -> U_UNIT_ARRIVAL. The order/adjust/stance calls (662E70 / 66AE10 / 662E50) stay the original calls (reported gap).
-U_NODE_LOOKUPS = {0x64F8F0: 'U_ORDER_PREDICATE', 0x57E1F0: 'U_UNIT_ARRIVAL'}
-
-
-def u_node_sites(s0_name):
-    """{site: Bind} of the served lookups and the list of S0-gated sites that revert to plain original calls."""
-    served, reverted = {}, []
-    for site, (callee, _binding) in S0_NODE_GATES[s0_name].items():
-        if callee in U_NODE_LOOKUPS:
-            served[site] = Bind(U_NODE_LOOKUPS[callee])
-        else:
-            reverted.append(callee)
-    reverted += [0x662E70] * len(S0_ORDER_NODE_SITES.get(s0_name, ()))
-    return served, reverted
-
-
-def u_finalize_abs_retarget(value, site):
-    offset = 0x654750 - 0x6543D0
-    for table, jump in S0_FINALIZE_TABLES:
-        va = next(s[1] for s in SOURCES if s[0] == table)
-        if value == va:
-            if site != jump + 3:
-                fail(f'BRAIN_U_FINALIZE: table {table} referenced at {site:#x}')
-            return Clone('BRAIN_U_FINALIZE', offset)
-        offset += next(s[2] - s[1] for s in SOURCES if s[0] == table)
-    return None
-
-
-U_DRIVER_INDIRECT = {0x658DD7, 0x658E69, 0x658EBB, 0x658FF3, 0x659008, 0x65901E, 0x659090, 0x6590D8}
-
-
-def unit_policy_configs():
-    def rets(*sites, ret=b'\xc3'):
-        return {s: ret for s in sites}
-    driver = dict(source='MOVEORDER', inserts=dict(U_DRIVER_INSERTS), insn_patches=dict(U_DRIVER_PATCHES),
-                  run_rewrites=dict(U_DRIVER_RUNS),
-                  expect_rets=rets(0x65910D, 0x659122, ret=RET(4)))
-    configs = [
-        dict(driver, clone='BRAIN_U_DRIVER',
-             call_rewrites={0x658F6E: (U_NODE_BEGIN_RUN, Bind('U_NODE_BEGIN')), 0x658F7F: (U_NODE_STEP_RUN, Bind('U_NODE_STEP')),
-                            0x658F99: (S0_FINALIZE_RUN, Clone('BRAIN_U_FINALIZE'), 2)},
-             indirect_calls=set(U_DRIVER_INDIRECT)),
-        dict(driver, clone='BRAIN_US_DRIVER',
-             call_rewrites={0x658F6E: (S0_NODE_BEGIN_RUN, Bind('S0_NODE_BEGIN')), 0x658F7F: (S0_NODE_STEP_RUN, Bind('S0_NODE_STEP')),
-                            0x658F99: (S0_FINALIZE_RUN, Bind('S0_FINALIZE'), 2)},
-             indirect_calls=set(U_DRIVER_INDIRECT)),
-        dict(clone='BRAIN_U_FINALIZE', source='BRAIN_W_FINALIZE',
-             site_calls={0x6544DB: Bind('U_UNIT_MODIFIER'), 0x654513: Clone('BRAIN_U_PATH')},
-             indirect_ok={jump for _, jump in S0_FINALIZE_TABLES}, abs_expected=len(S0_FINALIZE_TABLES),
-             abs_retarget=u_finalize_abs_retarget, indirect_calls=set(),
-             expect_rets=rets(0x654575, 0x65459C, 0x6545D4, 0x6545E1, *range(0x654600, 0x654635, 0xD),
-                              *range(0x654657, 0x654735, 0xD))),
-        dict(clone='BRAIN_U_PATH', source='S0_PATH', site_calls={0x819A01: Bind('U_POSTURE')},
-             indirect_calls={0x8198AE, 0x819920, 0x819F96}, expect_rets=rets(0x8197A9, 0x819F85, 0x81A068, 0x81A0B4)),
-    ]
-    for name, s0_name in U_NODE_SOURCES.items():
-        served, _ = u_node_sites(s0_name)
-        configs.append(dict(clone=name, source=S0_NODE_SOURCES[s0_name], site_calls=served,
-                            indirect_calls=S0_NODE_INDIRECT[s0_name], expect_rets=rets(*S0_NODE_RETS[s0_name])))
-    return configs
-
-
-def unit_policy_expectations():
-    calls = {'BRAIN_U_DRIVER': set(S0_EXPECT_CALLS['BRAIN_S0_MOVEORDER']),
-             'BRAIN_US_DRIVER': set(S0_EXPECT_CALLS['BRAIN_S0_MOVEORDER']),
-             'BRAIN_U_FINALIZE': set(S0_EXPECT_CALLS['BRAIN_S0_FINALIZE']) | {0x6631A0},
-             'BRAIN_U_PATH': set(S0_EXPECT_CALLS['BRAIN_S0_PATH'])}
-    census = {'BRAIN_U_DRIVER': (282, 1, 17, 0), 'BRAIN_US_DRIVER': (282, 1, 17, 0),
-              'BRAIN_U_FINALIZE': (243, 6, 9, 1), 'BRAIN_U_PATH': (523, 29, 5, 0)}
-    for name, s0_name in U_NODE_SOURCES.items():
-        _, reverted = u_node_sites(s0_name)
-        base = S0_EXPECT_CENSUS[s0_name]
-        calls[name] = set(S0_EXPECT_CALLS[s0_name]) | set(reverted)
-        census[name] = (base[0], base[1], base[2] + len(reverted), base[3])
-    return calls, census
-
-
-UNIT_CORE_SITE_CALLS.update({0x66D3F9: Clone('BRAIN_U_DRIVER'), 0x66D402: Bind('U_DRIVER_ALT')})
-U_ORIGINAL_OK |= {0x66AE10, 0x662E70, 0x662E50, 0x6631A0}
+                   0x52E840, 0x56E410, 0x601500, 0x600EF0, 0x53A9E0, 0x54C1F0, 0x582530, 0x585D50}
 
 
 AICTRL_CALLS = (
@@ -1503,75 +1166,70 @@ SOURCES = [
     ('WRAP_6F4660', 0x6F4660, 0x6F4697, 'clone'),             # class wrapper; plain ret
     ('WRAP_602EB0', 0x602EB0, 0x602F49, 'clone'),
     ('WRAP_5FCEB0', 0x5FCEB0, 0x5FCFAB, 'clone'),             # ends in `pop esi; add esp,4; jmp 0x5B9720`
-    ('TRIGGER', 0x63C440, 0x63C4E2, 'clone'),                 # charge trigger called by the brain; its callback is the only cross-object call
-    ('MOVEORDER', 0x658C50, 0x659125, 'clone'),
-    ('DRIVER_64DE80', 0x64DE80, 0x64DFD5, 'clone'),           # order/fire driver skeleton (plain ret); BRAIN2 kernel clone
-    # Observational bodies are not global replacements: older profiling clones
-    # may intentionally keep native calls to them. BRAIN_W gates every edge.
-    ('BRAIN_W_FINALIZE', 0x6543D0, 0x654750, 'forward'),
-    ('BRAIN_W_FINALIZE_TABLE', 0x654750, 0x6547AC, 'clone-data'),
-    ('BRAIN_W_POSTURE0', 0x6547F0, 0x654800, 'clone-data'),
-    ('BRAIN_W_POSTURE1', 0x654800, 0x654810, 'clone-data'),
-    ('BRAIN_W_POSTURE2', 0x654810, 0x654820, 'clone-data'),
-    ('BRAIN_W_FIRE', 0x659600, 0x659B5A, 'forward'),
-    ('BRAIN_W_REFERENCE', 0x6758D0, 0x675B5D, 'forward'),
-    ('BRAIN_W_BEGIN', 0x6666B0, 0x6666B8, 'forward'),         # push 1; call 6758D0; ret(6666B7): the ret is inside the span
-    ('BRAIN_W_STEP', 0x66E670, 0x66E678, 'forward'),          # push 0; call 6758D0; ret(66E677)
-    ('BRAIN_W_REQUEST', 0x659520, 0x659595, 'forward'),
-    ('BRAIN_W_CANDIDATES', 0x63C4F0, 0x63C4F8, 'forward'),
-    ('BRAIN_W_CANDIDATE_BODY', 0x62E910, 0x62F19B, 'forward'),
-    ('BRAIN_W_GATHER', 0x80BF70, 0x80DBC8, 'forward'),
-    ('BRAIN_W_TARGET', 0x6718F0, 0x671B36, 'forward'),
-    ('BRAIN_W_WRAPPER_SERVICE', 0x5B7B20, 0x5B7EF7, 'forward'),
-    ('BRAIN_W_FINISH', 0x63CDD0, 0x63CDF2, 'forward'),
-    ('BRAIN_W_RECYCLE', 0x5AA400, 0x5AA42A, 'forward'),
-    ('BRAIN_W_BACKLINK', 0x658BA0, 0x658BDC, 'forward'),
-    ('BRAIN_W_BACKUNLINK', 0x66BF80, 0x66BFA6, 'forward'),
-    ('BRAIN_W_TIMER', 0x602E00, 0x602EA7, 'forward'),
-    ('BRAIN_W_ANIMATION', 0x670F40, 0x6711AC, 'forward'),
-    ('BRAIN_W_ANIMATION_TABLE', 0x6711AC, 0x6711D8, 'clone-data'),
-    ('BRAIN_W_SLOT', 0x6666E0, 0x66672F, 'forward'),
-    ('BRAIN_W_RESET_REQUEST', 0x6595A0, 0x6595F3, 'forward'),
-    ('BRAIN_W_PARKED', 0x67A050, 0x67A73C, 'forward'),
-    ('BRAIN_W_ORDER', 0x6631A0, 0x663438, 'forward'),
-    ('BRAIN_W_ORDER_TABLE', 0x663438, 0x663464, 'clone-data'),
-    ('BRAIN_W_NODE_ORDER', 0x662E70, 0x662E78, 'forward'),
-    ('BRAIN_W_ARRIVAL', 0x655B20, 0x655B80, 'forward'),
-    ('BRAIN_W_UNLINK', 0x643C90, 0x643CE6, 'forward'),
-    ('BRAIN_W_COMMON_STEP', 0x670EB0, 0x670F37, 'forward'),  # tail jump at 670F32 to 66EE30
-    ('BRAIN_W_HOLDER_STEP', 0x66C160, 0x66C196, 'forward'),  # plain ret at 66C195
-    ('BRAIN_W_HOT_BEGIN', 0x816900, 0x816A4B, 'forward'),  # RET at 816A4A, no INT3 padding
-    ('BRAIN_W_HOT_STEP', 0x819310, 0x819389, 'forward'),   # RETs at 819377 and 819388
-    ('BRAIN_W_HOT_CTOR', 0x7E2C80, 0x7E2CF1, 'forward'),
-    ('BRAIN_W_HOT_DTOR', 0x7EDD00, 0x7EDD24, 'forward'),
-    ('BRAIN_W_HOT_INSTALL', 0x650DC0, 0x650E03, 'forward'),
-    ('BRAIN_W_IDLE_CTOR', 0x61D910, 0x61D947, 'forward'),
-    ('BRAIN_W_IDLE_BEGIN', 0x665E60, 0x665E6B, 'forward'),
-    ('BRAIN_W_IDLE_STEP', 0x66DD10, 0x66E048, 'forward'),
-    ('BRAIN_W_IDLE_DTOR', 0x624EF0, 0x624F14, 'forward'),
-    ('BRAIN_W_IDLE_INSTALL', 0x650650, 0x6506B2, 'forward'),
-    ('BRAIN_W_WAIT_CTOR', 0x61D8F0, 0x61D90A, 'forward'),
-    ('BRAIN_W_WAIT_BEGIN', 0x665E30, 0x665E54, 'forward'),
-    ('BRAIN_W_WAIT_STEP', 0x66DCF0, 0x66DD08, 'forward'),
-    ('BRAIN_W_WAIT_DTOR', 0x5AC9D0, 0x5AC9F4, 'forward'),
-    ('BRAIN_W_WAIT_INSTALL', 0x650600, 0x650643, 'forward'),
-    ('BRAIN_W_STOP', 0x6669B0, 0x6669D0, 'forward'),
-    # Watcher-node begins (vt+4 of node tables 13493B8 / 1349054, reached at the WATCHER virtual begin 66E7BF): 7FF9E0 copies
-    # node+20..+49 into a stack descriptor and calls 80A190; 7FF5C0 passes a stack byte to 809D80. Both dispatchers load
-    # X = [[node+8]] (holder -> soldier) and tail-jump X.vt+188 (650DC0 HOT_INSTALL) / X.vt+134 (650600 WAIT_INSTALL).
-    ('BRAIN_W_NODE_BEGIN_7FF9E0', 0x7FF9E0, 0x7FFA5B, 'forward'),     # plain ret at 7FFA5A
-    ('BRAIN_W_NODE_DISPATCH_80A190', 0x80A190, 0x80A19D, 'forward'),  # jmp [eax+188] at 80A197
-    ('BRAIN_W_NODE_BEGIN_7FF5C0', 0x7FF5C0, 0x7FF5CD, 'forward'),     # plain ret at 7FF5CC
-    ('BRAIN_W_NODE_DISPATCH_809D80', 0x809D80, 0x809D8D, 'forward'),  # jmp [eax+134] at 809D87
-    ('BRAIN_ACTION_BEGIN', 0x816080, 0x8162CF, 'forward'),
-    ('BRAIN_ACTION_STEP', 0x818500, 0x81880E, 'forward'),
-    ('BRAIN_ACTION_RELATED_STEP', 0x818330, 0x8183CE, 'forward'),
-    ('BRAIN_ACTION_RELATED_BEGIN', 0x815FF0, 0x816026, 'forward'),
-    ('BRAIN_ACTION_EMPTY', 0x444B60, 0x444B61, 'forward'),
-    # --brain-s0 timing family: bodies that no other clone owns (role 's0': not a replaced original).
-    ('S0_PATH', 0x819770, 0x81A0B5, 's0'),                    # path follower; RETs 8197A9/819F85/81A068/81A0B4, INT3 from 81A0B5
-    ('S0_POSTURE', 0x10FC370, 0x10FC3A6, 's0'),               # posture FSM loop; RETs 10FC39F/10FC3A5
-    ('S0_POSTURE_STEP', 0x10FBBD0, 0x10FBC0F, 's0'),          # one FSM step; RETs 10FBBFA/10FBC0E, INT3 from 10FBC0F
+    # Soldier-tail admission (native_move_guard) depends on the native driver, watcher,
+    # motion, idle and action decisions below. Authenticate their bytes without cloning them.
+    ('PIN_TRIGGER', 0x63C440, 0x63C4E2, 'pin'),
+    ('PIN_MOVEORDER', 0x658C50, 0x659125, 'pin'),
+    ('PIN_DRIVER_64DE80', 0x64DE80, 0x64DFD5, 'pin'),
+    ('PIN_FINALIZE', 0x6543D0, 0x654750, 'pin'),
+    ('PIN_FINALIZE_TABLE', 0x654750, 0x6547AC, 'pin-data'),
+    ('PIN_POSTURE0', 0x6547F0, 0x654800, 'pin-data'),
+    ('PIN_POSTURE1', 0x654800, 0x654810, 'pin-data'),
+    ('PIN_POSTURE2', 0x654810, 0x654820, 'pin-data'),
+    ('PIN_FIRE', 0x659600, 0x659B5A, 'pin'),
+    ('PIN_REFERENCE', 0x6758D0, 0x675B5D, 'pin'),
+    ('PIN_BEGIN', 0x6666B0, 0x6666B8, 'pin'),
+    ('PIN_STEP', 0x66E670, 0x66E678, 'pin'),
+    ('PIN_REQUEST', 0x659520, 0x659595, 'pin'),
+    ('PIN_CANDIDATES', 0x63C4F0, 0x63C4F8, 'pin'),
+    ('PIN_CANDIDATE_BODY', 0x62E910, 0x62F19B, 'pin'),
+    ('PIN_GATHER', 0x80BF70, 0x80DBC8, 'pin'),
+    ('PIN_TARGET', 0x6718F0, 0x671B36, 'pin'),
+    ('PIN_WRAPPER_SERVICE', 0x5B7B20, 0x5B7EF7, 'pin'),
+    ('PIN_FINISH', 0x63CDD0, 0x63CDF2, 'pin'),
+    ('PIN_RECYCLE', 0x5AA400, 0x5AA42A, 'pin'),
+    ('PIN_BACKLINK', 0x658BA0, 0x658BDC, 'pin'),
+    ('PIN_BACKUNLINK', 0x66BF80, 0x66BFA6, 'pin'),
+    ('PIN_TIMER', 0x602E00, 0x602EA7, 'pin'),
+    ('PIN_ANIMATION', 0x670F40, 0x6711AC, 'pin'),
+    ('PIN_ANIMATION_TABLE', 0x6711AC, 0x6711D8, 'pin-data'),
+    ('PIN_SLOT', 0x6666E0, 0x66672F, 'pin'),
+    ('PIN_RESET_REQUEST', 0x6595A0, 0x6595F3, 'pin'),
+    ('PIN_PARKED', 0x67A050, 0x67A73C, 'pin'),
+    ('PIN_ORDER', 0x6631A0, 0x663438, 'pin'),
+    ('PIN_ORDER_TABLE', 0x663438, 0x663464, 'pin-data'),
+    ('PIN_NODE_ORDER', 0x662E70, 0x662E78, 'pin'),
+    ('PIN_ARRIVAL', 0x655B20, 0x655B80, 'pin'),
+    ('PIN_UNLINK', 0x643C90, 0x643CE6, 'pin'),
+    ('PIN_COMMON_STEP', 0x670EB0, 0x670F37, 'pin'),
+    ('PIN_HOLDER_STEP', 0x66C160, 0x66C196, 'pin'),
+    ('PIN_HOT_BEGIN', 0x816900, 0x816A4B, 'pin'),
+    ('PIN_HOT_STEP', 0x819310, 0x819389, 'pin'),
+    ('PIN_HOT_CTOR', 0x7E2C80, 0x7E2CF1, 'pin'),
+    ('PIN_HOT_DTOR', 0x7EDD00, 0x7EDD24, 'pin'),
+    ('PIN_HOT_INSTALL', 0x650DC0, 0x650E03, 'pin'),
+    ('PIN_IDLE_CTOR', 0x61D910, 0x61D947, 'pin'),
+    ('PIN_IDLE_BEGIN', 0x665E60, 0x665E6B, 'pin'),
+    ('PIN_IDLE_STEP', 0x66DD10, 0x66E048, 'pin'),
+    ('PIN_IDLE_DTOR', 0x624EF0, 0x624F14, 'pin'),
+    ('PIN_IDLE_INSTALL', 0x650650, 0x6506B2, 'pin'),
+    ('PIN_WAIT_CTOR', 0x61D8F0, 0x61D90A, 'pin'),
+    ('PIN_WAIT_BEGIN', 0x665E30, 0x665E54, 'pin'),
+    ('PIN_WAIT_STEP', 0x66DCF0, 0x66DD08, 'pin'),
+    ('PIN_WAIT_DTOR', 0x5AC9D0, 0x5AC9F4, 'pin'),
+    ('PIN_WAIT_INSTALL', 0x650600, 0x650643, 'pin'),
+    ('PIN_STOP', 0x6669B0, 0x6669D0, 'pin'),
+    ('PIN_NODE_BEGIN_7FF9E0', 0x7FF9E0, 0x7FFA5B, 'pin'),
+    ('PIN_NODE_DISPATCH_80A190', 0x80A190, 0x80A19D, 'pin'),
+    ('PIN_NODE_BEGIN_7FF5C0', 0x7FF5C0, 0x7FF5CD, 'pin'),
+    ('PIN_NODE_DISPATCH_809D80', 0x809D80, 0x809D8D, 'pin'),
+    ('PIN_ACTION_BEGIN', 0x816080, 0x8162CF, 'pin'),
+    ('PIN_ACTION_STEP', 0x818500, 0x81880E, 'pin'),
+    ('PIN_ACTION_RELATED_STEP', 0x818330, 0x8183CE, 'pin'),
+    ('PIN_ACTION_RELATED_BEGIN', 0x815FF0, 0x816026, 'pin'),
+    ('PIN_PATH_FOLLOWER', 0x819770, 0x81A0B5, 'pin'),
+    ('PIN_POSTURE', 0x10FC370, 0x10FC3A6, 'pin'),
+    ('PIN_POSTURE_STEP', 0x10FBBD0, 0x10FBC0F, 'pin'),
     ('PIN_IDLE_TABLE', 0x133405C, 0x1334090, 'pin-data'),
     ('PIN_WAIT_TABLE', 0x1334028, 0x133405C, 'pin-data'),
     ('PIN_ACTION_TABLE', 0x1347270, 0x13472A4, 'pin-data'),
@@ -1597,8 +1255,7 @@ SOURCES = [
     ('PIN_ACTION_IDENTITY', 0x4470B0, 0x4470B3, 'pin'),
     ('PIN_ACTION_ENABLED', 0x4B4A50, 0x4B4A54, 'pin'),
     ('PIN_ACTION_RELATED', 0x55C360, 0x55C364, 'pin'),
-    # Hot shadow's pure helper decisions are certified by these live source
-    # hashes too, not merely by the callers' source bytes or a file-time SHA.
+    # Pin the guard's native helpers as well as their callers.
     ('PIN_HOT_FIRST', 0x64F8F0, 0x64F901, 'pin'),
     ('PIN_HOT_GROUP_PREDICATE', 0x55B0A0, 0x55B0E3, 'pin'),
     ('PIN_HOT_MANAGER_PREDICATE', 0x55AD60, 0x55AD72, 'pin'),
@@ -1618,7 +1275,7 @@ SOURCES = [
     ('PIN_HOT_SCALE_CACHE', 0xE1BBD0, 0xE1BC8C, 'pin'),
     ('PIN_HOT_SCALE_RECORD', 0xF88300, 0xF8830B, 'pin'),
     ('PIN_HOT_BASE_CTOR', 0x61D3B0, 0x61D3F0, 'pin'),
-    ('PIN_HOT_DTOR', 0x7EC990, 0x7EC99B, 'pin'),
+    ('PIN_HOT_BASE_DELETE', 0x7EC990, 0x7EC99B, 'pin'),
     ('PIN_HOT_BASE_DTOR', 0x623A70, 0x623AB8, 'pin'),
     ('PIN_HOT_CLEAR_FLAGS', 0x7FD9E0, 0x7FD9EF, 'pin'),
     ('PIN_HOT_ZERO_U32', 0x461180, 0x461183, 'pin'),
@@ -1655,11 +1312,12 @@ SOURCES = [
     ('PIN_FORM_WRAPPER_18F0A00', 0x18F0A00, 0x18F0A2B, 'pin'),  # first 40 bytes cut `movups [esp+0x20],xmm2`; boundary 43
     ('PIN_FORM_MANAGER_580640', 0x580640, 0x580668, 'pin'),
     ('PIN_BATCH_APPENDER', APPENDER_VA, 0x747FE4, 'pin'),
-    ('WATCHER', 0x66E780, 0x66E816, 'clone'),
+    ('PIN_WATCHER', 0x66E780, 0x66E816, 'pin'),
     ('VISUAL_ENTRY', 0x779E60, 0x77A162, 'clone'),             # ret 4 at 0x77A15F; includes ALL three loops and 0x708870
     ('VISUAL_ITEM', 0x779EA4, 0x77A025, 'clone'),             # first-loop body only; excludes increment/count reload/backedge
-    ('SOFT_ACTIVE', 0x57DC30, 0x57DECC, 'clone'),
-    ('COLLIDE_Q', 0x81A790, 0x81AC79, 'clone'),
+    # GuardedStage falls back to the native stage and query.
+    ('PIN_COLLIDE_STAGE', 0x57DC30, 0x57DECC, 'pin'),
+    ('PIN_COLLIDE_QUERY', 0x81A790, 0x81AC79, 'pin'),
     # COLLIDE calls the original allocation-free oriented-radius leaf.
     # Pin its complete body and file-backed .rdata constants. The heading word at
     # 0x150FBC4 is runtime .data/.bss, not file-backed SOURCE material.
@@ -1697,8 +1355,7 @@ SOURCES = [
     # agents-move-exact.asm:376..393. Only the null-owner arm is worker-safe,
     # but the source hash deliberately covers the complete native routine.
     ('PIN_LOCO_PROJECT', 0x80E9D0, 0x80EA09, 'pin'),
-    # AI census (KNTWR_AI_CENSUS): the controller job body is cloned only so its two 7492F0 calls can be counted. Code and table are split
-    # so the relocation census never decodes table bytes; the dword table is rebased into the clone, no other byte changes.
+    # Separate the controller's code from the rebased switch table; both rebuild calls enter the private batch.
     ('AI_CONTROLLER', AI_CONTROLLER_VA, AI_CONTROLLER_END, 'clone'),
     ('AI_CONTROLLER_TABLE', AI_CONTROLLER_TABLE_VA, AI_CONTROLLER_TABLE_END, 'clone-data'),
     # --ai-ctrl-* reuse family (histogram/geometry reuse inside one node-scoring batch): rebuild 0x7492F0 (ret 4 at 7496D3),
@@ -1706,57 +1363,25 @@ SOURCES = [
     ('AI_CTRL_REBUILD', 0x7492F0, 0x7496D6, 'clone'),
     ('AI_CTRL_ASSIGN', 0x749090, 0x74929A, 'clone'),
     ('AI_CTRL_SCORER', 0x7B1270, 0x7B1557, 'clone'),
-    # --ai-prepass-census / --ai-presize (src/ai/kntwr_planner_prepass.h). AI_THINK: node think 7D7BF0 (ret at 7D7C2B; its child call
-    # `mov eax,[ecx]; call [eax+28]` at 7D7C1E becomes call PP_CHILD_THINK); reached through the ten node vtables' +10 slot gate.
-    # PRESIZE: the only route to 0x559090 is vtable word 0x13247EC = 56A610 (ret 8 at 56A678) -> 551FE0 (call 56A66D, ret C at
-    # 5523D8) -> 559090 (call 55208A, ret 8 at 559C06); int3 padding follows each.
-    ('AI_THINK', 0x7D7BF0, 0x7D7C2C, 'clone'),
-    ('PRESIZE_56A610', 0x56A610, 0x56A67B, 'clone'),
-    ('PRESIZE_551FE0', 0x551FE0, 0x5523DB, 'clone'),
-    ('PRESIZE_559090', 0x559090, 0x559C09, 'clone'),
-    # Participant-private reference-node projection family 7FD070 -> 81C080 -> 81C050 -> 67A790. Sources are shared by all
-    # participant clones. 7FD070 ends at 7FD5A5 (INT3 pad to 7FD5AF; 7FD5B0 is a separate function); the destructor stubs are
-    # pinned only as the evidence for host-side teardown: free(data) with 0xFF7EF0 after per-element RET 444B60.
-    ('NODE_PROJ_7FD070', 0x7FD070, 0x7FD5A5, 'clone'),
-    ('NODE_PROJ_81C080', 0x81C080, 0x81C0C6, 'clone'),
-    ('NODE_PROJ_81C050', 0x81C050, 0x81C07A, 'clone'),
-    ('NODE_PROJ_67A790', 0x67A790, 0x67A9F1, 'clone'),
-    ('PIN_NODE_RING_DTOR', 0x12EA6E0, 0x12EA71F, 'pin'),
-    ('PIN_NODE_IDS_DTOR', 0x12E9E00, 0x12E9E3E, 'pin'),
-    ('PIN_NODE_LOOKUP_DTOR', 0x12E5EC0, 0x12E5EFE, 'pin'),
-    # KNTWR_AI_ASYNC2 worker-private walk family. Role 'private': these originals stay live for every other caller, so
-    # other clones may keep calling them; only the AI worker's family retargets into the private copies. Extents decoded:
-    # 7FCA40 ret C at 7FCA86; 7FCA90 cold tail ends with jmp 7FCAB7 at 7FCE74; 808040 cold tail jmp at 80853F;
-    # 7F6F20 ret 8 at 7F6F84; 7F1CC0 ret 8 at 7F1CD8 and 7F1CE4.
-    ('AI2_7FCA40', 0x7FCA40, 0x7FCA89, 'private'),
-    ('AI2_7FCA90', 0x7FCA90, 0x7FCE79, 'private'),
-    ('AI2_808040', 0x808040, 0x808544, 'private'),
-    ('AI2_7F6F20', 0x7F6F20, 0x7F6F87, 'private'),
-    ('AI2_7F1CC0', 0x7F1CC0, 0x7F1CE7, 'private'),
-    # Observer line-of-sight route (analysis/native-crash-ai2-triage.md section 6): vtable 0x13376FC slot 16 = 6A95A0 (ret C at
-    # 6A99CE) -> 6C71D0 (ret 14 at 6C7AAB; static-init cold tail 6C7AB7..6C7AF7 constructs search object 150B5F8 with 7E6C30)
-    # -> {7FCA40 | 6CC730 (ret 4 at 6CC85B/6CC865) -> 808550 (ret 4 at 80856C) -> 808040 | 7F6ED0 (ret 10 at 7F6F0F) -> 7F1CC0}.
-    # 7F1CF0 (ret 4 at 7F1D1B/7F1D35) closes AI2_7F6F20's slow path into 7F1CC0. 809110 (recursive node traversal, ret C at
-    # 8091A0/8091EA) carries no absolute operand; it is copied so the AI walk never executes the original walk-family code.
-    ('AI2_6A95A0', 0x6A95A0, 0x6A99D1, 'private'),
-    ('AI2_6C71D0', 0x6C71D0, 0x6C7AF7, 'private'),
-    ('AI2_6CC730', 0x6CC730, 0x6CC868, 'private'),
-    ('AI2_808550', 0x808550, 0x80856F, 'private'),
-    ('AI2_7F6ED0', 0x7F6ED0, 0x7F6F12, 'private'),
-    ('AI2_7F1CF0', 0x7F1CF0, 0x7F1D38, 'private'),
-    ('AI2_809110', 0x809110, 0x8091ED, 'private'),
-    # --ai-record-test*: the ALTERNATE placement delegate 0x13376AC (installed through controller slot +0x50 = 0x6B3010), slot 16 = 0x13376EC =
-    # 0x6A99E0 (ret C at 6A9D2E) -> 0x6A94B0 (ret 14 at 6A9590; per-record loop, 6C71D0 call at 6A9528). Pure-retarget copies (role
-    # 'private' like the AI2 sources; nothing rebased): the original 6C71D0 call and the 7FCA40 call go to the existing PS_* clones.
+    # Solver and observer routes retain native projection and its original scratch.
+    ('PIN_LOOKUP_81C080', 0x81C080, 0x81C0C6, 'pin'),
+    ('PIN_LOOKUP_81C050', 0x81C050, 0x81C07A, 'pin'),
+    ('PIN_LOOKUP_67A790', 0x67A790, 0x67A9F1, 'pin'),
+    # Observer line of sight: include static-init tails, leaving the original scratch intact.
+    ('PS_7FCA40', 0x7FCA40, 0x7FCA89, 'private'),
+    ('PS_7FCA90', 0x7FCA90, 0x7FCE79, 'private'),
+    ('PS_808040', 0x808040, 0x808544, 'private'),
+    ('PS_6A95A0', 0x6A95A0, 0x6A99D1, 'private'),
+    ('PS_6C71D0', 0x6C71D0, 0x6C7AF7, 'private'),
+    ('PS_6CC730', 0x6CC730, 0x6CC868, 'private'),
+    ('PS_808550', 0x808550, 0x80856F, 'private'),
+    # Alternate placement delegate 0x13376AC slot 16 enters the same observer chain.
     ('OBS_6A99E0', 0x6A99E0, 0x6A9D31, 'private'),
     ('OBS_6A94B0', 0x6A94B0, 0x6A9593, 'private'),
     # --brain-retarget-jitter / --brain-target-cull: the combat node's step 0x676FD0 (node vtable 0x1333E3C slot +8 = thunk 0x66D750, `cmp byte
     # [node+71],0; je 676FD0`). One contiguous span through its out-of-line static-init tails (last jmp 678310, int3 padding from 678315). Pure
     # retarget copy: only `call 6671A0` (6775C4, the single caller of the tracker tick) goes to the host mirror RJ_TRACKER_TICK.
     ('STEP_676FD0', 0x676FD0, 0x678315, 'private'),
-    # --army-storm-census formation residual (src/army/native_formation_residual.h): the infantry formation update 0x580A30 (formation vtable 0x13211D8 slot +0xC; ECX = F, plain ret;
-    # ret at 0x580C0E, int3 padding from 0x580C0F). 'private': the original stays live for every other caller; the clone is entered only by the census's formation-loop port.
-    ('FORM_UPDATE', 0x580A30, 0x580C0F, 'private'),
     # --mounted-officer: the unit constructor (single caller 0x531340) through its trailing NOP, and its six-entry equipment-kind switch table. 'private': the original
     # stays live for every caller; the clone is entered only through the redirected 0x531340 call while the feature is installed.
     ('UNIT_CTOR', 0x51B7D0, 0x51CA1C, 'private'),
@@ -1810,13 +1435,6 @@ SOURCES = [
     # 57AC10 = 97090da53d0962304a5b5dfc3f57a768a99b12368fea798cbc81f7ca800bfb77.
     ('SOLVER_584E10', 0x584E10, 0x585737, 'clone'),
     ('SOLVER_57AC10', 0x57AC10, 0x57AC8A, 'clone'),
-    # --army-storm-census command split route (src/army/native_formation_residual.h): the formation command callback 0x581CA0 (vtable 0x1325428 slot +4; ECX = command, EDX = vtable,
-    # plain ret at 0x581CC7, trailing tail jmp 557D80 stays original) and the state-enter thunk 0x4F84C0 (ret 4 at 0x4F84D2) and 0x5736B0 (ret at 0x573743). 'private': the originals
-    # stay live for every other caller; the copies are entered only by the census queue port's routed dispatch. The 10FC370 / 10FBBD0 chain reuses the S0_POSTURE / S0_POSTURE_STEP spans.
-    # The spans are byte-identical in the pinned historical image and stock Napoleon.exe 44880ec1... (compared in full).
-    ('CMD_581CA0', 0x581CA0, 0x581CC8, 'private'),
-    ('CMD_4F84C0', 0x4F84C0, 0x4F84D5, 'private'),
-    ('CMD_5736B0', 0x5736B0, 0x573744, 'private'),
     # Avoidance bitset enlargement (model+0xC4, stock 0x2004 -> 0x8004 bytes): model ctor 0x506C00, model dtor 0x51F150 and vtable chains.
     ('AVOID_506C00', 0x506C00, 0x5079B1, 'private'),
     ('AVOID_51F150', 0x51F150, 0x51F6BF, 'private'),
@@ -1844,7 +1462,7 @@ SOURCES = [
 # Allowed unrelocated image-looking operand fields, pinned by source, field VA and value.
 HIDDEN_ABS_OK = {
     # mov dword ptr [esp+40h],01010100h: packed byte flags, not an image pointer.
-    'BRAIN_W_REFERENCE': {0x675B06: 0x01010100},
+    'PIN_REFERENCE': {0x675B06: 0x01010100},
     # mov dword ptr [esi+A0h],01000001h: record byte flags (including A3), not a pointer.
     'QUERY_CREATE_7EB610': {0x7EB7DF: 0x01000001},
 }
@@ -1949,297 +1567,7 @@ def loco_abs_retarget(value, site):
     return None
 
 
-# ---- participant-private reference-node projection (analysis/native-loco-path-projection.md section 5).
-# Static storage in the original image (all BSS; every static is zero-constructed, only atexit destructors are registered):
-#   15ADB74 ring {capacity,data,count,read,write}; 15ADB88 ring guard; 15ADB90 visited bitset (0x2000); 15AFB90 visited-id
-#   vector {tag,capacity,count,data}; 15AFBA0 its guard; 14D0A6C lookup candidate vector {tag,capacity,count,data}; 14D0A7C guard.
-# One binding per participant keeps each interior offset: VISIT_p = image of 15ADB74.., LOOKUP_p = image of 14D0A6C..
-NODE_PROJ_PARTICIPANTS = 9
-NODE_VISIT_BASE, NODE_VISIT_END = 0x15ADB74, 0x15AFBA4
-NODE_LOOKUP_BASE, NODE_LOOKUP_END = 0x14D0A6C, 0x14D0A80
-NODE_VISIT_OPERANDS = (0x15ADB74, 0x15ADB78, 0x15ADB7C, 0x15ADB80, 0x15ADB84, 0x15ADB88, 0x15ADB90, 0x15AFB90, 0x15AFBA0)
-NODE_LOOKUP_OPERANDS = (0x14D0A6C, 0x14D0A74, 0x14D0A78, 0x14D0A7C)
-NODE_ORIGINAL_ENTRIES = (0x7FD070, 0x81C080, 0x81C050, 0x67A790)
-# Warm entry: every TLS/static-init guard check and cold registration tail is removed. The three conditional branches of
-# the guard checks are NOPped (their targets, the cold tails, become unreachable and are removed too); the back-branches of
-# the cold tails remain as ordinary instructions targeting the surviving instruction boundaries 7FD09D/7FD0B7 and 67A7B7.
-# 7FD073..7FD097 replaces `mov eax,fs:[2C]` ... `cmp eax,[edx+8]` by the original pushes ebx/ebp/esi/edi, `mov edi,ecx` and
-# `mov [esp+1C],edi` only (the intervening TLS/guard loads write only eax/edx/esi, all dead before 7FD0C7).
-NODE_7FD070_WARM_REGIONS = {
-    0x7FD073: (0x7FD097, [bytes.fromhex('53555657' '8bf9' '897c241c')]),
-    0x7FD09D: (0x7FD0B1, [b'\x90']),
-    **{start: (end, [b'\x90']) for start, end in (
-        (0x7FD539, 0x7FD54D), (0x7FD553, 0x7FD56A), (0x7FD56F, 0x7FD583), (0x7FD589, 0x7FD5A0))},
-}
-NODE_7FD070_WARM_BRANCHES = {
-    0x7FD097: (bytes.fromhex('0f8f9c040000'), b'\x90' * 6),
-    0x7FD0B1: (bytes.fromhex('0f8fb8040000'), b'\x90' * 6),
-}
-# 67A790..67A7B1 keeps only `sub esp,14; push esi; push edi; mov edi,ecx` (TLS/guard loads write eax/edx only, both dead).
-NODE_67A790_WARM_REGIONS = {
-    0x67A790: (0x67A7B1, [bytes.fromhex('83ec14' '56' '57' '8bf9')]),
-    **{start: (end, [b'\x90']) for start, end in ((0x67A9BB, 0x67A9CF), (0x67A9D5, 0x67A9EC))},
-}
-NODE_67A790_WARM_BRANCHES = {0x67A7B1: (bytes.fromhex('0f8f04020000'), b'\x90' * 6)}
-NODE_COLD_CALLS = {
-    '7FD070': {0x7FD53E: 0x126DF40, 0x7FD558: 0x126E299, 0x7FD562: 0x126DEF6,
-               0x7FD574: 0x126DF40, 0x7FD58E: 0x126E299, 0x7FD598: 0x126DEF6},
-    '67A790': {0x67A9C0: 0x126DF40, 0x67A9DA: 0x126E299, 0x67A9E4: 0x126DEF6},
-}
-NODE_SOURCE_CALLS = {
-    '7FD070': {0x7FD0C2: 0x81C080, 0x7FD100: 0x812030, 0x7FD15C: 0x56EE80, 0x7FD168: 0x80E9D0, 0x7FD190: 0x10D0900,
-               0x7FD211: 0x10E73F0, 0x7FD231: 0x57E870, 0x7FD23E: 0x7EAD80, 0x7FD248: 0x7F7070, 0x7FD287: 0x10E73F0,
-               0x7FD29E: 0x10E78F0, 0x7FD2CC: 0x10D0900, 0x7FD300: 0x559C10, 0x7FD370: 0x812030, 0x7FD3CF: 0x56EE80,
-               0x7FD42C: 0x7F7070, 0x7FD4A6: 0x7F7070, 0x7FD50A: 0x7F7070, **NODE_COLD_CALLS['7FD070']},
-    '81C080': {0x81C093: 0x80E9D0, 0x81C0B9: 0x81C050},
-    '81C050': {0x81C072: 0x67A790},
-    '67A790': {0x67A878: 0x6498B0, 0x67A8B7: 0x679860, 0x67A8D9: 0x10E73F0, 0x67A920: 0x679860, 0x67A938: 0x10E73F0,
-               0x67A976: 0x679860, 0x67A98E: 0x10E73F0, **NODE_COLD_CALLS['67A790']},
-}
-# Complete source absolute-operand census, in address order (relocation values of the pinned source spans).
-NODE_7FD070_ABSOLUTES = (
-    0x1841BB8, 0x15ADB88, 0x15AFBA0, 0x15ADB74, 0x15ADB7C, 0x15ADB74, 0x15ADB84, 0x15ADB78, 0x15ADB84, 0x15ADB7C,
-    0x15ADB74, 0x15ADB84, 0x15ADB90, 0x15ADB90, 0x15AFB90, 0x15ADB7C, 0x15ADB80, 0x15ADB78, 0x15ADB74, 0x15ADB7C,
-    0x15ADB80, 0x15ADB90, 0x15ADB7C, 0x15ADB74, 0x15ADB80, 0x15ADB80, 0x15ADB7C, 0x15ADB90, 0x15ADB74, 0x15ADB7C,
-    0x15ADB74, 0x15ADB84, 0x15ADB78, 0x15ADB84, 0x15ADB7C, 0x15ADB74, 0x15ADB84, 0x15ADB90, 0x15ADB90, 0x15AFB90,
-    0x15ADB7C, 0x15ADB90, 0x15ADB7C, 0x15ADB74, 0x15ADB80, 0x15ADB80, 0x15ADB7C, 0x15ADB90, 0x15ADB7C, 0x15ADB74,
-    0x15ADB80, 0x15ADB90, 0x15ADB7C, 0x15ADB74, 0x15ADB80, 0x15ADB88, 0x15ADB88, 0x12EA6E0, 0x15ADB88, 0x15AFBA0,
-    0x15AFBA0, 0x12E9E00, 0x15AFBA0,
-)
-NODE_67A790_ABSOLUTES = (
-    0x1841BB8, 0x14D0A7C, 0x14D0A6C, 0x14D0A74, 0x14D0A78, 0x14D0A74, 0x14D0A78, 0x14D0A74, 0x14D0A74, 0x14D0A7C,
-    0x14D0A7C, 0x12E5EC0, 0x14D0A7C,
-)
-
-
-def node_abs_retarget(participant):
-    def retarget(value, site):
-        if value in NODE_VISIT_OPERANDS:
-            return Bind(f'NODE_PROJ_VISIT_{participant}', value - NODE_VISIT_BASE)
-        if value in NODE_LOOKUP_OPERANDS:
-            return Bind(f'NODE_PROJ_LOOKUP_{participant}', value - NODE_LOOKUP_BASE)
-        return None
-    return retarget
-
-
-# Replace only the three virtual call windows; retain receiver setup and exact
-# stream lengths. Runtime gates certify reached callbacks for owner shadows.
-NODE_CALLBACK_RUNS = {
-    0x7FD0D1: (bytes.fromhex('8b560c8d4e0c8b12ffd2'), [bytes.fromhex('8d4e0c'), b'\xe8', Fix('rel', Bind('NODE_PROJ_CELL')), b'\x90\x90']),
-    0x7FD1FB: (bytes.fromhex('8b018b00ffd0'), [b'\xe8', Fix('rel', Bind('NODE_PROJ_CELL')), b'\x90']),
-    0x7FD2B2: (bytes.fromhex('8bce8b4014ffd0'), [bytes.fromhex('8bce'), b'\xe8', Fix('rel', Bind('NODE_PROJ_EDGE'))]),
-}
-
-def node_projection_configs():
-    out = []
-    for p in range(NODE_PROJ_PARTICIPANTS):
-        out += [
-            dict(clone=f'NODE_PROJ_7FD070_{p}', source='NODE_PROJ_7FD070',
-                 calls={0x81C080: (Clone(f'NODE_PROJ_81C080_{p}'), 1, [0x7FD0C2]),
-                        0x7EAD80: (Bind('NODE_PROJ_DESCRIPTOR'), 1, [0x7FD23E])},
-                 abs_retarget=node_abs_retarget(p), abs_expected=52,
-                 region_rewrites=NODE_7FD070_WARM_REGIONS, run_rewrites=NODE_CALLBACK_RUNS,
-                 insn_patches=NODE_7FD070_WARM_BRANCHES, indirect_calls=set(),
-                 expect_rets={0x7FD284: RET(0x14), 0x7FD467: RET(0x14)}),
-            dict(clone=f'NODE_PROJ_81C080_{p}', source='NODE_PROJ_81C080',
-                 calls={0x81C050: (Clone(f'NODE_PROJ_81C050_{p}'), 1, [0x81C0B9])},
-                 indirect_calls=set(), expect_rets={0x81C0C3: RET(8)}),
-            dict(clone=f'NODE_PROJ_81C050_{p}', source='NODE_PROJ_81C050',
-                 calls={0x67A790: (Clone(f'NODE_PROJ_67A790_{p}'), 1, [0x81C072])},
-                 indirect_calls=set(), expect_rets={0x81C077: RET(0xC)}),
-            dict(clone=f'NODE_PROJ_67A790_{p}', source='NODE_PROJ_67A790',
-                 abs_retarget=node_abs_retarget(p), abs_expected=7,
-                 region_rewrites=NODE_67A790_WARM_REGIONS, insn_patches=NODE_67A790_WARM_BRANCHES,
-                 indirect_calls=set(), expect_rets={0x67A8F3: RET(8), 0x67A9B8: RET(8)}),
-        ]
-    return out
-
-
-NODE_EXPECT_CALLS = {'7FD070': {0x812030, 0x56EE80, 0x80E9D0, 0x10D0900, 0x10E73F0, 0x57E870, 0x7F7070,
-                                0x10E78F0, 0x559C10},
-                     '81C080': {0x80E9D0}, '81C050': set(), '67A790': {0x6498B0, 0x679860, 0x10E73F0}}
-# (decoded instructions, source relocations, surviving external call sites, external jump sites)
-NODE_EXPECT_CENSUS = {'7FD070': (374, 63, 16, 0), '81C080': (23, 0, 1, 0), '81C050': (13, 0, 0, 0),
-                      '67A790': (171, 13, 7, 0)}
-
-
-# ---- KNTWR_AI_ASYNC2 worker-private walk family (analysis/native-ai-async-consistency.md §3.2, §5.1 "private structures").
-# Only the dedicated AI worker enters it (slot 0x133E2DC of 702BB0, routed by thread). Every static query object the family
-# touches is rebased into one of three private images; each image keeps the original layout and is congruent mod 16.
-#   AI2_WALK_IMAGE   15AFBA8..15AFDBB: search object 15AFBA8 (0xFC, ctor 7E6C30) + guard 15AFCA4, search object 15AFCA8
-#                    (0xFC, ctor 7E6C30) + guard 15AFDA4, walk output vector 15AFDA8 {tag,capacity,count,data} + guard 15AFDB8
-#   AI2_GATHER_IMAGE 15BBF4C..15BBF5F: interest-gather OUTPUT vector (not a tree root) + guard 15BBF5C
-#   AI2_LOOKUP_IMAGE 14D0A6C..14D0A7F: projection lookup vector + guard (precedent NODE_LOOKUP)
-# Warm entry: the `jg cold` static-init branch is NOPped (the host constructs the images before first use), so the cold
-# tails with their atexit registrations 12E9C00/12E9BB0/12EA370/12E9D10 become unreachable and are never inherited.
-# CRT TLS metadata 1841BB8 / fs:[2C] is NOT rebased (its loads remain and are dead). Tree roots are parameterized:
-# the only root load inside the family, 7F1D73 `mov esi,[eax+0BC]` (static interest tree, model+0xBC), calls the
-# AI2_ROOT_INTEREST binding. The dynamic tree root model+0xC0 is read only outside the family (6F0D16 in 6F0730).
-#   AI2_SPOT_IMAGE   150B5F8..150B6F7: observer-route search object 150B5F8 (0xFC, ctor 7E6C30, context store 6C7213, clear
-#                    6C7A9D) + guard 150B6F4, owned only by 6C71D0 (relocation census, triage section 5)
-# Route counters: every private function's entry is prefixed by `inc dword ptr [AI2_ROUTE_COUNTS + 4*k]` (FF 05 abs32; EFLAGS
-# are dead at a call boundary). Only the AI worker executes the family, so the plain increment has a single writer. k is
-# AI2_ROUTE_ORDER's index; the runtime exports the counters in ai_async2_route_words (kntwr_ai_async2.h RouteWord).
-# AI2_UNROUTED_83FD00: AI2_POSITION_UPDATE's kept call 7A6D1D -> 83FD00 reaches the ORIGINAL walk owners through a 23-function
-# closure that includes owner transactions (812700 registration vector 15AFDF8, 814AD0); it is not privatizable by rebasing,
-# so the call goes through a runtime gate that marshals it to the tick owner (thiscall, ret 18).
-AI2_IMAGES = ((0x15AFBA8, 0x15AFDBC, 'AI2_WALK_IMAGE'), (0x15BBF4C, 0x15BBF60, 'AI2_GATHER_IMAGE'),
-              (0x14D0A6C, 0x14D0A80, 'AI2_LOOKUP_IMAGE'), (0x150B5F8, 0x150B6F8, 'AI2_SPOT_IMAGE'))
-AI2_ROUTE_ORDER = ('AI2_STATE_UPDATE', 'AI2_POSITION_UPDATE', 'AI2_SHAPE_SEARCH', 'AI2_WALK', 'AI2_GATHER', 'AI2_7FCA40',
-                   'AI2_7FCA90', 'AI2_808040', 'AI2_7F6F20', 'AI2_7F1CC0', 'AI2_81C080', 'AI2_81C050', 'AI2_67A790',
-                   'AI2_6A95A0', 'AI2_6C71D0', 'AI2_6CC730', 'AI2_808550', 'AI2_7F6ED0', 'AI2_7F1CF0', 'AI2_809110',
-                   'AI2_80DCF0')
-
-
-def ai2_abs_retarget(value, site):
-    for base, end, binding in AI2_IMAGES:
-        if base <= value < end:
-            return Bind(binding, value - base)
-    return None
-
-
-def ai2_count(name, entry):
-    return {entry: [b'\xff\x05', Fix('abs', Bind('AI2_ROUTE_COUNTS', 4 * AI2_ROUTE_ORDER.index(name)))]}
-
-
-def ai2_configs():
-    nop6 = b'\x90' * 6
-    configs = [
-        dict(clone='AI2_STATE_UPDATE', source='AI_STATE_UPDATE',
-             calls={0x7A6960: (Clone('AI2_POSITION_UPDATE'), 1, [0x702BBD])},
-             indirect_calls=set(), expect_rets={0x702BC2: RET(4)}),
-        dict(clone='AI2_POSITION_UPDATE', source='AI_POSITION_UPDATE',
-             calls={0x7C7DC0: (Clone('AI2_SHAPE_SEARCH'), 1, [0x7A6ADE]),
-                    0x7FCA40: (Clone('AI2_7FCA40'), 1, [0x7A6BFD]),
-                    0x83FD00: (Bind('AI2_UNROUTED_83FD00'), 1, [0x7A6D1D])},
-             indirect_calls=set(), expect_rets={0x7A6D27: b'\xc3'}),
-        dict(clone='AI2_SHAPE_SEARCH', source='AI_SHAPE_SEARCH',
-             calls={0x7F1D40: (Clone('AI2_WALK'), 2, [0x7C7FD3, 0x7C8113])},
-             indirect_calls={0x7C8238, 0x7C8264}, expect_rets={0x7C82E9: RET(4), 0x7C831B: RET(4)}),
-        dict(clone='AI2_WALK', source='AI_WALK',
-             calls={0x804DD0: (Clone('AI2_GATHER'), 1, [0x7F1D8D]), 0x80DCF0: (Clone('AI2_80DCF0'), 1, [0x7F1E5A])},
-             insn_patches={0x7F1D62: (bytes.fromhex('0f8f2c010000'), nop6)},
-             run_rewrites={0x7F1D73: (bytes.fromhex('8bb0bc000000' '8d44240c'),
-                                       [b'\xe8', Fix('rel', Bind('AI2_ROOT_INTEREST')), b'\x90', bytes.fromhex('8d44240c')])},
-             abs_retarget=ai2_abs_retarget, abs_expected=15,
-             indirect_calls=set(), expect_rets={0x7F1E1A: RET(4), 0x7F1E91: RET(4)}),
-        dict(clone='AI2_GATHER', source='AI_GATHER',
-             calls={0x809110: (Clone('AI2_809110'), 1, [0x804E0B])},
-             insn_patches={0x804DF3: (bytes.fromhex('0f8f27010000'), nop6)},
-             abs_retarget=ai2_abs_retarget, abs_expected=10,
-             indirect_calls=set(), expect_rets={0x804F1D: RET(0xC)}),
-        dict(clone='AI2_7FCA40', source='AI2_7FCA40',
-             calls={0x7FCA90: (Clone('AI2_7FCA90'), 1, [0x7FCA7A])},
-             indirect_calls=set(), expect_rets={0x7FCA86: RET(0xC)}),
-        dict(clone='AI2_7FCA90', source='AI2_7FCA90',
-             calls={0x808040: (Clone('AI2_808040'), 2, [0x7FCC59, 0x7FCD47])},
-             insn_patches={0x7FCAB1: (bytes.fromhex('0f8f82030000'), nop6)},
-             abs_retarget=ai2_abs_retarget, abs_expected=8,
-             indirect_calls=set(), expect_rets={0x7FCDB9: RET(0xC), 0x7FCE36: RET(0xC)}),
-        dict(clone='AI2_808040', source='AI2_808040',
-             calls={0x7F1D40: (Clone('AI2_WALK'), 1, [0x808492]), 0x81C050: (Clone('AI2_81C050'), 1, [0x808433]),
-                    0x7F6F20: (Clone('AI2_7F6F20'), 1, [0x8084C6])},
-             insn_patches={0x80807B: (bytes.fromhex('0f8f83040000'), nop6)},
-             abs_retarget=ai2_abs_retarget, abs_expected=9,
-             indirect_calls={0x808447}, expect_rets={0x8082F5: RET(0x14), 0x808501: RET(0x14)}),
-        dict(clone='AI2_7F6F20', source='AI2_7F6F20',
-             calls={0x7F1CC0: (Clone('AI2_7F1CC0'), 1, [0x7F6F59]), 0x7F1CF0: (Clone('AI2_7F1CF0'), 1, [0x7F6F6A])},
-             indirect_calls=set(), expect_rets={0x7F6F84: RET(8)}),
-        dict(clone='AI2_7F1CC0', source='AI2_7F1CC0',
-             calls={0x81C080: (Clone('AI2_81C080'), 1, [0x7F1CCB])},
-             indirect_calls=set(), expect_rets={0x7F1CD8: RET(8), 0x7F1CE4: RET(8)}),
-        dict(clone='AI2_81C080', source='NODE_PROJ_81C080',
-             calls={0x81C050: (Clone('AI2_81C050'), 1, [0x81C0B9])},
-             indirect_calls=set(), expect_rets={0x81C0C3: RET(8)}),
-        dict(clone='AI2_81C050', source='NODE_PROJ_81C050',
-             calls={0x67A790: (Clone('AI2_67A790'), 1, [0x81C072])},
-             indirect_calls=set(), expect_rets={0x81C077: RET(0xC)}),
-        dict(clone='AI2_67A790', source='NODE_PROJ_67A790',
-             abs_retarget=ai2_abs_retarget, abs_expected=7,
-             region_rewrites=NODE_67A790_WARM_REGIONS, insn_patches=NODE_67A790_WARM_BRANCHES,
-             indirect_calls=set(), expect_rets={0x67A8F3: RET(8), 0x67A9B8: RET(8)}),
-        # Indirect calls 6A96DD/6A990A/6A9916 dispatch on caller-supplied objects; their targets are not resolved here.
-        dict(clone='AI2_6A95A0', source='AI2_6A95A0',
-             calls={0x6C71D0: (Clone('AI2_6C71D0'), 1, [0x6A994F]), 0x7FCA40: (Clone('AI2_7FCA40'), 1, [0x6A9699])},
-             indirect_calls={0x6A96DD, 0x6A990A, 0x6A9916}, expect_rets={0x6A99CE: RET(0xC)}),
-        dict(clone='AI2_6C71D0', source='AI2_6C71D0',
-             calls={0x6CC730: (Clone('AI2_6CC730'), 3, [0x6C7316, 0x6C7410, 0x6C77E2]),
-                    0x7F6ED0: (Clone('AI2_7F6ED0'), 3, [0x6C73A8, 0x6C749F, 0x6C7883]),
-                    0x7FCA40: (Clone('AI2_7FCA40'), 1, [0x6C79A8])},
-             insn_patches={0x6C71FA: (bytes.fromhex('0f8fb7080000'), nop6)},
-             abs_retarget=ai2_abs_retarget, abs_expected=10,
-             indirect_calls=set(), expect_rets={0x6C7AAB: RET(0x14)}),
-        dict(clone='AI2_6CC730', source='AI2_6CC730',
-             calls={0x808550: (Clone('AI2_808550'), 1, [0x6CC851])},
-             indirect_calls=set(), expect_rets={0x6CC85B: RET(4), 0x6CC865: RET(4)}),
-        dict(clone='AI2_808550', source='AI2_808550',
-             calls={0x808040: (Clone('AI2_808040'), 1, [0x808566])},
-             indirect_calls=set(), expect_rets={0x80856C: RET(4)}),
-        dict(clone='AI2_7F6ED0', source='AI2_7F6ED0',
-             calls={0x7F1CC0: (Clone('AI2_7F1CC0'), 2, [0x7F6EE4, 0x7F6EFB])},
-             indirect_calls=set(), expect_rets={0x7F6F0F: RET(0x10)}),
-        dict(clone='AI2_7F1CF0', source='AI2_7F1CF0',
-             calls={0x7F1CC0: (Clone('AI2_7F1CC0'), 1, [0x7F1D2E])},
-             indirect_calls=set(), expect_rets={0x7F1D1B: RET(4), 0x7F1D35: RET(4)}),
-        dict(clone='AI2_809110', source='AI2_809110',
-             calls={0x809110: (Clone('AI2_809110'), 1, [0x8091D4])},
-             indirect_calls=set(), expect_rets={0x8091A0: RET(0xC), 0x8091EA: RET(0xC)}),
-        dict(clone='AI2_80DCF0', source='PIN_WALK_KERNEL',
-             indirect_calls=set(), expect_rets={0x80DD0E: RET(4), 0x80DD5A: RET(4), 0x80DD74: RET(4)}),
-    ]
-    entry_va = {name: va for name, va, _end, _role in SOURCES}
-    for cfg in configs:
-        count = ai2_count(cfg['clone'], entry_va[cfg['source']])
-        regions = cfg.get('region_rewrites', {})
-        if set(count) & set(regions):
-            # The entry is a shrinking warm region (67A790): the counter leads its replacement pieces instead.
-            (entry, pieces), = count.items()
-            end, body = regions[entry]
-            cfg['region_rewrites'] = {**regions, entry: (end, pieces + body)}
-        else:
-            cfg['inserts'] = count
-    return configs
-
-
-AI2_EXPECT_CALLS = {
-    'AI2_STATE_UPDATE': set(),
-    'AI2_POSITION_UPDATE': {0x4A4190, 0x5443D0, 0x5D7930, 0x722100, 0x76D870, 0x78B070, 0x7978E0,
-                            0x7CB940, 0x80E9D0},
-    'AI2_SHAPE_SEARCH': {0x4A4190, 0x4C9D40, 0x5CDA50, 0x5D7090, 0x78B1C0, 0x7E1BD0, 0x7FCFF0, 0x811910},
-    'AI2_WALK': {0x7EE620, 0x808F90, 0x126DEF6, 0x126DF40, 0x126E299},
-    'AI2_GATHER': {0x6DC9A0, 0x444B40, 0xFF7EF0, 0x126DEF6, 0x126DF40, 0x126E299},
-    'AI2_7FCA40': {0x7EAD50},
-    'AI2_7FCA90': {0x126DEF6, 0x126DF40, 0x126E299, 0x7E6C30, 0x7FCFF0, 0x80B940},
-    'AI2_808040': {0x126DEF6, 0x126DF40, 0x126E299, 0x4C9D40, 0x531E30, 0x5DAC30, 0x5DAC60, 0x6F2040, 0x73F4B0,
-                   0x7E1BD0, 0x7E6C30, 0x7FCE80, 0x7FCFF0},
-    'AI2_7F6F20': {0x531E40, 0x532320, 0x7F6E80},
-    'AI2_7F1CC0': set(),
-    'AI2_81C080': NODE_EXPECT_CALLS['81C080'],
-    'AI2_81C050': NODE_EXPECT_CALLS['81C050'],
-    'AI2_67A790': NODE_EXPECT_CALLS['67A790'],
-    'AI2_6A95A0': {0x80E9D0, 0x5187A0, 0x68E7E0, 0x68E5C0, 0x5EFCC0, 0x6A33F0, 0xFF7EF0},
-    'AI2_6C71D0': {0x531E30, 0x7FCFF0, 0x6E6CC0, 0x6DA460, 0x6B3C00, 0x80E9D0, 0x126DF40, 0x7E6C30, 0x126E299, 0x126DEF6},
-    'AI2_6CC730': {0x55A1B0, 0x6B3C00},
-    'AI2_808550': set(),
-    'AI2_7F6ED0': {0x7F6E80},
-    'AI2_7F1CF0': {0x539CE0, 0x53FBE0},
-    'AI2_809110': {0x7FA540, 0x448B90},
-    'AI2_80DCF0': {0x10D0B50, 0x10D0C70, 0x10EC3F0, 0x10EC150},
-}
-AI2_EXPECT_CENSUS = {
-    'AI2_STATE_UPDATE': (7, 0, 0, 0), 'AI2_POSITION_UPDATE': (233, 11, 17, 1),
-    'AI2_SHAPE_SEARCH': (256, 17, 21, 0), 'AI2_WALK': (112, 17, 5, 0), 'AI2_GATHER': (117, 12, 7, 0),
-    'AI2_7FCA40': (22, 0, 1, 0), 'AI2_7FCA90': (260, 12, 8, 0), 'AI2_808040': (347, 11, 20, 0),
-    'AI2_7F6F20': (37, 0, 3, 0), 'AI2_7F1CC0': (15, 0, 0, 0),
-    'AI2_81C080': NODE_EXPECT_CENSUS['81C080'], 'AI2_81C050': NODE_EXPECT_CENSUS['81C050'],
-    'AI2_67A790': NODE_EXPECT_CENSUS['67A790'],
-    'AI2_6A95A0': (251, 11, 9, 0), 'AI2_6C71D0': (471, 53, 13, 0), 'AI2_6CC730': (78, 2, 2, 0),
-    'AI2_808550': (13, 0, 0, 0), 'AI2_7F6ED0': (22, 0, 1, 0), 'AI2_7F1CF0': (24, 0, 2, 0),
-    'AI2_809110': (78, 0, 2, 0), 'AI2_80DCF0': (42, 0, 5, 0),
-}
-
-
-# --ai-ctrl-*: the controller's node-scoring batch. Rewrites (all same-length run rewrites or pure inserts; no relocation inside):
+# Controller node-scoring batch: same-length run rewrites or pure inserts; no relocation inside.
 #  749135 `mov eax,[ecx]; call [eax+30]` (node refresh) -> call AI_CTRL_REFRESH (ends/begins the batch around the native refresh)
 #  7491A6 `mov edx,[eax+18]; lea eax,[ebx+68]; push eax; push esi; call edx` (scorer virtual) -> lea/pushes + call AI_CTRL_SCORER
 #  7B1484 / 7B1497..7B14DB: geometry gates owned by AiCtrlGeometry (IDENTITY / POINT_DISTANCE); 7B12BC histogram -> AI_CTRL_HISTOGRAM
@@ -2307,50 +1635,6 @@ def ai_ctrl_extra_checks(image, plans):
         fail('AI_CTRL: point-distance region no longer ends with the 0x76DCD0 call')
 
 
-# --ai-prepass-census / --ai-presize. Node think 7D7BF0: the only rewrite is the same-length 5-byte run `mov eax,[ecx]; call [eax+28]`
-# at 7D7C1E (child think) -> call PP_CHILD_THINK; the generate call 7D7BFD stays an indirect call and 7CCF80 stays original.
-# PRESIZE_559090 inserts: PP_RESERVE before `mov esi,[esp+194]` at 55930E (once per query, after the cell bounds [esp+150/158/194/1AC]
-# are final and the x-range test passed) and PP_EXIT before the epilogue at 559BFE; both are `call rel32` gates that preserve every
-# register, EFLAGS and x87/SSE.
-PREPASS_CHILD_RUN = bytes.fromhex('8b01ff5028')
-PREPASS_NODE_SLOTS = (0x13429B4, 0x13429E8, 0x1342A1C, 0x1342A50, 0x1342A84,
-                      0x1342AC4, 0x1342AFC, 0x1342B34, 0x1342B6C, 0x1342BAC)
-PREPASS_PRESIZE_SLOT = 0x13247EC
-PREPASS_PINS = {
-    0x7D7C1E: '8b01ff5028', 0x7D7C2B: 'c3', 0x56A66D: 'e86e79feff', 0x56A678: 'c20800', 0x55208A: 'e801700000',
-    0x55930E: '8bb42494010000', 0x559BFE: '5f5e81c4ac010000c20800', 0x5523D8: 'c20c00',
-}
-
-
-def prepass_configs():
-    return [
-        dict(clone='AI_THINK', source='AI_THINK',
-             run_rewrites={0x7D7C1E: (PREPASS_CHILD_RUN, [b'\xe8', Fix('rel', Bind('PP_CHILD_THINK'))])},
-             indirect_calls={0x7D7BFD}, expect_rets={0x7D7C2B: b'\xc3'}),
-        dict(clone='PRESIZE_56A610', source='PRESIZE_56A610',
-             calls={0x551FE0: (Clone('PRESIZE_551FE0'), 1, [0x56A66D])},
-             indirect_calls=set(), expect_rets={0x56A678: RET(8)}),
-        dict(clone='PRESIZE_551FE0', source='PRESIZE_551FE0',
-             calls={0x559090: (Clone('PRESIZE_559090'), 1, [0x55208A])},
-             indirect_calls={0x552021}, expect_rets={0x5523D8: RET(0xC)}),
-        dict(clone='PRESIZE_559090', source='PRESIZE_559090',
-             inserts={0x55930E: [b'\xe8', Fix('rel', Bind('PP_RESERVE'))],
-                      0x559BFE: [b'\xe8', Fix('rel', Bind('PP_EXIT'))]},
-             indirect_calls=set(), expect_rets={0x559C06: RET(8)}),
-    ]
-
-
-def prepass_extra_checks(image):
-    """Pin every rewritten/inserted site's original bytes and the vtable words the runtime publishes over."""
-    for va, want in PREPASS_PINS.items():
-        if image.read(va, len(want) // 2) != bytes.fromhex(want):
-            fail(f'PREPASS: original bytes at {va:#x} changed')
-    for slot in PREPASS_NODE_SLOTS:
-        if struct.unpack('<I', image.read(slot, 4))[0] != 0x7D7BF0:
-            fail(f'PREPASS: node vtable word {slot:#x} is no longer 0x7D7BF0')
-    if struct.unpack('<I', image.read(PREPASS_PRESIZE_SLOT, 4))[0] != 0x56A610:
-        fail('PREPASS: vtable word 0x13247EC is no longer 0x56A610')
-
 def clone_configs():
     manager_insert = [b'\x52\x8b\xcf\xba', Fix('abs', Bind('BAL_JOB')), b'\xe8', Fix('rel', Bind('BAL_STAGE')), b'\x5a']
     worker_init = b'\x55\x81\xec' + u32(BATCH_CONTEXT_BYTES) + bytes.fromhex('8bec894d00c7450400000000')
@@ -2368,10 +1652,7 @@ def clone_configs():
     return [
         dict(clone='TICK', source='TICK',
              calls={0x580640: (Bind('FORM_MANAGER'), 1, None), 0x6F6BC0: (Bind('BAL_MANAGER'), 1, [0x57DFF5]),
-                    0x81A2C0: (Bind('PATH_HOOK'), 1, [0x57DFEA]),
-                    # KNTWR_AI_ASYNC2: the outer dynamic-quadtree update is a structural writer of the tree the
-                    # async think walks; its transparent gate joins the think before 817D20 runs.
-                    0x817D20: (Bind('AI2_SPATIAL_JOIN'), 1, [0x57DFDF])},
+                    0x81A2C0: (Bind('PATH_HOOK'), 1, [0x57DFEA])},
              expect_rets={0x57E102: RET(8)}),
         dict(clone='TASK', source='TASK', calls={0x57DF40: (Bind('TICK_ENTRY'), 1, None)}, expect_rets={0x5CC3D5: b'\xc3'}),
         dict(clone='MANAGER', source='MANAGER', allow_trailing_int3=True,
@@ -2382,23 +1663,6 @@ def clone_configs():
         dict(clone='ACTIVE', source='ACTIVE',
              calls={target: (Bind(f'SITE_CALL_{i}'), 1, [site]) for i, (site, target) in enumerate(ACTIVE_CALLS)},
              indirect_calls=set(), expect_rets={0x583565: b'\xc3'}),
-        dict(clone='SOFT_ACTIVE', source='SOFT_ACTIVE',
-             calls={0x81A790: (Bind('COLLIDE_QUERY'), 3, [0x57DCB7, 0x57DD61, 0x57DDC4])},
-             inserts={0x57DC95: [b'\xe8', Fix('rel', Bind('COLLISION_REUSE'))],
-                      0x57DD0E: [b'\xe8', Fix('rel', Bind('COLLISION_REBUILD'))]},
-             indirect_calls=set(), expect_rets={0x57DECB: b'\xc3'}),
-        dict(clone='COLLIDE_Q', source='COLLIDE_Q',
-             calls={0x56EE80: (Bind('SITE_CALL_107'), 1, [0x81A857]),
-                    0x81A670: (Bind('SITE_CALL_108'), 1, [0x81A9D4])},
-             # Keep the original push edi; replace mov eax,[ecx]; call [eax+44] with a same-size timed call.
-             call_rewrites={0x81AC37: (bytes.fromhex('8b01ff5044'), Bind('SITE_CALL_109'))},
-             # Five-byte calls deliberately keep the tight 0x81ABB2 rel8 within reach (122 + 5 = 127).
-             inserts={0x81A8F1: [b'\xe8', Fix('rel', Bind('COLLISION_NUMERIC_BEGIN'))],
-                      0x81A9F5: [b'\xe8', Fix('rel', Bind('COLLISION_ACCEPT'))],
-                      0x81AC18: [b'\xe8', Fix('rel', Bind('COLLISION_LABEL'))],
-                      0x81AC2E: [b'\xe8', Fix('rel', Bind('COLLISION_NUMERIC_END'))],
-                      0x81AC3C: [b'\xe8', Fix('rel', Bind('COLLISION_NUMERIC_END'))]},
-             indirect_calls=set(), expect_rets={0x81AC76: RET(4)}),
         dict(clone='ARMIES', source='ARMIES',
              calls={0x580320: (Clone('ARMY'), 1, [0x582FD4]), 0x5832C0: (Clone('AIPASS'), 2, [0x58306E, 0x5830EF]),
                     0x550240: (Bind('SITE_CALL_25'), 1, [0x58300D])},
@@ -2431,8 +1695,7 @@ def clone_configs():
              run_rewrites={0x57B4BB: (bytes.fromhex('0f1f440000'), [b'\xe8', Fix('rel', Bind('ARMY_REGROUP_DISCOVERY'))])},
              indirect_calls=set(), expect_rets={0x57BE34: b'\xc3'}, must_end_with={'jmp'}),
         dict(clone='ARMY_UNIT', source='ARMY_UNIT',
-             site_calls={ARMY_UNIT_FSM_SITE: Bind('ARMY_FSM_UPDATE'), ARMY_UNIT_PREP_SITE: Bind('ARMY_PREP'),
-                         ARMY_UNIT_FORMATION_SITE: Bind('ARMY_FORMATION')},
+             calls={0x57F070: (Bind('ARMY_PREP'), 1, [0x581FFB])},
              indirect_calls={0x581F8F, 0x581FF3, 0x582022, 0x582081, 0x5820A7}, expect_rets={0x5821A6: b'\xc3'}),
         dict(clone='AIWRAP', source='AIWRAP',
              site_jumps={0x583385: (0x7B25A0, Clone('AICTRL'))},
@@ -2549,29 +1812,21 @@ def clone_configs():
              indirect_calls={0x5B2D07, 0x5B2D3D, 0x5B2D5A, 0x5B2D75, 0x5B2E24},
              expect_rets={0x5B2E47: b'\xc3'}),
         dict(clone='AI_CONTROLLER', source='AI_CONTROLLER',
-             calls={0x7492F0: (Bind('AI_CENSUS_REBUILD'), 2, [0x7C8C5A, 0x7C8C83])},
+             calls={0x7492F0: (Clone('AI_CTRL_REBUILD'), 2, [0x7C8C5A, 0x7C8C83])},
              indirect_ok={AI_CONTROLLER_TABLE_JMP}, abs_retarget=ai_controller_abs_retarget, abs_expected=1,
              indirect_calls=set(), expect_rets={0x7C8C8B: b'\xc3'}),
-        *node_projection_configs(),
-        *ai2_configs(),
-        *brain_s0_configs(),
-        *unit_core_configs(),
-        *unit_policy_configs(),
         *ai_ctrl_configs(),
-        *prepass_configs(),
         *ps_configs(),
         *step_configs(),
         *unit_ctor_configs(),
         *solver_configs(),
-        *form_update_configs(),
-        *cmd_split_configs(),
         *avoid_configs(),
         *query_identity_configs(),
     ]
 # External call targets that stay original (RELATIVE IMAGE fixups); each clone must match exactly.
 EXPECT_CALLS = {
     'TICK': {0x444B60, 0x55ABE0, 0x55AD90, 0x55C490, 0x55C4A0, 0x600910, 0x6063C0, 0x6F3D00, 0x6F73C0,
-        0x10E21F0},
+        0x817D20, 0x10E21F0},
     'TASK': {0x10F4670},
     'MANAGER': {0x6FF090, 0x583C60, 0x583AB0, 0x583A90, 0x531D50, 0x5796F0, 0x583820, 0x551BA0,
         0x54AD10, 0x5695A0, 0x569570, 0x563D20, 0x53E230, 0x576BA0, 0x583440, 0x586BD0, 0x5CBBA0,
@@ -2619,8 +1874,6 @@ EXPECT_CALLS = {
     'UNIT_HIT': {0x7FA000, 0x10DB090},
     'VISUAL_ENTRY': {0x7C5990, 0x708870, 0x799CA0, 0x779A90, 0x77F780},
     'VISUAL_ITEM': {0x7911E0, 0x799CA0, 0x7D5570},
-    'SOFT_ACTIVE': {0x126E030, 0x12A3320, 0xFF7EF0},
-    'COLLIDE_Q': set(),
     'LOCO_WRAP': {0x80E9D0},
     'LOCO_MOVE': set(LOCO_MOVE_ORIGINAL_CALLS.values()),
     'LOCO_SELECT': {0x8057F0, 0x126DF40, 0x7E3980, 0x126E299, 0x126DEF6},
@@ -2630,20 +1883,12 @@ EXPECT_CALLS = {
     'AI_CTRL_ASSIGN': {0x58E5E0, 0x7B47E0, 0x73D5E0, 0x75CFB0, 0x55CBD0, 0x7CDFC0, 0x7C7580, 0x7CF3F0, 0x749000, 0x738050},
     'AI_CTRL_SCORER': {0x754690, 0x55ABF0, 0x53FBE0, 0x80E9D0, 0x76E7B0},
 }
-EXPECT_CALLS.update({f'NODE_PROJ_{entry}_{p}': NODE_EXPECT_CALLS[entry]
-                     for p in range(NODE_PROJ_PARTICIPANTS) for entry in NODE_EXPECT_CALLS})
-EXPECT_CALLS.update(AI2_EXPECT_CALLS)
-EXPECT_CALLS.update(S0_EXPECT_CALLS)
-EXPECT_CALLS['BRAIN_U'], _U_CORE_CENSUS = unit_core_expectations()
-_U_POLICY_CALLS, _U_POLICY_CENSUS = unit_policy_expectations()
-EXPECT_CALLS.update(_U_POLICY_CALLS)
 EXPECT_JUMPS = {'FORM_COMMAND': {0x58123C, 0x581286}, 'AI_POSITION_UPDATE': {0x6D3E30}, 'AI_CONTROLLER': {0x7C8F70},
-                'ARMY_REGROUP': {0x542B60},
-                'AI2_POSITION_UPDATE': {0x6D3E30}, 'BRAIN_S0_5FCEB0': {0x5B9720}, 'BRAIN_S0_FINALIZE': {0x444B60}}
+                'ARMY_REGROUP': {0x542B60}}
 # (decoded instructions, HIGHLOW relocations, external call sites kept original, external jump sites). QUERY matches the
 # earlier source-pinned census: 641 instructions, 30 image absolutes + 1 jump-table reference, 34 external calls.
 EXPECT_CENSUS = {
-    'TICK': (112, 4, 15, 0), 'TASK': (26, 0, 1, 0), 'FORM_COMMAND': (20, 0, 1, 3), 'FORM_HELPER': (20, 0, 2, 0),
+    'TICK': (112, 4, 16, 0), 'TASK': (26, 0, 1, 0), 'FORM_COMMAND': (20, 0, 1, 3), 'FORM_HELPER': (20, 0, 2, 0),
     'FORM_ASSIGN': (110, 0, 5, 0), 'BAL_PREFIX': (250, 21, 0, 0), 'BAL_MANAGER': (106, 0, 3, 0),
     'BAL_STEP': (0, 0, 0, 0), 'BAL_ITEM': (995, 59, 19, 0), 'QUERY': (641, 31, 34, 0), 'QUERY_TABLE': (0, 4, 0, 0),
     'QUERY_WRAPPER': (94, 0, 4, 0), 'BATCH_CALLEE': (668, 15, 57, 0), 'BATCH_WORKER': (128, 2, 4, 0),
@@ -2651,7 +1896,7 @@ EXPECT_CENSUS = {
     'MANAGER': (208, 3, 26, 0), 'ACTIVE': (66, 0, 0, 0),
     'ARMIES': (104, 1, 0, 0), 'AIPASS': (60, 0, 0, 0), 'ARMY': (38, 0, 0, 0),
     'ARMY_UPDATE': (176, 0, 0, 0),
-    'ARMY_UNIT': (165, 1, 14, 0),
+    'ARMY_UNIT': (165, 1, 16, 0),
     'ARMY_PREP_BOUNDS': (9, 0, 0, 0),
     'ARMY_PREP_REGROUP': (44, 0, 5, 0), 'ARMY_REGROUP': (996, 77, 50, 1),
     'AIWRAP': (4, 0, 0, 0), 'AICTRL': (99, 0, 0, 0),
@@ -2660,64 +1905,43 @@ EXPECT_CENSUS = {
     'PLANNER': (94, 0, 2, 0),
     'BRAIN': (578, 16, 0, 0), 'WRAP_6F4660': (17, 0, 0, 0), 'WRAP_602EB0': (34, 1, 0, 0), 'WRAP_5FCEB0': (64, 0, 0, 0),
     'VISUAL_ENTRY': (207, 10, 5, 0), 'VISUAL_ITEM': (103, 5, 3, 0),
-    'SOFT_ACTIVE': (185, 0, 4, 0), 'COLLIDE_Q': (315, 9, 0, 0),
     'LOCO_WRAP': (193, 9, 1, 0), 'LOCO_MOVE': (656, 55, 4, 0),
     'LOCO_SELECT': (45, 10, 5, 0), 'LOCO_CLASS_WRAP': (116, 4, 4, 0), 'AI_CONTROLLER': (63, 1, 7, 1),
     'AI_CTRL_REBUILD': (321, 0, 7, 0), 'AI_CTRL_ASSIGN': (165, 0, 11, 0), 'AI_CTRL_SCORER': (206, 3, 5, 0),
 }
-EXPECT_CENSUS.update({f'NODE_PROJ_{entry}_{p}': NODE_EXPECT_CENSUS[entry]
-                      for p in range(NODE_PROJ_PARTICIPANTS) for entry in NODE_EXPECT_CENSUS})
-EXPECT_CENSUS.update(AI2_EXPECT_CENSUS)
-EXPECT_CENSUS.update(S0_EXPECT_CENSUS)
-EXPECT_CENSUS['BRAIN_U'] = _U_CORE_CENSUS
-EXPECT_CENSUS.update(_U_POLICY_CENSUS)
-EXPECT_JUMPS['BRAIN_U_FINALIZE'] = {0x444B60}
-# --ai-prepass-census / --ai-presize clones: external call targets that stay original, and the census.
-PREPASS_EXPECT_CALLS = {'AI_THINK': {0x7CCF80}, 'PRESIZE_56A610': {0x542C20, 0x80E9D0},
-                        'PRESIZE_551FE0': {0x445A50, 0x4A5140, 0x504090, 0x56CBD0, 0x61DB20, 0x6601D0, 0x6A3110, 0x6DBC50, 0xFF7EF0},
-                        'PRESIZE_559090': {0x449E10, 0xFF7EF0, 0x10D0900, 0x559C10}}
-PREPASS_EXPECT_CENSUS = {'AI_THINK': (28, 0, 1, 0), 'PRESIZE_56A610': (29, 0, 2, 0), 'PRESIZE_551FE0': (298, 2, 19, 0), 'PRESIZE_559090': (597, 5, 12, 0)}
-EXPECT_CALLS.update(PREPASS_EXPECT_CALLS)
-EXPECT_CENSUS.update(PREPASS_EXPECT_CENSUS)
 
 
-# --ai-poly-shadow / --ai-poly: the observer LOS route 6A95A0 -> 6C71D0 -> {6CC730 -> 808550 | 7FCA40 -> 7FCA90} -> 808040 -> 7F1D40 copied as
-# PURE-RETARGET clones on the ORIGINAL scratch (same thread executes either the original or the copy, never both: the slot gate routes by
-# PlannerScopeThread). Sources are the existing AI2 'private' extents (with their cold static-init tails) and AI_WALK; unlike AI2 nothing is
-# rebased, NOPped or counted. Only the walk calls change: 808040's call 808492 -> PS_WALK_CALL (census: timed SITE_CALL_40 thunk, poly: PS_WALK)
-# and PS_WALK's 80DCF0 call 7F1E5A -> PS_POLY (bare host gate). 7F6ED0/81C050/7F6F20 projection calls stay original (no walk reachable).
-# --ai-spiral-*: four call groups go through host forwarders (src/ai/kntwr_spiral.h) that call the same PS_* clone entries: PS_6A95A0's
-# 6C71D0 call (PS_LADDER), PS_6C71D0's three 6CC730 calls (PS_LADDER_PROBE) and 7FCA40 call 6C79A8 (PS_SPIRAL, cap on a private spec
-# copy), PS_7FCA90's two 808040 calls (PS_SPIRAL_PROBE). PS_6C71D0/PS_6CC730/PS_7FCA40/PS_808040 are now entered via those forwarders.
+# Observer LOS on the planner thread uses the original scratch. Both placement
+# delegates reach PS_WALK directly; only its polygon predicate crosses to the host.
 def ps_configs():
     return [
-        dict(clone='PS_6A95A0', source='AI2_6A95A0',
-             calls={0x6C71D0: (Bind('PS_LADDER'), 1, [0x6A994F]), 0x7FCA40: (Clone('PS_7FCA40'), 1, [0x6A9699])},
+        dict(clone='PS_6A95A0', source='PS_6A95A0',
+             calls={0x6C71D0: (Clone('PS_6C71D0'), 1, [0x6A994F]), 0x7FCA40: (Clone('PS_7FCA40'), 1, [0x6A9699])},
              indirect_calls={0x6A96DD, 0x6A990A, 0x6A9916}, expect_rets={0x6A99CE: RET(0xC)}),
-        dict(clone='PS_6C71D0', source='AI2_6C71D0',
-             calls={0x6CC730: (Bind('PS_LADDER_PROBE'), 3, [0x6C7316, 0x6C7410, 0x6C77E2]),
-                    0x7FCA40: (Bind('PS_SPIRAL'), 1, [0x6C79A8])},
+        dict(clone='PS_6C71D0', source='PS_6C71D0',
+             calls={0x6CC730: (Clone('PS_6CC730'), 3, [0x6C7316, 0x6C7410, 0x6C77E2]),
+                    0x7FCA40: (Clone('PS_7FCA40'), 1, [0x6C79A8])},
              indirect_calls=set(), expect_rets={0x6C7AAB: RET(0x14)}),
-        dict(clone='PS_6CC730', source='AI2_6CC730',
+        dict(clone='PS_6CC730', source='PS_6CC730',
              calls={0x808550: (Clone('PS_808550'), 1, [0x6CC851])},
              indirect_calls=set(), expect_rets={0x6CC85B: RET(4), 0x6CC865: RET(4)}),
-        dict(clone='PS_808550', source='AI2_808550',
+        dict(clone='PS_808550', source='PS_808550',
              calls={0x808040: (Clone('PS_808040'), 1, [0x808566])},
              indirect_calls=set(), expect_rets={0x80856C: RET(4)}),
-        dict(clone='PS_7FCA40', source='AI2_7FCA40',
+        dict(clone='PS_7FCA40', source='PS_7FCA40',
              calls={0x7FCA90: (Clone('PS_7FCA90'), 1, [0x7FCA7A])},
              indirect_calls=set(), expect_rets={0x7FCA86: RET(0xC)}),
-        dict(clone='PS_7FCA90', source='AI2_7FCA90',
-             calls={0x808040: (Bind('PS_SPIRAL_PROBE'), 2, [0x7FCC59, 0x7FCD47])},
+        dict(clone='PS_7FCA90', source='PS_7FCA90',
+             calls={0x808040: (Clone('PS_808040'), 2, [0x7FCC59, 0x7FCD47])},
              indirect_calls=set(), expect_rets={0x7FCDB9: RET(0xC), 0x7FCE36: RET(0xC)}),
-        dict(clone='PS_808040', source='AI2_808040',
-             calls={0x7F1D40: (Bind('PS_WALK_CALL'), 1, [0x808492])},
+        dict(clone='PS_808040', source='PS_808040',
+             calls={0x7F1D40: (Clone('PS_WALK'), 1, [0x808492])},
              indirect_calls={0x808447}, expect_rets={0x8082F5: RET(0x14), 0x808501: RET(0x14)}),
         dict(clone='PS_WALK', source='AI_WALK',
              calls={0x80DCF0: (Bind('PS_POLY'), 1, [0x7F1E5A])},
              indirect_calls=set(), expect_rets={0x7F1E1A: RET(4), 0x7F1E91: RET(4)}),
         # --ai-record-test*: alternate delegate 0x13376AC slot 16 (see the source comment): 6A99E0 -> {7FCA40 (6A9AF4) | 6A94B0 (6A9CDA)};
-        # 6A94B0's per-record ladder call 6A9528 enters PS_6C71D0 directly (no PS_LADDER census forwarder). Indirect calls dispatch on
+        # 6A94B0's per-record ladder call 6A9528 enters PS_6C71D0 directly. Indirect calls dispatch on
         # caller-supplied objects (6A9B37/6A9B44/6A9B57 and the child vt+44 at 6A953F).
         dict(clone='PS_6A99E0', source='OBS_6A99E0',
              calls={0x7FCA40: (Clone('PS_7FCA40'), 1, [0x6A9AF4]), 0x6A94B0: (Clone('PS_6A94B0'), 1, [0x6A9CDA])},
@@ -2728,9 +1952,6 @@ def ps_configs():
     ]
 
 
-# PS_808040 keeps the native call of the node-projection entry 0x81C050 (same thread, original scratch, exactly as the unrouted code): exempt from
-# the 'no untouched call into a cloned original' rule that protects the participant-private projection clones.
-PS_ORIGINAL_OK = {0x81C050, 0x804DD0}  # PS_WALK likewise keeps the bare original gather 0x804DD0 (no timing thunk)
 PS_EXPECT_CALLS = {
     'PS_6A95A0': {0x80E9D0, 0x5187A0, 0x68E7E0, 0x68E5C0, 0x5EFCC0, 0x6A33F0, 0xFF7EF0},
     'PS_6C71D0': {0x531E30, 0x7FCFF0, 0x6E6CC0, 0x6DA460, 0x6B3C00, 0x80E9D0, 0x126DF40, 0x7E6C30, 0x126E299, 0x126DEF6, 0x7F6ED0},
@@ -2762,79 +1983,6 @@ def step_configs():
     ]
 
 
-# --army-storm-census formation residual (src/army/native_formation_residual.h): the nine direct calls of the formation update 0x580A30 that carry the unexplained 585D50 cost go to
-# timing gates (bindings FORM_*). Every gate forwards exactly one original with the original register/stack/RET contract: 576EA0/57C9F0 (dirty rebuilds, ECX = F, plain),
-# 53C180 (ECX = F+62C, one stack argument, ret 4), 580990 (FSM step, ECX = F+480, plain), 586440 (command predicate, ECX = target, push 0, ret 4, AL result), 51A3A0
-# (command constructor, ECX = new object, three stack arguments, ret 0xC), 581E80 (command queue, ECX = F+20, plain), 551A40 (ECX = F+74C, plain, ends in a tail jmp 542AA0)
-# and DACDC0 (cdecl, five stack arguments). 555DF0, 522D70 (cdecl allocator), 53FBE0 and 80E9D0 stay the original calls; 580B60 is the member destructor `call [eax]`.
-FORM_UPDATE_SITES = {0x580A3F: 'FORM_DIRTY_A', 0x580A56: 'FORM_DIRTY_B', 0x580A7C: 'FORM_AGG', 0x580AB5: 'FORM_FSM', 0x580AFA: 'FORM_CMD_PRED',
-                     0x580B34: 'FORM_CMD_CTOR', 0x580B7A: 'FORM_QUEUE', 0x580B85: 'FORM_TAIL', 0x580C00: 'FORM_REC'}
-
-
-def form_update_configs():
-    return [
-        dict(clone='FORM_UPDATE', source='FORM_UPDATE', site_calls={site: Bind(name) for site, name in FORM_UPDATE_SITES.items()},
-             indirect_calls={0x580B60}, expect_rets={0x580C0E: b'\xc3'}),
-    ]
-
-
-FORM_EXPECT_CALLS = {'FORM_UPDATE': {0x555DF0, 0x522D70, 0x53FBE0, 0x80E9D0}}
-EXPECT_CALLS.update(FORM_EXPECT_CALLS)
-FORM_EXPECT_CENSUS = {'FORM_UPDATE': (130, 1, 4, 0)}
-EXPECT_CENSUS.update(FORM_EXPECT_CENSUS)
-
-
-# --army-storm-census command split route (src/army/native_formation_residual.h): private copy of the observed formation command callback
-# 581CA0 (vtable 0x1325428 slot +4) -> 10FC370 (FSM wrapper, = S0_POSTURE) -> 10FBBD0 (FSM step, = S0_POSTURE_STEP) -> state-enter virtual -> 4F84C0 -> 5736B0.
-# The state-enter `call [eax+4]` at 10FBBF3 (run 8bcf 8b07 56 ff5004: mov ecx,edi; mov eax,[edi]; push esi; call [eax+4]) becomes `mov ecx,edi; push esi;
-# call CMD_ENTER` (same length; the host gate loads the vtable and slot itself and forwards ECX, EDX and the one stack argument, ret 4). The next-state call [eax]
-# at 10FBBDA, the leave call [eax+0xC] at 10FBBE8 and the null-next-state calls at 10FBBFB / 10FBC02 stay the original indirect calls. 5736B0's 57B000 (5736E0,
-# thiscall ECX = command, four stack arguments, ret 0x10) and per-man 55F160 (573727, thiscall ECX = command, five stack arguments, ret 0x14) calls go to CMD_ASSIGN
-# / CMD_PERMAN; the three 4B4A50 calls (5736E9 / 573702 / 573732) and the tail jmp 557D80 of 581CA0 stay original.
-CMD_ENTER_RUN = bytes.fromhex('8bcf8b0756ff5004')   # 10FBBEE mov ecx,edi; mov eax,[edi]; push esi; call [eax+4]
-CMD_SPLIT_CALL_SITES = {0x581CA6: 0x10FC370, 0x10FC389: 0x10FBBD0, 0x4F84CD: 0x5736B0, 0x5736E0: 0x57B000, 0x573727: 0x55F160}
-
-
-def cmd_split_configs():
-    return [
-        dict(clone='CMD_581CA0', source='CMD_581CA0', calls={0x10FC370: (Clone('CMD_10FC370'), 1, [0x581CA6])},
-             indirect_calls=set(), expect_rets={0x581CC7: b'\xc3'}),
-        dict(clone='CMD_10FC370', source='S0_POSTURE', calls={0x10FBBD0: (Clone('CMD_10FBBD0'), 1, [0x10FC389])},
-             indirect_calls=set(), expect_rets={0x10FC39F: b'\xc3', 0x10FC3A5: b'\xc3'}),
-        dict(clone='CMD_10FBBD0', source='S0_POSTURE_STEP',
-             run_rewrites={0x10FBBEE: (CMD_ENTER_RUN, [bytes.fromhex('8bcf56'), b'\xe8', Fix('rel', Bind('CMD_ENTER'))])},
-             indirect_calls={0x10FBBDA, 0x10FBBE8, 0x10FBBFB, 0x10FBC02}, expect_rets={0x10FBBFA: b'\xc3', 0x10FBC0E: b'\xc3'}),
-        dict(clone='CMD_4F84C0', source='CMD_4F84C0', calls={0x5736B0: (Clone('CMD_5736B0'), 1, [0x4F84CD])},
-             indirect_calls=set(), expect_rets={0x4F84D2: RET(4)}),
-        dict(clone='CMD_5736B0', source='CMD_5736B0', site_calls={0x5736E0: Bind('CMD_ASSIGN'), 0x573727: Bind('CMD_PERMAN')},
-             indirect_calls=set(), expect_rets={0x573743: b'\xc3'}),
-    ]
-
-
-def cmd_split_extra_checks(image, plans):
-    """Every redirected edge is pinned to its original callee, and the replaced state-enter run and the shared S0 spans are exactly the proven bytes."""
-    for site, callee in CMD_SPLIT_CALL_SITES.items():
-        if image.read(site, 5) != b'\xe8' + u32((callee - site - 5) & 0xFFFFFFFF):
-            fail(f'CMD split: call at {site:#x} no longer targets {callee:#x}')
-    if image.read(0x10FBBEE, 8) != CMD_ENTER_RUN or image.read(0x10FBBDA, 2) != bytes.fromhex('ff10'):
-        fail('CMD split: 10FBBD0 state-enter run / next-state call changed')
-    if (image.read(0x581CA0, 6) != bytes.fromhex('568bf18d4e18') or image.read(0x581CC1, 5) != bytes.fromhex('e9ba60fdff') or
-            image.read(0x581CC1, 5) != b'\xe9' + u32((0x557D80 - 0x581CC1 - 5) & 0xFFFFFFFF)):
-        fail('CMD split: 581CA0 prologue, FSM receiver (ECX+0x18) or tail jmp 557D80 changed')
-    if image.read(0x4F84C0, 21) != bytes.fromhex('8b4c24048d41e8f7d91bc923c8e8deb10700c20400'):
-        fail('CMD split: 4F84C0 thunk changed')
-    for name, ret_site, ret_bytes in (('CMD_581CA0', 0x581CC7, b'\xc3'), ('CMD_4F84C0', 0x4F84D2, RET(4)), ('CMD_5736B0', 0x573743, b'\xc3')):
-        by_addr = {i.address: i for i, _, _ in plans[name].instructions}
-        if by_addr[ret_site].bytes != ret_bytes:
-            fail(f'CMD split: {name} return at {ret_site:#x} changed')
-
-
-CMD_EXPECT_CALLS = {'CMD_581CA0': {0x4B4A50}, 'CMD_10FC370': set(), 'CMD_10FBBD0': set(), 'CMD_4F84C0': set(), 'CMD_5736B0': {0x4B4A50}}
-EXPECT_CALLS.update(CMD_EXPECT_CALLS)
-EXPECT_JUMPS['CMD_581CA0'] = {0x557D80}
-CMD_EXPECT_CENSUS = {'CMD_581CA0': (16, 0, 1, 1), 'CMD_10FC370': (30, 0, 0, 0), 'CMD_10FBBD0': (33, 0, 0, 0), 'CMD_4F84C0': (7, 0, 0, 0),
-                     'CMD_5736B0': (53, 0, 3, 0)}
-EXPECT_CENSUS.update(CMD_EXPECT_CENSUS)
 
 
 STEP_EXPECT_CALLS = {'STEP_676FD0': {0x10D0900, 0x126DEF6, 0x126DF40, 0x126E299, 0x52EDB0, 0x56DE10, 0x61E9A0, 0x629240, 0x62DF10, 0x639C10,
@@ -2988,7 +2136,7 @@ def solver_extra_checks(image, plans, header_path):
         got = image.read(va, len(want) // 2)
         if got != bytes.fromhex(want):
             fail(f'SOLVER: pinned bytes at {va:#x} changed: {got.hex()} != {want}')
-    # 58551E's same-thread lookup uses the original receiver and original projection scratch, not a NODE_PROJ participant.
+    # 58551E's same-thread lookup uses the original receiver and original projection scratch.
     # 81C080 obtains the record position through 80E9D0, then 81C050 returns the cached object or calls native 67A790.
     # Preserve this sole native edge; pin its site/arguments above and reject added calls or jumps to the exception target.
     lookup = plans['SOLVER_584E10']
@@ -3250,377 +2398,6 @@ def loco_extra_checks(image, plans, header_path):
     if not declared or int(declared.group(1), 16) != size:
         fail(f'LOCO: header clone byte count differs from emitted {size:#x}')
 
-
-def node_projection_extra_checks(image, plans, header_clones, header_path):
-    """Pin routing, warm-entry removals, per-participant privacy, constructor/destructor evidence and byte census."""
-    callback_regions = {site: (site + len(old), pieces) for site, (old, pieces) in NODE_CALLBACK_RUNS.items()}
-    regions = {'7FD070': {**NODE_7FD070_WARM_REGIONS, **callback_regions}, '67A790': NODE_67A790_WARM_REGIONS}
-    sizes = []
-    for p in range(NODE_PROJ_PARTICIPANTS):
-        for k, entry in enumerate(('7FD070', '81C080', '81C050', '67A790')):
-            name = f'NODE_PROJ_{entry}_{p}'
-            plan = plans[name]
-            if header_clones.index(name) != header_clones.index('NODE_PROJ_7FD070_0') + 4 * p + k:
-                fail(f'{name}: header clone order is not 4 contiguous clones per participant')
-            got = {ins.address: branch_target(ins) for ins, _d, _e in plan.instructions
-                   if is_rel_branch(ins) == ('call', 4)}
-            if got != NODE_SOURCE_CALLS[entry]:
-                fail(f'{name}: source direct call sites changed')
-            removed = {ins.address for ins, _d, exp in plan.instructions if exp['kind'] in ('rewrite', 'rewrite_covered')}
-            span = [(start, end) for start, (end, _) in regions.get(entry, {}).items()]
-            wanted = {ins.address for ins, _d, _e in plan.instructions if any(lo <= ins.address < hi for lo, hi in span)}
-            if removed != wanted:
-                fail(f'{name}: removed warm regions differ from the pinned guard/TLS/cold-tail regions')
-            for site in NODE_COLD_CALLS.get(entry, {}):
-                if site not in removed:
-                    fail(f'{name}: original cold initializer/atexit call at {site:#x} survived')
-            for ins, _d, exp in plan.instructions:
-                if exp['kind'] in ('rewrite', 'rewrite_covered'):
-                    continue
-                if exp.get('abs_live'):
-                    fail(f'{name}: original static/guard/TLS/destructor absolute survived at {ins.address:#x}')
-                if any(op.type == x86.X86_OP_MEM and op.mem.segment == x86.X86_REG_FS for op in ins.operands):
-                    fail(f'{name}: TLS access survived at {ins.address:#x}')
-            for kind, _field, target in plan.fixups:
-                if target.kind == 'IMAGE' and target.ident in NODE_ORIGINAL_ENTRIES:
-                    fail(f'{name}: call re-enters an original member of the projection family')
-                if target.kind == 'CLONE':
-                    nxt = {'7FD070': '81C080', '81C080': '81C050', '81C050': '67A790'}.get(entry)
-                    if target.ident != f'NODE_PROJ_{nxt}_{p}':
-                        fail(f'{name}: internal call does not stay inside participant {p}')
-                if target.kind == 'BINDING':
-                    private = {'7FD070': f'NODE_PROJ_VISIT_{p}', '67A790': f'NODE_PROJ_LOOKUP_{p}'}.get(entry)
-                    if target.ident != private and target.ident not in {'NODE_PROJ_CELL', 'NODE_PROJ_EDGE', 'NODE_PROJ_DESCRIPTOR'}:
-                        fail(f'{name}: binding {target.ident} is not this participant\'s private scratch')
-            sizes.append((p, k, plan.size))
-    for entry, absolutes in (('7FD070', NODE_7FD070_ABSOLUTES), ('67A790', NODE_67A790_ABSOLUTES)):
-        source = plans[f'NODE_PROJ_{entry}_0'].source
-        got = tuple(struct.unpack('<I', image.read(source['va'] + r, 4))[0] for r in source['relocs'])
-        if got != absolutes:
-            fail(f'NODE_PROJ_{entry}: complete source absolute operand census changed')
-    # Constructor evidence: every static of the family lies wholly in BSS, i.e. the native "constructor" is zero fill, and
-    # the only registered destructors are the three pinned atexit stubs: element dtor (444B60, pinned RET) + free(data).
-    for lo, hi in ((NODE_VISIT_BASE, NODE_VISIT_END), (NODE_LOOKUP_BASE, NODE_LOOKUP_END)):
-        rva_lo, rva_hi = lo - PREFERRED_BASE, hi - PREFERRED_BASE
-        if not any(s.VirtualAddress + s.SizeOfRawData <= rva_lo and rva_hi <= s.VirtualAddress + s.Misc_VirtualSize
-                   for s in image.pe.sections):
-            fail(f'NODE_PROJ: {lo:#x}..{hi:#x} is no longer entirely BSS (zero-constructed)')
-    if image.read(0x444B60, 1) != b'\xc3':
-        fail('NODE_PROJ: borrowed element destructor is no longer empty')
-    stubs = {0x12EA6E0: (0x12EA71F, {0x15ADB74, 0x15ADB78, 0x15ADB7C, 0x15ADB80}, {0xFF7EF0}),
-             0x12E9E00: (0x12E9E3E, {0x15AFB98, 0x15AFB9C}, {0x444B60, 0xFF7EF0}),
-             0x12E5EC0: (0x12E5EFE, {0x14D0A74, 0x14D0A78}, {0x444B60, 0xFF7EF0})}
-    for va, (end, absolutes, targets) in stubs.items():
-        _, insns = decode_span(image, va, end - va)
-        values = {struct.unpack('<I', image.read(r, 4))[0] for r in image.span_relocs(va, end - va)}
-        calls = {branch_target(i) for i in insns if is_rel_branch(i) == ('call', 4)}
-        if values != absolutes or calls != targets or insns[-1].bytes != b'\xc3':
-            fail(f'NODE_PROJ: destructor stub {va:#x} no longer frees exactly its vector data')
-    declared = re.search(r'#define\s+KNTWR_NODE_PROJ_CLONE_BYTES\s+(0x[0-9A-Fa-f]+)u?',
-                         Path(header_path).read_text(encoding='utf-8'))
-    parts = re.search(r'#define\s+KNTWR_NODE_PROJ_PARTICIPANTS\s+(\d+)u?', Path(header_path).read_text(encoding='utf-8'))
-    one = sum(size for p, _k, size in sizes if p == 0)
-    if any(sum(size for q, _k, size in sizes if q == p) != one for p in range(NODE_PROJ_PARTICIPANTS)):
-        fail('NODE_PROJ: participant clone sizes differ')
-    if not declared or int(declared.group(1), 16) != one:
-        fail(f'NODE_PROJ: header clone byte count differs from emitted {one:#x}')
-    if not parts or int(parts.group(1)) != NODE_PROJ_PARTICIPANTS:
-        fail('NODE_PROJ: header participant count differs from the generator')
-
-# One source layout serves both driver users: LOCO keeps its original binds,
-# BRAIN_W uses private forwarding thunks. No mutation of a LOCO binding/source.
-BRAIN_W_SOURCES = {
-    'BRAIN_W': 'BRAIN', 'BRAIN_W_602EB0': 'WRAP_602EB0',
-    'BRAIN_W_5FCEB0': 'WRAP_5FCEB0', 'BRAIN_W_TRIGGER': 'TRIGGER',
-    'BRAIN_W_MOVEORDER': 'MOVEORDER', 'BRAIN_W_DRIVER': 'DRIVER_64DE80',
-    'BRAIN_W_WATCHER': 'WATCHER', 'BRAIN_W_FINALIZE': 'BRAIN_W_FINALIZE',
-    'BRAIN_W_FIRE': 'BRAIN_W_FIRE', 'BRAIN_W_REFERENCE': 'BRAIN_W_REFERENCE',
-    'BRAIN_W_BEGIN': 'BRAIN_W_BEGIN', 'BRAIN_W_STEP': 'BRAIN_W_STEP',
-    'BRAIN_W_REQUEST': 'BRAIN_W_REQUEST',
-    'BRAIN_W_CANDIDATES': 'BRAIN_W_CANDIDATES',
-    'BRAIN_W_CANDIDATE_BODY': 'BRAIN_W_CANDIDATE_BODY',
-    'BRAIN_W_GATHER': 'BRAIN_W_GATHER', 'BRAIN_W_TARGET': 'BRAIN_W_TARGET',
-    'BRAIN_W_WRAPPER_SERVICE': 'BRAIN_W_WRAPPER_SERVICE',
-    'BRAIN_W_FINISH': 'BRAIN_W_FINISH', 'BRAIN_W_RECYCLE': 'BRAIN_W_RECYCLE',
-    'BRAIN_W_BACKLINK': 'BRAIN_W_BACKLINK', 'BRAIN_W_BACKUNLINK': 'BRAIN_W_BACKUNLINK',
-    'BRAIN_W_TIMER': 'BRAIN_W_TIMER', 'BRAIN_W_ANIMATION': 'BRAIN_W_ANIMATION',
-    'BRAIN_W_SLOT': 'BRAIN_W_SLOT', 'BRAIN_W_RESET_REQUEST': 'BRAIN_W_RESET_REQUEST',
-    'BRAIN_W_PARKED': 'BRAIN_W_PARKED', 'BRAIN_W_ORDER': 'BRAIN_W_ORDER',
-    'BRAIN_W_NODE_ORDER': 'BRAIN_W_NODE_ORDER',
-    'BRAIN_W_ARRIVAL': 'BRAIN_W_ARRIVAL', 'BRAIN_W_UNLINK': 'BRAIN_W_UNLINK',
-    'BRAIN_W_COMMON_STEP': 'BRAIN_W_COMMON_STEP',
-    'BRAIN_W_HOLDER_STEP': 'BRAIN_W_HOLDER_STEP',
-    'BRAIN_W_HOT_BEGIN': 'BRAIN_W_HOT_BEGIN',
-    'BRAIN_W_HOT_STEP': 'BRAIN_W_HOT_STEP',
-    'BRAIN_W_HOT_CTOR': 'BRAIN_W_HOT_CTOR',
-    'BRAIN_W_HOT_DTOR': 'BRAIN_W_HOT_DTOR',
-    'BRAIN_W_HOT_INSTALL': 'BRAIN_W_HOT_INSTALL',
-    **{name: name for name in (
-        'BRAIN_W_IDLE_CTOR', 'BRAIN_W_IDLE_BEGIN', 'BRAIN_W_IDLE_STEP', 'BRAIN_W_IDLE_DTOR', 'BRAIN_W_IDLE_INSTALL',
-        'BRAIN_W_WAIT_CTOR', 'BRAIN_W_WAIT_BEGIN', 'BRAIN_W_WAIT_STEP', 'BRAIN_W_WAIT_DTOR', 'BRAIN_W_WAIT_INSTALL',
-        'BRAIN_W_STOP', 'BRAIN_ACTION_BEGIN', 'BRAIN_ACTION_STEP', 'BRAIN_ACTION_RELATED_STEP',
-        'BRAIN_ACTION_RELATED_BEGIN', 'BRAIN_ACTION_EMPTY',
-        'BRAIN_W_NODE_BEGIN_7FF9E0', 'BRAIN_W_NODE_DISPATCH_80A190',
-        'BRAIN_W_NODE_BEGIN_7FF5C0', 'BRAIN_W_NODE_DISPATCH_809D80')},
-}
-# Observation points are native instruction boundaries. The original bytes
-# execute unchanged after the observer, with all input machine state restored.
-BRAIN_W_POINTS = {
-    'BRAIN_W': {0x66D00E, 0x66D2F3, 0x66D443, 0x66D4BB, 0x66D4D9, 0x66D5D4},
-    'BRAIN_W_MOVEORDER': {0x658F44, 0x658E93, 0x658FAE, 0x65909F},
-    'BRAIN_W_DRIVER': {0x64DEC2},
-    'BRAIN_W_REFERENCE': {0x6758D6},
-    'BRAIN_W_CANDIDATE_BODY': {0x62EC97, 0x62EFB3, 0x62EFBD, 0x62F0C0,
-                              0x62F0CC, 0x62F0DF, 0x62F0E9, 0x62F106},
-    'BRAIN_W_GATHER': {0x80C328, 0x80C340, 0x80C35B, 0x80C37C,
-                       0x80C3C9, 0x80CD61, 0x80D3F5, 0x80DA8A},
-}
-# Reference-node lifecycle seams inside the move-order body (agents-move-full.asm:172-181,273): the node's virtual begin
-# (vt+4) and step (vt+8) calls are `mov ecx,edi; call [eax+slot]` = exactly five bytes and become explicit `call rel32` call
-# rewrites to private gate thunks; the constructor 0x61DA90 is a direct call and stays one exact site call. Every one
-# reaches the single transparent B2_SERVICE_GATE with its original call-instruction address as site metadata.
-BRAIN_W_NODE_VIRTUALS = {
-    'BRAIN_W_MOVEORDER': {0x658F6E: (bytes.fromhex('8bcfff5004'), 4), 0x658F7F: (bytes.fromhex('8bcfff5008'), 8)},
-}
-BRAIN_W_NODE_CONSTRUCT = {'BRAIN_W_MOVEORDER': (0x6590F6, 0x61DA90)}
-BRAIN_W_TABLES = {
-    'BRAIN_W_ORDER': [('BRAIN_W_ORDER_TABLE', 0x66323E)],
-    'BRAIN_W_ANIMATION': [('BRAIN_W_ANIMATION_TABLE', 0x670F85)],
-    'BRAIN_W': [('BRAIN_TABLE', BRAIN_TABLE_JMP)],
-    'BRAIN_W_FINALIZE': [('BRAIN_W_FINALIZE_TABLE', 0x6545AF),
-                         ('BRAIN_W_POSTURE0', 0x6545C1),
-                         ('BRAIN_W_POSTURE1', 0x6545ED),
-                         ('BRAIN_W_POSTURE2', 0x654644)],
-}
-# Exact gated-edge census of the two node-lifecycle forwarders. COMMON_STEP 670EB0..670F37: calls 81AC80@670EB3, 66E780@670EE8,
-# node virtual begin [vt+4]@670F10 (`mov ecx,edi` at 670F0E) and step [vt+8]@670F21 (`mov ecx,edi` at 670F1F), 663730@670F2A, tail
-# `jmp 66EE30`@670F32. HOLDER_STEP 66C160..66C196: virtual begin@66C17D (`mov ecx,esi` at 66C17B) and step@66C18E (`mov ecx,esi`
-# at 66C18C), plain ret at 66C195. The mov is carried into the forwarding thunk, so the generic window is register-agnostic.
-BRAIN_W_FORWARD_EDGES = {
-    'BRAIN_W_COMMON_STEP': {0x670EB3, 0x670EE8, 0x670F10, 0x670F21, 0x670F2A, 0x670F32},
-    'BRAIN_W_HOLDER_STEP': {0x66C17D, 0x66C18E},
-    'BRAIN_W_BEGIN': {0x6666B2},
-    'BRAIN_W_STEP': {0x66E672},
-    'BRAIN_W_HOT_BEGIN': {0x816909, 0x816915, 0x816939, 0x816951, 0x81695B, 0x816972, 0x816A41},
-    'BRAIN_W_HOT_STEP': {0x819316, 0x819322, 0x81934C, 0x819358},
-    'BRAIN_W_HOT_CTOR': {0x7E2C89},
-    'BRAIN_W_HOT_DTOR': {0x7EDD03, 0x7EDD16},
-    'BRAIN_W_HOT_INSTALL': {0x650DE4, 0x650DF8},
-    'BRAIN_W_NODE_BEGIN_7FF9E0': {0x7FFA52},
-    'BRAIN_W_NODE_DISPATCH_80A190': {0x80A197},
-    'BRAIN_W_NODE_BEGIN_7FF5C0': {0x7FF5C6},
-    'BRAIN_W_NODE_DISPATCH_809D80': {0x809D87},
-}
-# Pinned indirect tail jumps `jmp [eax+disp32]` (exact bytes). FF /4 becomes FF /6 `push [eax+disp32]` evaluated with the
-# original registers and ESP, then `push site; jmp B2_SERVICE_GATE`: the gate sees the caller's return address on top, exactly
-# as for a forwarded relative tail jump. Any other indirect jump in a BRAIN_W source still fails the census.
-BRAIN_W_INDIRECT_TAILS = {
-    'BRAIN_W_NODE_DISPATCH_80A190': {0x80A197: bytes.fromhex('ffa088010000')},
-    'BRAIN_W_NODE_DISPATCH_809D80': {0x809D87: bytes.fromhex('ffa034010000')},
-}
-BRAIN_W_FORWARD_WINDOWS = {
-    'BRAIN_W_COMMON_STEP': {0x670F0E: bytes.fromhex('8bcfff5004'), 0x670F1F: bytes.fromhex('8bcfff5008')},
-    'BRAIN_W_HOLDER_STEP': {0x66C17B: bytes.fromhex('8bceff5004'), 0x66C18C: bytes.fromhex('8bceff5008')},
-}
-
-
-def brain_w_plan(image, registry, name, header_clones, header_bindings):
-    """Same-size source body, exact call-site forwarding, out-of-line thunks.
-
-    This is a closure census, not an allow-list of presumed harmless calls:
-    every direct/indirect call and external tail is gated. Unknown destinations
-    remain unknown at runtime and still execute synchronously. The whole image
-    SHA and each copied source span pin the complete original instruction set.
-    No service argument/return type needs to be guessed by generated code.
-    """
-    source = registry.by_name[BRAIN_W_SOURCES[name]]
-    va, end = source['va'], source['end']
-    _, insns = decode_span(image, va, source['size'])
-    by_site = {ins.address: k for k, ins in enumerate(insns)}
-    incoming = {branch_target(ins) for ins in insns if is_rel_branch(ins)}
-    table_specs = BRAIN_W_TABLES.get(name, ())
-    for table_name, _ in table_specs:
-        table = registry.by_name[table_name]
-        incoming.update(struct.unpack(f'<{table["size"] // 4}I',
-                                      image.read(table['va'], table['size'])))
-    tails, rewrites, site_calls, site_jumps, occupied = [], {}, {}, {}, set()
-    cursor = source['size']
-
-    def append(label, pieces):
-        nonlocal cursor
-        target = Clone(name, cursor)
-        tails.append((label, pieces))
-        cursor += pieces_length(pieces)
-        return target
-
-    def copied(begin, finish):
-        # Move source-pinned instructions into a private thunk. Relocations are
-        # explicit IMAGE fixups, never embedded preferred-base game pointers.
-        pieces, at = [], begin
-        for field in image.span_relocs(begin, finish - begin):
-            if field > at:
-                pieces.append(image.read(at, field - at))
-            value = struct.unpack('<I', image.read(field, 4))[0]
-            pieces.append(Fix('abs', Img(value)))
-            at = field + 4
-        if at < finish:
-            pieces.append(image.read(at, finish - at))
-        return pieces
-
-    def replace_window(index, observation=False):
-        ins = insns[index]
-        first, last = index, index
-        while ins.address + ins.size - insns[first].address < 5:
-            if first == 0 or insns[first].address in incoming:
-                break
-            prior = insns[first - 1]
-            if prior.group(capstone.CS_GRP_CALL) or prior.group(capstone.CS_GRP_JUMP) or prior.group(capstone.CS_GRP_RET):
-                break
-            first -= 1
-        while insns[last].address + insns[last].size - insns[first].address < 5:
-            last += 1
-            if last >= len(insns):
-                fail(f'{name}: no complete forwarding window at {ins.address:#x}')
-            following = insns[last]
-            if following.address in incoming or following.group(capstone.CS_GRP_CALL) or following.group(capstone.CS_GRP_JUMP) or following.group(capstone.CS_GRP_RET):
-                fail(f'{name}: forwarding suffix crosses control flow at {following.address:#x}')
-        begin, finish = insns[first].address, insns[last].address + insns[last].size
-        covered = {item.address for item in insns[first:last + 1]}
-        if (covered - {begin}) & incoming or covered & occupied:
-            fail(f'{name}: overlapping/interior-entry forwarding window at {begin:#x}')
-        occupied.update(covered)
-        if observation:
-            # The observer is stdcall-like RET 4 and preserves the entire CPU
-            # state. The source instruction sees its exact original ESP.
-            pieces = copied(begin, ins.address)
-            pieces += [b'\x68' + u32(ins.address), b'\xe8', Fix('rel', Bind('B2_OBSERVE'))]
-            pieces += copied(ins.address, finish)
-            pieces += [b'\xe9', Fix('rel', Clone(name, finish - va))]
-        else:
-            return_target = Clone(name, finish - va)
-            if finish != ins.address + ins.size:
-                # Compact `mov eax,[ecx]; call [eax]` needs the following test
-                # to fit a jump. Replay it only after the forwarded call returns.
-                suffix = copied(ins.address + ins.size, finish)
-                suffix += [b'\xe9', Fix('rel', return_target)]
-                return_target = append(f'forward_return_{ins.address:x}', suffix)
-            pieces = copied(begin, ins.address)
-            raw = bytearray(ins.bytes)
-            if len(raw) < 2 or raw[0] != 0xFF or (raw[1] >> 3) & 7 != 2:
-                fail(f'{name}: unsupported indirect call encoding at {ins.address:#x}')
-            # FF /2 call r/m32 -> FF /6 push r/m32, evaluated at original ESP.
-            raw[1] = (raw[1] & 0xC7) | 0x30
-            at = 0
-            for field in image.span_relocs(ins.address, ins.size):
-                offset = field - ins.address
-                pieces.append(bytes(raw[at:offset]))
-                pieces.append(Fix('abs', Img(struct.unpack_from('<I', raw, offset)[0])))
-                at = offset + 4
-            pieces.append(bytes(raw[at:]))
-            pieces += [b'\x50\x8b\x44\x24\x04\xc7\x44\x24\x04',
-                       Fix('abs', return_target), b'\x87\x04\x24',
-                       b'\x68' + u32(ins.address), b'\xe9', Fix('rel', Bind('B2_SERVICE_GATE'))]
-        target = append(f'forward_{ins.address:x}', pieces)
-        length = finish - begin
-        rewrites[begin] = (image.read(begin, length),
-                           [b'\xe9', Fix('rel', target), b'\x90' * (length - 5)])
-
-    points = BRAIN_W_POINTS.get(name, set())
-    for point in sorted(points):
-        if point not in by_site:
-            fail(f'{name}: missing observation point {point:#x}')
-        replace_window(by_site[point], observation=True)
-    node_rewrites, node_calls = {}, set()
-    for site, (old, slot) in BRAIN_W_NODE_VIRTUALS.get(name, {}).items():
-        k = by_site.get(site)
-        if k is None or k + 1 >= len(insns):
-            fail(f'{name}: node virtual window {site:#x} is not an instruction boundary')
-        mov, call_ins = insns[k], insns[k + 1]
-        if (mov.bytes != bytes.fromhex('8bcf') or call_ins.bytes != bytes.fromhex('ff50') + bytes([slot]) or
-                mov.bytes + call_ins.bytes != old or call_ins.address in incoming):
-            fail(f'{name}: node virtual window {site:#x} is not the pinned `mov ecx,edi; call [eax+{slot:#x}]`')
-        node_rewrites[site] = (old, append(f'node_virtual_{site:x}',
-                                           [bytes.fromhex('8bcf') + bytes.fromhex('ff70') + bytes([slot]),
-                                            b'\x68' + u32(call_ins.address), b'\xe9', Fix('rel', Bind('B2_SERVICE_GATE'))]))
-        node_calls.add(k + 1)
-    for index, ins in enumerate(insns):
-        relative = is_rel_branch(ins)
-        call = ins.group(capstone.CS_GRP_CALL) and index not in node_calls
-        external_tail = relative and relative[0] != 'call' and not va <= branch_target(ins) < end
-        tail_jump = BRAIN_W_INDIRECT_TAILS.get(name, {}).get(ins.address)
-        if tail_jump is not None:
-            if bytes(ins.bytes) != tail_jump or image.span_relocs(ins.address, ins.size) or ins.address in incoming:
-                fail(f'{name}: indirect tail at {ins.address:#x} is not the pinned {tail_jump.hex()}')
-            raw = bytearray(ins.bytes)
-            raw[1] = (raw[1] & 0xC7) | 0x30
-            thunk = append(f'forward_{ins.address:x}', [bytes(raw), b'\x68' + u32(ins.address),
-                                                         b'\xe9', Fix('rel', Bind('B2_SERVICE_GATE'))])
-            rewrites[ins.address] = (bytes(ins.bytes), [b'\xe9', Fix('rel', thunk), b'\x90' * (ins.size - 5)])
-            occupied.add(ins.address)
-        elif call and relative is None:
-            replace_window(index)
-        elif (call or external_tail) and relative:
-            if relative[1] != 4:
-                fail(f'{name}: external short transfer at {ins.address:#x}')
-            target = branch_target(ins)
-            thunk = append(f'forward_{ins.address:x}',
-                           [b'\x68', Fix('abs', Img(target)), b'\x68' + u32(ins.address),
-                            b'\xe9', Fix('rel', Bind('B2_SERVICE_GATE'))])
-            if call:
-                site_calls[ins.address] = thunk
-            else:
-                site_jumps[ins.address] = (target, thunk)
-    table_offsets, table_cursor = {}, cursor
-    for table_name, _ in table_specs:
-        table = registry.by_name[table_name]
-        table_offsets[table['va']] = table_cursor
-        table_cursor += table['size']
-
-    def absolute(value, site):
-        if value in table_offsets:
-            return Clone(name, table_offsets[value])
-        return None
-
-    cfg = dict(clone=name, source=source['name'], forward_gates=True, call_rewrites=node_rewrites,
-               site_calls=site_calls, site_jumps=site_jumps, run_rewrites=rewrites,
-               tail=tails, indirect_calls=set(),
-               indirect_ok={jump for _, jump in table_specs},
-               expect_rets={ins.address: bytes(ins.bytes) for ins in insns if ins.group(capstone.CS_GRP_RET)},
-               expect_calls=set(), expect_jumps=set(), abs_retarget=absolute,
-               abs_expected=len(table_specs))
-    construct = BRAIN_W_NODE_CONSTRUCT.get(name)
-    if construct:
-        site, callee = construct
-        ins = insns[by_site[site]]
-        if ins.bytes != b'\xe8' + u32((callee - site - 5) & 0xFFFFFFFF) or site not in site_calls:
-            fail(f'{name}: node constructor {callee:#x} at {site:#x} is not one exact gated direct call')
-    plan = plan_clone(image, registry, cfg, header_clones, header_bindings)
-    plan.forward_tables = []
-    for table_name, jump in table_specs:
-        table = registry.by_name[table_name]
-        entries = struct.unpack(f'<{table["size"] // 4}I', image.read(table['va'], table['size']))
-        append_table(image, registry, plan,
-                     dict(clone=table_name, source=table_name, target_clone=name,
-                          expected_entries=entries, offset=table_offsets[table['va']], jump=jump))
-        plan.forward_tables.append((table_offsets[table['va']], entries, jump))
-    pinned = BRAIN_W_FORWARD_EDGES.get(name)
-    tail_ins = [ins for ins in insns if ins.mnemonic not in ('nop', 'int3')]
-    last = tail_ins[-1]
-    if not (last.group(capstone.CS_GRP_RET) or last.mnemonic == 'jmp'):
-        fail(f'{name}: span ends with {last.mnemonic} at {last.address:#x} and would fall through into its appended thunks')
-    if pinned is not None:
-        got = {int(label.rsplit('_', 1)[1], 16) for label, _ in tails}
-        if got != pinned or insns[-1].address + insns[-1].size != end:
-            fail(f'{name}: forwarded edges {sorted(hex(x) for x in got)} != {sorted(hex(x) for x in pinned)}')
-        for begin, old in BRAIN_W_FORWARD_WINDOWS.get(name, {}).items():
-            if rewrites.get(begin, (None,))[0] != old:
-                fail(f'{name}: pinned virtual window {begin:#x} is not {old.hex()}')
-    # Every original call must be either one exact redirect or a moved indirect
-    # call. No missing target is silently accepted as a pure/inactive operation.
-    if plan.external_calls or plan.external_jumps or plan.indirect_calls:
-        fail(f'{name}: unforwarded closure edge')
-    plan.notes.append('BRAIN2 v2: exact owner-serial forwarding; unknown destinations counted separately')
-    return plan
 
 # Full-serial identity changes only the native visited test. Native bit setting,
 # u16 dirty-list append, geometry, filters, pointer results and clear stay copied.
@@ -4141,8 +2918,6 @@ def build_all(image, header_path):
         elif name in ('QUERY_TABLE', 'QUERY_ID_TABLE'):
             table_cfg = dict(QUERY_TABLE_CFG, clone=name, target_clone='QUERY_ID' if name == 'QUERY_ID_TABLE' else 'QUERY')
             plans[name] = plan_table(image, registry, table_cfg, registry.by_name['QUERY'])
-        elif name in BRAIN_W_SOURCES:
-            plans[name] = brain_w_plan(image, registry, name, header_clones, header_bindings)
         elif name in neighbors:
             plans[name] = neighbor_plan(image, registry, *neighbors[name], plans, header_clones, header_bindings)
         elif name in configs:
@@ -4152,13 +2927,12 @@ def build_all(image, header_path):
     for table_name, code_name in [('QUERY_TABLE', 'QUERY'), ('QUERY_ID_TABLE', 'QUERY_ID')]:
         table, code = plans[table_name], plans[code_name]
         table.fixups = [('abs', 4 * k, Clone(code_name, code.mapping[entry])) for k, entry in enumerate(table.entries)]
-    extra = set(configs) | set(BRAIN_W_SOURCES) | {'BAL_STEP', 'AVOID_5A8A60', 'QUERY_TABLE', 'QUERY_ID_TABLE'}
+    extra = set(configs) | {'BAL_STEP', 'AVOID_5A8A60', 'QUERY_TABLE', 'QUERY_ID_TABLE'}
     if extra - set(header_clones):
         fail(f'generator clones not in the header: {sorted(extra - set(header_clones))}')
     query_extra_checks(image, plans['QUERY'])
     visual_extra_checks(plans)
     loco_extra_checks(image, plans, header_path)
-    node_projection_extra_checks(image, plans, header_clones, header_path)
     solver_extra_checks(image, plans, header_path)
     regroup = plans['ARMY_REGROUP'].mapping
     declared = re.search(r'^#define\s+KNTWR_ARMY_REGROUP_SUCCESS_OFFSET\s+(0x[0-9A-Fa-f]+)u$',
@@ -4167,7 +2941,6 @@ def build_all(image, header_path):
             int(declared.group(1), 16) != regroup[0x57B75B]):
         fail('ARMY_REGROUP: discovery return or success continuation does not match clone layout')
     avoid_extra_checks(image)
-    cmd_split_extra_checks(image, plans)
     manager = plans['MANAGER']
     by_addr = {i.address: i for i, _, _ in manager.instructions}
     if (by_addr[MANAGER_TABLE_JMP].bytes != bytes.fromhex('ff24b5') + u32(MANAGER_TABLE_VA) or
@@ -4177,29 +2950,7 @@ def build_all(image, header_path):
         fail('MANAGER: switch range guard, table jump or alignment byte changed')
     append_table(image, registry, manager, MANAGER_TABLE_CFG)
     append_table(image, registry, plans['BRAIN'], BRAIN_TABLE_CFG)
-    append_table(image, registry, plans['BRAIN_S0'], dict(BRAIN_TABLE_CFG, clone='BRAIN_S0_TABLE', target_clone='BRAIN_S0'))
-    append_table(image, registry, plans['BRAIN_U'], dict(BRAIN_TABLE_CFG, clone='BRAIN_U_TABLE', target_clone='BRAIN_U'))
-    ufinalize = plans['BRAIN_U_FINALIZE']
-    ufinalize.forward_tables = []
-    for table_name, jump in S0_FINALIZE_TABLES:
-        table = registry.by_name[table_name]
-        entries = struct.unpack(f'<{table["size"] // 4}I', image.read(table['va'], table['size']))
-        offset = ufinalize.size
-        append_table(image, registry, ufinalize, dict(clone=table_name, source=table_name, target_clone='BRAIN_U_FINALIZE',
-                                                      expected_entries=entries, offset=offset, jump=jump))
-        ufinalize.forward_tables.append((offset, entries, jump))
-    finalize = plans['BRAIN_S0_FINALIZE']
-    finalize.forward_tables = []
-    for table_name, jump in S0_FINALIZE_TABLES:
-        table = registry.by_name[table_name]
-        entries = struct.unpack(f'<{table["size"] // 4}I', image.read(table['va'], table['size']))
-        offset = finalize.size
-        append_table(image, registry, finalize, dict(clone=table_name, source=table_name, target_clone='BRAIN_S0_FINALIZE',
-                                                     expected_entries=entries, offset=offset, jump=jump))
-        finalize.forward_tables.append((offset, entries, jump))
-    s0_extra_checks(image)
     ai_ctrl_extra_checks(image, plans)
-    prepass_extra_checks(image)
     append_table(image, registry, plans['AI_CONTROLLER'], AI_CONTROLLER_TABLE_CFG)
     append_table(image, registry, plans['UNIT_CTOR'], UNIT_CTOR_TABLE_CFG)
     ctor_insns = {i.address: i for i, _, _ in plans['UNIT_CTOR'].instructions}
@@ -4215,19 +2966,15 @@ def build_all(image, header_path):
         if update_insns[site].bytes != b'\xe8' + u32((target - site - 5) & 0xFFFFFFFF):
             fail(f'ARMY_UPDATE: direct callee at {site:#x} no longer targets {target:#x}')
     unit_insns = {i.address: i for i, _, _ in plans['ARMY_UNIT'].instructions}
-    if (unit_insns[0x582028].bytes != bytes.fromhex('8d8e680d0000') or   # lea ecx, [esi+0xD68]: S = U+D68
-            unit_insns[ARMY_UNIT_FSM_SITE].bytes !=
-            b'\xe8' + u32((ARMY_UNIT_FSM_TARGET - ARMY_UNIT_FSM_SITE - 5) & 0xFFFFFFFF) or
-            unit_insns[0x581F32].bytes != bytes.fromhex('8bf1') or        # mov esi, ecx: U kept in ESI
-            unit_insns[0x5821A6].bytes != b'\xc3'):
-        fail('ARMY_UNIT: FSM receiver U+D68, call 58202E -> 582530, unit register or plain ret changed')
-    if (unit_insns[0x581FF9].bytes != bytes.fromhex('8bce') or            # mov ecx, esi: ECX = U
-            unit_insns[ARMY_UNIT_PREP_SITE].bytes !=
-            b'\xe8' + u32((ARMY_UNIT_PREP_TARGET - ARMY_UNIT_PREP_SITE - 5) & 0xFFFFFFFF) or
-            unit_insns[0x5820D5].bytes != bytes.fromhex('8bce') or        # mov ecx, esi: ECX = U
-            unit_insns[ARMY_UNIT_FORMATION_SITE].bytes !=
-            b'\xe8' + u32((ARMY_UNIT_FORMATION_TARGET - ARMY_UNIT_FORMATION_SITE - 5) & 0xFFFFFFFF)):
-        fail('ARMY_UNIT: preparation 581FFB -> 57F070 / formation update 5820DE -> 585D50 receiver (ECX = U) or target changed')
+    if (unit_insns[0x581FF9].bytes != bytes.fromhex('8bce') or
+            unit_insns[0x582028].bytes != bytes.fromhex('8d8e680d0000') or
+            unit_insns[0x5820D5].bytes != bytes.fromhex('8bce') or
+            unit_insns[0x581F32].bytes != bytes.fromhex('8bf1')):
+        fail('ARMY_UNIT: preparation, FSM or formation receiver changed')
+    for owner, site, target in (('TICK', 0x57DFDF, 0x817D20), ('ARMY_UNIT', 0x58202E, 0x582530),
+                                ('ARMY_UNIT', 0x5820DE, 0x585D50)):
+        if image.read(site, 5) != b'\xe8' + u32(target - site - 5):
+            fail(f'{owner}: expected native call {site:#x} -> {target:#x}')
     wrap_insns = {i.address: i for i, _, _ in plans['AIWRAP'].instructions}
     if (wrap_insns[0x583380].bytes != bytes.fromhex('8b490c') or
             wrap_insns[0x583383].bytes != bytes.fromhex('85c9') or
@@ -4260,7 +3007,7 @@ def build_all(image, header_path):
                sum(plan.external_calls.values()), sum(plan.external_jumps.values()))
         if got != expected:
             fail(f'{name}: census (instructions, relocations, external call sites, external jump sites) {got} != {expected}')
-    if set(EXPECT_CENSUS) | set(BRAIN_W_SOURCES) | set(neighbors) != set(plans):
+    if set(EXPECT_CENSUS) | set(neighbors) != set(plans):
         fail('census is not pinned for every clone')
     readonly = set()
     for s in image.pe.sections:
@@ -4281,10 +3028,7 @@ def build_all(image, header_path):
     for plan in plans.values():
         for target in list(plan.external_calls) + list(plan.external_jumps):
             for lo, hi, owner in clone_spans:
-                if lo <= target < hi and not (plan.name.startswith('BRAIN_S0') and target in S0_ORIGINAL_OK) and \
-                        not (plan.name.startswith('BRAIN_U') and target in U_ORIGINAL_OK) and \
-                        not (plan.name.startswith('PS_') and target in PS_ORIGINAL_OK) and \
-                        not (plan.name == 'SOLVER_584E10' and target == 0x81C080) and \
+                if lo <= target < hi and not (plan.name == 'PS_WALK' and target == 0x804DD0) and \
                         not (plan.name == 'ARMY_UNIT' and target == 0x601500 and plan.external_calls.get(target) == 1) and \
                         not (plan.name in ('NEIGHBOR_835870', 'NEIGHBOR_83D9F0') and target == 0x7F1D40 and
                              plan.external_calls.get(target) == 1) and \
@@ -4320,10 +3064,9 @@ def self_check(image, registry, plans, header_bindings, header_clones):
                     want = bases[code_name] + plans[code_name].mapping[entry]
                     if got != want:
                         fail(f'{name}: table entry {k} = {got:#x}, expected {want:#x}')
-            tables = getattr(plan, 'forward_tables', None)
-            if tables is None:
-                tables = [(*plan.embedded_table, plan.embedded_jump)] if hasattr(plan, 'embedded_table') else []
-            for offset, entries, jump in tables:
+            if hasattr(plan, 'embedded_table'):
+                offset, entries = plan.embedded_table
+                jump = plan.embedded_jump
                 for k, entry in enumerate(entries):
                     got = struct.unpack_from('<I', built[name], offset + 4 * k)[0]
                     if got != bases[name] + plan.mapping[entry]:
@@ -5109,23 +3852,26 @@ def manifest(image, registry, plans, header_bindings, header_clones):
     return m
 
 
-# The closure JSONs are external analysis artifacts. An explicit pinned .inc can
-# supply only their emitted data; re-emit and authenticate every legacy byte too.
+# External closure reports are not distributed. Authenticate each complete input,
+# then regenerate the surviving clone graph and grid edges from the pinned image.
+# Historical inputs need no executable construction paths in the current generator.
 PRE_NEIGHBOR_SHA256 = 'fb969e49854bfd19317e40f407306f58ce69a735cfce69e84a0fab07850d8abf'
 PRE_RANK_SHA256 = '4d469342648ecf654789f1eb8d690dc70b45d49faae67ca1b1a560e3d99c6b0f'
 PRE_BOUNDS_SHA256 = '7cb28363ba273c7359092b30de3b153c761b8a431a21c60cafcb5da37b2fa4c7'
 PRE_REGROUP_SHA256 = 'd8f7a640336212a9be3b746ca7bb01290d2f857429cc405a25ed0ac7e32ddcd2'
 PRE_MODEL_ALLOC_SHA256 = '13005388f2683fbc9205906ace4c93c3d2f64d9249d1787375b8fa738a773c1d'
+PRE_CLEANUP_SHA256 = '900a8d781f853a000ba28ba6f17f7315ab61bf48474456112bb8ee3a8ddc1ca2'
+CAPACITY_PROOF_SHA256 = 'd752e228f42b07a7db26a406e1671d4fbb7ee8e64725df0a8639056bd20500be'
 
 
 def emit_with_capacity_inputs(image, registry, plans, bindings, clones, prior):
-    if (hashlib.sha256('\n'.join(bindings[:-3] + clones[:-2]).encode()).hexdigest() !=
-            'eec436cc42213182d9d7a0b7ff21179702417bbe816b212fb2cd8f05a8028f55' or
-            bindings[-3:] != ['ARMY_REGROUP', 'ARMY_REGROUP_DISCOVERY', 'AVOID_MODEL_ALLOC'] or
-            clones[-2:] != ['ARMY_PREP_REGROUP', 'ARMY_REGROUP']):
-        fail('capacity inputs: legacy enum IDs changed')
-    old_bindings = bindings[:-8]
-    old_clones = clones[:-len(NEIGHBOR_ROOTS) - len(NEIGHBOR_PRIVATE) - 3]
+    if hashlib.sha256('\n'.join(bindings + clones).encode()).hexdigest() != (
+            'baa960e9e15df8fd233fbe535a9395e681171eb8113acbc74a4b33ca815c8eec'):
+        fail('capacity inputs: enum IDs changed')
+    if hashlib.sha256(prior.encode()).hexdigest() not in (
+            PRE_NEIGHBOR_SHA256, PRE_RANK_SHA256, PRE_BOUNDS_SHA256, PRE_REGROUP_SHA256,
+            PRE_MODEL_ALLOC_SHA256, PRE_CLEANUP_SHA256, CAPACITY_PROOF_SHA256):
+        fail('capacity inputs: expected the complete pinned legacy or regenerated metadata')
     marker = '#if defined(KNTWR_DEFINE_ARMY_PRIVATE_METADATA)'
     if prior.count(marker) != 1 or not prior.endswith('\n'):
         fail('capacity inputs: invalid army closure')
@@ -5135,25 +3881,10 @@ def emit_with_capacity_inputs(image, registry, plans, bindings, clones, prior):
         fail('capacity inputs: missing reader census')
     rows = re.findall(r'    \{ 0x([0-9A-F]+)u, 0x([0-9A-F]+)u \},', table.group(1))
     readers = [dict(id=k, va=int(lo, 16), end=int(hi, 16)) for k, (lo, hi) in enumerate(rows)]
-    legacy = SourceRegistry(image)
-    legacy.items = registry.items[:len(SOURCES)]
-    # Reconstruct the pre-rank layout for the original proof, not just the current scorer.
-    scorer = next(cfg for cfg in ai_ctrl_configs() if cfg['clone'] == 'AI_CTRL_SCORER')
-    del scorer['inserts']
-    legacy.by_name = {s['name']: s for s in legacy.items}
-    model = next(cfg for cfg in avoid_configs() if cfg['clone'] == 'AVOID_506C00')
-    model['site_calls'][0x50748A] = Bind('AVOID_ALLOC')
-    old_plans = dict(plans, AI_CTRL_SCORER=plan_clone(image, legacy, scorer, old_clones, old_bindings),
-                     AVOID_506C00=plan_clone(image, legacy, model, old_clones, old_bindings))
-    old_grid = grid_reader_metadata(old_plans, old_clones, readers)
-    original = emit(image, legacy, old_plans, old_bindings, old_clones, old_grid, army)
-    if hashlib.sha256(original.encode()).hexdigest() != PRE_NEIGHBOR_SHA256:
-        fail('capacity inputs: changed legacy sources, clones, grid proof or army closure')
     grid = grid_reader_metadata(plans, clones, readers)
     result = emit(image, registry, plans, bindings, clones, grid, army)
-    if prior != original and prior != result and hashlib.sha256(prior.encode()).hexdigest() not in (
-            PRE_RANK_SHA256, PRE_BOUNDS_SHA256, PRE_REGROUP_SHA256, PRE_MODEL_ALLOC_SHA256):
-        fail('capacity inputs: expected the complete pinned legacy or regenerated metadata')
+    if hashlib.sha256(result.encode()).hexdigest() != CAPACITY_PROOF_SHA256:
+        fail('capacity inputs: changed legacy sources, clones, grid proof or army closure')
     return result
 
 

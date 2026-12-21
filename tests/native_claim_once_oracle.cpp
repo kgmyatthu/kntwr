@@ -248,26 +248,23 @@ static void TestGating() {
     std::printf("gating: off / foreign list / off-scope forward to the original\n");
 }
 
-// Census mode runs the native recomputes (no masking) and publishes the same state hash as once mode: equal hashes over the multi-entry calls mean the
-// controller state at the end of every such call (ring, heading, score cache, memo tick, published score) is identical, whatever the memo scenario.
-static void TestCensus() {
+static void TestNativeState() {
     std::vector<Row> five(5,Row{0,false,false}), mixed={{0,false,false},{0,false,false},{6,false,false},{0,false,false},{7,false,false}};
     const std::vector<Row>* specs[]={&five,&mixed};
     for(const auto* spec:specs)
         for(U last:{0u,60u,95u,100u}) {
-            Build(*spec,last,100); co::Configure(co::ModeCensus,targets); Host(A(obs));
-            const U censusTails=tails, censusHash=W(co::WHash), censusScore=Ctl(0x758), censusMemo=Ctl(0x724), censusCache=Ctl(0x720);
-            Require(W(co::WMasked)==0 && Packed(16,0xFFFF)==1,"census: nothing masked, the call is hashed");
+            Build(*spec,last,100); Native(A(obs),A(list));
+            const U nativeTails=tails, nativeScore=Ctl(0x758), nativeMemo=Ctl(0x724), nativeCache=Ctl(0x720);
             Build(*spec,last,100); co::Configure(co::ModeOnce,targets); Host(A(obs));
-            Require(W(co::WHash)==censusHash && Ctl(0x758)==censusScore && Ctl(0x724)==censusMemo,"once: same final memo tick, same published score, same hash as the native-recompute run");
-            if(last==95) Require(tails==censusTails && Ctl(0x720)==censusCache,"valid memo: nothing elided");
-            else Require(tails<censusTails,"fewer recomputes than the census run");
+            Require(Packed(16,0xFFFF)==1 && Ctl(0x758)==nativeScore && Ctl(0x724)==nativeMemo,"once: multi-entry call hashed, native memo tick and published score");
+            if(last==95) Require(tails==nativeTails && Ctl(0x720)==nativeCache,"valid memo: nothing elided");
+            else Require(tails<nativeTails,"fewer recomputes than the native run");
         }
     // A different final state changes the hash (the hash is not vacuous).
-    Build(five,100,100); co::Configure(co::ModeCensus,targets); Host(A(obs)); const U a=W(co::WHash);
-    Build(mixed,100,100); co::Configure(co::ModeCensus,targets); Host(A(obs));
+    Build(five,100,100); co::Configure(co::ModeOnce,targets); Host(A(obs)); const U a=W(co::WHash);
+    Build(mixed,100,100); co::Configure(co::ModeOnce,targets); Host(A(obs));
     Require(a!=W(co::WHash),"different calls hash differently");
-    std::printf("census: once == native-recompute controller state (hash)\n");
+    std::printf("once == native-recompute controller state\n");
 }
 int main(int argc,char** argv) {
     if(argc!=2) { std::fprintf(stderr,"usage: native_claim_once_oracle Napoleon.exe\n"); return 2; }
@@ -275,7 +272,7 @@ int main(int argc,char** argv) {
     Jump(0x74F400,Fn(&FakeDetach)); Jump(0x84B1D0,Fn(&FakePost));
     Require(FlushInstructionCache(GetCurrentProcess(),image,imageSize)!=0,"flush image");
     targets={A(At(0x7524A0)),A(At(0x55AB90)),A(At(0x74F430)),Fn(&FakePost),A(At(0x55AD60)),Fn(&FakeRecompute),A(list),&Scope};
-    TestEquivalence(); TestMasking(); TestCensus(); TestNoFinalTail(); TestGating();
+    TestEquivalence(); TestMasking(); TestNativeState(); TestNoFinalTail(); TestGating();
     std::printf("claim once oracle: %u checks\n",checks);
     return 0;
 }

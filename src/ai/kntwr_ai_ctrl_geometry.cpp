@@ -48,8 +48,8 @@ bool g_range;
 U g_rangeHits;
 bool g_memo;
 struct Rank {
-    U list, count, cw, mxControl, sticky, gathered, expected;
-    bool ready, rejected, scanning, checking, bypass;
+    U list, count, cw, mxControl, sticky, gathered;
+    bool ready, rejected, scanning, bypass;
     RoundRank* reused;
     RoundRank* scoreRow;
     U excluded;
@@ -67,12 +67,11 @@ ById g_byId[kCapacity];
 
 constexpr U kPairSlots = 4096;
 constexpr U kPairProbe = 16;
-constexpr U kModeCensus = 1, kModeLive = 2, kModeVerify = 4;
 
 Entry g_e[kCapacity];
 Pair g_pairs[kPairSlots];
 Status g_st;
-U g_mode, g_off;
+bool g_live;
 U g_epoch = ~0u, g_revision;
 U g_gen = 1, g_dgen = 1, g_pairGen = 1; // geometry inputs, geometry + R, and batch-wide census respectively
 U g_rValid, g_r, g_rx, g_rz;  // the R the distance stamps belong to (pointer + its center words)
@@ -134,7 +133,6 @@ inline Entry* Slot(U i, U v) {
     }
     return e;
 }
-inline void Mismatch() { ++g_st.dist_mismatch; g_off = 1; }
 
 // Census: (R, U) pairs scored in one batch (region-boundary 0x5C3250 reuse key; count only).
 void NotePair(U r, U u) {
@@ -320,10 +318,6 @@ U RankFor(U c, U uThis, U r, U t, const Fx& fx) {
         row->addend[g_ordinal] = result + (t > 0x471c4000u ? 20 : t > 0x461c4000u ? 40 : 60);
         row->scoreSticky |= Sticky(fx.sw, fx.mx);
     }
-    if (g_mode & kModeVerify) {
-        g_rank.expected = result; g_rank.checking = true;
-        return kScan;
-    }
     g_rank.scanning = false;
     NotePair(r, uThis - 0x10);
     ai_ctrl_batch_set_region(reinterpret_cast<void*>(r));
@@ -409,7 +403,7 @@ U __fastcall MemoScore(U n, U ordinal, U u, U c) {
     // A different ID must also have forced validation of the excluded poses. From then to
     // the next retire the only intervening calls are read-only filters and private top-two.
     const RoundRank* row = g_rank.scoreRow;
-    if (row && !g_rank.deferred && !g_rank.rejected && !g_off && ordinal < row->count &&
+    if (row && !g_rank.deferred && !g_rank.rejected && ordinal < row->count &&
         row->addend[ordinal] && row->inputs[ordinal].v == u && ai_ctrl_batch_current()->N == reinterpret_cast<void*>(n)) {
         // The cloned 7491AE call returns to assignment+120. Until the next
         // scorer its only calls are integer top-two 7CDFC0 and filter 55CBD0.
@@ -490,7 +484,7 @@ void ScoreCounts(volatile U* row) {
 }
 
 uint32_t __fastcall RankStep(uint32_t c, uint32_t uThis, uint32_t r, uint32_t thresholdBits) {
-    if (!(g_mode & kModeLive) || g_off) return kScan;
+    if (!g_live) return kScan;
     Fx fx;
     _fxsave(reinterpret_cast<unsigned char*>(&fx));
     const U result = Ensure() ? RankFor(c, uThis, r, thresholdBits, fx) : kScan;
@@ -498,14 +492,13 @@ uint32_t __fastcall RankStep(uint32_t c, uint32_t uThis, uint32_t r, uint32_t th
     return result;
 }
 
-void __fastcall RankEndStep(uint32_t actual) {
+void __fastcall RankEndStep() {
     g_rank.bypass = false;
-    if (!g_rank.scanning || g_off || !Ensure()) return;
+    if (!g_rank.scanning || !Ensure()) return;
     unsigned short sw;
     __asm { fnstsw sw }
     g_rank.sticky |= Sticky(sw, _mm_getcsr());
-    if (g_rank.checking && actual != g_rank.expected) Mismatch();
-    g_rank.scanning = g_rank.checking = false;
+    g_rank.scanning = false;
 }
 
 uint32_t PointDistanceBits(uint32_t rx, uint32_t rz, uint32_t px, uint32_t pz) {
@@ -524,11 +517,11 @@ uint32_t PointDistanceBits(uint32_t rx, uint32_t rz, uint32_t px, uint32_t pz) {
 }
 
 uint32_t __fastcall IdentityStep(uint32_t v, uint32_t uThis, uint32_t i, uint32_t r, uint32_t* idU) {
-    if (!g_mode || g_off) { *idU = NativeId(uThis); return NativeId(v + 0x10); }
+    if (!g_live) { *idU = NativeId(uThis); return NativeId(v + 0x10); }
     ++g_st.id_calls;
     const bool open = Ensure();
     if (open && i == 0) { NotePair(r, uThis - 0x10); ai_ctrl_batch_set_region(reinterpret_cast<void*>(r)); }
-    if (!(g_mode & kModeLive) || !open || g_rank.bypass || i >= kCapacity || Rd(Rd(uThis)) != g_getter) {
+    if (!open || g_rank.bypass || i >= kCapacity || Rd(Rd(uThis)) != g_getter) {
         *idU = NativeId(uThis);
         return NativeId(v + 0x10);
     }
@@ -536,10 +529,6 @@ uint32_t __fastcall IdentityStep(uint32_t v, uint32_t uThis, uint32_t i, uint32_
         g_candGen = g_gen; g_candThis = uThis; g_candId = Rd(uThis - 0xC);
     }
     *idU = g_candId;
-    if (g_mode & kModeVerify) {
-        const U nat = NativeId(uThis);
-        if (nat != *idU) { Mismatch(); *idU = nat; return NativeId(v + 0x10); }
-    }
     const U vThis = v + 0x10;
     if (Rd(Rd(vThis)) != g_getter) return NativeId(vThis);
     Entry* e = Slot(i, v);
@@ -547,26 +536,17 @@ uint32_t __fastcall IdentityStep(uint32_t v, uint32_t uThis, uint32_t i, uint32_
         e->id = Rd(vThis - 0xC); e->idStamp = g_gen;
         return e->id;
     }
-    if (g_mode & kModeVerify) {
-        const U nat = NativeId(vThis);
-        if (nat != e->id) { Mismatch(); return nat; }
-    }
     ++g_st.id_served;
     return e->id;
 }
 
 uint32_t __fastcall DistanceStep(uint32_t v, uint32_t r, uint32_t i) {
-    if (!g_mode || g_off) return NativeDistanceBits(v, r);
+    if (!g_live) return NativeDistanceBits(v, r);
     ++g_st.dist_calls;
     const bool open = Ensure();
     if (!open || g_rank.bypass || i >= kCapacity) return NativeDistanceBits(v, r);
     Region(r);
     Entry* e = Slot(i, v);
-    if (!(g_mode & kModeLive)) {                      // census: native executes, keys are only counted
-        const U bits = NativeDistanceBits(v, r);
-        if (e->distStamp != g_dgen) { e->distStamp = g_dgen; ++g_st.distinct_rv; }
-        return bits;
-    }
     U bits;
     if (e->distStamp == g_dgen) {
         bits = e->dist;
@@ -579,10 +559,6 @@ uint32_t __fastcall DistanceStep(uint32_t v, uint32_t r, uint32_t i) {
         e->dist = bits; e->distStamp = g_dgen;
         if (g_rank.scanning && i < g_rank.count && e->idStamp == g_gen) ++g_rank.gathered;
         ++g_st.distinct_rv;
-    }
-    if (g_mode & kModeVerify) {
-        const U nat = NativeDistanceBits(v, r);
-        if (nat != bits) { Mismatch(); return nat; }
     }
     return bits;
 }
@@ -610,7 +586,6 @@ __declspec(naked) static void RankEndBinding() {
         push eax
         push ecx
         push edx
-        mov ecx, eax
         call RankEndStep
         pop edx
         pop ecx
@@ -664,22 +639,20 @@ bool Bind(uint32_t imageBase, uint32_t* bindings) {
     bindings[KNTWR_BIND_AI_CTRL_POINT_DISTANCE] = reinterpret_cast<U>(&DistanceBinding);
     return true;
 }
-void Configure(bool census, bool live, bool verify) {
-    g_mode = (census ? kModeCensus : 0u) | (live ? kModeLive : 0u) | ((live && verify) ? kModeVerify : 0u);
-    g_off = 0; g_epoch = ~0u;
+void Configure(bool live) {
+    g_live = live; g_epoch = ~0u;
     for (auto& row : g_rounds) row.count = 0;
     Bump();
-    if (g_mode) ai_ctrl_batch_register_retire(&Retire);
+    if (g_live) ai_ctrl_batch_register_retire(&Retire);
 }
 void Reset() {
     g_hits = g_misses = g_assignmentReturn = g_runHits = 0; g_memo = false;
     std::memset(&g_st, 0, sizeof g_st); std::memset(g_e, 0, sizeof g_e); std::memset(g_pairs, 0, sizeof g_pairs);
-    g_off = 0; g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
+    g_epoch = ~0u; g_gen = 1; g_dgen = 1; g_rValid = 0; g_candGen = 0;
     for (auto& row : g_rounds) row.count = 0;
     g_rank = {};
 }
 void FillStatus(uint32_t words[kStatusWords]) { std::memcpy(words, &g_st, sizeof g_st); }
-bool Latched() { return g_off != 0; }
 bool CachedPose(uint32_t i, uint32_t v, uint32_t* px, uint32_t* pz) {
     if (!Ensure() || i >= kCapacity || g_e[i].v != v || g_e[i].poseStamp != g_gen) return false;
     *px = g_e[i].px; *pz = g_e[i].pz; return true;

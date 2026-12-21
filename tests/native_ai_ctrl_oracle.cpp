@@ -5,8 +5,7 @@
 //  2. Batch ABI: begin/end/epoch parity, retire callbacks (begin epoch, once per end, deduplicated, cleared by Reset), a begin inside an
 //     open batch ends it first.
 //  3. Gates: histogram (outside a batch / filter != 1 / foreign context -> native; first call computes, repeats served from the batch
-//     copy, retired at the next batch; verify mismatch -> native value + latch; census is native + shadow compare and counts repeat /
-//     transition), scorer (exact slot -> clone, foreign slot ends the batch), refresh (ends the batch, native refresh runs outside, begins
+//     copy, retired at the next batch), scorer (exact slot -> clone, foreign slot ends the batch), refresh (ends the batch, native refresh runs outside, begins
 //     with P=EBX, C=P+0x68), assign (EAX/ECX/EDX/EFLAGS preserved) and exit.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -163,7 +162,7 @@ static void BatchCases() {
     ai_ctrl_batch_register_retire(&Retire2);
     ac::Reset(KNTWR_AI_CTRL_HISTOGRAM, delta, 0);
     ai_ctrl_batch_begin(&p, &n, &c); ai_ctrl_batch_end(AI_CTRL_END_EXIT);
-    Require(retiredCount == 4 && b->epoch == 2 && ai_ctrl_batch_flags() == KNTWR_AI_CTRL_HISTOGRAM, "Reset clears callbacks and epoch");
+    Require(retiredCount == 4 && b->epoch == 2, "Reset clears callbacks and epoch");
     std::printf("batch ABI: epoch, retire, reason counters ok\n");
 }
 
@@ -209,35 +208,7 @@ static void HistogramGateCases() {
     Require(Same(out, native) && Same(out, first) && Words(ac::WHistFirst) == 4, "restored descriptor does not resurrect stale histogram");
     ai_ctrl_batch_end(AI_CTRL_END_REFRESH);
 
-    // verify: a mutation inside the batch is caught, the NATIVE value is returned and the feature latches off
-    ac::Reset(KNTWR_AI_CTRL_HISTOGRAM | KNTWR_AI_CTRL_VERIFY, delta, 0);
-    u[2][0xB44] = 1;
-    ai_ctrl_batch_begin(&p, &n, reinterpret_cast<void*>(c.Addr()));
-    Hist(c, 1, first); NativeHist(c.Addr(), 1, native);
-    Require(Same(first, native) && Words(ac::WHistMismatch) == 0, "verify: first computation equals native");
-    Hist(c, 1, out); Require(Same(out, native) && Words(ac::WHistServed) == 1 && Words(ac::WHistMismatch) == 0, "verify: unchanged serve matches");
-    u[0][0xB41] = 0;
-    NativeHist(c.Addr(), 1, native);
-    Hist(c, 1, out);
-    Require(Same(out, native) && !Same(out, first) && Words(ac::WHistMismatch) == 1 && (Words(ac::WFlags) >> 8) == KNTWR_AI_CTRL_HISTOGRAM &&
-            ai_ctrl_batch_flags() == KNTWR_AI_CTRL_VERIFY, "verify mismatch: native value returned, histogram latched off");
-    u[0][0xB41] = 1; NativeHist(c.Addr(), 1, native);
-    Hist(c, 1, out); Require(Same(out, native) && Words(ac::WHistServed) == 2, "latched: served counter stops, native answers");
-    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
-
-    // census: native always executes; repeats and B41/B44 transitions are counted against the batch's first call
-    ac::Reset(KNTWR_AI_CTRL_CENSUS, delta, 0);
-    ai_ctrl_batch_begin(&p, &n, reinterpret_cast<void*>(c.Addr()));
-    Hist(c, 1, out); NativeHist(c.Addr(), 1, native);
-    Require(Same(out, native) && Words(ac::WEligible) == 4 && Words(ac::WHistFirst) == 1 && Words(ac::WHistMismatch) == 0, "census: first call");
-    Hist(c, 1, out); Require(Same(out, native) && Words(ac::WRepeatChanged) == 0 && Words(ac::WTransitions) == 0 && Words(ac::WHistServed) == 0,
-                             "census: an unchanged repeat is native and counts nothing");
-    u[1][0xB44] = 0; u[3][0xB41] = 0;
-    Hist(c, 1, out); NativeHist(c.Addr(), 1, native);
-    Require(Same(out, native) && Words(ac::WRepeatChanged) == 1 && Words(ac::WTransitions) == 2 && Words(ac::WHistServed) == 0,
-            "census: native answers after a mutation; one changed repeat, two B44/B41 transitions");
-    ai_ctrl_batch_end(AI_CTRL_END_EXIT);
-    std::printf("histogram gate: native outside, once per batch, retire, verify latch, census ok\n");
+    std::printf("histogram gate: native outside, once per batch, retire ok\n");
 }
 
 // Fake node/scorer for the scorer and refresh gates. Both targets are __fastcall(N, edx, a, b) with RET 8 / N with plain RET.

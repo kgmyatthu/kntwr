@@ -9,7 +9,6 @@
 #include "kntwr_profile.h"
 #include "core/kntwr_guard.h"
 #include "clones/kntwr_clones.h"
-#include "ai/kntwr_ai_census.h"
 
 extern "C" {
 extern volatile kntwr_status kntwr_state;
@@ -20,10 +19,6 @@ __declspec(dllexport) __declspec(align(64)) unsigned char kntwr_samples_v1[KNTWR
 }
 volatile uint32_t* kntwr_profile_tick_gate;
 volatile uint32_t* kntwr_profile_main_tick_gate;
-volatile uint32_t kntwr_profile_storm_threshold_ms;
-volatile uint32_t kntwr_profile_storm_admitted;
-volatile uint32_t kntwr_profile_storm_rejected;
-volatile uint32_t kntwr_grid_census_site;
 
 namespace {
 using U = uint32_t;
@@ -46,7 +41,6 @@ U frameChain[KNTWR_PROFILE_CHAIN_DEPTH];
 LARGE_INTEGER frequency;
 __declspec(align(8)) volatile LONGLONG lastTickEnd;
 __declspec(align(8)) volatile LONGLONG lastTickStart;
-__declspec(align(8)) volatile LONGLONG stormEntry; // QPC when the selected site (18) was entered, set before its gate word
 LONGLONG postTickWindow, startTickWindow;
 U mainWaitHandles[MAXIMUM_WAIT_OBJECTS];
 // Preallocated exact handle counts, not a misleading first-eight or approximate
@@ -552,44 +546,6 @@ void CountMainWaitHandle(U phase, U kind, U handle) {
     overflow = overflow + 1;
 }
 
-// ---- opt-in grid reader census -------------------------------------------------------------------------------------
-// Exact edge calls come from the private clone gates; sampler rows are EIP occupancy only. They never substitute for each other.
-volatile LONG censusOn;
-volatile U censusTick;
-volatile kntwr_grid_census_status census;
-volatile U* CensusWords() { return reinterpret_cast<volatile U*>(&census); }
-U CensusSite() {
-    const U s = kntwr_grid_census_site;
-    return s && s - 1 < KNTWR_GRID_UNKNOWN_SITE ? s - 1 : KNTWR_GRID_UNKNOWN_SITE;
-}
-void CensusAdd(volatile U& word) { InterlockedIncrement(reinterpret_cast<volatile LONG*>(&word)); }
-void CensusBump(volatile U& word) { word = word + 1; } // sampler-thread-only fields
-U CensusReader(U eip, bool* clone) {
-    U best = UINT32_MAX;
-    if (InRange(eip, imageBase, imageCodeBytes)) {
-        const U rva = eip - imageBase;
-        for (U i = 0; i < census.reader_count; ++i) {
-            const U lo = census.readers[i].va - 0x400000u, hi = census.readers[i].end - 0x400000u;
-            if (rva >= lo && rva < hi && (best == UINT32_MAX || census.readers[i].va > census.readers[best].va)) best = i;
-        }
-        *clone = false;
-        return best;
-    }
-    if (InRange(eip, runtimeBase, runtimeSize)) return UINT32_MAX;
-    *clone = true;
-    return kntwr_clones_grid_reader(eip);
-}
-void CensusSample(U eip, U phase, bool owner, bool main) {
-    CensusBump(census.sample_attempts);
-    bool clone = false;
-    const U reader = CensusReader(eip, &clone);
-    if (reader == UINT32_MAX || reader >= census.reader_count) { CensusBump(census.unknown_samples); return; }
-    volatile kntwr_grid_reader_status& row = census.readers[reader];
-    const U cls = owner ? 0u : main ? 1u : 2u;
-    CensusBump(clone ? row.clone_samples : row.original_samples);
-    CensusBump(row.samples_phase[phase]); CensusBump(row.samples_thread[cls]); CensusBump(row.samples_site[CensusSite()]);
-}
-
 void Sample(U slot, CONTEXT& context) {
     const bool main = kntwr_profile.thread_id[slot] == kntwr_profile.main_thread_id;
     if (!main && !(kntwr_profile_main_tick_gate && *kntwr_profile_main_tick_gate)) {
@@ -612,19 +568,7 @@ void Sample(U slot, CONTEXT& context) {
     // No allocation, loader/CRT locks or runtime locks while any target is suspended.
     const BOOL got = GetThreadContext(threads[slot], &context);
     const U phase = main ? MainPhase() : KNTWR_PROFILE_PHASE_C;
-    U tickThread = kntwr_profile_tick_gate ? *kntwr_profile_tick_gate : 0;
-    if (tickThread && kntwr_profile_storm_threshold_ms) {
-        // --army-storm-sample-ms: measure from the selected site's outermost entry.
-        const LONGLONG entry = InterlockedCompareExchange64(&stormEntry, 0, 0);
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        const bool admit = entry && now.QuadPart - entry >= frequency.QuadPart * kntwr_profile_storm_threshold_ms / 1000;
-        if (kntwr_profile.thread_id[slot] == tickThread) { // count the site thread's visits only, not every sampled thread
-            if (admit) kntwr_profile_storm_admitted = kntwr_profile_storm_admitted + 1;
-            else kntwr_profile_storm_rejected = kntwr_profile_storm_rejected + 1;
-        }
-        if (!admit) tickThread = 0;
-    }
+    const U tickThread = kntwr_profile_tick_gate ? *kntwr_profile_tick_gate : 0;
     const bool gated = tickThread != 0;
     const bool tick = gated && kntwr_profile.thread_id[slot] == tickThread;
     const U actualTickThread = kntwr_profile_main_tick_gate ? *kntwr_profile_main_tick_gate : 0;
@@ -684,12 +628,9 @@ void Sample(U slot, CONTEXT& context) {
     }
     if (!got || resumed == static_cast<DWORD>(-1)) {
         kntwr_profile.failed = kntwr_profile.failed + 1;
-        if (censusOn) { CensusBump(census.sample_attempts); CensusBump(census.sample_failures); }
         return;
     }
     const U eip = context.Eip;
-    if (censusOn) CensusSample(eip, phase, runtimeTick, main);
-    kntwr_ai_census::Sample(eip, runtimeTick ? 0u : kntwr_profile.thread_id[slot] == aiThread ? 1u : main ? 2u : 3u);
     const bool inImage = InRange(eip, imageBase, imageCodeBytes);
     if (InRange(eip, runtimeBase, runtimeCodeBytes)) {
         const U bucket = (eip - runtimeBase) / KNTWR_PROFILE_BUCKET_BYTES;
@@ -797,11 +738,8 @@ DWORD WINAPI Sampler(void*) {
         const bool attempted = active;
         if (attempted) {
             kntwr_profile.rounds = kntwr_profile.rounds + 1;
-            // --army-storm-sample-ms: only the thread inside the selected site matters; skipping the other ~20 threads
-            // keeps a round near the 5 ms target instead of ~30 ms, so a 500 ms tail yields ~100 samples instead of ~15.
-            const U gatedThread = kntwr_profile_storm_threshold_ms && kntwr_profile_tick_gate ? *kntwr_profile_tick_gate : 0;
             for (U i = 0; i < KNTWR_PROFILE_THREADS; ++i)
-                if (threads[i] && (kntwr_profile_storm_threshold_ms ? kntwr_profile.thread_id[i] == gatedThread : true)) Sample(i, context);
+                if (threads[i]) Sample(i, context);
         }
         ReleaseSRWLockExclusive(&sampleLock);
         QueryPerformanceCounter(&end);
@@ -826,61 +764,6 @@ void kntwr_profile_tick_start(uint64_t qpc_start) {
 
 void kntwr_profile_tick_end(uint64_t qpc_end) {
     InterlockedExchange64(&lastTickEnd, static_cast<LONGLONG>(qpc_end));
-}
-
-void kntwr_profile_storm_entry(uint64_t qpc) {
-    InterlockedExchange64(&stormEntry, static_cast<LONGLONG>(qpc));
-}
-
-void kntwr_grid_census_reset(bool enabled) {
-    for (U i = 0; i < sizeof(census) / sizeof(U); ++i) CensusWords()[i] = 0;
-    InterlockedExchange(&censusOn, 0);
-    censusTick = 0; kntwr_grid_census_site = 0;
-    if (!enabled) return;
-    U readers = 0, edges = 0;
-    const kntwr_grid_reader_spec* readerSpecs = kntwr_grid_reader_specs(&readers);
-    const kntwr_grid_edge_spec* edgeSpecs = kntwr_grid_edge_specs(&edges);
-    census.version = 1;
-    census.reader_count = (std::min)(readers, KNTWR_GRID_READERS);
-    census.edge_count = (std::min)(edges, KNTWR_GRID_EDGES);
-    census.edge_dropped = (readers > KNTWR_GRID_READERS ? readers - KNTWR_GRID_READERS : 0) + (edges > KNTWR_GRID_EDGES ? edges - KNTWR_GRID_EDGES : 0);
-    census.unresolved_edges = kntwr_grid_unresolved_edges();
-    for (U i = 0; i < census.reader_count; ++i) { census.readers[i].va = readerSpecs[i].va; census.readers[i].end = readerSpecs[i].end; }
-    for (U i = 0; i < census.edge_count; ++i) {
-        census.edges[i].reader = edgeSpecs[i].reader; census.edges[i].site = edgeSpecs[i].site;
-        census.edges[i].source_clone = edgeSpecs[i].clone; census.edges[i].route = kntwr_grid_edge_route(i);
-    }
-    InterlockedExchange(&censusOn, 1);
-}
-
-void kntwr_grid_census_snapshot(volatile kntwr_grid_census_status* out) {
-    volatile U* dst = reinterpret_cast<volatile U*>(out);
-    for (U i = 0; i < sizeof(census) / sizeof(U); ++i) dst[i] = CensusWords()[i];
-}
-
-void kntwr_grid_census_tick(uint32_t tick) {
-    if (!censusOn) return;
-    censusTick = tick;
-    CensusAdd(census.routed_ticks);
-}
-
-void __cdecl kntwr_grid_census_call(uint32_t edge) {
-    if (!censusOn) return;
-    if (edge >= census.edge_count || census.edges[edge].reader >= census.reader_count) { CensusAdd(census.attribution_dropped); return; }
-    volatile kntwr_grid_edge_status& e = census.edges[edge];
-    volatile kntwr_grid_reader_status& row = census.readers[e.reader];
-    const U tid = GetCurrentThreadId();
-    const U tickThread = kntwr_profile_main_tick_gate ? *kntwr_profile_main_tick_gate : 0;
-    const bool inTick = tickThread != 0;
-    const U cls = inTick && tid == tickThread ? 0u : tid == kntwr_profile.main_thread_id ? 1u : 2u;
-    const U phase = tid == kntwr_profile.main_thread_id ? MainPhase() : KNTWR_PROFILE_PHASE_C;
-    const U site = CensusSite();
-    CensusAdd(e.route_calls); CensusAdd(row.route_calls);
-    if (inTick) { CensusAdd(e.route_tick_calls); CensusAdd(row.route_tick_calls); }
-    if (e.route == KNTWR_GRID_ROUTE_IMAGE) { CensusAdd(row.entry_calls); if (inTick) CensusAdd(row.entry_tick_calls); }
-    CensusAdd(row.calls_phase[phase]); CensusAdd(row.calls_thread[cls]); CensusAdd(row.calls_site[site]);
-    e.last_tick = censusTick; row.last_tick = censusTick; e.last_thread = tid; row.last_thread = tid;
-    row.last_site = site; row.last_phase = phase;
 }
 
 void kntwr_profile_set_active(bool value) {
@@ -951,8 +834,6 @@ uint32_t kntwr_profile_start(U threadId, U base, U bytes, U self, U clones, U cl
     ZeroMemory(mainWaitHandles, sizeof(mainWaitHandles));
     InterlockedExchange64(&lastTickEnd, 0);
     InterlockedExchange64(&lastTickStart, 0);
-    InterlockedExchange64(&stormEntry, 0);
-    kntwr_profile_storm_admitted = 0; kntwr_profile_storm_rejected = 0; // the threshold is runtime-configured before start
     ZeroMemory(frameChain, sizeof(frameChain));
     static const char* const names[6] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects",
         "NtDelayExecution", "NtWaitForAlertByThreadId", "NtReleaseKeyedEvent", "NtWaitForKeyedEvent" };

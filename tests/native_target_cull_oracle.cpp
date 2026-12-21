@@ -1,12 +1,11 @@
-// Oracle for src/brain/kntwr_target_cull.{h,cpp} (--brain-target-cull[-shadow]) on a private relocated mapping of the owned image.
+// Oracle for src/brain/kntwr_target_cull.{h,cpp} on a private relocated mapping of the owned image.
 //  * Loop: the reordered mirror of 0x553590 against the ORIGINAL 0x553590 bytes on random synthetic units: same candidate pointer, same
 //    *outScore bits, scratch count 0, identical static-guard call sequence; maxDist in {FLT_MAX, 100, 15, 3, 0, NaN}, flag on/off (the real
 //    0x659480 cached branch), empty units / men with no candidates, duplicated candidates (first-index tie-break), equal scores, huge u32
 //    c+0x474 counts (float(u32) / cvttss2si overflow), NaN positions, alive/reach results other than 0/1 (native tests AL == 1), a scratch data
 //    pointer that changes on every push (re-read each iteration);
-//  * Search: the mirror of 0x553420 (live and shadow) against the ORIGINAL 0x553420 bytes: same result for random contact lists (kinds 0..4,
-//    entries whose id equals the target's), flag derived through 0x659480 -> vt+0x20 -> 0x6ABC80 -> +0x231 / +0xBC, empty lists; shadow publishes
-//    0 mismatches and answers natively; off forwards;
+//  * Search: the mirror of 0x553420 against the ORIGINAL 0x553420 bytes: same result for random contact lists (kinds 0..4,
+//    entries whose id equals the target's), flag derived through 0x659480 -> vt+0x20 -> 0x6ABC80 -> +0x231 / +0xBC, empty lists; off forwards;
 //  * culling: the mirror never evaluates a predicate natively skipped candidates did not need; predicate calls are <= native and are counted.
 // Image-internal callees 0x53E410, 0x5359E0, 0x659480 and 0x553590/0x553420 are original bytes.  The predicates 0x679750/0x679700, the id getters,
 // the man vt+0xB4 push, 0x6ABC80 and the init-thread helpers are scripted host fakes (their purity is the proof in kntwr_target_cull.h).
@@ -201,7 +200,7 @@ using NativeSearch=U(__fastcall*)(U,U,U,U);
 static tc::Targets targets;
 static U W(tc::Word w) { return tc::words[w]; }
 static B bigMan[540][0x80]; static U bigPtr[540];
-static void SearchCase(tc::Mode mode,bool big=false) {
+static void SearchCase(bool big=false) {
     BuildPool(Chance(10));
     const U targetId=1+Below(3);
     BuildUnit(0,targetId,Below(kMen+1),kPush);
@@ -231,7 +230,7 @@ static void SearchCase(tc::Mode mode,bool big=false) {
     ResetScratch(); SetGuard(guard); ResetCounters();
     const U nativeResult=reinterpret_cast<NativeSearch>(At(tc::kSearch))(A(listHeader),0,Cn(kPool),A(unitMem[0]));
     const U nativeAlive=aliveCalls; Require(Get(At(tc::kScratch),0xC)==0,"native search leaves the scratch list empty");
-    ResetScratch(); SetGuard(guard); ResetCounters(); tc::Configure(mode,targets); tc::ResetRow();
+    ResetScratch(); SetGuard(guard); ResetCounters(); tc::Configure(tc::ModeLive,targets); tc::ResetRow();
     kntwr_soldier_work work{};
     tc::BeginTick(work);
     const U r=tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
@@ -246,17 +245,14 @@ static void SearchCase(tc::Mode mode,bool big=false) {
         const bool unlimited=Get(unitMem[1+e%(kUnits-1)],0x14)==targetId;
         const float range=unlimited ? std::numeric_limits<float>::max() : reinterpret_cast<float(__cdecl*)(U)>(At(tc::kKindDist))(kind);
         if(std::find(ranges,ranges+distinct,range)==ranges+distinct) ranges[distinct++]=range;
-        if(unlimited && mode==tc::ModeLive) break;
+        if(unlimited) break;
     }
     Require(work.searches==1 && work.eligible_entries==eligible && work.distinct_ranges==distinct,"per-search eligible entries and unique native ranges");
-    Require(W(tc::WCalls)==(big || mode==tc::ModeShadow ? eligible : distinct),"only live cached searches deduplicate");
+    Require(W(tc::WCalls)==(big ? eligible : distinct),"only live cached searches deduplicate");
     Require(work.cache_overflows==(big && eligible!=0) && work.cached_visits==(big ? 0 : W(tc::WCandidates)),"overflow fallback excluded from cached visits");
-    Require(work.predicates==W(tc::WPredicates) && (mode==tc::ModeShadow || work.predicates==aliveCalls),"mirror predicate count includes overflow");
+    Require(work.predicates==W(tc::WPredicates) && work.predicates==aliveCalls,"mirror predicate count includes overflow");
     if(big && eligible) Require(elapsed>0,"overflow search included in elapsed QPC");
-    if(mode==tc::ModeShadow) {
-        Require(((W(tc::WPacked))&0x00FFFFFFu)==0,"shadow publishes no mismatch");
-        Require(W(tc::WCalls)<=kUnits,"shadow compares one loop per eligible entry");
-    } else Require(aliveCalls<=nativeAlive,"live search evaluates no more predicates than native");
+    Require(aliveCalls<=nativeAlive,"live search evaluates no more predicates than native");
     totalCandidates+=W(tc::WCandidates);
 }
 
@@ -274,7 +270,7 @@ static void RepeatedRangesCase(bool widerWins) {
         Put(cand[i],0x440,1); Put(cand[i],0x444,1);
     }
     // Two different zero-range kinds; exact ties and a lower score in the same truncated bin.
-    // The fifth entry matches the target ID. Shadow still scans both repeats after that stop.
+    // The fifth entry matches the target ID.
     constexpr U kinds[]={5,6,3,3,1,2,3,2,1};
     Put(listHeader,0xC,_countof(kinds)); Put(listHeader,0x10,A(listEntries));
     for(U e=0;e<_countof(kinds);++e) {
@@ -287,17 +283,15 @@ static void RepeatedRangesCase(bool widerWins) {
     Require(native==Cn(widerWins ? 3 : 0),"native first tie and unlimited-range winner");
     const U scratchCount=Get(At(tc::kScratch),0xC),scratchData=Get(At(tc::kScratch),0x10);
     Require(pushCount==_countof(kinds) && scratchCount==0,"native visits every eligible entry");
-    for(auto mode : {tc::ModeLive,tc::ModeShadow}) {
-        ResetScratch(); SetGuard(0); ResetCounters(); tc::Configure(mode,targets); tc::ResetRow();
+    {
+        ResetScratch(); SetGuard(0); ResetCounters(); tc::Configure(tc::ModeLive,targets); tc::ResetRow();
         kntwr_soldier_work work{};
         tc::BeginTick(work);
         const U result=tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]));
         tc::EndTick();
-        Require(result==native && !(W(tc::WPacked)&0xFFFFFFu),"repeated-range winner and shadow score bits match native");
+        Require(result==native,"repeated-range winner matches native");
         Require(Get(At(tc::kScratch),0xC)==scratchCount && Get(At(tc::kScratch),0x10)==scratchData,"repeated ranges preserve scratch");
-        const bool live=mode==tc::ModeLive;
-        Require(work.eligible_entries==(live ? 5u : 9u) && work.distinct_ranges==(live ? 3u : 5u) &&
-                work.cached_visits==(live ? 12u : 36u),"deduplicate zero and positive ranges only in live, stop at matching ID");
+        Require(work.eligible_entries==5 && work.distinct_ranges==3 && work.cached_visits==12,"deduplicate zero and positive ranges, stop at matching ID");
     }
     tc::Configure(tc::ModeLive,targets); tc::ResetRow();
     Require(tc::Search(A(listHeader),0,Cn(kPool),A(unitMem[0]))==native && W(tc::WCalls)==3,
@@ -320,7 +314,7 @@ int main(int argc,char** argv) {
     Require(Get(At(tc::kMaxFloat),0)==0x7F7FFFFFu,"0x1325DB4 is FLT_MAX");
     { double t[2]; std::memcpy(t,At(tc::kU32Table),16); Require(t[0]==0.0 && t[1]==4294967296.0,"0x1318130 unsigned correction table"); }
     targets={};
-    targets.search=A(At(tc::kSearch)); targets.loop=A(At(tc::kLoop)); targets.flagState=A(At(tc::kFlagState)); targets.alive=A(At(tc::kAlive));
+    targets.search=A(At(tc::kSearch)); targets.flagState=A(At(tc::kFlagState)); targets.alive=A(At(tc::kAlive));
     targets.reach=A(At(tc::kReach)); targets.score=A(At(tc::kScore)); targets.kindDist=A(At(tc::kKindDist)); targets.settings=A(At(tc::kSettings));
     targets.scratch=A(At(tc::kScratch)); targets.guard=A(At(tc::kGuard)); targets.tlsIndex=A(At(tc::kTlsIndex));
     targets.initHeader=A(At(tc::kInitHeader)); targets.atexitFn=A(At(tc::kAtexit)); targets.atexitArg=0x12E43E0u+delta;
@@ -336,8 +330,8 @@ int main(int argc,char** argv) {
     Require(totalMirrorAlive<totalNativeAlive,"the reorder culls predicate calls");
     constexpr U kSearchCases=30000;
     gPhase=2;
-    for(U i=0;i<kSearchCases;++i) { gCase=i; SearchCase(i&1 ? tc::ModeLive : tc::ModeShadow); }
-    for(U i=0;i<400;++i) { gCase=i; SearchCase(i&1 ? tc::ModeLive : tc::ModeShadow,true); }
+    for(U i=0;i<kSearchCases;++i) { gCase=i; SearchCase(); }
+    for(U i=0;i<400;++i) { gCase=i; SearchCase(true); }
     RepeatedRangesCase(false);
     RepeatedRangesCase(true);
     // Two empty searches share one tick; an untraced search must not write to the closing tick.

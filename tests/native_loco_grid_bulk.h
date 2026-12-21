@@ -218,19 +218,6 @@ struct World {
         for (U i = 0; i < secondaryCount; ++i) add(secondary[i]);
         return ids;
     }
-    // The native chains (+10 prev / +14 next, heads) of every registered, inserted record, rebuilt from the nodes.
-    void RebuildChains() {
-        memset(heads, 0, size_t(cellCount) * 4);
-        for (U id : Registered()) {
-            const U count = Get<U>(Rec(id), 0xac);
-            for (U n = 0; n < count; ++n) {
-                B* node = Nodes(id) + n * 0x1c; const U cell = (Get<U>(node, 0x18) - A(heads)) / 4, head = heads[cell];
-                Put(node, 0x14, head); Put(node, 0x10, U(0));
-                if (head) Put(reinterpret_cast<void*>(static_cast<uintptr_t>(head)), 0x10, A(node));
-                heads[cell] = A(node);
-            }
-        }
-    }
 
     // ---- mutations: each leaves native memory self-consistent, like a completed engine write ----
     // Formation drift of the moving formations (movers each move with probability percentOfMovers). Returns records touched.
@@ -437,7 +424,7 @@ struct RefGrid {
 // ---------------------------------------------------------------------------------------------------------------------
 // Deterministic test dispatcher: chunks run inline (forward or reversed claim order) or on real threads whose x87/MXCSR
 // rounding is seeded differently from the owner (the module must apply the owner's, not the thread's).
-inline U g_bulkLanes = 1, g_bulkCalls = 0;
+inline U g_bulkLanes = 1;
 inline bool g_bulkReversed = false, g_bulkConcurrent = false;
 struct BulkGroup { volatile LONG next; U chunks, body; void* context; bool reversed; };
 inline void BulkRun(BulkGroup& g) {
@@ -457,7 +444,6 @@ inline DWORD WINAPI BulkThreadBody(void* raw) {
 inline void __stdcall BulkDispatch(U pool, U body, U chunks, void* context) {
     EqU("dispatcher receives configured pool", pool, 0xc0111deu);
     Require(body != 0 && context != nullptr && chunks != 0, "dispatcher receives chunks");
-    ++g_bulkCalls;
     BulkGroup group{0, chunks, body, context, g_bulkReversed};
     const U threads = g_bulkConcurrent ? (std::min)(g_bulkLanes, chunks) - 1 : 0;
     std::vector<HANDLE> handles(threads); std::vector<BulkThread> args(threads);
@@ -523,9 +509,9 @@ struct Pool {
 inline Pool g_pool;
 inline void __stdcall PoolDispatch(U, U body, U chunks, void* ctx) { g_pool.Dispatch(body, chunks, ctx); }
 
-inline loco::Binding GridBinding(void(__stdcall* dispatch)(U, U, U, void*), U lanes, bool incremental, bool verify) {
+inline loco::Binding GridBinding(void(__stdcall* dispatch)(U, U, U, void*), U lanes, bool incremental) {
     loco::Binding binding = MakeBinding();
-    binding.use_grid = true; binding.verify_grid = verify; binding.grid_incremental = incremental;
+    binding.use_grid = true; binding.grid_incremental = incremental;
     binding.dispatch = dispatch; binding.pool = 0xc0111deu; binding.workers = lanes - 1;
     return binding;
 }
@@ -542,7 +528,7 @@ struct PhaseRow { double registry = 0, capture = 0, plan = 0, build = 0, total =
 // written by the owner.
 inline PhaseRow Bench(World& w, U lanes, bool incremental, U stages, U warm, U movingPercent, bool cold) {
     g_pool.Start(lanes - 1);
-    Require(loco::Start(GridBinding(&PoolDispatch, lanes, incremental, false)), "bench starts");
+    Require(loco::Start(GridBinding(&PoolDispatch, lanes, incremental)), "bench starts");
     Require(loco::ActivateOwned(w.Model(), w.Capacity()), "bench grid activates");
     LARGE_INTEGER freq, a, b; QueryPerformanceFrequency(&freq);
     PhaseRow row; std::array<U, loco::GridBuildWordCount> before{};
@@ -576,7 +562,7 @@ inline PhaseRow Bench(World& w, U lanes, bool incremental, U stages, U warm, U m
 // Multi-stage equality cases
 // ---------------------------------------------------------------------------------------------------------------------
 struct Sequence {
-    bool incremental, verify;      // --loco-grid-incremental, --loco-grid-verify (native chains + shadow full rebuild)
+    bool incremental;
     U lanes; bool reversed, concurrent;
     U rounding;                    // x87 RC / MXCSR RC of the owner (0 nearest, 1 down, 2 up, 3 truncate)
     bool variant;                  // false: 128x128 grid, strip height 2; true: 191x191 clamp in a 256 stride, strip height 3
@@ -593,7 +579,6 @@ struct SequenceRun {
     // refuse: a refusal the reference cannot know about (corrupted node memory); `why` names the case.
     void Capture(const char* why, int expect, bool refuse = false) {
         currentCase = why; ++stageNo; w.stage = stageNo;
-        if (p.verify) w.RebuildChains();
         const auto grid = GridStatus(); const auto build = BuildWords();
         Published expected; Counters dc;
         const bool refOk = ref.Build(w, expected, dc);
@@ -640,8 +625,8 @@ inline void RunSequence(const Sequence& p) {
     FpMode fp(p.rounding);
     SequenceRun run(p, SequenceConfig(p.variant));
     World& w = run.w;
-    loco::Binding binding = GridBinding(&BulkDispatch, p.lanes, p.incremental, p.verify);
-    g_bulkLanes = p.lanes; g_bulkReversed = p.reversed; g_bulkConcurrent = p.concurrent; g_bulkCalls = 0;
+    loco::Binding binding = GridBinding(&BulkDispatch, p.lanes, p.incremental);
+    g_bulkLanes = p.lanes; g_bulkReversed = p.reversed; g_bulkConcurrent = p.concurrent;
     Require(loco::Start(binding), "bulk sequence starts");
     Require(loco::ActivateOwned(w.Model(), w.Capacity()), "bulk sequence activates");
     const U total = w.Total();
@@ -745,7 +730,7 @@ inline void RunSequence(const Sequence& p) {
         run.Capture("rebuild after a refused build", ExpectFirst);
         w.Drift(100); run.Capture("drift after recovery", ExpectIncremental);
     }
-    if (p.incremental) { // documented limit: node memory is not a diff input; the native-chain verifier catches it
+    if (p.incremental) { // documented limit: node memory is not a diff input
         const U id = linkedRegistered();
         w.CorruptNode(id);
         run.Capture("node corruption behind an unchanged record", ExpectIncremental);
@@ -757,7 +742,7 @@ inline void RunSequence(const Sequence& p) {
     EqU("status version", build[loco::GridBuildVersion], 1);
     EqU("status mode", build[loco::GridBuildMode], p.incremental ? 1u : 0u);
     EqU("build kinds partition the publications", build[loco::GridBuildFull] + build[loco::GridBuildIncremental], run.built);
-    Require(v2[loco::GridV2Dispatches] >= run.built * (2 + (p.verify ? 1u : 0u)), "every build is two dispatches (+1 native verification)");
+    Require(v2[loco::GridV2Dispatches] >= run.built * 2, "every build is two dispatches");
     if (p.incremental) {
         Require(build[loco::GridBuildIncremental] >= 20, "the sequence exercises many incremental builds");
         Require(build[loco::GridBuildFallbacks] >= 8, "the sequence exercises every fallback reason");
@@ -765,12 +750,6 @@ inline void RunSequence(const Sequence& p) {
         EqU("every full build of an incremental run is a fallback", build[loco::GridBuildFallbacks], build[loco::GridBuildFull]);
     } else EqU("the default build never reports incremental work", build[loco::GridBuildIncremental] + build[loco::GridBuildFallbacks], 0);
     Require(build[loco::GridBuildRegistryReuses] >= 10, "unchanged registries share the previous identity");
-    if (p.incremental && p.verify) {
-        EqU("every successful build is compared with a full rebuild", build[loco::GridBuildShadowCompares], run.built);
-        // The one corrupted node behind an unchanged record is invisible to the diff; the shadow full rebuild refuses it.
-        EqU("shadow rebuilds differ exactly where the node memory was corrupted", build[loco::GridBuildShadowMismatches], 1);
-        EqU("the pool saw the shadow's dispatches too (the refused rebuild stops after one)", g_bulkCalls, v2[loco::GridV2Dispatches] + 2 * run.built - 1);
-    }
     EqU("no unsupported or faulting build", GridV2Status()[loco::GridV2Faults] + GridStatus()[loco::GridFaults], 0);
     CallStop(); ++cases;
 }
@@ -781,32 +760,29 @@ inline void GridSequenceCases() {
     const U lanes[4] = {1, 2, 4, 8};
     for (U rounding = 0; rounding < 4; ++rounding) for (U l = 0; l < 4; ++l) {
         const bool variant = ((rounding + l) & 1u) != 0;
-        for (U mode = 0; mode < 3; ++mode) {
-            Sequence p{mode != 0, mode == 2, lanes[l], ((rounding + l) & 2u) != 0, lanes[l] > 1, rounding, variant};
+        for (bool incremental : {false, true}) {
+            Sequence p{incremental, lanes[l], ((rounding + l) & 2u) != 0, lanes[l] > 1, rounding, variant};
             RunSequence(p);
         }
     }
 }
 
-// Realistic scale (74.6k records, 1024 x 1024 grid): incremental + shadow verification across drift, a registry change and
+// Realistic scale (74.6k records, 1024 x 1024 grid): incremental across drift, a registry change and
 // a geometry change, with the production-style event pool at 8 workers + caller.
 inline void GridRealisticEquality() {
     currentCase = "realistic-scale incremental equality";
-    Sequence p{true, true, 9, false, true, 0, false};
+    Sequence p{true, 9, false, true, 0, false};
     Config cfg; cfg.primary = 48128; cfg.secondary = 26500; cfg.spare = 256;
     SequenceRun run(p, cfg);
     World& w = run.w;
     g_pool.Start(8);
-    Require(loco::Start(GridBinding(&PoolDispatch, 9, true, true)), "realistic equality starts");
+    Require(loco::Start(GridBinding(&PoolDispatch, 9, true)), "realistic equality starts");
     Require(loco::ActivateOwned(w.Model(), w.Capacity()), "realistic equality activates");
     run.Capture("realistic first build", ExpectFirst);
     for (U s = 0; s < 4; ++s) { w.Drift(100); run.Capture("realistic drift", ExpectIncremental); }
     w.Birth(false, 11, 500.0f, 500.0f); w.RemovePrimary(40);
     run.Capture("realistic registry change", ExpectRegistry);
     w.Drift(100); run.Capture("realistic drift after the registry change", ExpectIncremental);
-    const auto build = BuildWords();
-    EqU("realistic shadow comparisons", build[loco::GridBuildShadowCompares], run.built);
-    EqU("realistic shadow mismatches", build[loco::GridBuildShadowMismatches], 0);
     CallStop(); g_pool.Shutdown(); ++cases;
 }
 

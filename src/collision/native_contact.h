@@ -16,9 +16,7 @@
 //   * byte writes R+0x13C / S+0x13C,
 //   * avoidance manager (model+0xCC, vtable 0x1334234) virtual +0x14 = 0x629140 -> 0x629240 (R, S):
 //     appends one pool-allocated {R, S, d2} record to the manager queue (+0x10 cap/+0x14 count/+0x18 data).
-// Replay() applies them on the owner in contact order; Shadow() runs the original callback
-// instead and compares every predicted effect bit-for-bit (the avoidance effect through the
-// manager queue). Neither installs anything: no vtable, slot or vptr is changed.
+// Replay applies these effects on the owner in contact order without changing slots or vtables.
 #define KNTWR_COLLIDE_CONTACT_WORD_LABELS \
  "version", "mode", "stages", "contacts", "port_contacts", "owner_diff_team", "owner_foreign_class", \
  "owner_unsupported", "owner_faults", "predicted_write_r", "predicted_write_s", "predicted_avoid", \
@@ -34,7 +32,7 @@
 namespace kntwr_query_identity { struct Bank; }
 namespace kntwr_contact {
 using U = uint32_t;
-enum Mode : U { ModeOff = 0, ModeShadow = 1, ModeWorkers = 2 };
+enum Mode : U { ModeOff = 0, ModeWorkers = 2 };
 enum Word : U {
     Version, ModeWord, Stages, Contacts, PortContacts, OwnerDiffTeam, OwnerForeignClass,
     OwnerUnsupported, OwnerFaults, PredictedWriteR, PredictedWriteS, PredictedAvoid,
@@ -76,32 +74,17 @@ struct Stage {
     U callback40, thunk44, stubFalse, stubTrue, stubOwner, leaf;
     uint16_t headingBias, angleGate;
     float two, one, angleScale, minDistance, headingFactor, half, dominance, lead;
-    // Selected battle ownership only; legacy BeginStage retains stock arithmetic.
-    bool ownedArithmetic;
     bool fold; // Ordered solver only: reuse decisions within the read-only prediction.
-    // Internal Replay owner continuation only. Predict stages never grant virtual execution.
-    bool ownerCapabilities;
-    // Borrowed only by a synchronous Replay continuation; never set on Predict stages.
-    U* replayNativeCallbacks;
 };
 // Callback seam provided by the solver: runs the untouched original contact callback
 // (S vt+0x44 with argument R) and returns false when it faulted.
 using Original = bool (*)(void* context, void* s, void* r);
 
-void Start(U image_delta, U mode);   // resets counters; mode is ModeShadow or ModeWorkers
-U CurrentMode();
+void Start(U image_delta, U mode);
 // Owner, before the callback pass. False: plans are not used this stage (every contact
 // then runs the original callback); also refuses a manager that fails the identity pins.
 bool BeginStage(Stage& stage, void* model);
-// Selected battle owner seam. No legacy identity/mode refusal changes its numeric backend.
-// Predict and OwnedShapeThreshold require canonical 0x027F/0x1F80 controls; Replay owns
-// narrow native capabilities and reestablishes those controls after each call.
-bool BeginOwnedStage(Stage& stage, void* model);
-// 0x81A670's shaped-radius decision with fixed owned atan/full-turn conversion. False only
-// when neither shape exists, leaving threshold untouched. Caller owns shape-table lifetime.
-bool OwnedShapeThreshold(U image_delta, float& threshold, U shapeR, U shapeS,
-    float dx, float dz, float rr, float rs, U headingR, U headingS) noexcept;
-// Owner, after the callback pass (checks the runtime words, publishes timers and the maximum).
+// Owner, after the callback pass (checks the runtime words and records the maximum).
 void EndStage(Stage& stage, U contacts);
 // Pure; any thread with the owner's MXCSR/x87 control word installed. Never faults out.
 // During redistribution, deferFrames returns KindDeferred without following either LAND
@@ -111,11 +94,7 @@ void CountPlan(const Plan& plan);   // owner-side census of one plan
 // wallUs: dispatch start through the last plan chunk (not a longer redistribution tail).
 // threadUs: summed plan chunk QPC occupancy, not CPU time. Both include deferred owner work.
 void AddPlanTime(U wallUs, U threadUs);
-// Owner, in contact order. False on a fault, invalid live model/manager prerequisite or serial
-// contract violation. Selected stale/unsupported plans use the same owned arithmetic and explicit
-// ordered native capabilities; Replay uses Original only for a genuine foreign S+44/R+40 virtual.
-// No invalid stage or unsupported numeric plan selects the old whole contact body.
-bool Shadow(const Stage& stage, const Plan& plan, U index, void* r, void* s, Original original, void* context);
+// Owner, in contact order. Refuse invalid live bindings and serials before any effects.
 // Counts actual native entries (including tracker appends and high-serial allocation
 // authentication), not port effects or proven stub results. Initialized even on refusal.
 bool Replay(const Stage& stage, const Plan& plan, void* r, void* s, Original original, void* context,

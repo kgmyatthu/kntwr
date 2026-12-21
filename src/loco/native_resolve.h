@@ -2,38 +2,16 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define KNTWR_RESOLVE_WORD_LABELS \
-    "version", "enabled", "calls", "compared", "mismatches", "faults", "reentry", "shadow_us", \
-    "dx", "dz", "flag_13c", "flag_174", "flag_175", "flag_176", "flag_199", "flag_1a8", \
-    "return", "first_entity", "first_call", "first_field", "first_expected", "first_actual", \
-    "first_candidate", "first_pass", "target0", "target0_calls", "target1", "target1_calls", \
-    "target2", "target2_calls", "other_target_calls", "inout"
-
-// Separate append-only status tail: do not enlarge the existing 32-word block.
-#define KNTWR_RESOLVE_FRAME_LABELS \
-    "owner_handoffs", "nested_calls", "max_depth", "overlapping_thread_calls"
-
 #ifdef __cplusplus
 #include <vector>
 #include "native_sweep.h"
 namespace kntwr_resolve {
+#ifdef KNTWR_LOCO_ORACLE
 struct Agent;
 struct Scratch;
+#endif
 struct Aabb { float min_x, min_z, max_x, max_z; };
-struct Binding { uint32_t image_delta, generation; bool enabled; };
-enum Word : uint32_t {
-    Version, Enabled, Calls, Compared, Mismatches, Faults, Reentry, ShadowUs,
-    MismatchDx, MismatchDz, Mismatch13C, Mismatch174, Mismatch175, Mismatch176,
-    Mismatch199, Mismatch1A8, MismatchReturn, FirstEntity, FirstCall, FirstField,
-    FirstExpected, FirstActual, FirstCandidate, FirstPass,
-    Target0, Target0Calls, Target1, Target1Calls, Target2, Target2Calls,
-    OtherTargetCalls, MismatchInout, WordCount
-};
-enum FrameWord : uint32_t {
-    OwnerHandoffs, NestedCalls, MaxDepth, OverlappingThreadCalls, FrameWordCount
-};
-// Arithmetic and flag updates use this owned snapshot. Shadow predicates remain
-// owner-thread calls; workers admit only the recovered read-only closures.
+// Workers admit only recovered read-only closures.
 struct AgentView {
     uint32_t entity, owner, state18, flags110, transform160, flag188, context1f0;
     float x, y, z, radius, dx, dy, dz, transformed_x, transformed_z;
@@ -43,12 +21,10 @@ struct AgentView {
     uint8_t inout, result, agent_predicate;
     bool has_shape;
     float shape_radii[256];
-    // Worker-only borrowed table: shape construction is stable while the owner
-    // is blocked. Shadow Capture keeps the owned array for later comparison.
+    // Shape construction remains stable while the owner is blocked.
     const float* live_shape_radii = nullptr;
-    uint32_t candidate_index, pass;
+    uint32_t pass;
     int32_t angle_limit;
-    uint32_t output_candidate[10], output_pass[10]; // last value-changing step; ~0 if unchanged
 };
 struct Point { float x, z; };
 struct Segment { Point a, b; };
@@ -89,11 +65,13 @@ struct Candidates {
     std::vector<PolygonPoint> polygon_points;
     uint32_t edge_cycles = 0, polygon_cycles = 0;
 };
+#ifdef KNTWR_LOCO_ORACLE
 // Snapshot preserves native sweep order, duplicates, and ring boundaries.
-void Capture(Agent* agent, Scratch* scratch, AgentView& view, Candidates& candidates);
+void Capture(Agent* agent, Scratch* scratch, AgentView& view, Candidates& candidates, uint32_t image_delta);
 // Mutates only the private view. Native predicates run on the owner thread;
 // the return byte is also in view.result, not committed to agent+B6.
 uint8_t Run(AgentView& view, const Candidates& candidates, const Aabb& box);
+#endif
 // Immutable geometry for every ring, capsule and wall reachable from one prepared
 // sweep scene. Built by the owner and shared read-only by all worker contexts.
 struct WorkerCatalog {
@@ -113,9 +91,6 @@ struct WorkerContext {
     kntwr_sweep::FpState fp;
     uint32_t build = 0;
     bool fp_managed = false;
-    // Override reentry must not overwrite the outer owned view/selected lists.
-    bool owned_active = false;
-    uint64_t owned_mutation_epoch = 0; // actual opaque invocations only
     // Off by default: 0x80E9D0 reads the +0x170 transform parent outside the copy.
     bool allow_foreign_transform = false;
     WorkerCandidates selected;
@@ -131,33 +106,11 @@ enum : uint32_t { CatalogStorageWordCount = 10 };
 void SampleCatalogStorage(const WorkerCatalog&, uint32_t out[CatalogStorageWordCount]);
 size_t HeapBytes(const WorkerCatalog&);
 size_t HeapBytes(const WorkerContext&);
-// Ordered-owner witness for discarding only an unpublished frontier suffix.
-// Advances immediately before actual opaque resolver callbacks.
-uint64_t OwnedMutationEpoch(const WorkerContext&) noexcept;
-// Compact owner continuation over the one shared catalog and borrowed sweep
-// outputs. Authenticated responses stay compact; overrides run on the owner with
-// native arguments and synchronized fields. Saves caller FP, uses 027F/1F80, and
-// restores canonical controls after untrusted native callbacks. No receiver copy/allocation.
-// Raw mover inputs stay within the base layout. Extended flags/transform and the
-// shape table are touched only at their reached native response/radius branches.
-bool ResolveOwned(WorkerContext&, void* agent, uint32_t identity,
-    const kntwr_sweep::Work&, const Aabb&, uint8_t& result);
 // agent is the >=0x680-byte participant copy; originalIdentity is only recorded.
 // nativeScratch is three pointers to the cloned R0/R1/R2 headers (read only).
 // False leaves agent unchanged (unsupported); real faults propagate. On success writes D4/DC,
 // 13C/174/175/176/199/1A8, and sets B6=1 only when the original would return 1.
 bool WorkerResolve(WorkerContext&, void* agent, uint32_t originalIdentity,
     void* nativeScratch, const Aabb&, uint8_t& result);
-bool Start(const Binding& binding);
-void Stop();
-void Sample(uint32_t words[WordCount]);
-void SampleFrames(uint32_t words[FrameWordCount]);
-void ShadowBefore(Agent* agent, Scratch* scratch, const Aabb* box);
-void ShadowAfter(uint8_t originalReturn);
-// Capture byte[original entry ESP+4] before the exit thunk reuses the stack.
-void ObserveOriginalInout(uint8_t originalInout);
-void Abandon();
-static_assert(WordCount == 32, "resolve diagnostics are append-only");
-static_assert(FrameWordCount == 4, "resolve frame diagnostics are append-only");
 }
 #endif

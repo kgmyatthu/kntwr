@@ -2,20 +2,15 @@
 #include <cstdint>
 
 namespace kntwr_move_guard {
-// A control-flow observation, never a lease or permission to dispatch.
 enum class Reason : uint32_t {
-    LocalQuiet, Unreadable, ForeignEntry, ForeignSlot, UnknownKind, Type6,
-    Inactive, AgentActive, EffectsActive, ForeignAttachment, MissingUnit,
+    LocalQuiet, Unreadable, ForeignEntry, ForeignSlot, UnknownKind,
+    Inactive, AgentActive, EffectsActive, ForeignAttachment,
     WrongNode, WrongRoute, Phase, Driver, Watcher, Order, ChangedOrder,
     LabelsChanged, Reset, TerrainUnknown, TerrainBlocked, Gather, Unlink,
     Controller, Singleton, ColdStats, ColdClasses, BonusRow, TimerDue,
     UnresolvedCommand, UnresolvedQueue, Count
 };
 enum Flag : uint32_t {
-    DirectEntry = 1u << 0, MoveNode = 1u << 1, Route4 = 1u << 2, Route5 = 1u << 3,
-    ZeroDirect = 1u << 4, ZeroWatcher = 1u << 5, NonzeroPhase = 1u << 6,
-    Commit = 1u << 7, HasTimer = 1u << 8, CommandReached = 1u << 9,
-    QueueReached = 1u << 10, CommitFrame = 1u << 11, FinalizerFrame = 1u << 12,
     NativeStep = 1u << 13, IdleDraw = 1u << 14,
     DriverOwner = 1u << 15, DriverFrame = 1u << 16, DriverSecondary = 1u << 17,
     DeferSubjects = 1u << 18, DeferRequest = 1u << 19,
@@ -26,7 +21,7 @@ enum Flag : uint32_t {
     RebuildIdle = 1u << 30
 };
 struct Result { Reason reason; uint32_t flags, timer; };
-// Same SplitMix64 finalizer as brain workers, keyed by identity, not position.
+// Stream keyed by identity, not position.
 inline uint32_t IdleSeed(uint32_t seed, uint32_t tick, uint32_t serial) noexcept {
     uint64_t z = (uint64_t(seed) << 32 | tick) + uint64_t(serial) * 0x9e3779b97f4a7c15ull;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -35,14 +30,12 @@ inline uint32_t IdleSeed(uint32_t seed, uint32_t tick, uint32_t serial) noexcept
     return uint32_t(z) ^ uint32_t(z >> 32);
 }
 inline uint32_t NextSeed(uint32_t seed) noexcept { return seed * 0x343fdu + 0x269ec3u; }
-// Owner only. Caller supplies the authenticated, resident image's relocation delta.
-Result Classify(uint32_t actor, uint32_t imageDelta) noexcept;
 // Private to one read-only classification chunk. Never carried across stock calls.
 struct Stage {
     uint32_t table, unit, root, model, mode;
     float now;
     bool singletons, queueKind, first, commandChecked, queueChecked;
-    bool noLeaves, leaf, commandLeaf, noCompact, queueNative;
+    bool leaf, commandLeaf, queueNative;
     bool acquired, clearsHolder, clearsTerrain, submitting, installingAttack, stoppingAttack, deferRider;
     uint32_t refusal;
 };

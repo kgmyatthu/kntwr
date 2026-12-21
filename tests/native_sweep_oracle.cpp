@@ -10,15 +10,14 @@ using namespace kntwr_sweep;
 namespace {
 U Addr(const void* p) { return static_cast<U>(reinterpret_cast<uintptr_t>(p)); }
 U predicateCalls;
-U predicateKinds[8];
-uint8_t __fastcall Active(void* self,void*) { ++predicateCalls; ++predicateKinds[0]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall AlternateActive(void* self,void*) { ++predicateCalls; ++predicateKinds[1]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall Blocking(void* self,void*) { ++predicateCalls; ++predicateKinds[2]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall AlternateBlocking(void* self,void*) { ++predicateCalls; ++predicateKinds[3]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall PayloadActive(void* self,void*) { ++predicateCalls; ++predicateKinds[4]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall AlternatePayloadActive(void* self,void*) { ++predicateCalls; ++predicateKinds[5]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall OtherActive(void* self,void*) { ++predicateCalls; ++predicateKinds[6]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
-uint8_t __fastcall AlternateOtherActive(void* self,void*) { ++predicateCalls; ++predicateKinds[7]; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall Active(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall AlternateActive(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall Blocking(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall AlternateBlocking(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall PayloadActive(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall AlternatePayloadActive(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall OtherActive(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
+uint8_t __fastcall AlternateOtherActive(void* self,void*) { ++predicateCalls; return static_cast<uint8_t>(static_cast<U*>(self)[1]); }
 struct Owner {
     U words[24] = {};
     U address() const { return Addr(this); }
@@ -275,51 +274,7 @@ int main() {
     Run(s,a,box,31,*other); Run(s,a,box,31,*w);
     for(U i=0;i<3;++i) Check(w->output[i]==other->output[i],"private scratch independence");
     CheckClean(*w); CheckClean(*other);
-    // Nonzero relocation delta ensures telemetry normalizes the loaded target,
-    // never the vtable/slot/receiver address; the indirect call must remain raw.
-    constexpr U histogramDelta=0x170000;
-    memset(predicateKinds,0,sizeof(predicateKinds));
-    Check(Start({histogramDelta,72,true}),"shadow activation");
-    U agent[24]={},context[3]={0,0,Addr(f.model)},headers[3][5]={},outputs[3][16]={},scratch[3];
-    agent[0x28/4]=Addr(context); float extent=1; memcpy(&agent[0x54/4],&extent,4);
-    for(U i=0;i<3;++i) {
-        scratch[i]=Addr(headers[i]); headers[i][i?2:3]=1; headers[i][i?3:4]=Addr(outputs[i]); outputs[i][0]=0xB000+i;
-    }
-    ShadowBefore(reinterpret_cast<Agent*>(agent),reinterpret_cast<Scratch*>(scratch),&box,0x10);
-    for(U i=1;i<=3;++i) outputs[2][i]=0x12345678; headers[2][2]=4;
-    ShadowAfter(); U status[32]; Sample(status);
-    Check(status[3]==1 && status[4]==1 && !status[5] && !status[6] && !status[7] && !status[8],"shadow compares only appended ranges");
-    ShadowBefore(reinterpret_cast<Agent*>(agent),reinterpret_cast<Scratch*>(scratch),&box,0x10);
-    outputs[2][4]=0xDEADBEEF; outputs[2][5]=outputs[2][6]=0x12345678; headers[2][2]=7;
-    ShadowAfter(); Sample(status);
-    Check(status[7]==1 && status[9]==Addr(agent) && status[10]==2 && status[11]==2 && status[12]==0 && status[13]==0xDEADBEEF && status[14]==0x12345678,"first mismatch identity order and detail");
-    Check(status[0]==2 && status[2]==0,"version two and no graph coverage for grid-only calls");
-    agent[0x10/4]=f.graphOwners[0].address();
-    ShadowBefore(reinterpret_cast<Agent*>(agent),reinterpret_cast<Scratch*>(scratch),&box,8);
-    U out=1;
-    for(U i:{0u,1u,3u,4u}) outputs[0][out++]=f.graphOwners[i].address();
-    headers[0][3]=out;
-    ShadowAfter(); Sample(status);
-    Check(status[2]==1 && status[4]==3 && !status[5] && !status[8],"graph phase counted only after successful comparison");
-    agent[0x10/4]=0;
-    ShadowBefore(reinterpret_cast<Agent*>(agent),reinterpret_cast<Scratch*>(scratch),&box,8);
-    ShadowAfter();
-    agent[0x10/4]=f.graphOwners[0].address();
-    ShadowBefore(reinterpret_cast<Agent*>(agent),reinterpret_cast<Scratch*>(scratch),&box,0);
-    ShadowAfter(); Sample(status);
-    Check(status[2]==1 && status[4]==5,"graph coverage requires both mode8 and nonnull current owner");
-    const U expectedTargets[8]={
-        Addr(reinterpret_cast<void*>(&Active)),Addr(reinterpret_cast<void*>(&AlternateActive)),
-        Addr(reinterpret_cast<void*>(&Blocking)),Addr(reinterpret_cast<void*>(&AlternateBlocking)),
-        Addr(reinterpret_cast<void*>(&PayloadActive)),Addr(reinterpret_cast<void*>(&AlternatePayloadActive)),
-        Addr(reinterpret_cast<void*>(&OtherActive)),Addr(reinterpret_cast<void*>(&AlternateOtherActive))};
-    for(U i=0;i<8;++i) {
-        Check(status[16+2*i]==expectedTargets[i]-histogramDelta,"kind-specific histogram records the normalized code target loaded from the slot");
-        Check(status[17+2*i]==predicateKinds[i] && predicateKinds[i]!=0,"kind-specific histogram count equals executed synthetic predicate calls");
-    }
-    Stop(); Start({0,73,false}); Sample(status);
-    for(U value:status) Check(value==0,"disabled shadow telemetry zero");
     CheckSceneBudget();
-    Stop(); printf("native sweep synthetic fixtures: %u failures\n",failures);
+    printf("native sweep synthetic fixtures: %u failures\n",failures);
     return failures ? 1:0;
 }

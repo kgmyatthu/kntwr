@@ -91,9 +91,11 @@ struct OwnerState {
 struct Item { U child, backend, rows, size; };
 struct World {
     OwnerState state;
-    U slots[Max+2], count, spare;
-    Item item[Max+3];
-} w;
+    U* slots;
+    U storage[Max+2], count, spare;
+    Item item[Max+7];
+};
+alignas(4096) World w; // The compact oracle can protect the owner page without trapping unrelated globals.
 U Owner() { return Addr(w.state.owner); }
 U Count() { return Word(Owner(),0x28); }
 struct Event { U kind, id, count, value; };
@@ -215,7 +217,17 @@ void __fastcall ArmListener(U self, U, U timeBits) {
     Global(0x1832e94) = Addr(&listeners); Global(0x1832e90) = 1;
 }
 
-enum Pattern { None, Front, Last, Cluster, Scattered, All, FloatEdges, Mixed, Unsupported, Listening, Invalidated };
+void __fastcall ExtendLifetime(U self, U, U timeBits) {
+    Global(0x1426ff4) = originalUpdate;
+    const U child = Word(self,8);
+    Check(child == w.slots[0] && timeBits == Now, "live backend receiver and time");
+    for (U i = 0; i < Count(); ++i) output->observed[i] = Id(w.slots[i]);
+    Record(Observer,Id(child),timeBits);
+    Word(child,0x70) = 0x40000000;
+    reinterpret_cast<Method>(originalUpdate)(self,timeBits);
+}
+enum Pattern { None, Front, Last, Cluster, Scattered, Alternating, All, FloatEdges, Mixed, Unsupported,
+               Listening, Invalidated, Extended };
 U Alloc(U size) {
     U p = reinterpret_cast<U (__cdecl*)(U)>(At(0x10d3140))(size);
     Check(p && *reinterpret_cast<B*>(At(0x165f508) + (p >> 12)) == 3, "native provider-3 allocation");
@@ -255,6 +267,7 @@ U Make(bool dead, bool mixed = false, bool unsupported = false) {
 }
 void Setup(U n, Pattern pattern) {
     std::memset(&w,0,sizeof w);
+    w.slots = w.storage;
     std::fill_n(w.slots,Max+2,Canary);
     Global(0x1832e90) = Global(0x1832e94) = 0;
     Global(0x14692ec) = 0x12345678; Global(0x1837508) = 9;
@@ -267,7 +280,7 @@ void Setup(U n, Pattern pattern) {
     s.renderer[0] = At(0x1426570); s.renderer[0x250/4] = s.renderer[0x258/4] = 1;
     s.renderer[0x254/4] = Addr(&s.renderSlot);
     for (U i = 0; i < n; ++i) {
-        bool dead = pattern == All || (pattern == Last && i+1 == n) ||
+        bool dead = pattern == All || (pattern == Alternating && !(i&1)) || (pattern == Last && i+1 == n) ||
                     (pattern == Cluster && i >= n/4 && i < n/2) || (pattern == Scattered && !(i&3)) ||
                     ((pattern == Front || pattern >= FloatEdges) && i == 0);
         U p = Make(dead, pattern == Mixed && i+1 == n, pattern == Unsupported && i+1 == n);
@@ -280,6 +293,9 @@ void Setup(U n, Pattern pattern) {
         Append(p);
     }
     s.secondary[0] = Make(true); s.secondary[1] = Make(false);
+    if (pattern == Extended) {
+        originalUpdate = Global(0x1426ff4); Global(0x1426ff4) = Addr(&ExtendLifetime);
+    }
     if (pattern == Listening || pattern == Invalidated) {
         w.spare = Make(false);
         if (pattern == Invalidated) {
@@ -306,6 +322,7 @@ __declspec(naked) void __cdecl Invoke(U, U) {
         mov esi,22222222h
         mov edi,33333333h
         mov ebp,44444444h
+        mov edx,55555555h
         mov esp0,esp
         cld
         push 3f800000h
@@ -358,6 +375,10 @@ void Run(Result& r, U entry, U n, Pattern pattern) {
         Check(r.notifications == 1 && Count() == n && w.slots[n-1] == w.spare, "observer append visited");
         for (U i = 0; i+1 < n; ++i) Check(r.observed[i] == i+2, "observer sees published survivor order");
     }
+    if (pattern == Extended) {
+        Check(Count() == n && Word(w.slots[0],0x70) == 0x40000000, "backend changed survival before COMISS");
+        for (U i = 0; i < n; ++i) Check(r.observed[i] == i+1, "update sees unmodified array");
+    }
     if (pattern == Mixed) Check(!w.state.group[8], "mixed schedule unregistered");
     if (pattern == FloatEdges) Check(Count() == n-2 && r.slots[0] == 3 && r.slots[1] == 4, "ordered NaN and equality");
     if (tracing) {
@@ -374,6 +395,7 @@ void Run(Result& r, U entry, U n, Pattern pattern) {
     Cleanup();
 }
 constexpr U Start = 0x124b1e0, Window = 0x124b232, Shift = 0x124b241, End = 0x124b264;
+constexpr U DrawStart = 0x11f4400, DrawSite = 0x11f4420, UpdateSite = 0x124b200, DrawCopy = 512;
 constexpr U WindowSize = End-Window, Cutoff = 1024;
 B* original;
 void Branch(B* site, B opcode, U target) {
@@ -399,6 +421,8 @@ void CopyReference() {
     Branch(call,0xe8,At(0x124a5c0));
     std::memcpy(original+256,reinterpret_cast<void*>(At(Window)),WindowSize);
     original[256+WindowSize] = 0xc3;
+    // Both loops and all branches of 11F4400 are self-contained.
+    std::memcpy(original+DrawCopy,reinterpret_cast<void*>(At(DrawStart)),0x7f);
 }
 void SealReference(U gate) {
     // A parked instruction pointer already followed the production branch.
@@ -412,7 +436,9 @@ void SealReference(U gate) {
           FlushInstructionCache(GetCurrentProcess(),original,4096),"seal reference and parked entry");
 }
 bool Restored() {
-    return !std::memcmp(original+256,reinterpret_cast<void*>(At(Window)),WindowSize);
+    return !std::memcmp(original+256,reinterpret_cast<void*>(At(Window)),WindowSize) &&
+           !std::memcmp(original+(UpdateSite-Start),reinterpret_cast<void*>(At(UpdateSite)),8) &&
+           !std::memcmp(original+DrawCopy+(DrawSite-DrawStart),reinterpret_cast<void*>(At(DrawSite)),5);
 }
 
 struct alignas(16) Capture {
@@ -478,14 +504,16 @@ void Progress(Status before, U uses, uint64_t words, U refusals = 0) {
     before[erase::ShiftedWordsHi] += U(words >> 32);
     Check(ReadStatus() == before,"attempt/use/refusal, word sum, installed state or last refusal");
 }
-void Fragment(U entry, U n, U index, bool alias = false) {
+enum Storage { Regular, Alias, BadCapacity, OtherOwner };
+void Fragment(U entry, U n, U index, Storage kind = Regular) {
     const auto before = ReadStatus();
     // For the refusal case the array overlaps the end of the owner, but
     // leaves +28/+2C intact, so the true stock loop is still well-defined.
     std::vector<U> buffer(n+48,Canary);
     U* owner = buffer.data()+4;
-    U* list = owner + (alias ? 12 : 33);
-    owner[0x24/4] = owner[0x28/4] = n; owner[0x2c/4] = Addr(list);
+    U* list = owner + (kind == Alias ? 12 : 33);
+    owner[0] = At(kind == OtherOwner ? 0x1426f18 : 0x1426eac);
+    owner[0x24/4] = n-(kind == BadCapacity); owner[0x28/4] = n; owner[0x2c/4] = Addr(list);
     for (U i = 0; i < n; ++i) list[i] = 0x30800000 + 0x84*i;
     const auto initial = buffer;
     const U removed = list[index], tail = n-1-index;
@@ -505,7 +533,7 @@ void Fragment(U entry, U n, U index, bool alias = false) {
                    "all backing bytes, continuation GPRs or flags");
     }
     const bool large = before[erase::Installed] && tail >= Cutoff;
-    Progress(before,large && !alias,large && !alias ? tail : 0,large && alias);
+    Progress(before,large && kind == Regular,large && kind == Regular ? tail : 0,large && kind != Regular);
 }
 void Windows(U entry, bool edges) {
     // RET at the observation boundary, after all 50 original bytes and
@@ -517,7 +545,8 @@ void Windows(U entry, bool edges) {
         Fragment(entry,Cutoff+4,4); // 1023
         Fragment(entry,Cutoff+5,4); // 1024
         Fragment(entry,Cutoff+6,4); // 1025
-        Fragment(entry,12,2,true); Fragment(entry,2048,2,true);
+        Fragment(entry,12,2,Alias); Fragment(entry,2048,2,Alias);
+        Fragment(entry,2048,2,BadCapacity); Fragment(entry,2048,2,OtherOwner);
     }
     Fragment(entry,16384,3);
     ChangeByte(At(End),0x6a);
@@ -540,12 +569,12 @@ void Compare(U n, Pattern pattern) {
     Progress(before,uses,words);
 }
 void Whole() {
-    const char* names[] = {"none","front","last","cluster","scattered","all","equality-NaN",
-                           "mixed","unsupported-tail","observer","observer-during-update"};
+    const char* names[] = {"none","front","last","cluster","scattered","alternating","all","equality-NaN",
+                           "mixed","unsupported-tail","observer","observer-during-update","extended-during-update"};
     for (bool trace : {false,true}) {
         Probes(trace);
         scenario = "empty primary"; Compare(0,None);
-        for (U i = None; i <= Invalidated; ++i) {
+        for (U i = None; i <= Extended; ++i) {
             scenario = names[i];
             Compare(16,Pattern(i));
             Compare(1400,Pattern(i));
@@ -553,12 +582,120 @@ void Whole() {
     }
     Probes(false);
 }
+constexpr U CallbackFault = 0xe0566666;
+U faultIp;
+int Fault(EXCEPTION_POINTERS* e) {
+    const auto r = e->ExceptionRecord;
+    if (r->ExceptionCode != CallbackFault && r->ExceptionCode != EXCEPTION_FLT_INVALID_OPERATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    faultIp = Addr(r->ExceptionAddress);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+U InvokeChecked(U entry, U owner) {
+    __try { Invoke(entry,owner); }
+    __except (Fault(GetExceptionInformation())) { return GetExceptionCode(); }
+    return 0;
+}
+
+struct DrawState {
+    U owner[0x78/4], slots[6], child[6][8], backend[6][2], table[2][10];
+    U events[16], n, fault, error, flags, eax, ecx, mxcsr;
+} draw;
+bool throwOnVisit;
+void __fastcall DrawActive(U self) {
+    draw.events[draw.n++] = 0x100 + Word(self,4);
+    SetLastError(0x77000000 + Word(self,4));
+}
+B __fastcall Predicate(U self) {
+    const U id = Word(self,4);
+    draw.events[draw.n++] = id;
+    if (id == 1) {
+        Check(draw.owner[10] == 4 && draw.slots[1] == Addr(draw.child[1]), "predicate sees live ordered array");
+        // +20 is dispatched via a fresh backend read. An appended child
+        // and a changed predicate on the next child must both be observed.
+        draw.child[1][7] = Addr(draw.backend[4]);
+        draw.backend[2][0] = Addr(draw.table[1]);
+        draw.owner[10] = 5;
+    }
+    if (id == 2 && throwOnVisit) RaiseException(CallbackFault,0,0,nullptr);
+    return id != 2;
+}
+void DrawRun(U code) {
+    draw = {};
+    draw.owner[10] = 4; draw.owner[11] = Addr(draw.slots);
+    draw.owner[14] = 1; draw.owner[15] = Addr(draw.slots+5);
+    draw.table[0][6] = At(0x462cb0);
+    draw.table[1][6] = Addr(&Predicate);
+    draw.table[0][8] = draw.table[1][8] = Addr(&DrawActive);
+    for (U i = 0; i < 6; ++i) {
+        draw.slots[i] = Addr(draw.child[i]);
+        draw.child[i][7] = Addr(draw.backend[i]);
+        draw.backend[i][0] = Addr(draw.table[i == 1 || i >= 4]);
+        draw.backend[i][1] = i;
+    }
+    _mm_setcsr(0x1f80); SetLastError(0x1234abcd);
+    draw.fault = InvokeChecked(code,Addr(draw.owner));
+    draw.error = GetLastError(); draw.mxcsr = _mm_getcsr();
+    if (!draw.fault) {
+        Check(esp0 == esp1 && ebxOut == 0x11111111 && esiOut == 0x22222222 &&
+              ediOut == 0x33333333 && ebpOut == 0x44444444, "draw stack and nonvolatiles");
+        draw.flags = flagsOut & 0xcd5; draw.eax = eaxOut; draw.ecx = ecxOut;
+    }
+}
+void Drawing() {
+    scenario = "live draw predicates";
+    const auto before = ReadStatus();
+    for (bool exception : {false,true}) {
+        throwOnVisit = exception;
+        DrawRun(Addr(original+DrawCopy));
+        const U expected[] = {1,0x104,2,4,0x104,5,0x105};
+        Check(draw.fault == (exception ? CallbackFault : 0) && draw.n == (exception ? 3u : 7u) &&
+              !std::memcmp(draw.events,expected,draw.n*4), "native predicate, redirected draw, append, secondary or throw");
+        const auto saved = draw;
+        DrawRun(At(DrawStart));
+        Check(!std::memcmp(&draw,&saved,sizeof draw), "draw order, callback mutation, exception or return state");
+    }
+    throwOnVisit = false;
+    // Same address, different code: MOV AL,C0; RET instead of XOR AL,AL; RET.
+    ChangeByte(At(0x462cb0),0xb0);
+    DrawRun(Addr(original+DrawCopy));
+    const auto changed = draw;
+    DrawRun(At(DrawStart));
+    ChangeByte(At(0x462cb0),0x32);
+    Check(changed.events[0] == 0x100 && changed.n == 9 && !std::memcmp(&draw,&changed,sizeof draw),
+          "changed predicate body at stock address remains authoritative");
+    Progress(before,0,0);
+}
+
+void UpdateEdges() {
+    scenario = "changed update method";
+    // Change MOV AL,1 to MOV AL,0 at the stock survival return.
+    ChangeByte(At(0x124b1ce),0);
+    for (U entry : {Addr(original),stock}) {
+        Setup(8,None);
+        Invoke(entry,Owner());
+        Check(!Count() && !Word(w.item[9].backend,0x14), "modified survival result applied to both lists");
+        Cleanup();
+    }
+    ChangeByte(At(0x124b1ce),1);
+    scenario = "unmasked invalid COMISS";
+    for (U entry : {Addr(original),stock}) {
+        Setup(8,None);
+        Word(w.slots[1],0x70) = 0x7fc00001;
+        _mm_setcsr(0x1f00);
+        const U code = InvokeChecked(entry,Owner());
+        _mm_setcsr(0x1f80);
+        Check(code == EXCEPTION_FLT_INVALID_OPERATION && faultIp == At(0x124b1b2) && Count() == 8,
+              "native unmasked exception location and pre-publication state");
+        Cleanup();
+    }
+}
 LONGLONG Clock() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 void Bench(U n, U deaths, LONGLONG frequency) {
     scenario = "paired whole loop";
     const auto before = ReadStatus();
     LONGLONG ticks[2]{}; U pairs = 0;
-    const auto deadline = Clock()+frequency/30;
+    const auto deadline = Clock()+frequency/10;
     do {
         for (U side = 0; side < 2; ++side) {
             U active = side ^ (pairs&1);
@@ -585,11 +722,31 @@ void Bench(U n, U deaths, LONGLONG frequency) {
     std::printf("whole n=%u deaths=%u pairs=%u stock_us=%.3f installed_us=%.3f speedup=%.3fx\n",
                 n,deaths,pairs,ticks[0]*us,ticks[1]*us,double(ticks[0])/double(ticks[1]));
 }
+void DrawBench(LONGLONG frequency) {
+    scenario = "paired primary draw loop";
+    Setup(Max,None);
+    LONGLONG ticks[2]{}; U pairs = 0;
+    const auto deadline = Clock()+frequency/10;
+    do {
+        for (U side = 0; side < 2; ++side) {
+            const U active = side ^ (pairs&1);
+            const auto fn = reinterpret_cast<Method>(active ? At(DrawStart) : Addr(original+DrawCopy));
+            const auto start = Clock(); fn(Owner(),Now); ticks[active] += Clock()-start;
+        }
+        ++pairs;
+    } while ((pairs & 1) || Clock() < deadline);
+    Check(Count() == Max && w.slots[Max] == Canary, "timed draw retained array");
+    Cleanup();
+    const double us = 1e6/double(frequency)/pairs;
+    std::printf("draw n=%u pairs=%u stock_us=%.3f installed_us=%.3f speedup=%.3fx\n",
+                Max,pairs,ticks[0]*us,ticks[1]*us,double(ticks[0])/double(ticks[1]));
+}
 void StartGate() {
-    Check(!erase::Install(At(0x400000),extent),"install pinned production gate");
+    Check(!erase::Install(At(0x400000),extent,erase::EnableErase),"install pinned production gate");
     Check(ReadStatus() == Status{1,1,0,0,0,0,0,0},"fresh installation resets counters");
-    Check(*reinterpret_cast<B*>(At(Shift)) == 0xe9 && *reinterpret_cast<B*>(At(Shift+5)) == 0x90,
-          "production gate owns complete instructions");
+    Check(*reinterpret_cast<B*>(At(Shift)) == 0xe9 && *reinterpret_cast<B*>(At(Shift+5)) == 0x90 &&
+          *reinterpret_cast<B*>(At(DrawSite)) == 0xe9 && *reinterpret_cast<B*>(At(UpdateSite)) == 0xe9 &&
+          *reinterpret_cast<B*>(At(UpdateSite+7)) == 0x90, "production gates own complete instructions");
 }
 void StopGate() {
     auto before = ReadStatus();
@@ -597,16 +754,409 @@ void StopGate() {
     before[erase::Installed] = 0;
     Check(ReadStatus() == before,"stop retains totals");
 }
+
+// A guard on slot 1 parks the real gate *after* the first direct leaf.
+// Removing in the exception filter tests the retained continuation without
+// relying on the scheduler to land inside a short loop.
+int StopInside(EXCEPTION_POINTERS* info, U gate, bool restart) {
+    const auto r = info->ExceptionRecord;
+    if (r->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    Check(Addr(r->ExceptionAddress)-gate < 512 && r->NumberParameters >= 2 &&
+          r->ExceptionInformation[1] == Addr(w.slots+1), "second slot reached in retained gate");
+    const DWORD error = GetLastError();
+    StopGate();
+    Check(erase::Install(At(0x400000),extent-1,erase::EnableErase) == ERROR_INVALID_PARAMETER,
+          "parked gate forbids retargeting image extent");
+    if (restart) StartGate();
+    SetLastError(error);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void ParkedLoops() {
+    scenario = "stop during direct leaf run";
+    SYSTEM_INFO info{}; GetSystemInfo(&info);
+    const U page = info.dwPageSize;
+    auto pages = static_cast<B*>(VirtualAlloc(nullptr,page*2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    Check(pages != nullptr,"guarded vector allocation");
+    for (U site : {DrawSite,UpdateSite}) for (bool restart : {false,true}) {
+        const bool update = site == UpdateSite;
+        Setup(6,Last);
+        U* split = reinterpret_cast<U*>(pages+page)-1;
+        std::copy_n(w.slots,6,split);
+        w.slots = split; Word(Owner(),0x2c) = Addr(split);
+        const U gate = At(site+5)+Word(At(site+1));
+        DWORD old;
+        Check(VirtualProtect(pages+page,page,PAGE_READWRITE|PAGE_GUARD,&old) != 0,"arm second slot");
+        __try {
+            Invoke(update ? stock : At(DrawStart),Owner());
+        } __except (StopInside(GetExceptionInformation(),gate,restart)) {
+            Check(false,"unexpected guard handler exit");
+        }
+        Check(ReadStatus()[erase::Installed] == U(restart) && Count() == (update ? 5u : 6u) &&
+              esp0 == esp1 && Word(Owner(),0x54) == (update ? 31u : 0u), "parked run finishes on native continuation");
+        for (U i = 0; i < Count(); ++i) Check(split[i] == w.item[i].child,"parked run preserves child order");
+        Cleanup();
+        if (!restart) StartGate();
+    }
+    VirtualFree(pages,0,MEM_RELEASE);
+}
+
+constexpr auto TraceVariable = L"KNTWR_EFFECT_ELIGIBILITY_TRACE";
+auto& stats = erase::kntwr_effect_eligibility_snapshot;
+U manager[0xd0/4], row, dispatch;
+__declspec(naked) void ManagerInvocation() {
+    // Enter the actual manager virtual CALL and its stock one-owner epilogue.
+    __asm {
+        push 0
+        push 0
+        call dispatchRow
+        ret 4
+    dispatchRow:
+        push edi
+        push esi
+        push ebx
+        mov edi,offset manager
+        mov esi,offset row
+        push dword ptr [esp+28]
+        mov eax,[ecx]
+        jmp dword ptr [dispatch]
+    }
+}
+void Born() {
+    static U scene[0x3bc/4], graphics[0x69d34/4], effectTemplate[0x564/4], passes[4][0x80/4], passSlots[4][16];
+    Global(0x182eb14)=Addr(graphics);
+    std::memset(scene,0,sizeof scene);
+    std::memset(effectTemplate,0,sizeof effectTemplate);
+    std::memset(passes,0,sizeof passes);
+    effectTemplate[0]=At(0x1422250);
+    effectTemplate[0xd4/4]=2;
+    scene[0x3a8/4]=scene[0x3ac/4]=Addr(passes);
+    const U fields[]={0x3b0,0x3b4,0x3b8,0x384}, tables[]={0x1412ebc,0x142cdfc,0x142cdfc,0x140b38c};
+    for (U i=0;i<4;++i) {
+        scene[fields[i]/4]=Addr(passes[i]);
+        passes[i][0]=At(tables[i]);
+        passes[i][0x14/4]=16;
+        passes[i][0x1c/4]=Addr(passSlots[i]);
+    }
+    // Install the same post-construction vectors and renderer as Setup.
+    U fieldsAfter[16];
+    std::memcpy(fieldsAfter,&Word(Owner(),0x24),sizeof fieldsAfter);
+    using Ctor=U (__thiscall*)(U,U,U,U,U,U);
+    const U m=Addr(w.state.manager);
+    Check(reinterpret_cast<Ctor>(At(0x11dc2a0))(Owner(),Addr(scene),m,m,Addr(effectTemplate),m)==Owner() &&
+          passes[0][0x18/4]==1,"actual owner constructor and draw registration");
+    std::memcpy(&Word(Owner(),0x24),fieldsAfter,sizeof fieldsAfter);
+}
+void DestroyOwner() {
+    // Cleanup has released the children. No fixture-owned arrays may be freed.
+    std::memset(&Word(Owner(),0x24),0,0x40);
+    reinterpret_cast<void(__thiscall*)(U)>(At(0x11e6680))(Owner());
+}
+U rawCalls;
+void __fastcall Raw(U,U,U view,U child) {
+    Check(view==Owner()+4 && Id(child)==5+rawCalls && Count()==15-rawCalls &&
+          Id(w.slots[4])==6+rawCalls,"listener sees actual dense order at each notification");
+    ++rawCalls;
+}
+BOOL WINAPI ForwardFree(HANDLE heap,DWORD flags,void* p) { return HeapFree(heap,flags,p); }
+void PrepareManager() {
+    row=Owner();
+    manager[0xc8/4]=1;
+    manager[0xcc/4]=Addr(&row);
+    dispatch=At(0x124ac84);
+}
+void DiagnosticCase(U n, Pattern pattern, bool born=true, bool opaque=false, bool provider=false) {
+    Setup(n,pattern);
+    if (born) Born();
+    U table[]={0,0,0,Addr(&Raw)}, object=Addr(table), list=Addr(&object);
+    if (opaque) {
+        rawCalls=0;
+        Global(0x1832e90)=1;
+        Global(0x1832e94)=Addr(&list);
+    }
+    if (provider) Global(0x13071a8)=Addr(&ForwardFree);
+    PrepareManager();
+    _mm_setcsr(0x1f80);
+    SetLastError(0x12345678);
+    Invoke(Addr(&ManagerInvocation),Owner());
+    Check(GetLastError()==0x12345678 && _mm_getcsr()==0x1f80 && esp0==esp1 &&
+          ebxOut==0x11111111 && esiOut==0x22222222 && ediOut==0x33333333 && ebpOut==0x44444444 &&
+          Word(Owner(),0x54)==31 && (!opaque || rawCalls==4),"diagnostic native state and callbacks");
+    Global(0x13071a8)=Addr(&HeapFree);
+    Cleanup();
+    if (born) DestroyOwner();
+}
+enum NameCase { Fresh, WithListener, Redirected, Queued, ZeroRefs };
+struct NameResult {
+    U slots[18], notifications, mxcsr, error;
+    unsigned short control, status;
+};
+// Run the native descriptor stage only. Cut *after* 11DB9CA releases the
+// temporary, returning through the constructor's own POPs and RET 1C.
+void NativeNames(U (&names)[4]) {
+    constexpr B originalBytes[]={0x8b,0x44,0x24,0x58,0x8b};
+    constexpr B jump[]={0xe9,0x94,0x02,0,0}; // 11DB9CF -> 11DBC68
+    const U cut=At(0x11db9cf);
+    Check(!std::memcmp(reinterpret_cast<void*>(cut),originalBytes,sizeof jump),"descriptor stage boundary");
+    for (U i=0;i<sizeof jump;++i) ChangeByte(cut+i,jump[i]);
+    using Ctor=U (__thiscall*)(U,U,U,U,U,U,U,U);
+    for (U i=0;i<4;++i) {
+        const U p=w.slots[4+i];
+        // Release the fixture's shared handle before constructing a native one.
+        reinterpret_cast<void(__thiscall*)(U)>(At(0x4f55f0))(p+0xc);
+        Check(reinterpret_cast<Ctor>(At(0x11db970))(p,0,0,0,0,0,0,0)==p,"descriptor construction");
+        Word(p)=At(0x1427060);
+        Word(p,4)=At(0x1427084);
+        Call(p,0x14,Owner()+4);
+        const U d=names[i]=Word(p,0x10);
+        Check(d && Word(p,0xc)==At(0x131bb04) && Word(d)==At(0x131bb00) &&
+              Word(d,4)==At(0x14a2f90) && !Word(d,8) && Word(d,0xc)==1 && !Word(d,0x14) &&
+              std::find(names,names+i,d)==names+i,"unique native singleton at constructor return");
+    }
+    for (U i=0;i<sizeof jump;++i) ChangeByte(cut+i,originalBytes[i]);
+}
+NameResult SingletonRun(NameCase which) {
+    scenario="native singleton release";
+    Setup(16,Cluster);
+    Born();
+    Global(0x18427b8)=Addr(GetProcessHeap());
+    Global(0x146d88c)=Global(0x183b9d8)=0x80000000u;
+    reinterpret_cast<Method>(At(0x4f0330))(At(0x183b9c8),At(0x1427270));
+    const U sentinel=reinterpret_cast<U(__cdecl*)()>(At(0x4f5360))();
+    Global(0x14a2f90)=Global(0x14a2f94)=sentinel;
+    U names[4];
+    NativeNames(names);
+    U alternate=sentinel;
+    if (which==Redirected) Word(names[0],4)=Addr(&alternate);
+    if (which==Queued) Word(names[0],0x14)=1;
+    if (which==ZeroRefs) Word(names[0],0xc)=0;
+    U table[]={0,0,0,Addr(&Raw)}, object=Addr(table), list=Addr(&object);
+    rawCalls=0;
+    if (which==WithListener) {
+        Global(0x1832e90)=1;
+        Global(0x1832e94)=Addr(&list);
+    }
+    PrepareManager();
+    NameResult result{};
+    unsigned short control=0x27f, status;
+    __asm fninit
+    __asm fldcw word ptr [control]
+    _mm_setcsr(0x1f80);
+    SetLastError(0x12345678);
+    Invoke(Addr(&ManagerInvocation),Owner());
+    result.error=GetLastError();
+    result.mxcsr=_mm_getcsr();
+    __asm fnstcw word ptr [control]
+    __asm fnstsw word ptr [status]
+    result.control=control;
+    result.status=status;
+    result.notifications=rawCalls;
+    Check(Count()==12 && rawCalls==(which==WithListener ? 4u : 0u) && esp0==esp1 &&
+          ebxOut==0x11111111 && esiOut==0x22222222 && ediOut==0x33333333 && ebpOut==0x44444444 &&
+          Word(Owner(),0x54)==31,"native singleton manager and callback state");
+    for (U i=0;i<18;++i) {
+        result.slots[i]=w.slots[i]==Canary ? Canary : Id(w.slots[i]);
+        Check(result.slots[i]==(i<4 ? i+1 : i<12 ? i+5 : i<16 ? 16 : Canary),
+              "singleton survivor order, stale slots and guard");
+    }
+    const bool detached=which==Redirected || which==Queued || which==ZeroRefs;
+    U node=Global(0x14a2f90);
+    for (U i=4;i>(detached ? 1u : 0u);--i) {
+        Check(node==names[i-1] && !Word(node,0xc) && Word(node,0x14)==1,
+              "last references enqueued in reverse deletion order");
+        node=Word(node,8);
+    }
+    Check(node==sentinel && Global(0x14a2f94)==sentinel,"original queue sentinel retained");
+    if (detached) {
+        const U d=names[0];
+        Check(which==Redirected ? alternate==d && Word(d,8)==sentinel && !Word(d,0xc) :
+              which==Queued ? !Word(d,0xc) && Word(d,0x14)==2 :
+                              Word(d,0xc)==UINT32_MAX && !Word(d,0x14),
+              "refused descriptor still executes native release");
+        reinterpret_cast<void(__cdecl*)(U)>(At(0x453880))(d);
+    }
+    Cleanup();
+    DestroyOwner();
+    reinterpret_cast<void(__thiscall*)(U)>(At(0x4f6000))(At(0x14a2f90));
+    Check(!Global(0x14a2f90) && !Global(0x14a2f94),"native queue and sentinel disposed");
+    reinterpret_cast<void(__cdecl*)()>(At(0x13055b0))();
+    return result;
+}
+void CheckNames(const NameResult& baseline,NameCase which) {
+    const auto observed=SingletonRun(which);
+    Check(!std::memcmp(&baseline,&observed,sizeof observed),"singleton callbacks, slots, FP and LastError");
+}
+void DumpCases(const char* path,const NameResult& baseline) {
+    scenario="eligibility mapped histogram";
+    StartGate();
+    DiagnosticCase(0,None,false);
+    DiagnosticCase(16,None);
+    DiagnosticCase(16,Cluster,false); // retired address is not a fresh birth
+    DiagnosticCase(16,Front);
+    DiagnosticCase(16,Last);
+    DiagnosticCase(16,Cluster);
+    DiagnosticCase(16,All);
+    DiagnosticCase(1400,Cluster);
+    DiagnosticCase(16,Mixed);
+    DiagnosticCase(16,Cluster,true,true);
+    DiagnosticCase(16,Cluster,true,false,true);
+    CheckNames(baseline,Fresh);
+    Check(stats.magic==0x31474545 && stats.version==1 && stats.byte_size==sizeof stats &&
+          !(stats.sequence&1) && stats.enabled==1 && stats.hook_mask==255 && stats.generation &&
+          stats.bin_count==576 && stats.starts==12 && stats.completes==12 && !stats.active &&
+          !stats.partial && !stats.dropped && !stats.unpaired && !stats.ownerOverflow &&
+          !stats.threadOverflow && !stats.fault && stats.ctors==10 && stats.dtors==10 &&
+          stats.unknownBirth==2 && stats.modelOpened==4 && stats.preOpeningWords==1230 &&
+          stats.zeroTailErases==3 && stats.listenerCalls==4,"diagnostic header conservation");
+    auto check = [](const erase::EligibilityBin& b,U count,U erases,U words,U modeled,U covered,U writes) {
+        Check(b.completed_scopes==count && b.actual_erases==erases && b.stock_suffix_words==words &&
+              b.modeled_scopes==modeled && b.modeled_covered_suffix_words==covered &&
+              b.modeled_normalization_writes==writes,"actual erases, second-erase model or barrier");
+    };
+    check(stats.bins[0][0][1][0],1,0,0,0,0,0);
+    check(stats.bins[1][0][0][0],1,0,0,0,0,0);
+    check(stats.bins[1][2][1][0],1,4,38,0,0,0);
+    check(stats.bins[1][1][0][0],2,2,15,0,0,0);
+    check(stats.bins[1][2][0][0],2,8,76,2,54,22);
+    check(stats.bins[1][3][0][0],1,16,120,1,105,15);
+    check(stats.bins[2][5][0][0],1,350,306075,1,305026,1049);
+    check(stats.bins[1][2][0][1],1,2,15,0,0,0);
+    check(stats.bins[1][2][0][2],1,4,38,0,0,0);
+    check(stats.bins[1][2][0][3],1,4,38,0,0,0);
+    if (path) {
+        HANDLE file=CreateFileA(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"exclusive new snapshot output");
+        DWORD bytes=0;
+        const BOOL ok=WriteFile(file,&stats,sizeof stats,&bytes,nullptr);
+        Check(CloseHandle(file) && ok && bytes==sizeof stats,"write native snapshot");
+    }
+    StopGate();
+}
+DWORD WINAPI ForeignDraw(void*) {
+    Call(Owner(),4,0);
+    return 0;
+}
+int DrawAtFirstChild(EXCEPTION_POINTERS* e, bool foreign) {
+    if (e->ExceptionRecord->ExceptionCode!=STATUS_GUARD_PAGE_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    Check(e->ExceptionRecord->ExceptionInformation[1]==Addr(w.slots),"guarded first primary read");
+    if (foreign) {
+        HANDLE worker=CreateThread(nullptr,0,ForeignDraw,nullptr,0,nullptr);
+        Check(worker && WaitForSingleObject(worker,5000)==WAIT_OBJECT_0,"concurrent native draw returned");
+        CloseHandle(worker);
+    } else ForeignDraw(nullptr);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void Overlap(bool foreign) {
+    Setup(16,Cluster);
+    Born();
+    auto* page=static_cast<U*>(VirtualAlloc(nullptr,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    Check(page!=nullptr,"guarded draw vector");
+    std::copy_n(w.slots,18,page);
+    w.slots=page;
+    Word(Owner(),0x2c)=Addr(page);
+    DWORD old;
+    Check(VirtualProtect(page,4096,PAGE_READWRITE|PAGE_GUARD,&old)!=0,"arm nested draw");
+    __try { Invoke(Addr(&ManagerInvocation),Owner()); }
+    __except (DrawAtFirstChild(GetExceptionInformation(),foreign)) { Check(false,"unexpected draw exit"); }
+    Check(Count()==12,"nested draw preserved removals");
+    Cleanup();
+    DestroyOwner();
+    VirtualFree(page,0,MEM_RELEASE);
+}
+U recursion;
+void __fastcall Reenter(U self,U,U time) {
+    if (self==w.item[0].backend) {
+        if (++recursion<11) Call(Owner(),0x18,time);
+        --recursion;
+    }
+    reinterpret_cast<Method>(At(0x44a780))(self,time);
+}
+void Eligibility(const char* path) {
+    Check(SetEnvironmentVariableW(TraceVariable,L"1")!=0,"opt in to passive trace");
+    scenario="eligibility partial installation rollback";
+    const B saved=*reinterpret_cast<B*>(At(0x11b1f50));
+    ChangeByte(At(0x11b1f50),0xcc);
+    Check(erase::Install(At(0x400000),extent,erase::EnableErase)==0x11b1f50 && Restored() &&
+          !std::memcmp(original,reinterpret_cast<void*>(stock),0x124b2c7-Start),
+          "foreign observer window rolls back all primary hooks");
+    ChangeByte(At(0x11b1f50),saved);
+    const auto baseline=SingletonRun(Fresh);
+    const auto notified=SingletonRun(WithListener);
+    DumpCases(path,baseline);
+    StartGate();
+    CheckNames(notified,WithListener);
+    for (auto which : {Redirected,Queued,ZeroRefs}) CheckNames(baseline,which);
+    const auto& rejected=stats.bins[1][2][0][1];
+    const auto& listenerBin=stats.bins[1][2][0][3];
+    Check(rejected.completed_scopes==3 && rejected.actual_erases==12 && rejected.stock_suffix_words==114 &&
+          listenerBin.completed_scopes==1 && listenerBin.actual_erases==4 && listenerBin.stock_suffix_words==38 &&
+          !stats.bins[1][2][0][2].completed_scopes && stats.listenerCalls==4 &&
+          !stats.modelOpened && !stats.fault && !stats.partial,"singleton shape refusals and listener barrier");
+    StopGate();
+    StartGate();
+    Whole();
+    Drawing();
+    UpdateEdges();
+    StopGate();
+    Check(stats.partial && !stats.active,"unwound update not in complete histogram");
+    scenario="permanent barrier after a modeled opening";
+    StartGate();
+    Setup(16,Cluster);
+    Born();
+    U customView[5];
+    std::memcpy(customView,reinterpret_cast<void*>(Word(w.slots[6],0x14)),sizeof customView);
+    Word(w.slots[6],0x14)=Addr(customView);
+    Invoke(Addr(&ManagerInvocation),Owner());
+    const auto& stopped=stats.bins[1][2][0][1];
+    Check(stopped.completed_scopes==1 && stopped.actual_erases==4 && stopped.stock_suffix_words==38 &&
+          stopped.modeled_scopes==1 && stopped.modeled_covered_suffix_words==10 &&
+          stopped.modeled_normalization_writes==11 && stats.preOpeningWords==11,
+          "third erase has an unknown view, so only the second is covered");
+    Cleanup();
+    DestroyOwner();
+    StopGate();
+    scenario="eligibility overlapping access";
+    StartGate();
+    Overlap(false);
+    Overlap(true);
+    const auto& b=stats.bins[1][2][0][4];
+    Check(b.completed_scopes==2 && b.actual_erases==8 && b.stock_suffix_words==76 &&
+          !b.modeled_scopes && !stats.active,"nested and foreign arrival bar both models");
+    Setup(1,None);
+    Global(0x1426ff4)=Addr(&Reenter);
+    Invoke(stock,Owner());
+    Global(0x1426ff4)=At(0x44a780);
+    Check(stats.threadOverflow && stats.dropped && stats.unpaired && stats.partial &&
+          !stats.active && stats.starts==stats.completes+stats.partial+stats.dropped &&
+          stats.completes==2,"bounded nesting refuses incomplete scopes");
+    Cleanup();
+    DiagnosticCase(16,Cluster,false);
+    const auto& refused=stats.bins[1][2][1][7];
+    Check(refused.completed_scopes==1 && refused.actual_erases==4 && refused.stock_suffix_words==38 &&
+          !refused.modeled_scopes,"later complete work remains visible after overflow");
+    StopGate();
+    StartGate();
+    stats.starts=UINT64_MAX;
+    Setup(0,None);
+    Invoke(stock,Owner());
+    Check(stats.starts==UINT64_MAX && stats.enabled==2 && !(stats.sequence&1),"arithmetic overflow latches");
+    Cleanup();
+    StopGate();
+    SetEnvironmentVariableW(TraceVariable,nullptr);
+}
+#include "native_effect_compact_oracle.inl"
 } // namespace
 
 int main(int argc, char** argv) {
-    Check(argc == 2 || (argc == 3 && !std::strcmp(argv[2],"--bench")),
-          "usage: native_effect_erase_oracle <stock Napoleon.exe> [--bench]");
+    const bool dump = argc == 4 && !std::strcmp(argv[2],"--dump-eligibility");
+    Check(argc == 2 || dump || (argc == 3 && !std::strcmp(argv[2],"--bench")),
+          "usage: native_effect_erase_oracle <stock Napoleon.exe> [--bench | --dump-eligibility NEW_PATH]");
+    SetEnvironmentVariableW(TraceVariable,nullptr);
     Map(argv[1]); CopyReference();
-    for (U va : {Window,Shift,End-1}) {
+    for (U va : {Window,Shift,End-1,DrawSite,UpdateSite}) {
         const B old = *reinterpret_cast<B*>(At(va));
         ChangeByte(At(va),0xcc);
-        Check(erase::Install(At(0x400000),extent) == Shift && !ReadStatus()[erase::Installed] &&
+        const U expected = va == DrawSite || va == UpdateSite ? va : Shift;
+        Check(erase::Install(At(0x400000),extent,erase::EnableErase) == expected && !ReadStatus()[erase::Installed] &&
               *reinterpret_cast<B*>(At(va)) == 0xcc,"refuse foreign window without taking ownership");
         ChangeByte(At(va),old);
         Check(Restored(),"failed installation no partial writes");
@@ -616,8 +1166,10 @@ int main(int argc, char** argv) {
     SealReference(parked);
     scenario = "installed publication"; Windows(At(Window),true);
     Whole();
+    Drawing(); UpdateEdges(); ParkedLoops();
     if (argc == 3) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+        DrawBench(f.QuadPart);
         for (U n : {1024u,8192u,16384u}) for (U deaths : {0u,1u,128u}) Bench(n,deaths,f.QuadPart);
     }
     scenario = "foreign replacement at shutdown";
@@ -635,8 +1187,10 @@ int main(int argc, char** argv) {
     Windows(At(Window),false); Windows(Addr(original+320),false);
     scenario = "restarted";
     StartGate(); Windows(At(Window),true); StopGate();
+    Eligibility(dump ? argv[3] : nullptr);
+    compact_test::RunAll();
     VirtualFree(original,0,MEM_RELEASE);
     VirtualFree(reinterpret_cast<void*>(At(0x400000)),0,MEM_RELEASE);
-    std::puts("PASS: production effect erase; stock 50-byte continuation and native 124B1E0, callback publication, thresholds, counters, lifecycle");
+    std::puts("PASS: effect erase, native 11F4400/124B1E0 dispatch, callback mutation, exceptions, publication, counters and lifecycle");
     return 0;
 }

@@ -19,24 +19,57 @@ worker threads. Nothing on disk is modified: your game files stay stock.
 2. Extract `KNTWR.exe` and `kntwr_runtime.dll` into the **same** folder (any folder; they do not go into the game folder).
 3. Run `KNTWR.exe`. It finds the game through the saved configuration, then your Steam libraries; if nothing is found it
    opens a folder picker and remembers the choice in `config.json` next to `KNTWR.exe`.
-4. The default is the shipping feature set (`--features all,cavalry_orbit`). `KNTWR.exe --help` lists every option;
-   `KNTWR.exe --version` prints the version; `KNTWR.exe --check` is a read-only environment check.
 
-Run `KNTWR.exe --console` to see launcher output in a console window.
+**No launch options are needed.** `KNTWR.exe` enables large battles, mounted officers for eligible infantry
+(ordinary infantry spacing), cavalry orbit, and drag-out formations rounded down to multiples of 60 files
+above 60. Wounded animations for shot casualties are disabled.
 
-## Large battles (experimental)
+**Multiplayer requires every player to use the same KNTWR build and settings.** Stock replays can diverge.
+Matching settings are necessary, not a guarantee of cross-machine determinism.
 
-Large-battle capacity is a separate opt-in; it is not implied by `--features all`, and the default feature set is unchanged.
-The observed checkpoint used this feature configuration:
+The accepted performance optimizations run together with eight workers by default, including AI controller
+histogram and geometry optimizations. KNTWR does not pin the simulation tick to a performance core.
+If low memory forces a fallback, KNTWR can automatically restore optimizations once enough memory stays available.
+The best earlier performance capture (78) had mounted officers, drag-out rounding and wounded animations
+disabled. Its timings are not a prediction for the current gameplay defaults.
+
+## Launcher options
+
+Remove old feature lists, presets and individual optimization switches from shortcuts and scripts. They are
+no longer accepted. Run `KNTWR.exe --console --help` to see the available options in a console window.
+
+| Purpose | Options |
+|---|---|
+| Information | `--help`, `--version`, `--check` (read-only environment and configuration check) |
+| Game folder | `--game DIR` selects a folder; `--setup` opens the picker and saves; `--no-launch` validates and saves without starting the game |
+| Launch | `--replay FILE`, `--workers N` (1–16), `--no-steam` (omit the Steam app ID), `--focus` (request normal window activation), `--console`, `--no-console` |
+| Verification | `--allow-concurrent` permits a second instance; do not compare timings from concurrent runs |
+| Monitoring | `--receipt FILE` writes JSON status and outcome; `--tick-log FILE` records observed ticks with 10 ms polling (up to 200,000 entries); `--va-watch` samples virtual address space |
+| Timing | `--inject-timeout N` sets the loader timeout in seconds (5–3600, default 120); `--observe-seconds N` limits monitoring (0–604800, 0 means until exit) |
+| Shutdown | `--exit-game-after-observe` requires a positive observation limit and closes only the game it launched, forcibly if necessary |
+| Profiling | `--profile` enables profiling; `--profile-site N` restricts sampling without enabling it |
+| Streams | `--timer-stream PATH` and `--sample-ring PATH` require profiling and filenames `timers.ntt9` and `samples.nts1` respectively; the sample ring also requires a receipt |
+| Tracing | `--tick-digest[=end\|sites:N]` and `--unit-order-trace` require a receipt and write CSV files alongside it |
+| Rendering | `--render-diagnostics` records submission and draw counters, not pixels |
+
+Profiling and render diagnostics are off by default. Both add work and can distort timings. Render diagnostics
+or `KNTWR_FRAME_PHASES=1` also disable impostor upload reuse; `KNTWR_EFFECT_ELIGIBILITY_TRACE=1` disables
+effect compaction. Leave instrumentation off when measuring normal play.
+
+Receipts report the runtime configuration and counters for supported features. Removed experiments no longer
+produce empty sections or request flags. Use the launcher and runtime DLL from the same build.
+
+## Large battles
+
+Large-battle capacity is enabled automatically. Collision remains enabled and the battle workload is not reduced.
+The following **historical command** records the checkpoint configuration, not current launcher syntax:
 
 ```powershell
 KNTWR.exe --large-battle --features all --workers 8 --no-focus --va-watch
 ```
 
 The stock executable requirement and SHA-256 launch check above still apply. The large-battle gameplay overlay and runtime
-hooks are applied **in memory only**; `Napoleon.exe` and the other game files on disk remain stock. `--large-battle`
-rejects combinations with the unsupported experimental FORMATION and BALLISTICS features. Collision remains enabled and
-the battle workload is not reduced.
+hooks are applied **in memory only**; `Napoleon.exe` and the other game files on disk remain stock.
 
 ### Observed 120,000-man checkpoint
 
@@ -70,18 +103,17 @@ that lands on a one-CPU thread can wait for that CPU; KNTWR leaves this stock be
 
 Two 600 s runs of the same build produced identical end-of-tick state digests for all 5,233 common ticks, and a run with
 `--workers 4` matched the `--workers 8` runs for all 4,870 common ticks. To check a build yourself, run twice with
-`--tick-digest=end` and compare with `python tools/compare_tick_digests.py A.csv B.csv` (exit 0 or 2 with "Equal
+`--tick-digest=end --receipt FILE` using a different file each time and compare the resulting CSVs with
+`python tools/compare_tick_digests.py A.csv B.csv` (exit 0 or 2 with "Equal
 prefix" means no divergence; exit 1 names the first diverging tick and field). This is one machine and one replay.
 
-Accepted optimizations are on by default and each has its own `--no-…` opt-out listed by `KNTWR.exe --help`;
-experimental features stay opt-in. The receipt records uses and fallbacks per feature. Opt-outs change the order of
-evaluation, so compare digests only between runs with the same flags.
+The receipt records uses and fallbacks per feature. Compare digests with matching builds, settings and inputs.
 
 ### Frame checkpoint: cloth upload reuse
 
 When the same cloth data is uploaded again in a later render pass of a frame, KNTWR reuses the identical upload instead
-of repeating it. The native draws and their order are unchanged. It is on by default; `--no-cloth-stream-reuse` turns it
-off, and the receipt counts reuses and fallbacks. On one matched pair of runs (one machine, one view, ticks 1002–1250)
+of repeating it. The native draws and their order are unchanged. The receipt counts reuses and fallbacks.
+On one matched pair of runs (one machine, one view, ticks 1002–1250)
 the average frame time went from 31.7 ms to 28.5 ms (p95 39.6 → 35.7 ms, about 10% lower). Tick digests with and without
 reuse were equal for all 1,283 common records. This is a single fixture, not a cross-machine or battle-wide result, and
 the 13 ms frame target is not reached.
@@ -90,19 +122,25 @@ the 13 ms frame target is not reached.
 
 Large effect-list erases avoid repeatedly recalculating the copy boundary. Every erase still shifts its remaining
 pointers immediately, and native callbacks and destruction keep their original order. It applies only when the remaining
-suffix is at least 1,024 pointers; shorter suffixes use the stock path. It is on by default with `--features all`;
-`--no-effect-erase` turns it off, and the receipt counts large-shift attempts, uses and refusals. On one
+suffix is at least 1,024 pointers; shorter suffixes use the stock path.
+The receipt counts large-shift attempts, uses and refusals. On one
 matched pair of runs (one machine, one view, ticks 1002–1250, measured separately from the cloth pair) the average frame
 time went from 28.6 ms to 27.7 ms (p95 35.8 → 34.7 ms, p99 39.2 → 37.7 ms, about 3.1% lower). Tick digests with and
 without it were equal for all 1,284 common records of that fixture; this is not proof for every battle. The two
 checkpoints were measured in separate captures, so their gains are not added into a combined figure, and the 13 ms
 frame target is still not reached.
 
+### Distant actors
+
+Individual actors beyond 1400 world units from the camera are hidden. They become eligible to draw again below
+1330 units, subject to the game's visibility rules. The gap prevents repeated switching near the cutoff.
+This affects drawing, not movement or combat. The receipt's `far_cull.checks` and `far_cull.culled`
+count evaluations, not distinct actors.
+
 ### Frame checkpoint: visual worker rejoin
 
 When the worker pool is still busy, visual preparation starts serially and switches to workers once they become
-available; completed work is never restarted. The existing global `--no-pool-rejoin` keeps the legacy busy-entry
-fallback (it also affects tick dispatch); there is no new feature flag.
+available; completed work is never restarted.
 
 | Order | Control mean | Candidate mean | Control p95 | Candidate p95 |
 |---|---|---|---|---|
@@ -114,13 +152,21 @@ Same automatic 120,253-man replay, settings and machine, ticks 1002–1250. Mean
 runs, and control vs candidate end records were identical over 1,279 common records. One candidate frame took
 141.3 ms, so outliers remain; the 13 ms average target is not met.
 
+### Crowded-view impostor limits
+
+Large battles raise impostor submission storage from 65,536 to 262,144 tasks, adding 8.25 MiB per manager.
+These slots include candidates later culled; they are not a limit on unique visible soldiers. Range storage remains
+unchanged, and requests beyond the enlarged capacity still use the existing rejection checks.
+
+Impostor batches above 16,384 quads are drawn in bounded chunks so 16-bit indices cannot wrap back to earlier
+soldiers. This preserves quad order and vertex uploads rather than discarding excess geometry.
+
 ### Frame checkpoint: impostor upload reuse
 
-With `VISUAL` or `--features all`, KNTWR reuses identical impostor vertex uploads by default within a single frame,
+KNTWR reuses identical impostor vertex uploads by default within a single frame,
 never across frames. Changed source data, a buffer discard, an overlapping write, an uncertain buffer lifetime or
 an unknown writer sends the upload back to the native path. Native indices, draw order and rendering workload stay
-the same. The receipt counts uses, fallbacks and bytes. Frame and render diagnostics are incompatible with reuse:
-pass `--no-impostor-stream-reuse` to turn it off. The phase capture helper already passes this flag.
+the same. The receipt counts uses, fallbacks and bytes. Frame and render diagnostics disable reuse automatically.
 
 | Run order | Mean, reuse off | Mean, reuse on | p95, reuse off | p95, reuse on |
 |---|---|---|---|---|
@@ -134,8 +180,9 @@ is unmet. Do not add this gain to earlier checkpoints.
 All six 180-second captures exited normally (code 0) with no observed native failures. In a separate comparison,
 end-of-tick digests matched for all 1,294 common records through tick 1295; unequal log lengths alone caused
 comparison exit code 2. Hardware checks found identical vertex and index buffer bytes and unchanged draws even
-when buffers wrapped differently, including batches above 16,384 quads. Six focused CTest cases and three script
-self-checks passed. This is not full release qualification or proof of determinism across battles or machines.
+when buffers wrapped differently, including batches above 16,384 quads. Those were stock-equivalence checks,
+not proof that every quad was addressed correctly. Six focused CTest cases and three script self-checks passed.
+This is not full release qualification or proof of determinism across battles or machines.
 
 Large-battle mode can retain up to sixteen avoidance bitmaps for the process lifetime. Exhausting this bounded pool
 uses the existing native allocator and validation; it does not drop collision work. Stopping monitoring leaves the
@@ -143,11 +190,15 @@ required release hook resident, including after an interrupted world load. Even 
 bitmap issuance until restart: existing bitmaps remain valid and new allocations use the native heap.
 Ordinary-mode restart in that same process is refused; exit the game before changing modes.
 
-## Native brain hotspots (experimental)
+## Historical experiments and measurements
 
-`--brain-hot=LIST` enables independent native replacements of six stock function bodies, in measured-hotspot priority
-order below. Select one name, a comma-separated list (for example, `--brain-hot=finalizer,dispatch`), or `--brain-hot=all`.
-All six are **off by default**, including under `--features all`; the shipping `all,cavalry_orbit` default is unchanged.
+The notes below through the owned battle experiments describe earlier builds. Their command lines and
+opt-in settings are historical evidence, not instructions for the current [launcher](#launcher-options).
+
+### Native brain hotspots (experimental)
+
+The experiment tested independent native replacements of six stock function bodies, in measured-hotspot priority
+order below. None is enabled in the shipping launcher.
 They do not require `brain2` and do not replace the existing batch, AI, visual, locomotion, collision, or cavalry stack.
 
 | Name | Stock entry VA | Body |
@@ -159,9 +210,7 @@ They do not require `brain2` and do not replace the existing batch, AI, visual, 
 | `helper` | `0x63C440` | Agent angle-table/dot-product helper and its ordered callback/state update. |
 | `terrain` | `0x64C5F0` | Heightfield sampling through the shared native terrain port. |
 
-The launcher rejects combinations with `--features brain` or `brain2` and every legacy BRAIN2 `--brain-*`
-routing/body option (census, timing, shadows, parallel/quiet, unit policies, S0, and locality). `cavalry_orbit` remains
-compatible. These are body ports, not workload reductions: no approximate math, reduced update rate, or skipped
+These are body ports, not workload reductions: no approximate math, reduced update rate, or skipped
 simulation work is introduced. Dispatch removes redundant manager reloads only on inactive receivers; it retains the
 stock reload after every invoked callback, receiver order, and callback-driven list mutations.
 
@@ -217,7 +266,7 @@ full-tick mean was **95.503 → 94.012 ms**, p99 was **125.318 → 122.573 ms**,
 
 Control1 to control2 itself changed matched brain mean **+4.608%** and full-tick mean **+3.305%**. Variation across
 camera, time, and build exceeds the small combined differences: none of these results supports a robust speedup,
-causal regression, or pure-CPU attribution. All six therefore remain explicit opt-ins, with **no default or release
+causal regression, or pure-CPU attribution. All six remained experimental, with **no default or release
 performance promotion**. The six body ports are complete and have synthetic differential plus live qualification;
 this does **not** mean the whole brain or every callback is fully ported, or certify multiplayer/determinism.
 
@@ -225,10 +274,9 @@ Each evidence directory below contains its run artifacts; the candidate comparis
 and `comparison.json`:
 `F:/NTW2/work/tmp/kntwr-brainhot-20261107-{control10,finalizer10,dispatch10,step10,modifier10,helper10,terrain10,control2-10,step2-10,modifier2-10,all10}`.
 
-## Parallel formation solves (experimental)
+### Parallel formation solves (experimental)
 
-`--army-solver-workers` is an explicit opt-in, independent of `--army-solver-memo` and `--army-solver-shadow`, and is
-not implied by `--features all`. It requires a manager-routed tick and the existing `--workers N` pool with `N >= 1`.
+The experiment used a manager-routed tick and the existing worker pool.
 It can be combined with memo/shadow; a committed worker hit skips that inline assign target, so memo/shadow counters
 observe only native fallbacks and routes outside the batch.
 The tick owner gathers supported pending `0x1325428` formation re-layouts at the existing army site before the native
@@ -247,10 +295,9 @@ second solve to execute, and checks both solver EAX words, ordered commit, and s
 batch harness separately pins live-slot validation and fallback. Gameplay neutrality follows only when these oracles
 pass; no live performance or multiplayer claim is made here.
 
-## Tick spin assistance (experimental)
+### Tick spin assistance (experimental)
 
-`--tick-spin-assist` is scheduling-only, explicit opt-in, and off by default, including under `--features all`.
-It requires a routed tick (`--features all`, or profile/a simulation feature). It targets the measured 72% tick wait occupancy with two bounded spins on the tick worker pool. With the flag on, the defaults are a 20000-iteration barrier spin and 96 worker pre-park polls:
+This scheduling experiment targeted the measured 72% tick wait occupancy with two bounded spins on the tick worker pool: a 20000-iteration barrier spin and 96 worker pre-park polls:
 - Barrier spin: after the calling thread releases its own token and workers remain outstanding, it memory-polls the completion count before entering the unchanged blocking wait. A spin hit counts only when the outstanding count reaches zero during the spin.
 - Worker pre-park polls: before parking on its wake event, a worker makes up to 96 zero-timeout waits with 64 `PAUSE` instructions between polls. A successful poll consumes the event once and skips the infinite wait; an exhausted budget or wait error falls through to the unchanged infinite `WaitForSingleObject` wait.
 
@@ -265,10 +312,10 @@ receipts may show it uninstalled (or `null` when not requested). Enabling this e
 the rest of the process lifetime: parked native waits can retain shim return addresses even after its IAT entry
 is restored. Teardown still disables spinning and restores the original IAT entry, but the pinned DLL cannot unload.
 
-## Brain stage census (measurement only)
+### Brain stage census (measurement only)
 
-`--brain-stage-census` observes actual serial site 6 callbacks on owner calls 1, 65, 129 and so on.
-Other calls use the original loop. This opt-in diagnostic excludes Brain, Brain2, brain-hot and battle-DOD.
+The census observed actual serial site 6 callbacks on owner calls 1, 65, 129 and so on.
+Other calls used the original loop. This diagnostic excluded Brain, Brain2, brain-hot and battle-DOD.
 The version 2 receipt accumulates complete sampled sweeps within one activation. `partial` sweeps,
 including `stale` model, tick or generation observations, contribute no occurrence counts or timings.
 `list_changes` counts changes in the live list base or count, not rewrites of individual slots.
@@ -283,13 +330,12 @@ wrapper overhead, while guard time is separate. Site 6 and the full tick include
 Use this for diagnosis, not performance acceptance; `saturated` means totals are lower bounds.
 Older row versions are not decoded as actual callback counts.
 
-To profile long army updates without the per-unit census, use `--profile --profile-site 18 --army-storm-sample-ms 20`.
-This samples the executing thread after 20 ms in each call. The threshold accepts 1–255 ms at sites 6, 18 and 34
-(site 34 requires async AI off). Add `--army-storm-census` only for the separate per-unit breakdown.
+Earlier builds could sample the executing thread after 1–255 ms at sites 6, 18 and 34
+(site 34 required async AI off), independently of the per-unit census.
 
-## Renderer diagnostics (measurement only)
+### Renderer diagnostics (measurement only)
 
-`--render-diagnostics` is an explicit opt-in, off by default even under `--features all`.
+`--render-diagnostics` remains available and is off by default.
 It adds `render_diagnostics` to the receipt: observed weighted, rigid and unknown submissions, palette uploads,
 buffer/binding failures, and actual draw results. It does not capture pixels or control the camera.
 
@@ -298,13 +344,10 @@ not soldiers; multiple passes can consume an entry more than once. Submission–
 do not prove loss, and zero reported failures do not prove that every soldier body was visible.
 The instrumentation adds work: use it for diagnosis, not performance acceptance.
 
-## Pool census (measurement only)
+### Pool census (measurement only)
 
-`--pool-census` is an explicit, measurement-only opt-in, off by default and **never** implied by `--features all`.
-It is independent of `--tick-spin-assist` and observes pool work both inside and outside routed ticks:
-the census does not enable spinning or change simulation work, ordering, or worker counts.
-For tick attribution, enable profile or a simulation feature; for example, add `--pool-census` to an otherwise
-unchanged `--features all --tick-log` run. A routed-tick feature and a positive worker count are not admission requirements.
+The census observed pool work both inside and outside routed ticks without enabling spinning or changing
+simulation work, ordering, or worker counts. Tick attribution required a routed tick.
 
 The receipt has a separate `pool_census_requested` boolean and a `pool_census` object (`null` unless requested).
 The object reports `have_status`, version, occupied `row_count`, decoded rows, the raw 437 status words, and
@@ -340,9 +383,9 @@ Compare otherwise identical runs with and without the flag before treating an ob
 The configuration remains 76 bytes: the census uses `scheduling_flags` bit `0x2`, independently of spin-assist bit
 `0x1`. The 437-word census is appended at the end of status, leaving earlier status offsets unchanged.
 
-## Snapshot workers (experimental)
+### Snapshot workers (experimental)
 
-`--snapshot-workers` is an explicit opt-in, off by default and **never** implied by `--features all`. It replaces only
+This experiment replaces only
 the `0x78BE50` snapshot task's recursive TBB range decomposition with 256-item chunks on the existing `ntw_pool`.
 Each chunk preserves the native leaf semantics: skip null item-table entries and call `0x79FF50` with the same item,
 X (`i * 0xF0`), Y (`i * 0xFC`), and raw argument bits. Items own distinct output records, so chunk completion order
@@ -358,10 +401,9 @@ No snapshot-worker speedup or multiplayer certification is claimed. The image or
 stock vtable and compares serial reference coverage against synthetic parallel and inline dispatch, including raw
 NaN argument bits and every fallback.
 
-## Deferred tick join (experimental)
+### Deferred tick join (experimental)
 
-`--deferred-tick-join` is an explicit opt-in. It is **not** implied by `--features all`, is independent of
-`--large-battle`, and changes nothing when absent. While an asynchronous simulation tick is still in flight, rendering
+In this experiment, while an asynchronous simulation tick is still in flight, rendering
 continues against the last completed tick instead of waiting at the frame gate. Simulation results are bit-identical to
 a blocking join: queued player orders are retained in an owned FIFO and prepended before the next native join/tick, so
 orders issued during skip frames apply at the next tick. At 32 queued records the runtime forces a join until the FIFO
@@ -376,19 +418,11 @@ gate ran 587 times, but zero skips and zero spawn suppressions were recorded. At
 already serializes tick dispatch upstream on its in-flight word, so the frame gate never meets a running tick; the
 flag is correct but inert there, and tick counts and duration histograms matched the baseline.
 
-## Owned battle architecture (experimental)
+### Owned battle architecture (experimental)
 
-`--battle-dod` explicitly selects a divergent, data-oriented battle implementation. It is off by default,
-never implied by `--features all`, and is not a release or performance qualification. For example:
-
-```powershell
-.\KNTWR.exe --battle-dod --features all --workers 8
-```
-
-The selection requires a manager-routed tick and the main-thread binding; the legacy experimental `formation`
-feature is incompatible. It implies `--snapshot-workers` and the brain-hot finalizer. It does not imply
-`--large-battle`; the latter's existing compatibility restrictions still apply when selected. A launcher selection
-or successful read-only check is not proof of runtime activation.
+This divergent, data-oriented battle implementation required a manager-routed tick and the main-thread binding,
+prepared snapshots and the brain-hot finalizer. Large-battle capacity was selected separately. A launcher selection
+or successful read-only check was not proof of runtime activation or performance qualification.
 
 This is not just a movement/cache substitution: the owned pipeline covers preparation, collision, brain,
 formation, movement, and presentation. Compact persistent semantic identities use full serial/incarnation

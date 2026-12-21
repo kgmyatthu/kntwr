@@ -1,5 +1,4 @@
-// Levers 4a, 4b, and 7: render pose/scene 1 MB arena release + in-battle high-water trim
-// + process/provider heap resource optimization (HeapOptimizeResources).
+// Render pose/scene 1 MB arena release and in-battle high-water trim.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -11,7 +10,6 @@
 #include "render/native_frame_phases.h"
 #include "core/kntwr_entry_patch.h"
 #include "core/kntwr_root_join.h"
-#include "core/kntwr_record_arena.h"
 
 namespace kntwr_arena_release {
 namespace {
@@ -19,7 +17,6 @@ namespace {
 using U = uint32_t;
 using EngineFree = void (__cdecl *)(void*);
 using CtxPassFn = void (__fastcall *)(void*, void*, U);
-using SceneResetFn = U (__fastcall *)(void*, void*);
 using ResolveSceneFn = U (__fastcall *)(U);
 using RenderRootDtorFn = void* (__fastcall *)(void*, void*, U);
 
@@ -29,11 +26,8 @@ constexpr U kPreferredBase             = 0x00400000u;
 constexpr U kSystemBodyEndVa           = 0x005A8D97u;
 constexpr U kMaxSystemStackScanBytes   = 16u * 1024u * 1024u;
 constexpr U kEngineFreeVa              = 0x00FF7EF0u; // cdecl free(ptr)
-constexpr U kSceneSingletonPtrVa       = 0x0182EB14u; // global render device singleton; [mgr + 0x18] = scene
-constexpr U kProviderVtableVa          = 0x013EDE38u; // Provider[0..3] vtable; [provider + 8] = HANDLE
-constexpr U kProviderBaseVas[3]        = { 0x017639F8u, 0x01763A04u, 0x01763A10u };
 
-// Vtable slots hooked when KNTWR_ARENA_RELEASE or KNTWR_HEAP_OPTIMIZE is enabled:
+// Arena release hooks. The frame diagnostic can also own the context pass alone.
 constexpr U kCtxPassSlotVa             = 0x01340AACu; // ctx->vtbl[1] = 0x00770450
 constexpr U kCtxPassOrigVa             = 0x00770450u;
 constexpr U kSceneResetSlotVa          = 0x0140ABDCu; // scene->vtbl[2] = 0x01148020 (called by 0x01157140 before rewind)
@@ -52,10 +46,6 @@ constexpr U kTrimMarginBlocks          = 2u;          // keep high_water + 2 blo
 constexpr U kTrimWindowFrames          = 600u;        // ~10 s at 60 FPS for per-frame arenas (A0, A3)
 constexpr U kTrimWindowPingPongEvals   = 300u;        // 300 evals * 2 frames/eval = 600 frames for A1, A2
 
-// Lever 7 watermark configuration:
-constexpr U kWatermarkAvailMib         = 640u;        // trigger when ullAvailVirtual < 640 MiB
-constexpr ULONGLONG kWatermarkCooldownMs = 60000ull;  // at most once per 60 s
-
 struct ArenaSlot {
     U address;
     U original;
@@ -70,16 +60,11 @@ U g_delta = 0u;
 U g_flags = 0u;
 U g_root = 0u;
 U g_main_tid = 0u;
-U g_last_ctx = 0u;
 U g_last_scene = 0u;
-LONGLONG g_qpc_freq = 0;
 
 volatile LONG g_active = 0;
 volatile LONG g_teardown_req = 0;
 volatile LONG g_teardown_done = 0;
-volatile LONG g_heap_opt_teardown_done = 0;
-volatile LONG g_heap_opt_lock = 0;
-ULONGLONG g_last_watermark_ms = 0ull;
 
 U g_words[KNTWR_ARENA_WORDS] = {};
 U g_trim_under[4] = {}; // 0: scene+0x2D8, 1: ctx+0x80, 2: ctx+0xCC, 3: ctx+0x118
@@ -88,31 +73,19 @@ U g_trim_hw[4] = {};
 ArenaSlot g_slots[3] = {};
 volatile LONG g_observer_depth = 0;
 volatile LONG g_observing = 0;
-volatile LONG g_tracking_views = 0;
-U g_empty_resume = 0, g_display_resume = 0;
 U g_system_resume = 0, g_original_system_call = 0;
-U g_scalar_factory_resume = 0;
-U g_owner_native = 0;
 SystemDestroyCall g_system_original_callback = nullptr;
-ArenaSlot g_owner_slot = {};
-// TEMP: actual native registration key, sampled while EBX still owns it.
-// Private only; never dereference these captured addresses after the source call.
-volatile U g_last_native_registration_key[3] = {};
-// TEMP: M2, its vtable, and vt+0x60 target at the cold constructor reservation.
-// Values only; no later access to the saved M2 or vtable is permitted.
-volatile U g_last_scalar_factory_key[3] = {};
 struct BirthHook {
     U address, span;
-    unsigned char stock[10], patch[8];
+    unsigned char stock[8], patch[8];
     DWORD protection;
     bool owned, dirty;
 };
-// View/SYSTEM observers and the pose gates share one frozen install and rollback.
-constexpr U kObserverSites = 4, kPoseSites = 9, kHookCount = kObserverSites + kPoseSites;
+// SYSTEM destruction and the pose gates share one frozen install and rollback.
+constexpr U kPoseSites = 9, kHookCount = 1 + kPoseSites;
 BirthHook g_birth[kHookCount] = {};
-volatile LONG g_tracking_records;
 U g_pose_resume[7] = {};
-kntwr_native_view::Failure g_pose_failure = nullptr;
+Failure g_pose_failure = nullptr;
 volatile U g_group_peak, g_request_peak;
 volatile LONG g_jumbo_allocations;
 
@@ -253,42 +226,6 @@ void* __fastcall ThreadedPose(Arena* arena,U bytes,U exponent) {
     return AllocatePose(arena,bytes,exponent,true);
 }
 
-void __cdecl ObserveEmpty(U system) {
-    if (kntwr_record_arena::Armed) kntwr_record_arena::BeginLoad(system);
-    if(!_InterlockedCompareExchange(&g_tracking_views,0,0)) {
-        *reinterpret_cast<volatile U*>(static_cast<uintptr_t>(system+0x28200u))=0;
-        return;
-    }
-    kntwr_native_view::StoreEmptySystem(system);
-}
-void __cdecl ObserveDisplay(U system,U outer,U manager) {
-    if(!_InterlockedCompareExchange(&g_tracking_views,0,0)) {
-        *reinterpret_cast<volatile U*>(static_cast<uintptr_t>(system+0x28200u))=outer;
-        return;
-    }
-    g_last_native_registration_key[0]=manager;
-    const U table=manager ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(manager)) : 0;
-    g_last_native_registration_key[1]=table;
-    g_last_native_registration_key[2]=table ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(table)+4) : 0;
-    kntwr_native_view::StoreDisplay(system,outer);
-}
-void __cdecl ObserveOwnedDisplay(U outer,U caller) {
-    if(!_InterlockedCompareExchange(&g_tracking_views,0,0) ||
-       caller!=g_delta+0x469554u || !outer) return;
-    const U table=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer));
-    if(table!=g_delta+0x1340104u ||
-       g_owner_slot.original!=g_delta+0x76F5B0u) return;
-    // Authority is the healthy M1 owner dispatch, not this non-owning cell.
-    const U system=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x14u));
-    const U model=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x1Cu));
-    const U context=*reinterpret_cast<const U*>(static_cast<uintptr_t>(outer+0x70u));
-    // AdoptLive owns the SYSTEM alias read under the retirement lock. A dead
-    // SYSTEM can already be freed while this still-owned outer is dispatching.
-    if(system && model) kntwr_native_view::AdoptLive(system,model,outer,context);
-    // The healthy callback uses lookupRoot, but does not establish ownership
-    // of its optional +0x54 factory. Do not dereference an unproven M2 here.
-}
-
 #pragma code_seg(push, ".text$nvh")
 __declspec(naked) void SerialPoseGate() {
     __asm {
@@ -408,76 +345,8 @@ __declspec(naked) void Pose7717E5() {
 }
 __declspec(naked) void EmptySystemCall() {
     __asm {
-        pushfd
-        cmp dword ptr [g_tracking_views],0
-        jne observed
-        cmp dword ptr [g_tracking_records],0
-        jne observed
         mov dword ptr [ebp+28200h],0
-        popfd
         ret
-    observed:
-        lock inc dword ptr [g_observer_depth]
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        cld
-        push ebp
-        call ObserveEmpty
-        add esp,4
-        fxrstor [esp]
-        mov esp,esi
-        popad
-        lock dec dword ptr [g_observer_depth]
-        popfd
-        ret
-    }
-}
-__declspec(naked) void EmptyStoreHook() {
-    __asm {
-        pushfd
-        lock inc dword ptr [g_observer_depth]
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        cld
-        push ebp
-        call ObserveEmpty
-        add esp,4
-        fxrstor [esp]
-        mov esp,esi
-        popad
-        lock dec dword ptr [g_observer_depth]
-        popfd
-        jmp dword ptr [g_empty_resume]
-    }
-}
-__declspec(naked) void DisplayStoreHook() {
-    __asm {
-        pushfd
-        lock inc dword ptr [g_observer_depth]
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        cld
-        push ebx
-        push ecx
-        push eax
-        call ObserveDisplay
-        add esp,12
-        fxrstor [esp]
-        mov esp,esi
-        popad
-        lock dec dword ptr [g_observer_depth]
-        popfd
-        mov ecx,ebx
-        jmp dword ptr [g_display_resume]
     }
 }
 __declspec(naked) void OriginalSystemHook() {
@@ -496,46 +365,6 @@ __declspec(naked) void OriginalSystemBody() {
         push ebx
         mov ebx,ecx
         jmp dword ptr [g_system_resume]
-    }
-}
-__declspec(naked) void OwnedDisplayHook() {
-    __asm {
-        pushfd
-        lock inc dword ptr [g_observer_depth]
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        cld
-        push dword ptr [esi+36]
-        push dword ptr [esi+24]
-        call ObserveOwnedDisplay
-        add esp,8
-        fxrstor [esp]
-        mov esp,esi
-        popad
-        lock dec dword ptr [g_observer_depth]
-        popfd
-        jmp dword ptr [g_owner_native]
-    }
-}
-__declspec(naked) void ScalarFactoryHook() {
-    __asm {
-        pushfd
-        lock inc dword ptr [g_observer_depth]
-        pushad
-        mov edx,dword ptr [esp+24]
-        mov dword ptr [g_last_scalar_factory_key],edx
-        mov edx,dword ptr [esp+28]
-        mov dword ptr [g_last_scalar_factory_key+4],edx
-        mov eax,dword ptr [edx+60h]
-        mov dword ptr [g_last_scalar_factory_key+8],eax
-        popad
-        lock dec dword ptr [g_observer_depth]
-        popfd
-        push dword ptr [g_scalar_factory_resume]
-        jmp dword ptr [eax+0BCh]
     }
 }
 #pragma code_seg(pop)
@@ -592,54 +421,16 @@ U HookEnd(U begin,U resume_address) {
     return 0;
 }
 
-U ScalarFactoryEnd(U begin) {
-    const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
-    for(U offset=0;offset+12<=256;++offset) {
-        U operand=0;
-        memcpy(&operand,code+offset+2,4);
-        // PUSH [resume]; JMP [EAX+0xBC] preserves the native CALL's return address.
-        if(code[offset]==0xFF && code[offset+1]==0x35 &&
-           operand==static_cast<U>(reinterpret_cast<uintptr_t>(&g_scalar_factory_resume)) &&
-           code[offset+6]==0xFF && code[offset+7]==0xA0 &&
-           code[offset+8]==0xBC && code[offset+9]==0x00 &&
-           code[offset+10]==0x00 && code[offset+11]==0x00) return begin+offset+12;
-    }
-    return 0;
-}
-
-U EmptyCallEnd(U begin) {
-    const auto* code=reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(begin));
-    for(U offset=0;offset+10<=256;++offset) {
-        U operand=0;
-        memcpy(&operand,code+offset+4,4);
-        // The observed return is after POPAD; LOCK DEC [depth]; POPFD; RET.
-        // Include the earlier non-observing return in the same guarded span.
-        if(code[offset]==0x61 && code[offset+1]==0xF0 && code[offset+2]==0xFF && code[offset+3]==0x0D &&
-           operand==static_cast<U>(reinterpret_cast<uintptr_t>(&g_observer_depth)) &&
-           code[offset+8]==0x9D && code[offset+9]==0xC3) return begin+offset+10;
-    }
-    return 0;
-}
 bool ObserverGuard(U& begin,U& end) {
-    const U starts[]={
-        static_cast<U>(reinterpret_cast<uintptr_t>(&EmptyStoreHook)),
-        static_cast<U>(reinterpret_cast<uintptr_t>(&DisplayStoreHook)),
-        static_cast<U>(reinterpret_cast<uintptr_t>(&EmptySystemCall)),
-        static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemHook)),
-        static_cast<U>(reinterpret_cast<uintptr_t>(&OwnedDisplayHook)),
-        static_cast<U>(reinterpret_cast<uintptr_t>(&ScalarFactoryHook))};
-    const U ends[]={
-        HookEnd(starts[0],static_cast<U>(reinterpret_cast<uintptr_t>(&g_empty_resume))),
-        HookEnd(starts[1],static_cast<U>(reinterpret_cast<uintptr_t>(&g_display_resume))),
-        EmptyCallEnd(starts[2]),
-        HookEnd(starts[3],static_cast<U>(reinterpret_cast<uintptr_t>(&g_system_original_callback))),
-        HookEnd(starts[4],static_cast<U>(reinterpret_cast<uintptr_t>(&g_owner_native))),
-        ScalarFactoryEnd(starts[5])};
-    begin=starts[0];end=ends[0];
-    for(U i=0;i<6;++i) {
-        if(!ends[i]) return false;
-        begin=(std::min)(begin,starts[i]);end=(std::max)(end,ends[i]);
-    }
+    const U system=reinterpret_cast<U>(&OriginalSystemHook);
+    const U systemEnd=HookEnd(system,reinterpret_cast<U>(&g_system_original_callback));
+    if(!systemEnd) return false;
+    // Include the private constructor's native zero-store and return in the frozen span.
+    const U empty=reinterpret_cast<U>(&EmptySystemCall);
+    static constexpr unsigned char store[]={0xC7,0x85,0x00,0x82,0x02,0x00,0,0,0,0,0xC3};
+    if(memcmp(reinterpret_cast<const void*>(empty),store,sizeof(store))) return false;
+    begin=(std::min)(system,empty);
+    end=(std::max)(systemEnd,empty+sizeof(store));
     for(U i=0;i<kPoseSites;++i) {
         const U start=reinterpret_cast<U>(kPose[i].gate);
         const U finish=HookEnd(start,i<2 ? 0u : reinterpret_cast<U>(&g_pose_resume[i-2]));
@@ -970,7 +761,7 @@ U TrimArenaTail(U arena, U keep_blocks) {
     return freed;
 }
 
-void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals, U system, U context) {
+void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals) {
     if (!(g_flags & KNTWR_ARENA_RELEASE) || !arena || slot_idx >= 4u) return;
     const U cnt = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena + 8u));
     if (used_blocks + kTrimMarginBlocks < cnt) {
@@ -979,8 +770,6 @@ void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals, U system
             U keep = g_trim_hw[slot_idx] + kTrimMarginBlocks;
             if (keep < 1u) keep = 1u;
             if (keep < used_blocks) keep = used_blocks;
-            kntwr_native_view::Mutation trim;
-            (void)trim.Begin(system,context,false);
             const U freed = TrimArenaTail(arena, keep);
             if (freed) {
                 ++g_words[kWTrimEvents];
@@ -1025,12 +814,6 @@ void ExecuteTeardown(U scene, U ctx) {
         return;
     }
     if (_InterlockedCompareExchange(&g_teardown_done, 1, 0) != 0) return;
-    // Close borrowed native views before the managed pools, not only before
-    // the native destructor that runs after these releases.
-    const U system=ctx ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx+4u)) : g_root;
-    kntwr_native_view::Mutation contextRetirement, sceneMutation;
-    if(ctx) (void)contextRetirement.Begin(system,ctx,true);
-    if(scene) (void)sceneMutation.Begin(system,0,false);
 
     U scene_freed = 0u, pose_freed = 0u, scratch_freed = 0u;
     if (scene) {
@@ -1058,78 +841,11 @@ void ExecuteTeardown(U scene, U ctx) {
     g_words[kWTeardownBlocksFreed]   += total_freed;
 }
 
-void RunHeapOptimize(bool is_watermark) {
-    if (!(g_flags & KNTWR_HEAP_OPTIMIZE)) return;
-    if (_InterlockedCompareExchange(&g_heap_opt_lock, 1, 0) != 0) return;
-
-    struct HeapOptimizeInfo {
-        DWORD version;
-        DWORD flags;
-    };
-
-    MEMORYSTATUSEX mem_before = {};
-    mem_before.dwLength = sizeof(mem_before);
-    const BOOL have_before = GlobalMemoryStatusEx(&mem_before);
-
-    LARGE_INTEGER t0 = {}, t1 = {};
-    QueryPerformanceCounter(&t0);
-
-    U heaps_ok = 0u;
-    const HEAP_INFORMATION_CLASS opt_class = static_cast<HEAP_INFORMATION_CLASS>(3); // HeapOptimizeResources
-    HeapOptimizeInfo info = { 1u, 0u };
-
-    const HANDLE proc_heap = GetProcessHeap();
-    if (proc_heap && HeapSetInformation(proc_heap, opt_class, &info, sizeof(info)))
-        ++heaps_ok;
-
-    if (g_base) {
-        for (U i = 0u; i < 3u; ++i) {
-            const U prov = V(kProviderBaseVas[i]);
-            U vtbl = 0u, h_val = 0u;
-            if (ReadWordSafe(prov, vtbl) && vtbl == V(kProviderVtableVa) &&
-                ReadWordSafe(prov + 8u, h_val) && h_val != 0u) {
-                const HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(h_val));
-                if (h != proc_heap) {
-                    HeapOptimizeInfo pinfo = { 1u, 0u };
-                    if (HeapSetInformation(h, opt_class, &pinfo, sizeof(pinfo)))
-                        ++heaps_ok;
-                }
-            }
-        }
-    }
-
-    QueryPerformanceCounter(&t1);
-    MEMORYSTATUSEX mem_after = {};
-    mem_after.dwLength = sizeof(mem_after);
-    const BOOL have_after = GlobalMemoryStatusEx(&mem_after);
-
-    const U us = (g_qpc_freq > 0 && t1.QuadPart > t0.QuadPart)
-        ? static_cast<U>(((t1.QuadPart - t0.QuadPart) * 1000000ll) / g_qpc_freq)
-        : 0u;
-
-    ++g_words[kWHeapOptCalls];
-    if (is_watermark) ++g_words[kWHeapOptWatermarkCalls];
-    g_words[kWHeapOptHeapsOk] += heaps_ok;
-    g_words[kWHeapOptTotalUs] += us;
-
-    if (have_before && have_after) {
-        g_words[kWHeapOptAvailBeforeMb] = static_cast<U>(mem_before.ullAvailVirtual >> 20);
-        g_words[kWHeapOptAvailAfterMb]  = static_cast<U>(mem_after.ullAvailVirtual >> 20);
-        if (mem_after.ullAvailVirtual > mem_before.ullAvailVirtual) {
-            const U delta_kb = static_cast<U>((mem_after.ullAvailVirtual - mem_before.ullAvailVirtual) >> 10);
-            g_words[kWHeapOptReclaimedKb] += delta_kb;
-        }
-    }
-
-    _InterlockedExchange(&g_heap_opt_lock, 0);
-}
-
 void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
     // The diagnostic-only owner must not resolve scenes or run any arena policy.
     const U ctx = g_flags ? static_cast<U>(reinterpret_cast<uintptr_t>(ctx_ptr)) : 0;
     const U owner=ctx ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(ctx+4u)) : 0;
     if (ctx) {
-        g_last_ctx = ctx;
         if (owner) {
             const ResolveSceneFn resolve_scene = reinterpret_cast<ResolveSceneFn>(static_cast<uintptr_t>(V(kResolveSceneVa)));
             const U sc = resolve_scene(owner);
@@ -1164,7 +880,7 @@ void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
     const U arena_used = ctx + 0x80u + slot_used * 0x4Cu;
     const U pose_used = CountUsedBlocks(arena_used);
 
-    CheckTrimArena(arena_used, 1u + slot_used, pose_used, kTrimWindowPingPongEvals,owner,ctx);
+    CheckTrimArena(arena_used, 1u + slot_used, pose_used, kTrimWindowPingPongEvals);
 
     const U cnt0 = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_p0 + 8u));
     const U cnt1 = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_p1 + 8u));
@@ -1175,7 +891,7 @@ void __fastcall CtxPassGate(void* ctx_ptr, void* edx, U arg) {
 
     const U arena_scr = ctx + 0x118u;
     const U scr_used  = CountUsedBlocks(arena_scr);
-    CheckTrimArena(arena_scr, 3u, scr_used, kTrimWindowFrames,owner,ctx);
+    CheckTrimArena(arena_scr, 3u, scr_used, kTrimWindowFrames);
 
     const U cnt_scr = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_scr + 8u));
     g_words[kWScratchBlocksCur]  = cnt_scr;
@@ -1207,7 +923,7 @@ U __fastcall SceneResetGate(void* scene_ptr, void* edx) {
 
     if (arena_scene && _InterlockedCompareExchange(&g_active, 0, 0) != 0) {
         const U sc_used = CountUsedBlocks(arena_scene);
-        CheckTrimArena(arena_scene, 0u, sc_used, kTrimWindowFrames,g_root,0);
+        CheckTrimArena(arena_scene, 0u, sc_used, kTrimWindowFrames);
         const U cnt_sc = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena_scene + 8u));
         g_words[kWSceneBlocksCur]  = cnt_sc;
         g_words[kWSceneBlocksUsed] = sc_used;
@@ -1220,18 +936,10 @@ U __fastcall SceneResetGate(void* scene_ptr, void* edx) {
 void* __fastcall RenderRootDtorGate(void* render_root, void* edx, U flags) {
     const U rr = static_cast<U>(reinterpret_cast<uintptr_t>(render_root));
     const U ctx = rr ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(rr + 0x70u)) : 0u;
-    const U system=rr ? *reinterpret_cast<const U*>(static_cast<uintptr_t>(rr+0x14u)) : 0;
-    kntwr_native_view::Mutation retirement;
-    (void)retirement.Begin(system,ctx,true);
     ExecuteTeardown(GetGlobalScene(), ctx);
 
     const RenderRootDtorFn orig = reinterpret_cast<RenderRootDtorFn>(static_cast<uintptr_t>(V(kRenderRootDtorOrigVa)));
-    void* const ret = orig(render_root, edx, flags);
-
-    if ((g_flags & KNTWR_HEAP_OPTIMIZE) && _InterlockedCompareExchange(&g_heap_opt_teardown_done, 1, 0) == 0) {
-        RunHeapOptimize(false);
-    }
-    return ret;
+    return orig(render_root, edx, flags);
 }
 
 } // namespace
@@ -1250,13 +958,9 @@ bool ObserversInstalled() {
     return _InterlockedCompareExchange(&g_observing,0,0)!=0;
 }
 
-bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
-                    SystemDestroyCall original_system,bool observe_views) {
-    if(ObserversInstalled())
-        return g_base==image_base && g_system_original_callback==original_system &&
-            (_InterlockedCompareExchange(&g_tracking_views,0,0)!=0)==observe_views;
+bool StartObservers(uint32_t image_base,Failure on_failure,SystemDestroyCall original_system) {
+    if(ObserversInstalled()) return g_base==image_base && g_system_original_callback==original_system;
     if(!original_system || !on_failure) return false;
-    g_tracking_records=kntwr_record_arena::Armed ? 1 : 0;
     g_base=image_base; g_delta=image_base-kPreferredBase;
     g_system_original_callback=original_system;
     g_pose_failure=on_failure;
@@ -1264,29 +968,14 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
     g_request_peak=0;
     g_jumbo_allocations=0;
     if(!PosePinsMatch()) return false;
-    if(observe_views && !kntwr_native_view::Start(on_failure)) return false;
-    const unsigned char empty[10]={0xC7,0x85,0x00,0x82,0x02,0x00,0x00,0x00,0x00,0x00};
-    const unsigned char display[8]={0x89,0x88,0x00,0x82,0x02,0x00,0x8B,0xCB};
     for(auto& hook:g_birth) hook={};
-    if(kntwr_record_arena::Armed) {
-        g_birth[0].address=V(0x593DBCu);g_birth[0].span=10;
-    }
-    if(observe_views) {
-        g_birth[0].address=V(0x593DBCu);g_birth[0].span=10;
-        g_birth[1].address=V(0x549199u);g_birth[1].span=8;
-        g_birth[3].address=V(0x716321u);g_birth[3].span=6;
-        const unsigned char scalar[8]={0xFF,0x90,0xBC,0x00,0x00,0x00,0x8B,0x4B};
-        memcpy(g_birth[3].stock,scalar,sizeof(scalar));
-    }
-    g_birth[2].address=V(KNTWR_ROOT_ENTRY_VA);g_birth[2].span=6;
-    memcpy(g_birth[0].stock,empty,sizeof(empty));memcpy(g_birth[1].stock,display,sizeof(display));
-    memcpy(g_birth[2].stock,reinterpret_cast<const void*>(static_cast<uintptr_t>(g_birth[2].address)),8);
-    const bool native_join=memcmp(g_birth[2].stock,kntwr_root_installed_entry,6)==0;
-    if((!native_join && memcmp(g_birth[2].stock,kntwr_root_original_entry,6)) ||
+    auto& system=g_birth[0];
+    system.address=V(KNTWR_ROOT_ENTRY_VA);system.span=6;
+    memcpy(system.stock,reinterpret_cast<const void*>(static_cast<uintptr_t>(system.address)),8);
+    const bool native_join=memcmp(system.stock,kntwr_root_installed_entry,6)==0;
+    if((!native_join && memcmp(system.stock,kntwr_root_original_entry,6)) ||
        (native_join && memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(KNTWR_ROOT_JOIN_VA))),
-                              kntwr_root_join,sizeof(kntwr_root_join)))) {
-        (void)kntwr_native_view::Stop();return false;
-    }
+                              kntwr_root_join,sizeof(kntwr_root_join)))) return false;
     g_system_resume=V(KNTWR_ROOT_BODY_VA);
     g_original_system_call=native_join ? V(KNTWR_ROOT_JOIN_VA) :
         static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemBody));
@@ -1295,134 +984,72 @@ bool StartObservers(uint32_t image_base,kntwr_native_view::Failure on_failure,
         GetProcAddress(ntdll,"NtQueryInformationThread")) : nullptr;
     NativeSystemRanges system_ranges{};
     NativeStackScan stack_scan{};
-    if(!NativeSystemRangesValid(image_base,native_join,system_ranges)) {
-        (void)kntwr_native_view::Stop();return false;
-    }
-    g_empty_resume=V(0x593DC6u);g_display_resume=V(0x5491A1u);
-    g_scalar_factory_resume=V(0x716327u);
-    const U targets[4]={static_cast<U>(reinterpret_cast<uintptr_t>(&EmptyStoreHook)),
-                        static_cast<U>(reinterpret_cast<uintptr_t>(&DisplayStoreHook)),
-                        static_cast<U>(reinterpret_cast<uintptr_t>(&OriginalSystemHook)),
-                        static_cast<U>(reinterpret_cast<uintptr_t>(&ScalarFactoryHook))};
+    if(!NativeSystemRangesValid(image_base,native_join,system_ranges)) return false;
     for(U i=0;i<kPoseSites;++i) {
-        auto& hook=g_birth[kObserverSites+i];
+        auto& hook=g_birth[1+i];
         hook.address=V(kPose[i].entry);
         hook.span=kPose[i].span;
         memcpy(hook.stock,reinterpret_cast<const void*>(hook.address),8);
         if(i>=2) g_pose_resume[i-2]=V(kPose[i].resume);
     }
     for(U i=0;i<kHookCount;++i) {
-        if(!g_birth[i].address) continue;
         memcpy(g_birth[i].patch,g_birth[i].stock,8);
         g_birth[i].patch[0]=0xE9;
-        const U target=i<kObserverSites ? targets[i] : reinterpret_cast<U>(kPose[i-kObserverSites].gate);
+        const U target=i ? reinterpret_cast<U>(kPose[i-1].gate) : reinterpret_cast<U>(&OriginalSystemHook);
         const U relative=target-g_birth[i].address-5;
         memcpy(g_birth[i].patch+1,&relative,4);
         if(g_birth[i].span==6) g_birth[i].patch[5]=0x90;
     }
-    const U destructorTarget=static_cast<U>(reinterpret_cast<uintptr_t>(&RenderRootDtorGate));
-    const bool destructorWasOwned=g_slots[2].owned;
-    if(observe_views) {
-    if(g_slots[2].owned || g_slots[2].protection_dirty) {
-        if(g_slots[2].address!=V(kRenderRootDtorSlotVa) ||
-           g_slots[2].original!=V(kRenderRootDtorOrigVa) || g_slots[2].replacement!=destructorTarget) {
-            (void)kntwr_native_view::Stop(); return false;
-        }
-    } else g_slots[2]={V(kRenderRootDtorSlotVa),V(kRenderRootDtorOrigVa),destructorTarget,0,false,false};
-    const U ownerTarget=static_cast<U>(reinterpret_cast<uintptr_t>(&OwnedDisplayHook));
-    g_owner_native=V(0x76F5B0u);
-    if(g_owner_slot.owned || g_owner_slot.protection_dirty) {
-        if(g_owner_slot.address!=V(0x1340114u) || g_owner_slot.original!=g_owner_native ||
-           g_owner_slot.replacement!=ownerTarget) { (void)kntwr_native_view::Stop();return false; }
-    } else g_owner_slot={V(0x1340114u),g_owner_native,ownerTarget,0,false,false};
-    }
     U guardBegin=0,guardEnd=0;
-    if(!ObserverGuard(guardBegin,guardEnd)) { (void)kntwr_native_view::Stop();return false; }
+    if(!ObserverGuard(guardBegin,guardEnd)) return false;
     const kntwr_entry_patch::Guard guard(guardBegin,guardEnd,&g_observer_depth);
     const ULONGLONG deadline=GetTickCount64()+15000;
     for(;;) {
         bool finished=false,installed=false,retained=false;
         {
             kntwr_entry_patch::FrozenThreads peers;
-            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers) &&
+            if(peers.Freeze(system.address,system.span,guard) && BirthPeersQuiet(peers) &&
                NativeSystemPeersQuiet(peers,query_thread,system_ranges,stack_scan)) {
                 finished=true;
                 bool matching=PosePinsMatch();
-                for(const auto& hook:g_birth) if(hook.address)
+                for(const auto& hook:g_birth)
                     matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),hook.stock,8);
-                if(observe_views)
-                    matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(g_birth[0].address)),
-                                                  g_birth[0].stock,g_birth[0].span);
                 if(native_join)
                     matching=matching && !memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(V(KNTWR_ROOT_JOIN_VA))),
                                                    kntwr_root_join,sizeof(kntwr_root_join));
                 if(matching) {
-                    U currentDestructor=0;
                     installed=true;
-                    if(observe_views) {
-                        installed=destructorWasOwned ?
-                            (ReadWordSafe(g_slots[2].address,currentDestructor) && currentDestructor==g_slots[2].replacement) :
-                            SwapArenaSlot(g_slots[2],true);
-                        if(installed) installed=SwapArenaSlot(g_owner_slot,true);
-                    }
-                    for(U i=0;i<kHookCount && installed;++i)
-                        if(g_birth[i].address) installed=SwapBirthFrozen(g_birth[i],true);
-                    if(!installed) {
+                    for(auto& hook:g_birth)
+                        if(!SwapBirthFrozen(hook,true)) { installed=false;break; }
+                    if(!installed)
                         for(U i=kHookCount;i;--i) if(g_birth[i-1].owned) (void)SwapBirthFrozen(g_birth[i-1],false);
-                        if(g_owner_slot.owned) (void)SwapArenaSlot(g_owner_slot,false);
-                        if(g_slots[2].owned && !destructorWasOwned) (void)SwapArenaSlot(g_slots[2],false);
-                    }
-                    retained=!destructorWasOwned && (g_slots[2].owned || g_slots[2].protection_dirty);
-                    retained=retained || g_owner_slot.owned || g_owner_slot.protection_dirty;
                     for(const auto& hook:g_birth) retained=retained || hook.owned || hook.dirty;
                     _InterlockedExchange(&g_observing,retained ? 1 : 0);
-                    _InterlockedExchange(&g_tracking_views,observe_views && installed ? 1 : 0);
                 }
             }
         }
-        // Metadata allocation/free is never performed while peers are frozen.
-        if(finished) {
-            if(!installed) (void)kntwr_native_view::Stop();
-            return installed;
-        }
-        if(GetTickCount64()>=deadline) { (void)kntwr_native_view::Stop(); return false; }
+        if(finished) return installed;
+        if(GetTickCount64()>=deadline) return false;
         Sleep(1);
     }
 }
 
 bool StopObservers() {
-    if(!ObserversInstalled()) return !kntwr_native_view::Active() || kntwr_native_view::Stop();
-    // Ordinary pass/reset slots must already be detached. Their shared
-    // destructor slot intentionally remains owned by this session observer.
+    if(!ObserversInstalled()) return true;
+    // Pass/reset slots must already be detached. The render-root destructor
+    // slot stays owned until the session observers are restored.
     for(U i=0;i<2;++i) if(g_slots[i].owned || g_slots[i].protection_dirty) return false;
     U guardBegin=0,guardEnd=0;
     if(!ObserverGuard(guardBegin,guardEnd)) return false;
     const kntwr_entry_patch::Guard guard(guardBegin,guardEnd,&g_observer_depth);
     const ULONGLONG deadline=GetTickCount64()+15000;
-    // First close source admission, then drain callbacks that observed the old
-    // value. Disabled birth thunks replay only the native store; in particular
-    // they do not read a manager, model or context during metadata reclamation.
-    // The destruction guards stay installed through the entire drain/Stop.
-    _InterlockedExchange(&g_tracking_views,0);
-    for(;;) {
-        bool drained=false;
-        {
-            kntwr_entry_patch::FrozenThreads peers;
-            drained=peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers);
-        }
-        // Registry locks and heap reclamation must run with peers resumed.
-        // A newly-entered destructor can make Stop refuse; retry without
-        // reopening source admission or removing its destruction guard.
-        if(drained && kntwr_native_view::Stop()) break;
-        if(GetTickCount64()>=deadline) return false;
-        Sleep(1);
-    }
+    const auto& system=g_birth[0];
     for(;;) {
         bool restored_this_pass=false;
         {
             kntwr_entry_patch::FrozenThreads peers;
-            if(peers.Freeze(g_birth[2].address,g_birth[2].span,guard) && BirthPeersQuiet(peers)) {
-                for(const auto& hook:g_birth) if(hook.address) {
+            if(peers.Freeze(system.address,system.span,guard) && BirthPeersQuiet(peers)) {
+                for(const auto& hook:g_birth) {
                     const auto* expected=hook.owned ? hook.patch : hook.stock;
                     if(memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(hook.address)),expected,8)) return false;
                 }
@@ -1430,12 +1057,8 @@ bool StopObservers() {
                 if((g_slots[2].owned || g_slots[2].protection_dirty) &&
                    (!ReadWordSafe(g_slots[2].address,slot) || slot!=
                     (g_slots[2].owned ? g_slots[2].replacement : g_slots[2].original))) return false;
-                if((g_owner_slot.owned || g_owner_slot.protection_dirty) &&
-                   (!ReadWordSafe(g_owner_slot.address,slot) || slot!=
-                    (g_owner_slot.owned ? g_owner_slot.replacement : g_owner_slot.original))) return false;
                 bool restored=true;
                 for(U i=kHookCount;i;--i) if(g_birth[i-1].owned && !SwapBirthFrozen(g_birth[i-1],false)) restored=false;
-                if((g_owner_slot.owned || g_owner_slot.protection_dirty) && !SwapArenaSlot(g_owner_slot,false)) restored=false;
                 if((g_slots[2].owned || g_slots[2].protection_dirty) && !SwapArenaSlot(g_slots[2],false)) restored=false;
                 for(auto& hook:g_birth) {
                     if(hook.dirty) {
@@ -1446,7 +1069,6 @@ bool StopObservers() {
                 }
                 if(!restored) return false;
                 _InterlockedExchange(&g_observing,0);
-                _InterlockedExchange(&g_tracking_views,0);
                 restored_this_pass=true;
             }
         }
@@ -1460,14 +1082,10 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
     if(ObserversInstalled() && g_base!=image_base) return false;
     g_base = image_base;
     g_delta = image_base - kPreferredBase;
-    g_flags = va_watch_flags & (KNTWR_ARENA_RELEASE | KNTWR_HEAP_OPTIMIZE);
+    g_flags = va_watch_flags & KNTWR_ARENA_RELEASE;
     g_root = root;
     g_main_tid = main_thread_id;
-    g_last_ctx = 0u;
     g_last_scene = 0u;
-
-    LARGE_INTEGER freq = {};
-    if (QueryPerformanceFrequency(&freq)) g_qpc_freq = freq.QuadPart;
 
     memset(g_words, 0, sizeof(g_words));
     memset(g_trim_under, 0, sizeof(g_trim_under));
@@ -1475,9 +1093,6 @@ bool Start(uint32_t image_base, uint32_t va_watch_flags, uint32_t root, uint32_t
 
     _InterlockedExchange(&g_teardown_req, 0);
     _InterlockedExchange(&g_teardown_done, 0);
-    _InterlockedExchange(&g_heap_opt_teardown_done, 0);
-    _InterlockedExchange(&g_heap_opt_lock, 0);
-    g_last_watermark_ms = 0ull;
 
     if (!g_flags) {
         _InterlockedExchange(&g_active, 0);
@@ -1522,7 +1137,6 @@ bool HooksInstalled() {
 }
 
 void Stop(StopMode mode) {
-    if (mode == StopMode::Release) kntwr_record_arena::ReleaseDestroyed();
     _InterlockedExchange(&g_active, 0);
     if (!g_flags && !g_slots[0].owned && !g_slots[0].protection_dirty) return;
     if (mode == StopMode::KeepHooks) return;
@@ -1549,9 +1163,6 @@ void Stop(StopMode mode) {
         if (s.owned || s.protection_dirty) SwapArenaSlot(s, false);
     }
 
-    if ((g_flags & KNTWR_HEAP_OPTIMIZE) && _InterlockedCompareExchange(&g_heap_opt_teardown_done, 1, 0) == 0) {
-        RunHeapOptimize(false);
-    }
     g_flags=0;
 }
 
@@ -1564,15 +1175,6 @@ void SamplePose(volatile U* visual) {
     visual[KNTWR_POSE_GROUP_PEAK]=g_group_peak;
     visual[KNTWR_POSE_REQUEST_PEAK]=g_request_peak;
     visual[KNTWR_POSE_JUMBO_ALLOCS]=static_cast<U>(g_jumbo_allocations);
-}
-
-void OnVaWatch(uint32_t avail_mib) {
-    if (!(g_flags & KNTWR_HEAP_OPTIMIZE)) return;
-    if (avail_mib >= kWatermarkAvailMib) return;
-    const ULONGLONG now = GetTickCount64();
-    if (g_last_watermark_ms != 0ull && (now - g_last_watermark_ms) < kWatermarkCooldownMs) return;
-    g_last_watermark_ms = now;
-    RunHeapOptimize(true);
 }
 
 } // namespace kntwr_arena_release

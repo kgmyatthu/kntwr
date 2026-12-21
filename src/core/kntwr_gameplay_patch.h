@@ -180,6 +180,7 @@ enum { KNTWR_GP_ALL = 0, KNTWR_GP_ONLY = 1, KNTWR_GP_SKIP = 2 };
 typedef struct kntwr_gp_filter {
     uint32_t mode;                          /* KNTWR_GP_ALL / KNTWR_GP_ONLY (only the listed runs) / KNTWR_GP_SKIP (all but the listed runs) */
     uint32_t runs[KNTWR_GP_MAX_RUNS / 32];   /* bit i = run i (blob order) */
+    uint32_t large_battle;                  /* suspended Napoleon only: require the complete manager layout and expand its task array */
 } kntwr_gp_filter;
 /* "14-16,36,44": ORs the listed runs (0..127) into f->runs.  0 on success, -1 on a malformed list. */
 int kntwr_gp_filter_parse(const char *list, kntwr_gp_filter *f);

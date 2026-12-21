@@ -1,4 +1,4 @@
-// Pure decision rules of src/core/kntwr_topology.h: worker clamp arithmetic and tick-placement (pin) eligibility.
+// Pure decision rules of src/core/kntwr_topology.h: worker clamp arithmetic and CPU-class trace eligibility.
 // No image, no live process, no affinity change.
 #include <cstdio>
 #include <cstdint>
@@ -40,24 +40,10 @@ int main() {
             CHECK(cfg == 0 || lps < 4 || w <= lps - 2);
         }
 
-    // Partial coverage / census.
-    CHECK(!PartialCoverage(false, false));
-    CHECK(PartialCoverage(true, false) && PartialCoverage(false, true) && PartialCoverage(true, true));
+    // Processor numbers are group-relative.
     CHECK(CensusUsable(true, false));
     CHECK(!CensusUsable(true, true));
     CHECK(!CensusUsable(false, false));
-
-    // PinUsable(partial, minClass, maxClass, P, E)
-    const uint32_t p8 = 0x000000FFu, e8 = 0x0000FF00u;
-    CHECK(PinUsable(false, 0, 1, p8, e8));                 // hybrid, 8 P
-    CHECK(!PinUsable(true, 0, 1, p8, e8));                 // partial read (other group / LP >= 32): inert
-    CHECK(!PinUsable(false, 1, 1, p8, e8));                // single class
-    CHECK(!PinUsable(false, 0, 1, 0, e8));                 // empty P mask
-    CHECK(!PinUsable(false, 0, 1, p8, 0));                 // empty E mask
-    CHECK(PinUsable(false, 0, 1, 0xFu, e8));               // exactly 4 P
-    CHECK(!PinUsable(false, 0, 1, 0x7u, e8));              // 3 P
-    CHECK(!PinUsable(false, 0, 1, 0x1u, e8));              // 1 P
-    CHECK(PinUsable(false, 0, 2, 0xA5A5u, 0x1u << 20));    // sparse P bits, 8 of them
 
     if (failures) { std::printf("native_topology_oracle: %u failures\n", failures); return 1; }
     std::printf("native_topology_oracle: ok\n");

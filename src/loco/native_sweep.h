@@ -1,22 +1,11 @@
 #pragma once
 #include <stdint.h>
-#define KNTWR_SWEEP_WORD_LABELS \
- "version", "enabled", "graph_compared", "calls", "compared", "r0_mismatches", "r1_mismatches", "r2_mismatches", \
- "faults", "first_entity", "first_call", "first_list", "first_index", "first_expected", "first_actual", "shadow_us", \
- "owner_target0", "owner_target0_calls", "owner_target1", "owner_target1_calls", \
- "edge_target0", "edge_target0_calls", "edge_target1", "edge_target1_calls", \
- "payload20_target0", "payload20_target0_calls", "payload20_target1", "payload20_target1_calls", \
- "other_owner_target0", "other_owner_target0_calls", "other_owner_target1", "other_owner_target1_calls"
 #ifdef __cplusplus
 #include <vector>
 #include "../collision/native_query_identity.h"
 namespace kntwr_sweep {
 using U = uint32_t;
-constexpr U WordCount = 32;
-struct Agent;
-struct Scratch;
 struct Aabb { float minX, minZ, maxX, maxZ; };
-struct Binding { U image_delta, generation; bool enabled; };
 struct AgentView { U identity, owner; float x, y, z, extent; };
 // Immutable chains retain native order and multiplicity. Equal records and chain
 // suffixes are interned; equal adjacent cell heads form runs, including sparse grids.
@@ -32,9 +21,7 @@ struct Scene {
     std::vector<U> treeIdentity, treeHead, child[4];
     std::vector<Aabb> treeBounds;
 };
-// One Work per participant. Prepare resets outputs and reserves outside dispatch;
-// Run appends without allocation (declare any seeded prefix in Prepare). This shadow
-// adapter reads live owner/edge fields and invokes predicates: OWNER THREAD ONLY.
+// One Work per participant. Prepare reserves output capacity before dispatch.
 struct Work {
     U visited[3][2048] = {};
     std::vector<uint16_t> touched[3];
@@ -47,11 +34,6 @@ struct Work {
 };
 // Topology/static geometry are cached per battle build; dynamic bytes are read
 // live with the owner blocked during dispatch. Verification runs owner-side only.
-// Movement lanes (--battle-dod) read these dynamic words under sealed-sweep
-// snapshot semantics: every occurrence computes against the start-of-sweep state
-// and the owner applies mutations in canonical order at commit. One-sweep-stale
-// shared geometry is a declared simulation divergence of the DOD opt-in; each
-// row's OWN mover readset is hash-authenticated at commit instead.
 struct WorkerOwner {
     U identity, firstEdge;
     float plane[4];
@@ -120,29 +102,9 @@ bool WorkerSweep(WorkerContext&, const void* agent, U originalIdentity,
 bool PureByteTarget(U target, U imageDelta);
 bool PureAgentTarget(U agent, U target, U imageDelta);
 uint8_t PureByte(U receiver, U target, U imageDelta);
+#ifdef KNTWR_LOCO_ORACLE
 bool Capture(Scene& scene, U model, U generation);
 void Run(const Scene& scene, const AgentView& agent, const Aabb& bounds, U mode, Work& work);
-// Selected owner dispatch, distinct from legacy Run: the observer invalidates
-// unpublished caller-owned captures before each unauthenticated real predicate.
-// It must be non-null and must not invoke/replay native capabilities. Only the
-// closed PureByteTarget set is authenticated using this battle's image delta.
-// Canonical x87/SSE state is established on entry and after every real return;
-// callback results, query operands, order and multiplicity remain unchanged.
-struct SelectedPredicates {
-    U image_delta;
-    void* context;
-    void (*before_opaque)(void*);
-};
-void RunSelected(const Scene&, const AgentView&, const Aabb&, U mode, Work&,
-    const SelectedPredicates&);
-bool Start(const Binding& binding);
-void Stop();
-void Sample(U* words);
-void Abandon();
-// Lazy owner activation: runtime Start has no battle model. First owner Stage captures it before MOVE.
-void Activate(U model);
-void ShadowBefore(Agent*, Scratch*, const Aabb*, U mode);
-void ShadowAfter();
-static_assert(WordCount == 32, "sweep diagnostics are append-only");
+#endif
 }
 #endif

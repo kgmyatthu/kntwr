@@ -1,13 +1,12 @@
-// Differential oracle for --ai-record-test-shadow / --ai-record-test (src/ai/kntwr_record_test.{h,cpp} + the alt-scope branch of
+// Differential oracle for the alternate placement route (src/ai/kntwr_record_test.{h,cpp} + the alt-scope branch of
 // kntwr_poly::Gate). The real 0x80DCF0 -> 0x10EC150 closure of a private relocated copy of the supported image answers the reference; the
 // alternate-delegate route is modelled by a fastcall stand-in for the PS_6A99E0 clone chain that forwards to kntwr_poly::Gate exactly the way
 // the clone chain's 0x7F1E5A call does (ECX = shape, stack = polygon). Asserts:
 //  * Entry forwards the three stack arguments and ECX untouched, returns the callee's EAX, closes the scope, leaves FP control/status/MXCSR to the
 //    callee (integer-only forwarder), and an unarmed Entry calls the ORIGINAL;
-//  * inside the scope Gate accounts into the record-test row only (poly row untouched) and obeys the record-test mode: shadow answers natively and
-//    compares every served call bit-for-bit (AL, x87 control/status/tag, MXCSR) with 0 mismatches, live answers with the kernel (== native AL),
+//  * inside the scope Gate accounts into the record-test row only (poly row untouched) and answers with the kernel (== native AL),
 //    refusals run native and are counted by reason; outside the scope the poly row and its own mode are unchanged;
-//  * the two modes are independent (poly shadow + record live and the reverse), the 1-in-32 live sample is by count, the entry timing words fill.
+//  * samples are by served count and entry timings are recorded.
 // No running game or installed file is touched.
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -144,18 +143,15 @@ int main(int argc,char** argv) {
     RT::Configure(RT::ModeOff,Addr(&FakeClone),Addr(&FakeOriginal),2000);
     { ResetFp(); const U r=RT::Entry(5,0,6,7,8); Require(r==0x0F1Fu && originalCalls==1 && seenSelf==5 && seenA1==6 && seenA2==7 && seenA3==8 && !seenInScope && !cloneCalls,"disarmed Entry runs the original");
       bool zero=true; for(U i=0;i<RT::kWords;++i) zero=zero && !RT::words[i]; Require(zero,"row zero when off"); }
-    // 1. Shadow record-test next to a LIVE poly route: the alt route answers natively and compares every served call; the poly row is untouched by
-    //    alt calls and keeps its live behaviour on direct Gate calls.
+    // Record calls and direct polygon calls have independent counters.
     kntwr_poly::Configure(native,kntwr_poly::ModeLive);
-    RT::Configure(RT::ModeShadow,Addr(&FakeClone),Addr(&FakeOriginal),kntwr_poly::words[31]);
+    RT::Configure(RT::ModeLive,Addr(&FakeClone),Addr(&FakeOriginal),kntwr_poly::words[31]);
     Fill(AltCall,40);
     {
         volatile_row w=RT::words;
-        Require(w[RT::WVersion]==1 && w[RT::WMode]==RT::ModeShadow && w[RT::WTscPerUs]==kntwr_poly::words[31] && w[RT::WTscPerUs]>=100,"record row: version, mode, tsc");
+        Require(w[RT::WVersion]==1 && w[RT::WMode]==RT::ModeLive && w[RT::WTscPerUs]==kntwr_poly::words[31] && w[RT::WTscPerUs]>=100,"record row: version, mode, tsc");
         Require(w[RT::WCalls]==40*12 && w[RT::WServed]>400 && w[RT::WCalls]==w[RT::WServed]+w[RT::WFallKind]+w[RT::WFallFp]+w[RT::WFallDomain]+w[RT::WFallWalkCap]+w[RT::WFallBusy],
                 "record calls == served + fallbacks");
-        Require(w[RT::WShadowCompares]==w[RT::WServed] && !w[RT::WMismatchAl] && !w[RT::WMismatchX87] && !w[RT::WMismatchMxcsr],"shadow compares every served call, 0 mismatches");
-        Require(w[RT::WSampledCalls]==w[RT::WServed] && w[RT::WServedFastKc]==w[RT::WSampledFastKc] && w[RT::WSampledNativeKc]>0 && w[RT::WSampledFastKc]>0,"shadow samples every served call");
         Require(w[RT::WVerticesSum]>0 && w[RT::WVerticesMax]==1000 && w[RT::WVerticesOver256]>0 && w[RT::WTrue]>0 && w[RT::WTrue]<w[RT::WServed],"vertices, hit/miss mix");
         Require(w[RT::WEntryKc]>0,"entry timing accumulates");
         for(U i=2;i<=30;++i) Require(!kntwr_poly::words[i],"alt calls leave the poly row untouched");
@@ -166,8 +162,8 @@ int main(int argc,char** argv) {
         Require(p[0]==1 && p[1]==kntwr_poly::ModeLive && p[2]==6*12 && p[3]>50 && p[29]==p[3]/32 && p[8]==p[29] && !p[9] && !p[10] && !p[11],"direct Gate calls keep the live poly mode and row");
         Require(RT::words[RT::WCalls]==40*12,"direct Gate calls leave the record row untouched");
     }
-    // 2. Live record-test next to a SHADOW poly route (independent modes), refusals by reason, 1-in-32 sample by count.
-    kntwr_poly::Configure(native,kntwr_poly::ModeShadow);
+    // Native fallbacks by reason and 1-in-32 sampling by count.
+    kntwr_poly::Configure(native,kntwr_poly::ModeLive);
     RT::Configure(RT::ModeLive,Addr(&FakeClone),Addr(&FakeOriginal),kntwr_poly::words[31]);
     Fill(AltCall,64);
     {
@@ -182,13 +178,13 @@ int main(int argc,char** argv) {
         { float s[9]={0,0,0,2,2,1,0,0,1}; SetShape(s); SetPolygon({{1e9f,0},{2,2},{3,1}}); Refusal("domain refusal",RT::WFallDomain); }
         { Star(65537,0,0,10,20,false); float s[9]={100,100,0,2,2,1,0,0,1}; SetShape(s); Refusal("walk-cap refusal",RT::WFallWalkCap); }
         const volatile U* p=kntwr_poly::words;
-        for(U i=2;i<=30;++i) Require(!p[i],"alt calls leave the (shadow) poly row untouched");
+        for(U i=2;i<=30;++i) Require(!p[i],"alt calls leave the poly row untouched");
     }
     // 3. Slot routing counters and the row after a reconfigure (a second Configure resets it).
     RT::NoteSlot(true); RT::NoteSlot(true); RT::NoteSlot(false);
     Require(RT::words[RT::WSlotRouted]==2 && RT::words[RT::WSlotUnrouted]==1,"slot routing counters");
-    RT::Configure(RT::ModeShadow,Addr(&FakeClone),Addr(&FakeOriginal),2000);
-    { bool zero=true; for(U i=0;i<RT::kWords;++i) zero=zero && (i==RT::WVersion?RT::words[i]==1:i==RT::WMode?RT::words[i]==RT::ModeShadow:i==RT::WTscPerUs?RT::words[i]==2000:!RT::words[i]); Require(zero,"Configure resets the row"); }
+    RT::Configure(RT::ModeLive,Addr(&FakeClone),Addr(&FakeOriginal),2000);
+    { bool zero=true; for(U i=0;i<RT::kWords;++i) zero=zero && (i==RT::WVersion?RT::words[i]==1:i==RT::WMode?RT::words[i]==RT::ModeLive:i==RT::WTscPerUs?RT::words[i]==2000:!RT::words[i]); Require(zero,"Configure resets the row"); }
     RT::Reset();
     { bool zero=true; for(U i=0;i<RT::kWords;++i) zero=zero && !RT::words[i]; Require(zero,"Reset zeroes the row"); }
     kntwr_poly::Configure(native,kntwr_poly::ModeOff);

@@ -3,7 +3,7 @@
 #include <stdint.h>
 struct kntwr_soldier_work;
 
-// --brain-target-cull[-shadow] (kntwr_config::ai_ctrl_flags bits 11 / 10): bit-exact reorder of the melee target search's candidate loop
+// Bit-exact reorder of the melee target search candidate loop
 // 0x553590 (analysis/native-brain-target-cull.md).  NO gameplay change: same candidate, same score bits, same first-index tie-break.
 //
 // Native structure [proven by disasm]:
@@ -23,7 +23,7 @@ struct kntwr_soldier_work;
 // their stack frame / out-parameters; every indirect call is an agent vtable stub (vt+0x94/+0x9C = 0x461180, vt+0xE8/+0xEC/+0xF0 = 0x462CB0 on
 // all 11 agent vtables), a unit id getter (object+0x10 slot 0), or a path-object getter: vt+0x3C/+0x40 of the 25 path-object classes
 // derived from 0x7E3A50 are 0x461180 (xor eax,eax) or 0x6DA680 (lea eax,[ecx+0x20]) [proven for those 25 constructors; that no other class is
-// ever placed at agent+0x2D4 is an INFERENCE checked by the shadow compare].  Therefore the loop's result depends only on (which candidates pass,
+// ever placed at agent+0x2D4 is an inference].  Therefore the loop's result depends only on (which candidates pass,
 // their scores and their order), and the cheap, pure conjuncts can run first.
 //
 // Mirror (this module): same native callees, same order of the impure steps (guard, vt+0xB4 push, scratch reset, flag test 0x659480), then
@@ -33,29 +33,26 @@ struct kntwr_soldier_work;
 // Search additionally exploits that 0x553420 passes the SAME unit to every entry (see above): the candidates are gathered ONCE per search (guard, vt+0xB4
 // push, scratch reset; distance and flag test cached per candidate, score and predicate memoised lazily). Live scans the first occurrence of each maxDist
 // in order: repeating the same ordered cache from an empty best reproduces the same pointer and truncated score, which cannot strictly improve the outer
-// best again. Cached scans never touch scratch. Overflow (>4096) and shadow still scan per entry. Once maxDist = FLT_MAX (entry unit id == target
+// best again. Cached scans never touch scratch. Overflow (>4096) still scan per entry. Once maxDist = FLT_MAX (entry unit id == target
 // unit id) has been processed the remaining entries are skipped: their candidates are a subset with identical per-candidate scores, so their best score is >=
 // that entry's and `score < float(u32 trunc(best))` can never hold for them (also for the cvttss2si overflow value 0x80000000 and for the retained best of an
-// earlier entry: either the unlimited entry replaced it with trunc(s*) <= s*, or s* >= float(trunc(s1)) and s' >= s*).  Shadow runs those entries natively and
-// counts any replacement after an unlimited entry as a result mismatch.  The predicates are pure, so memoising one result per candidate per search is exact.
-// Shadow mode runs the native loop and the mirror on the same inputs per entry, answers with the native result and counts mismatches by kind.
+// earlier entry: either the unlimited entry replaced it with trunc(s*) <= s*, or s* >= float(trunc(s1)) and s' >= s*).
 // Search() is the mirror of the whole 0x553420 (its only caller is 0x6671DE inside 0x6671A0); it runs only inside the routed brain-stage clone chain
 // on the tick owner thread, so it needs no thread gate.
 namespace kntwr_target_cull {
 // ai_ctrl_reuse_words[16..19] (KNTWR_AI_CTRL_REUSE_LABELS "tc_*"):
-//  0 calls       scans run (shadow: one per eligible contact; live: distinct cached ranges or per-entry fallback, stopping at unlimited)
+//  0 calls       scans run (distinct cached ranges or per-entry fallback, stopping at unlimited)
 //  1 candidates  candidates visited (scratch entries; saturating)
-//  2 predicates  candidates that reached 0x679750 (live/shadow mirror; saturating).  culled = candidates - predicates - flag skips
-//  3 packed      bits 0..7 result-pointer mismatches, 8..15 score-bit mismatches, 16..23 scratch-residue mismatches (all saturating),
+//  2 predicates  candidates that reached 0x679750 (saturating).  culled = candidates - predicates - flag skips
+//  3 packed      bits 0..23 reserved,
 //                bits 24..31 searches with flag != 0 (saturating; the 0x659480 test then runs per candidate like native)
 constexpr uint32_t kWords = 4;
 enum Word : uint32_t { WCalls, WCandidates, WPredicates, WPacked };
 extern volatile uint32_t words[kWords];
-enum Mode : uint32_t { ModeOff, ModeShadow, ModeLive };
+enum Mode : uint32_t { ModeOff, ModeLive = 2 };
 
 struct Targets {
     uint32_t search;     // 0x553420 original (Mode off forwards here)
-    uint32_t loop;       // 0x553590 original (stdcall, 5 stack args, ret 0x14)
     uint32_t flagState;  // 0x659480 (thiscall ECX = agent/candidate, stack: out[20 bytes]; ret 4; EAX = out)
     uint32_t alive;      // 0x679750 (thiscall ECX = candidate, AL)
     uint32_t reach;      // 0x679700 (thiscall ECX = candidate, stack: agent; ret 4; AL)
@@ -84,7 +81,7 @@ void BeginTick(kntwr_soldier_work& work);
 int64_t EndTick();                     // total search QPC ticks, converted once by the caller
 void Snapshot(volatile uint32_t* out); // out[kWords]
 
-// Mirror of 0x553420 (thiscall ECX = list, ret 8). Mode off forwards to the original; shadow answers natively.
+// Mirror of 0x553420 (thiscall ECX = list, ret 8). Mode off forwards to the original.
 uint32_t __fastcall Search(uint32_t list, uint32_t, uint32_t agent, uint32_t targetUnit);
 // Mirror of 0x553590 (the reordered loop), also used directly by the oracle.
 uint32_t __stdcall Loop(uint32_t agent, uint32_t unit, float maxDist, float* outScore, uint32_t flag);

@@ -16,47 +16,10 @@
 
 namespace kntwr_unit_phases {
 using U = uint32_t;
-struct Row { uint64_t calls, total, peak; };
-inline Row totals[KNTWR_UNIT_PHASE_COUNT];
 inline uint8_t* code;
 namespace samples = kntwr_army_samples;
-inline bool timingEnabled;
-
-// Only the tick owner enters the private copy. Publish once per tick, never
-// rounding individual calls to microseconds or exposing torn pairs to the monitor.
-constexpr U phaseWords = KNTWR_UNIT_PHASE_WORDS + KNTWR_QUEUE_PHASE_WORDS;
-inline std::atomic<U> sequence, published[phaseWords];
-inline void Publish() {
-    U words[phaseWords];
-    static_assert(sizeof words == sizeof totals && std::atomic<U>::is_always_lock_free);
-    memcpy(words, totals, sizeof words);
-    const U seq = sequence.load(std::memory_order_relaxed);
-    sequence.store(seq + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    for (U i = 0; i < phaseWords; ++i) published[i].store(words[i], std::memory_order_relaxed);
-    sequence.store(seq + 2, std::memory_order_release);
-}
-inline void Snapshot(volatile U* out, volatile U* queue) {
-    const U seq = sequence.load(std::memory_order_acquire);
-    if (seq & 1) return;
-    U words[phaseWords];
-    for (U i = 0; i < phaseWords; ++i) words[i] = published[i].load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (seq != sequence.load(std::memory_order_relaxed)) return;
-    memcpy(const_cast<U*>(out), words, KNTWR_UNIT_PHASE_WORDS * sizeof(U));
-    memcpy(const_cast<U*>(queue), words + KNTWR_UNIT_PHASE_WORDS, KNTWR_QUEUE_PHASE_WORDS * sizeof(U));
-}
-
-inline void Record(kntwr_unit_phase phase, uint64_t elapsed) {
-    auto& row = totals[phase];
-    ++row.calls;
-    row.total += elapsed;
-    if (elapsed > row.peak) row.peak = elapsed;
-}
-
 using Native = U (__fastcall*)(void*);
 inline U imageDelta;
-inline bool inQueue;
 // Snapshot cumulative solver ticks before dispatch: nested calls belong to
 // this callback, not to the independently slowest solve in the receipt.
 struct SolveCost { uint64_t q; U iterations; };
@@ -97,25 +60,20 @@ inline void Peak(U kind, U table, U type, U men, U slot, uint64_t elapsed, Solve
         samples::counts[base+1] = U(samples::Micros(child.elapsed));
     }
 }
-inline void QueueEnd(U table, U slot, unsigned long long elapsed, bool, U) {
+inline void QueueEnd(U table, U slot, unsigned long long elapsed) {
     const U vt = table - imageDelta;
-    const auto phase = slot != kntwr_formation_queue::kSlotLast ? KNTWR_FORM_PHASE_queue_other :
-           vt == 0x1325470 ? KNTWR_FORM_PHASE_queue_r2 :
-           vt == 0x1325428 ? KNTWR_FORM_PHASE_queue_command_fsm :
-           vt == 0x13239F0 ? KNTWR_FORM_PHASE_queue_relayout :
-           vt == 0x1324B54 ? KNTWR_FORM_PHASE_queue_order : KNTWR_FORM_PHASE_queue_other;
+    const bool r2 = slot == kntwr_formation_queue::kSlotLast && vt == 0x1325470;
+    const bool relayout = slot == kntwr_formation_queue::kSlotLast && vt == 0x13239F0;
     const uint64_t nested = samples::current[samples::Slots]+samples::current[samples::Reissue]-queueChildren;
-    samples::current[phase == KNTWR_FORM_PHASE_queue_r2 ? samples::R2 : samples::Command] +=
+    samples::current[r2 ? samples::R2 : samples::Command] +=
         elapsed >= nested ? elapsed-nested : 0;
-    if (phase!=KNTWR_FORM_PHASE_queue_r2 && elapsed>=nested)
-        samples::detailTime[samples::DetailIndex(phase==KNTWR_FORM_PHASE_queue_relayout ? 0x581200 : queueType)]+=elapsed-nested;
-    if (phase == KNTWR_FORM_PHASE_queue_relayout) Peak(2, vt, 0x581200, queueMen, slot, elapsed, queueStart);
-    else Peak(0, vt, phase == KNTWR_FORM_PHASE_queue_r2 ? 0x581AE0 : queueType, queueMen, slot, elapsed, queueStart);
-    if (timingEnabled) Record(phase, elapsed);
+    if (!r2 && elapsed>=nested)
+        samples::detailTime[samples::DetailIndex(relayout ? 0x581200 : queueType)]+=elapsed-nested;
+    if (relayout) Peak(2, vt, 0x581200, queueMen, slot, elapsed, queueStart);
+    else Peak(0, vt, r2 ? 0x581AE0 : queueType, queueMen, slot, elapsed, queueStart);
 }
 inline U TimedEntry(U callback);
 inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, kntwr_formation_queue::Probe probe) {
-    const bool saved = inQueue;
     const U prior = queueMen, parent = queueFormation, type = queueType;
     const SolveCost before = queueStart;
     const auto priorChild = child;
@@ -123,16 +81,15 @@ inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, kntwr_fo
     const auto priorChildren = queueChildren;
     queueFormation = reinterpret_cast<U>(queue) - 0x20;
     probe.timedEntry = &TimedEntry;
-    inQueue = timingEnabled;
     __try { kntwr_formation_queue::Run(queue, erase, &probe); }
     __finally {
-        inQueue = saved; queueMen = prior; queueFormation = parent; queueStart = before; queueType = type;
+        queueMen = prior; queueFormation = parent; queueStart = before; queueType = type;
         child = priorChild; membersBegin = priorMembers;
         queueChildren = priorChildren;
     }
 }
 inline U __fastcall Queue(void* queue, void*) {
-    const kntwr_formation_queue::Probe probe{0, 0, nullptr, &QueueEnd};
+    const kntwr_formation_queue::Probe probe{&QueueEnd};
     RunQueue(queue, reinterpret_cast<kntwr_formation_queue::EraseFn>(kntwr_formation_queue::kNativeEraseVa + imageDelta), probe);
     return 0; // EAX dead at 580B7F.
 }
@@ -179,29 +136,12 @@ struct Body {
 };
 
 inline const kntwr_clone_set* widened;
-// Optional site-38 diagnostics. The +10 generators run on the owner in
-// the same live manager loop, including objectives added during that loop.
-// The clean route uses the same authenticated row loops without any clocks.
+// Site 38 runs the authenticated generators on the owner, including objectives added during the loop.
 namespace generation {
-inline bool enabled, objectives;
-constexpr U traceBytes=0x19B0, bytes=traceBytes+0x2E0;
-inline U CodeSize() { return objectives ? bytes : enabled ? traceBytes : 0; }
-enum Metric : U { Melee, Missile, Flank, Support, Fifth, Sixth, Native,
-    MeleeRows, MissileRows, FlankRows, Primary, MeleeEligible, MissileEligible,
-    FlankEligible, Engagement, ExactPolygon, Metrics };
-inline uint64_t elapsed[Metrics];
-inline U calls[Metrics], targets[9];
-inline std::atomic<U> words[4+Metrics*2];
-inline void Record(Metric which,uint64_t start) {
-    elapsed[which]+=samples::Clock()-start;
-    ++calls[which];
-}
-inline void Publish() {
-    for (U i=0;i<Metrics;++i) {
-        words[4+2*i]=calls[i];
-        words[5+2*i]=U(samples::Micros(elapsed[i]));
-    }
-}
+inline bool objectives;
+constexpr U rowBytes=0x19B0, bytes=rowBytes+0x2E0;
+inline U CodeSize() { return objectives ? bytes : 0; }
+inline U targets[9];
 // 74A8B0 emits up to three objectives for each enemy. The prefix of
 // 798800 is shared, but 790C70 reads the objective's own XZ (+58,+5C),
 // not the enemy centre. Keep the order-sensitive tail (including the
@@ -374,36 +314,24 @@ inline bool RejectMissile(U unit,U enemy) {
 }
 inline U __cdecl PrimaryTest(U a,U b) {
     using samples::D;
-    const auto start=enabled ? samples::Clock() : 0;
     // 7D061E checks all the target's contact lists, then 7D0673 the
     // source's current order. In the common empty case both are false.
     const bool empty=objectives && D(a+0xAF4+0x20)!=b && !D(b+0xACC) && D(b+0xAB0)==1 &&
                      !D(D(D(b+0xAB4))+0x74C+0x18);
     const U value=empty ? 0 : reinterpret_cast<decltype(&PrimaryTest)>(imageDelta+0x7D05F0)(a,b);
-    if (enabled) Record(Primary,start);
-    return value;
-}
-inline U __cdecl Engage(U out,U unit,U target,U mode) {
-    const auto start=samples::Clock();
-    const U value=reinterpret_cast<decltype(&Engage)>(imageDelta+0x7C7600)(out,unit,target,mode);
-    Record(Engagement,start);
     return value;
 }
 inline U __fastcall MeleeTest(U self,U,U a,U b) {
-    const auto start=enabled ? samples::Clock() : 0;
     const U method=samples::D(samples::D(self)+8);
     const bool skip=objectives && method==imageDelta+0x7980E0 && Standard(self) && RejectMelee(self,a,b);
     if (objectives) ++counts[skip ? MeleeReject : MeleeNative];
     const U value=skip ? 0 : reinterpret_cast<U (__thiscall*)(U,U,U)>(method)(self,a,b);
-    if (enabled) Record(MeleeEligible,start);
     return value;
 }
 inline U __fastcall MissileTest(U self,U method,U a,U b) {
-    const auto start=enabled ? samples::Clock() : 0;
     const bool skip=objectives && method==imageDelta+0x798230 && Standard(self) && RejectMissile(a,b);
     if (objectives) ++counts[skip ? MissileReject : MissileNative];
     const U value=skip ? 0 : reinterpret_cast<U (__thiscall*)(U,U,U)>(method)(self,a,b);
-    if (enabled) Record(MissileEligible,start);
     return value;
 }
 // 79248E: EAX = target, [esp+14h] = unit, EBX = policy, ESI = +8.
@@ -418,17 +346,9 @@ __declspec(naked) inline void MissileGate() {
     }
 }
 inline U __fastcall FlankTest(U self,U,U a,U b,U c) {
-    const auto start=enabled ? samples::Clock() : 0;
     const bool fast=objectives && flank && widened && Standard(self);
     if (objectives) ++counts[fast ? FlankCalls : FlankNative];
     const U value=reinterpret_cast<U (__thiscall*)(U,U,U,U)>(fast ? flank : imageDelta+0x798800)(self,a,b,c);
-    if (enabled) Record(FlankEligible,start);
-    return value;
-}
-template<Metric M,class... Args> U __fastcall Rows(U self,U,Args... args) {
-    const auto start=samples::Clock();
-    const U value=reinterpret_cast<U (__thiscall*)(U,Args...)>(targets[6+M-MeleeRows])(self,args...);
-    Record(M,start);
     return value;
 }
 inline void __fastcall Generate(U manager) {
@@ -438,27 +358,22 @@ inline void __fastcall Generate(U manager) {
         const U self=D(D(manager+0x84)+4*i),method=D(D(self)+0x10);
         U slot=0;
         while (slot<_countof(va) && method!=imageDelta+va[slot]) ++slot;
-        if (slot==Native || !targets[slot]) {
-            slot=Native;
+        if (slot==_countof(va) || !targets[slot]) {
+            slot=_countof(va);
             if (objectives) samples::policyCounters[samples::GeneratorFallback].fetch_add(1,std::memory_order_relaxed);
         }
         if (objectives) NextObjective();
-        const auto start=enabled ? samples::Clock() : 0;
-        reinterpret_cast<void (__thiscall*)(U)>(slot==Native ? method : targets[slot])(self);
-        if (enabled) Record(Metric(slot),start);
+        reinterpret_cast<void (__thiscall*)(U)>(slot==_countof(va) ? method : targets[slot])(self);
     }
-    if (enabled) Publish();
 }
 inline void Bind(const Body& outer,uint8_t* dst) {
     U offset=0,index=0;
-    memset(elapsed,0,sizeof elapsed);
-    memset(calls,0,sizeof calls);
     const auto Pin=[&](U va,U size,uint64_t hash,std::initializer_list<uint16_t> rel,std::initializer_list<uint16_t> callsAt) {
         const Body b{va,imageDelta+va,dst+offset};
         offset+=(size+15)&~15u;
         const U id=index++;
         targets[id]=0;
-        if (offset>traceBytes || !b.Pin(size,hash,rel.begin(),U(rel.size()))) return;
+        if (offset>rowBytes || !b.Pin(size,hash,rel.begin(),U(rel.size()))) return;
         for (U at:callsAt) b.Redirect(va+at,b.Target(va+at));
         targets[id]=reinterpret_cast<U>(b.copy);
     };
@@ -499,20 +414,17 @@ inline void Bind(const Body& outer,uint8_t* dst) {
         if (span>5) memset(p+5,0x90,span-5);
         b.Redirect(site,method);
     };
-    redirect(0,0x749E90,0x74A06D,enabled ? reinterpret_cast<U>(&Rows<MeleeRows,U,U>) : targets[6]);
-    redirect(1,0x74A090,0x74A231,enabled ? reinterpret_cast<U>(&Rows<MissileRows,U>) : targets[7]);
+    redirect(0,0x749E90,0x74A06D,targets[6]);
+    redirect(1,0x74A090,0x74A231,targets[7]);
     for (U site:{0x74AACEu,0x74AC55u,0x74ADE8u})
-        redirect(2,0x74A8B0,site,enabled ? reinterpret_cast<U>(&Rows<FlankRows,U,U>) : targets[8]);
+        redirect(2,0x74A8B0,site,targets[8]);
     redirect(6,0x791FD0,0x7920AE,reinterpret_cast<U>(&PrimaryTest));
-    if (enabled) for (U site:{0x79212Eu,0x792406u}) redirect(6,0x791FD0,site,reinterpret_cast<U>(&Engage));
     redirect(6,0x791FD0,0x7922D4,reinterpret_cast<U>(&MeleeTest));
     redirect(7,0x792440,0x79248E,reinterpret_cast<U>(&MissileGate),9);
     redirect(8,0x792620,0x79269A,reinterpret_cast<U>(&FlankTest));
-    U mask=0;
-    for(U i=0;i<_countof(targets);++i) if(targets[i]) mask|=1u<<i;
     flank=0;
     if (objectives) {
-        const Body policy{0x798800,imageDelta+0x798800,dst+traceBytes};
+        const Body policy{0x798800,imageDelta+0x798800,dst+rowBytes};
         constexpr uint16_t rel[]={0x9D,0x11B,0x17B};
         if (policy.Pin(0x2E0,0x3B2F8B3ECA5A5AC5ull,rel,_countof(rel))) {
             for (U at:{0x132u,0x140u,0x1DFu,0x22Eu,0x23Cu,0x250u,0x26Bu})
@@ -526,7 +438,6 @@ inline void Bind(const Body& outer,uint8_t* dst) {
             flank=reinterpret_cast<U>(policy.copy);
         }
     }
-    if (enabled) { words[0]=CodeSize(); words[1]=mask; }
     // The validated 7DB41A..43B only iterates +80/+84, then reloads ECX.
     memcpy(outer.copy+0xBA,"\x8B\xCE\xE8\0\0\0\0\xEB\x18",9);
     outer.Redirect(0x7DB41C,reinterpret_cast<U>(&Generate));
@@ -538,24 +449,18 @@ namespace corridor {
 // on a helper; no cached pointer or result crosses a generation.
 struct Position { U stamp,map,mode,args[15],result[5]; };
 inline Position positions[1024];
-inline void ResetTrace() {
-    for(auto& word:generation::words) word=0;
+inline void ResetObjectives() {
     memset(generation::counts,0,sizeof generation::counts);
     for(auto& word:generation::totals) word=0;
-    generation::words[2]=sizeof positions;
-    generation::words[3]=sizeof generation::words+sizeof generation::targets+
-                         sizeof generation::elapsed+sizeof generation::calls;
 }
 inline U stamp;
 inline std::atomic<U> owner;
-inline uint64_t endpointQ,routeQ,collectQ;
 inline bool Generating() {
     return owner.load(std::memory_order_relaxed)==GetCurrentThreadId();
 }
 inline void Begin() {
     if (!samples::regeneration || !widened) return;
     if (!++stamp) { memset(positions,0,sizeof positions); ++stamp; }
-    endpointQ=routeQ=collectQ=0;
     owner.store(GetCurrentThreadId(),std::memory_order_relaxed);
 }
 inline void End() {
@@ -564,15 +469,10 @@ inline void End() {
     if (generation::objectives)
         for (U i=0;i<generation::ObjectiveWords;++i)
             generation::totals[i].store(generation::counts[i],std::memory_order_relaxed);
-    if (!generation::enabled) return;
-    samples::RecordRegen(samples::EndpointsUs,U(samples::Micros(endpointQ)));
-    samples::RecordRegen(samples::RoutesUs,U(samples::Micros(routeQ)));
-    samples::RecordRegen(samples::CollectUs,U(samples::Micros(collectQ)));
 }
 inline U __fastcall PositionAt(U map,U edx,U out,const U* args,U mode) {
     const auto native=reinterpret_cast<decltype(&PositionAt)>(imageDelta+0x7FCA40);
     if (!Generating() || args[4] || args[6]) return native(map,edx,out,args,mode);
-    const auto start=generation::enabled ? samples::Clock() : 0;
     const U hash=(args[0]*0x9e3779b9u+args[1]*0x85ebca6bu)>>22;
     auto& e=positions[hash];
     // The two 7CFA50 call sites initialize 39h bytes, with byte and word
@@ -591,15 +491,12 @@ inline U __fastcall PositionAt(U map,U edx,U out,const U* args,U mode) {
         memcpy(e.result,reinterpret_cast<void*>(out),sizeof e.result);
         samples::RecordRegen(samples::PositionMiss);
     }
-    if (generation::enabled) endpointQ+=samples::Clock()-start;
     return out;
 }
 inline U __fastcall Reachable(U state,U edx,U from,U to,U context) {
     const auto native=reinterpret_cast<decltype(&Reachable)>(imageDelta+0x7F6E80);
     if (!Generating()) return native(state,edx,from,to,context);
-    const auto start=generation::enabled ? samples::Clock() : 0;
     const U result=native(state,edx,from,to,context);
-    if (generation::enabled) routeQ+=samples::Clock()-start;
     samples::RecordRegen(from==to ? samples::SameCell : samples::FindRoute);
     return result;
 }
@@ -843,14 +740,14 @@ inline void Bind(uint8_t* base) {
 }
 } // namespace bids
 
-template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
+template<U Site, class... Args> struct Call {
     using TargetFn = U (__fastcall*)(void*, void*, Args...);
     static inline TargetFn target;
     static U __fastcall Gate(void* self, void* edx, Args... args) {
         U table = 0, men = 0, type = 0;
         SolveCost before{};
         uint64_t children=0;
-        if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
+        if constexpr (Site == 0x580AB5) {
             before = solves;
             children=samples::current[samples::Slots]+samples::current[samples::Reissue];
             const U state = reinterpret_cast<U>(self);
@@ -873,27 +770,22 @@ template<U Site, kntwr_unit_phase Phase, class... Args> struct Call {
             constexpr U index=Site==0x57F08E ? 0 : Site==0x57F099 ? 1 : Site==0x57F138 ? 2 :
                               Site==0x580B85 ? 3 : Site==0x582002 ? 4 : Site==0x58202E ? 5 : 6;
             samples::detailTime[index]+=elapsed;
-            if (!timingEnabled) return result;
         }
-        if constexpr (Phase == KNTWR_FORM_PHASE_fsm) {
+        if constexpr (Site == 0x580AB5) {
             const auto nested=samples::current[samples::Slots]+samples::current[samples::Reissue]-children;
             samples::current[samples::Fsm] += elapsed-nested;
             if (table) Peak(1, table, type, men, 0, elapsed, before);
-            if (!timingEnabled) return result;
         }
-        if constexpr (Phase == KNTWR_FORM_PHASE_aggregate) {
+        if constexpr (Site == 0x580A7C) {
             samples::current[samples::Geometry] += elapsed;
-            if (!timingEnabled) return result;
         }
         if constexpr (Site == 0x581235) {
             child.Note(0x57AFC0, elapsed);
-            if (!timingEnabled) return result;
         }
-        Record(Phase, elapsed);
         return result;
     }
     static bool Bind(const Body& body, U entry = 0) {
-        if (body.copy[Site - body.va] != (Site == 0x57F2F5 ? 0xE9 : 0xE8)) return false;
+        if (body.copy[Site - body.va] != 0xE8) return false;
         target = reinterpret_cast<TargetFn>(entry ? entry : body.Target(Site));
         body.Redirect(Site, reinterpret_cast<U>(&Gate));
         return true;
@@ -906,11 +798,9 @@ inline uint64_t Clock() {
     return t.QuadPart;
 }
 
-inline uint64_t gatherStart, rebuildStart;
 inline U gatherDone, gatherLoop;
 inline bool __fastcall BeginGather(U agg, U padding) {
     if (samples::storage && samples::Apply(agg, padding)) return true;
-    if (timingEnabled) gatherStart = Clock();
     return false;
 }
 // At 53C1D4 all volatile registers are dead. Replay the two displaced loads.
@@ -928,25 +818,8 @@ inline __declspec(naked) void GatherEntry() {
         jmp dword ptr [gatherLoop]
     }
 }
-inline U __fastcall EndGather(void* self, void* edx, U records) {
-    Record(KNTWR_FORM_PHASE_aggregate_gather, Clock() - gatherStart);
-    return reinterpret_cast<U (__fastcall*)(void*,void*,U)>(0x53A390 + imageDelta)(self, edx, records);
-}
-
 constexpr U r2Offset = aggregateOffset + 0x250, pathOffset = r2Offset + 0xD0;
 constexpr U helperOffset = pathOffset + 0x70, applyOffset = helperOffset + 0x40, relayoutOffset = applyOffset + 0x150;
-inline uint64_t R2Children() {
-    uint64_t sum = 0;
-    for (U i = KNTWR_FORM_PHASE_r2_path; i < KNTWR_FORM_PHASE_r2_other; ++i) sum += totals[i].total;
-    return sum;
-}
-inline U __fastcall R2(void* command) {
-    const uint64_t before = R2Children(), begin = Clock();
-    const U result = reinterpret_cast<Native>(code + r2Offset)(command);
-    const uint64_t elapsed = Clock() - begin, children = R2Children() - before;
-    Record(KNTWR_FORM_PHASE_r2_other, elapsed >= children ? elapsed - children : 0);
-    return result;
-}
 // 564870 has one direct call: preserve the native state-machine dispatch,
 // including the live transition, exit, enter and tick methods.
 inline U __fastcall CommandTick(void* command) {
@@ -999,8 +872,7 @@ inline U TimedEntry(U callback) {
         kntwr_army_queue_slots::Invalidate(queueFormation);
         return reinterpret_cast<U>(code + relayoutOffset);
     }
-    if (timingEnabled && queueType == 0x581AE0) return reinterpret_cast<U>(&R2);
-    return callback; // In particular, keep the solver/census owner gate.
+    return callback;
 }
 using Generator = U (__fastcall*)(void*,void*,U,U,U,U);
 inline Generator consume;
@@ -1010,24 +882,6 @@ inline U __fastcall Generate(void* layout, void* edx, U out, U container, U widt
     const U result = generator(layout, edx, out, container, width, men);
     const auto elapsed = Clock() - begin;
     samples::current[samples::Slots] += elapsed;
-    if (timingEnabled) Record(KNTWR_FORM_PHASE_r2_generate, elapsed);
-    return result;
-}
-using Assignment = Call<0x555CEB, KNTWR_FORM_PHASE_r2_assign, U,U,U,U>;
-inline U __fastcall Assign(void* formation, void* edx, U slots, U flag, U entries, U selected) {
-    const U result = Assignment::Gate(formation, edx, slots, flag, entries, selected);
-    rebuildStart = Clock();
-    return result;
-}
-using Distance = Call<0x555DCC, KNTWR_FORM_PHASE_r2_distance, U,U>;
-inline U __fastcall Scan(void* formation, void* edx, U slots, U threshold) {
-    Record(KNTWR_FORM_PHASE_r2_rebuild, Clock() - rebuildStart);
-    return Distance::Gate(formation, edx, slots, threshold);
-}
-inline U __cdecl FreeSlots(U data) {
-    const uint64_t begin = Clock();
-    const U result = reinterpret_cast<U (__cdecl*)(U)>(0xFF7EF0 + imageDelta)(data);
-    Record(KNTWR_FORM_PHASE_r2_free, Clock() - begin);
     return result;
 }
 // No clocks inside the member loop. Attribute its entire interval separately
@@ -1313,9 +1167,9 @@ inline void BindEnter(U enter) {
     ctor.Redirect(0x51A8E3,reinterpret_cast<U>(code+pathOffset));
     ctor.Redirect(0x51A8FD,reinterpret_cast<U>(code+ordersOffset));
 }
-inline bool BindQueue(U solver, bool timed, U forced, U distance) {
+inline bool BindQueue(U solver, U forced, U distance) {
     // Follow the authenticated solver chain when present: retain its 584E10
-    // cache route and 555CEB assignment gate, including any worker/rank scope.
+    // cache route and 555CEB assignment gate.
     const Body r2{0x581AE0, solver ? solver : 0x581AE0 + imageDelta, code + r2Offset};
     const Body path{0x576B30, r2.Target(0x581B38), code + pathOffset};
     const Body helper{0x57AFC0, path.Target(0x576B7D), code + helperOffset};
@@ -1340,7 +1194,7 @@ inline bool BindQueue(U solver, bool timed, U forced, U distance) {
     for (U site : {0x581208u,0x58127Au,0x581281u,0x581288u,0x581295u,0x581311u,0x58133Fu,0x581381u,
                    0x5813A9u,0x5813B4u,0x581410u,0x581417u,0x5814D0u,0x581529u,0x581544u})
         relayout.Redirect(site, relayout.Target(site));
-    if (!Call<0x581235, KNTWR_FORM_PHASE_queue_relayout_forced, U,U,U,U>::Bind(relayout, forced)) return false;
+    if (!Call<0x581235, U,U,U,U>::Bind(relayout, forced)) return false;
     relayout.Redirect(0x581281, reinterpret_cast<U>(&Periodic));
     if (samples::stageRows) relayout.Redirect(0x5813B4,reinterpret_cast<U>(&RelayoutThreshold));
     relayout.copy[0x131] = 0x50; // mov edx,[ecx]; push eax; call [edx+24] -> push eax; call
@@ -1369,31 +1223,12 @@ inline bool BindQueue(U solver, bool timed, U forced, U distance) {
     }
     const U periodic = samples::storage && solver ? reinterpret_cast<U>(code+ordersOffset) : r2.Target(0x581B81);
     if (samples::storage && solver) BindOrders(r2);
-    if (!timed) {
-        r2.Redirect(0x581B81,periodic);
-        r2.Redirect(0x581B9D,r2.Target(0x581B9D));
-        path.Redirect(0x576B3D, path.Target(0x576B3D));
-        for (U site : {0x555CEBu,0x555DCCu,0x555DDDu}) apply.Redirect(site, apply.Target(site));
-        if (distance) apply.Redirect(0x555DCC, distance);
-        return true;
-    }
-    if (!Call<0x581B81, KNTWR_FORM_PHASE_r2_periodic, U>::Bind(r2,periodic) ||
-        !Call<0x581B9D, KNTWR_FORM_PHASE_r2_finished>::Bind(r2) ||
-        !Call<0x576B3D, KNTWR_FORM_PHASE_r2_path, U,U>::Bind(path) ||
-        !Assignment::Bind(apply) || !Distance::Bind(apply, distance)) return false;
-    apply.Redirect(0x555CEB, reinterpret_cast<U>(&Assign));
-    apply.Redirect(0x555DCC, reinterpret_cast<U>(&Scan));
-    apply.Redirect(0x555DDD, reinterpret_cast<U>(&FreeSlots));
+    r2.Redirect(0x581B81,periodic);
+    r2.Redirect(0x581B9D,r2.Target(0x581B9D));
+    path.Redirect(0x576B3D, path.Target(0x576B3D));
+    for (U site : {0x555CEBu,0x555DCCu,0x555DDDu}) apply.Redirect(site, apply.Target(site));
+    if (distance) apply.Redirect(0x555DCC, distance);
     return true;
-}
-
-inline U __cdecl Recorder(U a, U b, U c, U d, U e) {
-    LARGE_INTEGER begin, end;
-    QueryPerformanceCounter(&begin);
-    const U result = reinterpret_cast<U (__cdecl*)(U,U,U,U,U)>(0xDACDC0 + imageDelta)(a,b,c,d,e);
-    QueryPerformanceCounter(&end);
-    Record(KNTWR_FORM_PHASE_recorder, end.QuadPart - begin.QuadPart);
-    return result;
 }
 
 // 585D50 keeps the cursor but reloads both end operands after each callback.
@@ -1410,46 +1245,35 @@ template<class Visit> inline void Walk(U unit, U loop, Visit visit) {
         end = *reinterpret_cast<const volatile U*>(list) + 4 * count;
     }
 }
-inline void Member(U callee, U loop, uint64_t elapsed) {
-    Record(loop ? KNTWR_FORM_PHASE_list_ad0 : KNTWR_FORM_PHASE_list_ab4, elapsed);
-    if (callee == 0x580A30 + imageDelta) Record(KNTWR_FORM_PHASE_infantry, elapsed);
-}
 inline U __fastcall Formation(void* unit) {
     for (U i = 0; i < 2; ++i) {
-        Walk(reinterpret_cast<U>(unit), i, [](U callee, void* obj, U loop) {
+        Walk(reinterpret_cast<U>(unit), i, [](U callee, void* obj, U) {
             const U entry = callee == 0x580A30 + imageDelta ? reinterpret_cast<U>(code + formOffset) : callee;
-            if (!timingEnabled) { reinterpret_cast<Native>(entry)(obj); return; }
-            LARGE_INTEGER begin, end;
-            QueryPerformanceCounter(&begin);
             reinterpret_cast<Native>(entry)(obj);
-            QueryPerformanceCounter(&end);
-            Member(callee, loop, end.QuadPart - begin.QuadPart);
         });
     }
     return 0; // EAX dead at 5820E3.
 }
 
-using Regroup = Call<0x57F07A, KNTWR_PREP_PHASE_regroup, U>;
-using Bounds = Call<0x57F081, KNTWR_PREP_PHASE_bounds>;
+using Regroup = Call<0x57F07A, U>;
+using Bounds = Call<0x57F081>;
 inline U __fastcall CheckBounds(void* unit) {
     const uint64_t begin = Clock();
     if (!samples::Inside(reinterpret_cast<U>(unit))) Bounds::target(unit, nullptr);
     const auto elapsed = Clock() - begin;
     samples::current[samples::CheckBounds] += elapsed;
-    if (timingEnabled) Record(KNTWR_PREP_PHASE_bounds, elapsed);
     return 0;
 }
-inline U __fastcall UntimedRegroup(void* unit, void* edx, U arg) { return Regroup::target(unit, edx, arg); }
+inline U __fastcall RegroupEntry(void* unit, void* edx, U arg) { return Regroup::target(unit, edx, arg); }
 inline Native Preparation(U prefix) {
     // These are the only two calls replaced in ARMY_PREP_BOUNDS. Select
-    // their real targets at the same owner-epoch decision as the untimed path.
+    // their real targets at the same owner-epoch decision as the stock path.
     const Body first{0x57F070, prefix, nullptr};
     Regroup::target = reinterpret_cast<Regroup::TargetFn>(first.Target(0x57F07A));
     Bounds::target = reinterpret_cast<Bounds::TargetFn>(first.Target(0x57F081));
     return reinterpret_cast<Native>(code + prepOffset);
 }
 inline void Stop() {
-    timingEnabled = false;
     bids::entry=bids::resolve=0;
     if (code) VirtualFree(code, 0, MEM_RELEASE);
     code = nullptr;
@@ -1545,7 +1369,7 @@ inline bool BindReads(const Body& prep, const Body& agg, uint8_t* extra) {
         scan.Redirect(0x582275,reinterpret_cast<U>(&ChooseCandidates));
         scan.copy[0xE8]=0xE9;
         scan.Redirect(0x582298,reinterpret_cast<U>(scan.copy)+0x14B);
-        Call<0x57F08E,KNTWR_PREP_PHASE_candidates>::Bind(prep,reinterpret_cast<U>(scan.copy));
+        Call<0x57F08E>::Bind(prep,reinterpret_cast<U>(scan.copy));
     }
     return samples::filter && samples::nearest;
 }
@@ -1696,9 +1520,7 @@ template<bool Ally> inline U Scan(U* list,const Box& q,U source) {
             _BitScanForward(&lane,mask);
             mask&=mask-1;
             const U k=i+lane;
-            const auto start=generation::enabled ? samples::Clock() : 0;
             const bool hit=ExactOverlap(e.boxes+k,&q);
-            if (generation::enabled) generation::Record(generation::ExactPolygon,start);
             if (hit) list[count++]=e.units[k];
             --rejected;
         }
@@ -1710,7 +1532,6 @@ template<bool Ally> U __fastcall Collect(U self,U edx,U* list,U source,const Box
     const U id=Ally ? KNTWR_CLONE_NEIGHBOR_6C9C60 : KNTWR_CLONE_NEIGHBOR_701140;
     const auto native=reinterpret_cast<U (__fastcall*)(U,U,U*,U,const Box*)>(widened->entries[id]);
     if (!Generating()) return native(self,edx,list,source,query);
-    const auto start=generation::enabled ? samples::Clock() : 0;
     tested=rejected=0;
     fastQuery=query;
     regularQuery=(_mm_getcsr()&0x7F80)==0x1F80 && Regular(*query);
@@ -1722,7 +1543,6 @@ template<bool Ally> U __fastcall Collect(U self,U edx,U* list,U source,const Box
     samples::RecordRegen(samples::Culled,rejected);
     samples::RecordRegen(samples::Exact,tested-rejected);
     samples::RecordRegen(samples::Queries);
-    if (generation::enabled) collectQ+=samples::Clock()-start;
     return result;
 }
 inline bool __fastcall Intersects(const Box* self,U unused,const Box* other,float epsilon) {
@@ -1733,12 +1553,6 @@ inline bool __fastcall Intersects(const Box* self,U unused,const Box* other,floa
     if (other==fastQuery) {
         ++tested;
         if (regularQuery && Separated(*self,*other)) { ++rejected; return false; }
-        if (generation::enabled) {
-            const auto start=samples::Clock();
-            const bool result=ExactOverlap(self,other);
-            generation::Record(generation::ExactPolygon,start);
-            return result;
-        }
     } else ++uses;
     return ExactOverlap(self,other);
 }
@@ -1997,12 +1811,12 @@ inline bool BindRing(uint8_t* target) {
     enter.Redirect(0x550D20,reinterpret_cast<U>(&IssueGate));
     return true;
 }
-inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator slots = nullptr, U forced = 0, U distance = 0,
+inline U Start(U resident, U delta, U solver = 0, Generator slots = nullptr, U forced = 0, U distance = 0,
                U enter=0) {
     const U geometryOffset = enterOffset+(enter ? 0x490 : 0);
     const U extra=geometryOffset+samples::geometrySize;
     const U planner = samples::storage ? extra+(samples::reads ? 0x6DC : 0) : geometryOffset;
-    corridor::ResetTrace();
+    corridor::ResetObjectives();
     const U projection=planner+(samples::bidCache ? bids::bytes+generation::CodeSize() : 0);
     const U moveOffset=projection+(samples::projected ? 0x1110 : 0);
     const U ringOffset=moveOffset+(samples::destinations ? 0x190 : 0);
@@ -2020,10 +1834,10 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     memset(peaks, 0, sizeof peaks);
     solves = {};
     consume = slots;
-    if ((timed || slots || samples::storage) && !BindQueue(solver, timed, forced, distance)) { Stop(); return 0; }
+    if ((slots || samples::storage) && !BindQueue(solver, forced, distance)) { Stop(); return 0; }
     if (enter) BindEnter(enter);
     DWORD old;
-    if (!timed && !samples::storage) {
+    if (!samples::storage) {
         if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), code, size)) {
             Stop();
             return 0;
@@ -2060,67 +1874,15 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
         prep.copy[0xF3] = 0x90;
         prep.Redirect(0x57F15E, reinterpret_cast<U>(&samples::FatigueEntry));
     }
-    if (!timed) {
-        for (U site : {0x57F08Eu,0x57F099u,0x57F0A4u,0x57F0C0u,0x57F138u,0x57F232u,0x57F286u,0x57F28Eu,
-                       0x57F2B3u,0x57F2E4u,0x57F2F5u}) prep.Redirect(site, prep.Target(site));
-        prep.Redirect(0x57F07A, reinterpret_cast<U>(&UntimedRegroup));
-        for (U site : {0x580A3Fu,0x580A56u,0x580AFAu,0x580B34u,0x580B85u,0x580C00u})
-            form.Redirect(site, form.Target(site));
-        if (!Call<0x580AB5, KNTWR_FORM_PHASE_fsm>::Bind(form)) { Stop(); return 0; }
-        form.Redirect(0x580B7A, reinterpret_cast<U>(&Queue));
-        if (!Call<0x580A7C, KNTWR_FORM_PHASE_aggregate, U>::Bind(form,Aggregate())) { Stop(); return 0; }
-        agg.Redirect(0x53C371, agg.Target(0x53C371));
-    } else {
-    // ARMY_UNIT is already authenticated by the clone builder. Keep its three
-    // runtime gates; a stock image has no gates, and enters our copies directly.
-    memcpy(code, reinterpret_cast<const void*>(resident), 0x277);
-    const bool stock = resident == 0x581F30 + delta;
-    if (!Call<0x581F67, KNTWR_UNIT_PHASE_other>::Bind(unit) ||
-        !Call<0x581F9B, KNTWR_UNIT_PHASE_command_pop>::Bind(unit) ||
-        !Call<0x581FBF, KNTWR_UNIT_PHASE_other>::Bind(unit) ||
-        !Call<0x581FCB, KNTWR_UNIT_PHASE_command_check, U>::Bind(unit) ||
-        !Call<0x581FD6, KNTWR_UNIT_PHASE_other>::Bind(unit) ||
-        !Call<0x581FFB, KNTWR_UNIT_PHASE_preparation>::Bind(unit, stock ? reinterpret_cast<U>(prep.copy) : 0) ||
-        !Call<0x582002, KNTWR_UNIT_PHASE_post_preparation>::Bind(unit) ||
-        !Call<0x58202E, KNTWR_UNIT_PHASE_fsm>::Bind(unit) ||
-        !Call<0x58203A, KNTWR_UNIT_PHASE_commands>::Bind(unit,ringEntry) ||
-        !Call<0x5820A0, KNTWR_UNIT_PHASE_driver_remove, U>::Bind(unit) ||
-        !Call<0x5820DE, KNTWR_UNIT_PHASE_formations>::Bind(unit, stock ? reinterpret_cast<U>(&Formation) : 0) ||
-        !Call<0x582112, KNTWR_UNIT_PHASE_attachment_remove, U>::Bind(unit) ||
-        !Call<0x582125, KNTWR_UNIT_PHASE_unit_flags>::Bind(unit) ||
-        !Call<0x582134, KNTWR_UNIT_PHASE_controller_dc8>::Bind(unit) ||
-        !Call<0x582143, KNTWR_UNIT_PHASE_controller_dcc>::Bind(unit) ||
-        !Call<0x58214A, KNTWR_UNIT_PHASE_engagement>::Bind(unit) ||
-        !Call<0x582187, KNTWR_UNIT_PHASE_bookkeeping>::Bind(unit) ||
-
-        !Regroup::Bind(prep) ||
-        !Bounds::Bind(prep) ||
-        !Call<0x57F08E, KNTWR_PREP_PHASE_candidates>::Bind(prep) ||
-        !Call<0x57F099, KNTWR_PREP_PHASE_controller_c78>::Bind(prep) ||
-        !Call<0x57F0A4, KNTWR_PREP_PHASE_other>::Bind(prep) ||
-        !Call<0x57F0C0, KNTWR_PREP_PHASE_transition, U,U,U,U,U>::Bind(prep) ||
-        !Call<0x57F138, KNTWR_PREP_PHASE_controller_c00, U,U>::Bind(prep) ||
-        !Call<0x57F232, KNTWR_PREP_PHASE_reset_formation>::Bind(prep) ||
-        !Call<0x57F286, KNTWR_PREP_PHASE_other>::Bind(prep) ||
-        !Call<0x57F28E, KNTWR_PREP_PHASE_order, U,U,U,U,U,U>::Bind(prep) ||
-        !Call<0x57F2B3, KNTWR_PREP_PHASE_command, U>::Bind(prep) ||
-        !Call<0x57F2E4, KNTWR_PREP_PHASE_attachment, U,U>::Bind(prep) ||
-        !Call<0x57F2F5, KNTWR_PREP_PHASE_other>::Bind(prep) || // E9 tail; same plain ret
-
-        !Call<0x580A3F, KNTWR_FORM_PHASE_dirty_a>::Bind(form) ||
-        !Call<0x580A56, KNTWR_FORM_PHASE_dirty_b>::Bind(form) ||
-        !Call<0x580A7C, KNTWR_FORM_PHASE_aggregate, U>::Bind(form, Aggregate()) ||
-        !Call<0x580AB5, KNTWR_FORM_PHASE_fsm>::Bind(form) ||
-        !Call<0x580AFA, KNTWR_FORM_PHASE_command_predicate, U>::Bind(form) ||
-        !Call<0x580B34, KNTWR_FORM_PHASE_command_constructor, U,U,U>::Bind(form) ||
-        !Call<0x580B7A, KNTWR_FORM_PHASE_queue>::Bind(form, reinterpret_cast<U>(&Queue)) ||
-        !Call<0x580B85, KNTWR_FORM_PHASE_tail>::Bind(form) ||
-        !Call<0x53C371, KNTWR_FORM_PHASE_geometry, U>::Bind(agg)) {
-        Stop();
-        return 0;
-    }
-        form.Redirect(0x580C00, reinterpret_cast<U>(&Recorder));
-    }
+    for (U site : {0x57F08Eu,0x57F099u,0x57F0A4u,0x57F0C0u,0x57F138u,0x57F232u,0x57F286u,0x57F28Eu,
+                   0x57F2B3u,0x57F2E4u,0x57F2F5u}) prep.Redirect(site, prep.Target(site));
+    prep.Redirect(0x57F07A, reinterpret_cast<U>(&RegroupEntry));
+    for (U site : {0x580A3Fu,0x580A56u,0x580AFAu,0x580B34u,0x580B85u,0x580C00u})
+        form.Redirect(site, form.Target(site));
+    if (!Call<0x580AB5>::Bind(form)) { Stop(); return 0; }
+    form.Redirect(0x580B7A, reinterpret_cast<U>(&Queue));
+    if (!Call<0x580A7C, U>::Bind(form,Aggregate())) { Stop(); return 0; }
+    agg.Redirect(0x53C371, agg.Target(0x53C371));
     if (samples::storage) prep.Redirect(0x57F081, reinterpret_cast<U>(&CheckBounds));
     for (U site : {0x580B05u,0x580B1Fu,0x580BADu,0x580BB4u}) form.Redirect(site, form.Target(site));
 
@@ -2129,39 +1891,35 @@ inline U Start(U resident, U delta, U solver = 0, bool timed = true, Generator s
     agg.copy[0x54] = 0xE9;
     agg.copy[0x59] = 0x90;
     agg.Redirect(0x53C1D4, reinterpret_cast<U>(&GatherEntry));
-    agg.Redirect(0x53C359, timed ? reinterpret_cast<U>(&EndGather) : agg.Target(0x53C359));
+    agg.Redirect(0x53C359, agg.Target(0x53C359));
     for (U site : {0x53C19Du,0x53C1F6u,0x53C24Fu,0x53C2A0u,0x53C327u,
                    0x53C365u,0x53C37Du,0x53C399u,0x53C3B3u,0x53C3BDu}) agg.Redirect(site, agg.Target(site));
 
     const bool flanks=samples::reads && samples::stageRows;
-    if ((flanks || samples::destinations) && !timed) {
-        memcpy(unit.copy,reinterpret_cast<const void*>(resident),0x277);
-        for (U site : {0x581F67u,0x581F9Bu,0x581FBFu,0x581FCBu,0x581FD6u,0x581FFBu,0x58203Au,
-                       0x5820A0u,0x5820DEu,0x582112u,0x582125u,0x582134u,0x582143u,0x582187u})
-            unit.Redirect(site,unit.Target(site));
-        if (ringEntry) unit.Redirect(0x58203A,ringEntry);
-        if (!flanks) unit.Redirect(0x582002,unit.Target(0x582002));
-        Call<0x58202E,KNTWR_UNIT_PHASE_fsm>::Bind(unit);
-        Call<0x58214A,KNTWR_UNIT_PHASE_engagement>::Bind(unit);
-    }
-    if (flanks) Call<0x582002,KNTWR_UNIT_PHASE_post_preparation>::Bind(unit,reinterpret_cast<U>(&samples::PublishFlanks));
+    memcpy(unit.copy,reinterpret_cast<const void*>(resident),0x277);
+    // 581FFB retains the resident preparation gate. The sampler owns the
+    // formation walk so geometry, FSM and queue callbacks use the copies above.
+    for (U site : {0x581F67u,0x581F9Bu,0x581FBFu,0x581FCBu,0x581FD6u,0x581FFBu,
+                   0x5820A0u,0x582112u,0x582125u,0x582134u,0x582143u,0x582187u})
+        unit.Redirect(site,unit.Target(site));
+    unit.Redirect(0x5820DE,reinterpret_cast<U>(&Formation));
+    unit.Redirect(0x58203A,ringEntry ? ringEntry : unit.Target(0x58203A));
+    if (!flanks) unit.Redirect(0x582002,unit.Target(0x582002));
+    Call<0x58202E>::Bind(unit);
+    Call<0x58214A>::Bind(unit);
+    if (flanks) Call<0x582002>::Bind(unit,reinterpret_cast<U>(&samples::PublishFlanks));
     if (samples::destinations && !BindDestination(unit,code+moveOffset)) { Stop(); return 0; }
     if (samples::bidCache) bids::Bind(code+planner);
     if (samples::projected && flanks) BindProjections(code+projection);
-    if (!timed) {
-        Call<0x57F08E,KNTWR_PREP_PHASE_candidates>::Bind(prep);
-        Call<0x57F099,KNTWR_PREP_PHASE_controller_c78>::Bind(prep);
-        Call<0x57F138,KNTWR_PREP_PHASE_controller_c00,U,U>::Bind(prep,controller ? reinterpret_cast<U>(&ControllerTick) : 0);
-        Call<0x580B85,KNTWR_FORM_PHASE_tail>::Bind(form);
-    }
+    Call<0x57F08E>::Bind(prep);
+    Call<0x57F099>::Bind(prep);
+    Call<0x57F138,U,U>::Bind(prep,controller ? reinterpret_cast<U>(&ControllerTick) : 0);
+    Call<0x580B85>::Bind(form);
     if (samples::reads) BindReads(prep,agg,code+extra);
     if (!VirtualProtect(code, size, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), code, size)) {
         Stop();
         return 0;
     }
-    memset(totals, 0, sizeof totals);
-    Publish();
-    timingEnabled = timed;
-    return timed || flanks || samples::destinations ? reinterpret_cast<U>(code) : resident;
+    return reinterpret_cast<U>(code);
 }
 } // namespace kntwr_unit_phases

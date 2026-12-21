@@ -10,7 +10,7 @@
 // Everything native computes per (candidate U, list unit V) pair that depends only on V (identity, pose) or on (R, V) (center
 // distance) is gathered by list index in an open batch (src/ai/kntwr_ai_ctrl_batch.h). Only after every slot has been observed
 // can an exact rank replace the scan. A validated round can also reuse the rank + rectangle bonus at the scorer slot.
-// Outside an open batch, with the flags off, or after a verify mismatch, run the native work. Owner thread only; no allocation.
+// Outside an open batch or with geometry off, run native. Owner thread only; no allocation.
 #pragma once
 #include <cstdint>
 
@@ -20,7 +20,7 @@ constexpr uint32_t kCapacity = 8192;   // list index slots; larger lists fall ba
 constexpr uint32_t kStatusWords = 11;
 
 // B half of the ai_ctrl status row, in order: id_calls id_served pose_served dist_calls dist_served distinct_RV
-// dist_mismatch (any identity/pose/distance verify mismatch) boundary_repeat.
+// reserved boundary_repeat.
 struct Status {
     uint32_t id_calls, id_served, pose_served, dist_calls, dist_served, distinct_rv, dist_mismatch, boundary_repeat;
     uint32_t round_hits, round_misses, round_fallbacks;
@@ -29,11 +29,9 @@ struct Status {
 // imageBase = load address of the (unrelocated 0x400000-based) game image.  Publishes the binding addresses and pins
 // the native functions this module calls.  False when imageBase is 0.
 bool Bind(uint32_t imageBase, uint32_t* bindings);
-// census: count only (native always executes); live: serve from the per-batch tables; verify (with live): recompute native for
-// every served value, mismatch -> native value + latch off.  Registers the batch retire callback; call after
-// ai_ctrl_batch_reset.  All false = bindings are pure native.
-void Configure(bool census, bool live, bool verify);
-void Reset();                                     // zero counters, clear latch and caches
+// Register the batch retire callback after the controller reset.
+void Configure(bool live);
+void Reset();
 uint32_t Scorer(uint32_t clone, bool memo, uint32_t assignment = 0);
 void ScoreTerms(bool enabled);
 void ScoreRange(bool enabled);
@@ -42,7 +40,6 @@ void ScoreTermCounts(volatile uint32_t* row);
 void ScoreRunCounts(volatile uint32_t* row);
 void ScoreCounts(volatile uint32_t* row);
 void FillStatus(uint32_t words[kStatusWords]);
-bool Latched();
 // Oracle probe: the pose cached for list slot i / unit v in the current batch generation.
 bool CachedPose(uint32_t i, uint32_t v, uint32_t* px, uint32_t* pz);
 
@@ -50,9 +47,9 @@ bool CachedPose(uint32_t i, uint32_t v, uint32_t* px, uint32_t* pz);
 uint32_t PointDistanceBits(uint32_t rx, uint32_t rz, uint32_t px, uint32_t pz);
 
 // Binding bodies (the naked trampolines call these; the oracle calls them and the trampolines).
-// ~0u means run the original scan and pass its result to RankEndStep. Verify always takes that path.
+// ~0u means run the original scan and record its FP state in RankEndStep.
 uint32_t __fastcall RankStep(uint32_t c, uint32_t uThis, uint32_t r, uint32_t thresholdBits);
-void __fastcall RankEndStep(uint32_t actual);
+void __fastcall RankEndStep();
 void* RankBindingAddress();
 void* RankEndBindingAddress();
 uint32_t __fastcall IdentityStep(uint32_t v, uint32_t uThis, uint32_t i, uint32_t r, uint32_t* idU);  // returns id(V+0x10)

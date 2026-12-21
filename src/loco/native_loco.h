@@ -79,12 +79,6 @@
     "unprocessed", "validation_refusals", "chunk_time_sum_us", "computed", "worker_refused", \
     "participants_used", "chunk_size_last", "participant_overflow", "guarded_commits", "unguarded_commits"
 
-// Raw cumulative QPC for 1/64 ordinals on alternating stages, not extrapolated. Clock is an empty
-// interval. Control/profiled cover entire replay loops, including fallback and filtered ordinals.
-#define KNTWR_LOCO_REPLAY_PHASE_LABELS \
-    "lookup", "guard", "count", "fields", "unlink_grid", "unlink_owner", "insert_owner", "insert_grid", \
-    "children", "bookkeeping", "clock", "control", "profiled"
-
 // One-time activation work and paired chunk wall/CPU evidence; appended status block.
 #define KNTWR_LOCO_OWNED_LOAD_LABELS \
     "version", "activation_calls", "activation_us", "scene_us", "catalog_us", "participants_us", "arena_us", \
@@ -93,13 +87,10 @@
 
 // Stage C tail: old grid/status rows retain their original size and offsets. `dispatches` counts every
 // separate pool dispatch of a publication: exactly two for a normal build (1: capture, identity, node validation,
-// per-cell tally and strip totals; 2: row-run scan/scatter tasks plus the incarnation/accounting finish chunks), plus
-// the optional native-chain verifier as its own final dispatch. Refusals before the first dispatch count none.
-// `build_us` is the owner's whole entry-to-publication time (serial registry/identity construction and the owner
-// plan between the dispatches included) and never includes verify_us.
+// per-cell tally and strip totals; 2: row-run scan/scatter tasks plus the incarnation/accounting finish chunks).
 #define KNTWR_LOCO_GRID_V2_LABELS \
-    "version", "enabled", "verify_enabled", "builds", "build_us", "max_build_us", "records", "memberships", \
-    "verify_mismatches", "verify_us", "dispatches", "committed_records", "record_reads", \
+    "version", "enabled", "reserved_2", "builds", "build_us", "max_build_us", "records", "memberships", \
+    "verify_mismatches", "reserved_9", "dispatches", "committed_records", "record_reads", \
     "refusals", "faults", "epoch"
 
 // Grid build row (MovementSlices Contract 2, appended after grid v2): phase timers are owner-QPC microsecond sums over
@@ -110,24 +101,7 @@
 #define KNTWR_LOCO_GRID_BUILD_LABELS \
     "version", "mode", "full_builds", "incremental_builds", "changed_records", \
     "delta_hint_records", "registry_us", "capture_wall_us", "plan_us", "build_wall_us", \
-    "full_fallbacks", "last_fallback_reason", "shadow_compares", "shadow_mismatches", "dispatches", "registry_reuses"
-
-// Relink row (MovementSlices Contract 2/3, appended after grid build): the site-13 soft-grid relink op log and apply.
-// mode 0 off / 1 shadow / 2 live. `batches` counts applied batches with at least one op; flush_* count every flush
-// (barrier) by cause: native-vtable fallback (untapped), class-wrapper clone fallback (not provably chain-free), end of
-// replay loop / unwind, anything else (gate outside a logged occurrence, staging gate, batch capacity, serial fallback).
-// log_us is a 1-in-16 sampled owner estimate (x16); apply_wall_us is the owner wall of every apply (serial and pool),
-// apply_cpu_us the summed pool task time; shadow_us the owner time of the mirror apply + compare. `refusals` counts
-// batches/ops that could not be verified or whose kernels saw a broken chain invariant; `untapped_writers` counts
-// grid mismatches shadow mode attributes to writers outside the log. Words 28-31 histogram the applied batch sizes.
-#define KNTWR_LOCO_RELINK_LABELS \
-    "version", "mode", "stages", "ops_unlink", "ops_insert", \
-    "collapsed", "batches", "flush_fallback", "flush_class_wrapper", "flush_end", \
-    "flush_other", "max_batch_ops", "log_us", "apply_wall_us", "apply_cpu_us", \
-    "dispatches", "partitions_used", "shadow_batches", "shadow_cells", "shadow_mismatch_cells", \
-    "shadow_mismatch_nodes", "shadow_us", "serial_fallbacks", "refusals", "faults", \
-    "last_mismatch_cell", "last_mismatch_record", "untapped_writers", \
-    "batches_le16", "batches_le256", "batches_le2048", "batches_gt2048"
+    "full_fallbacks", "last_fallback_reason", "reserved_12", "reserved_13", "dispatches", "registry_reuses"
 
 // Class-wrapper census (slice C step 0, owner-side, always on with owned services): observed at CommitOwned for every
 // occurrence the workers refused as needs_class_wrapper (receiver 0x132BA04, wrapper 0x5B2CA0). Pre-step = D(+0x688) != 0
@@ -135,31 +109,21 @@
 // child). empty_closure = no pre-step and no children; with_children_no_pre_step = candidates for a replayed child family.
 // vt<N>/count<N> are the first four distinct child vtable addresses (child object word 0, live) and their child counts;
 // vtable_overflow counts children of further vtables. Counters cumulative per run.
-// Phase 2 (version 2, words 24-31; --loco-cw-shadow / --loco-cw-workers): cw_mode 0 off / 1 shadow / 2 live; cw_admitted =
-// worker-computed wrappers with children that passed the commit re-check (live: committed; shadow: compared); cw_events =
-// child relocations replayed through native 0x80BAC0 (live) or compared (shadow); cw_refused_class = census occurrences
+// Phase 2 (version 2, words 24-31): cw_mode 0 off / 2 live; cw_admitted counts committed wrappers;
+// cw_events counts child relocations replayed through native 0x80BAC0; cw_refused_class counts occurrences
 // refused only because a child vtable is not the World agent table 0x1333714; cw_refused_gate = other phase-2 gate refusals
 // (pre-step, state 9, >8 children, null/self child, unproven child slots); cw_recheck_fallbacks = computed wrappers whose
-// child list/vtables/state/0x14A51A0 word changed before commit (run natively); cw_shadow_compares/mismatches.
+// child list/vtables/state/0x14A51A0 word changed before commit (run natively).
 #define KNTWR_LOCO_CW_LABELS \
     "version", "occurrences", "pre_step_nonzero", "children_0", "children_1", "children_2plus", \
     "children_max", "state_9", "state_8", "state_other", "empty_closure", "with_children_no_pre_step", \
     "children_total", "null_children", "vtable_overflow", "unreadable", \
     "vt0", "count0", "vt1", "count1", "vt2", "count2", "vt3", "count3", \
     "cw_mode", "cw_admitted", "cw_events", "cw_refused_class", "cw_refused_gate", "cw_recheck_fallbacks", \
-    "cw_shadow_compares", "cw_shadow_mismatches"
-
-// Opt-in owner-only observation; complete pairs never imply order-safe elision.
-#define KNTWR_LOCO_SPATIAL_LABELS \
-    "version", "attempts", "complete_pairs", "no_grid", "incomplete", "unsupported_signature", \
-    "class_wrapper", "relink_pending", "invalid_geometry", "invalid_nodes", "unreadable", "over_limit", \
-    "unchanged_pose", "same_footprint_mover", "changed_footprint", "empty_footprint", "multi_node", \
-    "old_nodes", "new_nodes", "order_unknown", "native_fallback", "guard_refused", "saturated", "fp_unsupported"
+    "reserved_30", "reserved_31"
 
 #ifdef __cplusplus
 #include "native_owned_grid.h"
-namespace kntwr_sweep { struct WorkerScene; }
-namespace kntwr_resolve { struct WorkerCatalog; }
 namespace kntwr_loco {
 enum Word : uint32_t {
     Version, Calls, Entities, Admitted, Rejected,
@@ -261,12 +225,9 @@ enum FusionWord : uint32_t {
     OwnerGuarded, OwnerDuplicate, OwnerRelocating, OwnerChild, OwnerOther, FusionWordCount
 };
 enum RepeatWord : uint32_t {
-    RepeatHits, RepeatMisses, RepeatGrid, RepeatPoolUs, RepeatBarrierUs, RepeatJoinUs, RepeatFoldUs, RepeatCpuUs,
-    NarrowStores, NarrowFallbacks, GridFusedStages, GridFusedFallbacks, GridFusedRecords, GridLateRecords,
-    PumpOwnerUs, PumpIdleUs, PumpOwnerIdleUs, PumpMinChunks, PumpMaxChunks, PumpCapacityUs, RepeatWordCount
-};
-enum GridReasonWord : uint32_t {
-    GridWorldCandidates, GridLateChild, GridLateInactive, GridLateUncommitted, GridLateInvalid, GridReasonWordCount
+    RepeatPoolUs = 3, RepeatBarrierUs, RepeatJoinUs, RepeatFoldUs, RepeatCpuUs,
+    NarrowStores, NarrowFallbacks,
+    PumpOwnerUs = 14, PumpIdleUs, PumpOwnerIdleUs, PumpMinChunks, PumpMaxChunks, PumpCapacityUs, RepeatWordCount
 };
 enum GridMapWord : uint32_t { GridMapUses, GridMapFallbacks, GridMapWordCount };
 // Stage tail words: max us, count >20 ms, and total us on >20 ms stages for each phase.
@@ -315,11 +276,6 @@ enum SteadyWord : uint32_t {
     CompactLists, CompactFallbacks, CompactSkipped, CompactRescans, CompactWideRows,
     SteadyWordCount
 };
-enum ReplayPhase : uint32_t {
-    ReplayLookup, ReplayGuard, ReplayCount, ReplayFields, ReplayUnlinkGrid, ReplayUnlinkOwner,
-    ReplayInsertOwner, ReplayInsertGrid, ReplayChildren, ReplayBookkeeping, ReplayClock,
-    ReplayControl, ReplayProfiled, ReplayPhaseCount, ReplayPhaseWordCount = ReplayPhaseCount * 4
-};
 enum OwnedLoadWord : uint32_t {
     OwnedLoadVersion, OwnedLoadCalls, OwnedLoadUs, OwnedLoadSceneUs, OwnedLoadCatalogUs,
     OwnedLoadParticipantsUs, OwnedLoadArenaUs, OwnedLoadModelChanges, OwnedLoadCapacityRefusals,
@@ -342,38 +298,22 @@ enum OwnedActivationFailure : uint32_t {
     ActivationSweepWorker, ActivationResolveWorker, ActivationEnvWorker
 };
 enum GridV2Word : uint32_t {
-    GridV2Version, GridV2Enabled, GridV2VerifyEnabled, GridV2Builds, GridV2BuildUs, GridV2MaxBuildUs,
-    GridV2Records, GridV2Memberships, GridV2VerifyMismatches, GridV2VerifyUs, GridV2Dispatches,
+    GridV2Version, GridV2Enabled, GridV2Builds = 3, GridV2BuildUs, GridV2MaxBuildUs,
+    GridV2Records, GridV2Memberships, GridV2VerifyMismatches, GridV2Dispatches = 10,
     GridV2CommittedRecords, GridV2RecordReads, GridV2Refusals, GridV2Faults, GridV2Epoch, GridV2WordCount
 };
 enum GridBuildWord : uint32_t {
     GridBuildVersion, GridBuildMode, GridBuildFull, GridBuildIncremental, GridBuildChanged,
     GridBuildDeltaHint, GridBuildRegistryUs, GridBuildCaptureWallUs, GridBuildPlanUs, GridBuildWallUs,
-    GridBuildFallbacks, GridBuildFallbackReason, GridBuildShadowCompares, GridBuildShadowMismatches, GridBuildDispatches,
+    GridBuildFallbacks, GridBuildFallbackReason, GridBuildDispatches = 14,
     GridBuildRegistryReuses, GridBuildWordCount
-};
-enum RelinkWord : uint32_t {
-    RelinkVersion, RelinkMode, RelinkStages, RelinkOpsUnlink, RelinkOpsInsert,
-    RelinkCollapsed, RelinkBatches, RelinkFlushFallback, RelinkFlushClassWrapper, RelinkFlushEnd,
-    RelinkFlushOther, RelinkMaxBatchOps, RelinkLogUs, RelinkApplyWallUs, RelinkApplyCpuUs,
-    RelinkDispatches, RelinkPartitions, RelinkShadowBatches, RelinkShadowCells, RelinkShadowMismatchCells,
-    RelinkShadowMismatchNodes, RelinkShadowUs, RelinkSerialFallbacks, RelinkRefusals, RelinkFaults,
-    RelinkLastMismatchCell, RelinkLastMismatchRecord, RelinkUntappedWriters,
-    RelinkBatchesLe16, RelinkBatchesLe256, RelinkBatchesLe2048, RelinkBatchesGt2048, RelinkWordCount
 };
 enum CwWord : uint32_t {
     CwVersion, CwOccurrences, CwPreStep, CwKids0, CwKids1, CwKids2Plus,
     CwKidsMax, CwState9, CwState8, CwStateOther, CwEmpty, CwWithKidsNoPre,
     CwChildrenTotal, CwNullChildren, CwVtOverflow, CwUnreadable, CwVtBase, CwVtEntries = 4,
     CwMode = CwVtBase + 2 * CwVtEntries, CwAdmitted, CwEvents, CwRefusedClass, CwRefusedGate, CwRecheckFallbacks,
-    CwShadowCompares, CwShadowMismatches, CwWordCount
-};
-enum SpatialWord : uint32_t {
-    SpatialVersion, SpatialAttempts, SpatialCompletePairs, SpatialNoGrid, SpatialIncomplete, SpatialUnsupportedSignature,
-    SpatialClassWrapper, SpatialRelinkPending, SpatialInvalidGeometry, SpatialInvalidNodes, SpatialUnreadable, SpatialOverLimit,
-    SpatialUnchangedPose, SpatialSameFootprintMover, SpatialChangedFootprint, SpatialEmptyFootprint, SpatialMultiNode,
-    SpatialOldNodes, SpatialNewNodes, SpatialOrderUnknown, SpatialNativeFallback, SpatialGuardRefused, SpatialSaturated,
-    SpatialFpUnsupported, SpatialWordCount
+    CwWordCount = 32
 };
 struct Binding {
     uint32_t image_delta;
@@ -387,44 +327,24 @@ struct Binding {
     void (__stdcall* dispatch)(uint32_t, uint32_t, uint32_t, void*);
     uint32_t pool;
     uint32_t workers;
-    bool use_shadow;
     bool use_owned_services;
     bool use_quiet;
-    // Stage C publication after site-13 replay; verification alone also enables it.
+    // Stage C publication after site-13 replay.
     bool use_grid;
-    bool verify_grid;
     // Incremental grid build (requires use_grid): unchanged records keep their previous publication; every stage falls back
-    // to the full build on a first build, geometry change, dirty map, capacity breach or large change set. With
-    // verify_grid the full build also runs into a shadow store and every published array is compared (GridBuildShadow*).
+    // to the full build on a first build, geometry change, dirty map, capacity breach or large change set.
     bool grid_incremental;
     // Synchronous owner-boundary handoff for live scene capture only. Null means
     // the caller already owns a quiescent model (standalone mapped-image oracles).
     bool (*capture_at_tick)(void (*capture)(void*), void* context);
-    // Optional grid-probation relink window (kntwr_grid_probation::Window): the runtime opens the owner's native
-    // relink window after PrepareOwned and closes it in Stage's finally (after grid publication). Null = disabled.
-    void (__cdecl *grid_window)(void* manager, uint32_t open);
-    // Cell-partitioned relink apply (requires use_owned_services and use_grid; exclusive with each other). Shadow: the native serial
-    // services still run and a private mirror verifies the parallel apply; workers: the pool applies the logged batches.
-    bool use_relink_shadow;
-    bool use_relink_workers;
-    // Class-wrapper phase 2 (requires use_owned_services; exclusive): 0x132BA04 wrappers whose children are all World agents
+    // Class-wrapper phase 2 (requires use_owned_services): 0x132BA04 wrappers whose children are all World agents
     // (vtable 0x1333714) run on workers with proxy children; the owner replays each child relocation through native 0x80BAC0.
-    // Shadow: the worker result is computed, the owner still runs the wrapper natively and compares (loco_cw_words).
-    bool use_cw_shadow;
     bool use_cw_workers;
-    // Compact battle deployment borrows Scene/Catalog/grid, never legacy movement slots,
-    // receiver snapshots, private mover clones or owned participants.
-    bool use_battle_dod;
-    bool use_spatial_census;
-    bool use_replay_phases;
-    bool single_pass; // Original order with a full receiver guard at every computed ordinal.
     bool no_worker_stores; // Keep the split order, but commit all fields and grid pairs on the owner.
     bool no_tile_relinks;
     bool no_parked_workers;
     bool no_fused_stores;
-    bool use_repeat;
     bool no_narrow_stores;
-    bool use_grid_fusion;
     bool no_ordinal_map;
     bool no_batch_heads;
     bool no_batch_tiles;
@@ -449,20 +369,13 @@ void SampleServices(uint32_t words[ServiceWordCount]);
 void SampleGrid(uint32_t words[GridWordCount]);
 void SampleGridV2(uint32_t words[GridV2WordCount]);
 void SampleGridBuild(uint32_t words[GridBuildWordCount]);
-void SampleRelink(uint32_t words[RelinkWordCount]);
 void SampleClassWrapper(uint32_t words[CwWordCount]);
-// Last completed Stage (or successful Start) row, retained after Stop. A busy reader gate returns false
-// without touching the destination; success may repeat the previous complete row while the owner runs.
-// The runtime monitor is the sole production consumer, serialized across restarts: activation/final drain
-// cannot contend. Any future additional production reader must explicitly handle false.
-// The optional replay rows share the same publication, keeping 64-bit pairs intact on Win32.
-bool SampleSpatial(uint32_t words[SpatialWordCount], uint32_t replay[ReplayPhaseWordCount] = nullptr);
 void SampleParallel(uint32_t words[ParallelWordCount]);
 void SampleOwned(uint32_t words[OwnedWordCount]);
 void SampleOwnedDetails(uint32_t words[OwnedDetailWordCount]);
 void SampleOwnedPhase(uint32_t words[OwnedPhaseWordCount], uint32_t stores[StoreWordCount] = nullptr,
                       uint32_t tick[TickPassWordCount] = nullptr, uint32_t fusion[FusionWordCount] = nullptr,
-                      uint32_t repeat[RepeatWordCount] = nullptr, uint32_t gridReasons[GridReasonWordCount] = nullptr,
+                      uint32_t repeat[RepeatWordCount] = nullptr,
                       uint32_t gridMap[GridMapWordCount] = nullptr);
 void SampleOwnedLoad(uint32_t words[OwnedLoadWordCount]);
 void SampleTail(uint32_t words[TailWordCount]);
@@ -499,53 +412,11 @@ bool ActivateOwned(void* model, const kntwr_workload::Capacity& capacity);
 // Bytes owned by this module: movement slots/states/worklist, participant structs+clones+contexts,
 // scene/catalog, owned grid block, legacy worker arena. Cached; O(1); zero when stopped.
 uint32_t StorageBytes();
-// Actual retained speculation only (slots, receiver clones/contexts and legacy arena).
-// Shared Scene/Catalog/grid are deliberately excluded.
-uint64_t LegacySpeculationBytes();
 // Planned activation allocation for `capacity`, valid after Start and before ActivateOwned (no allocation, same
 // layout arithmetic as ActivateOwned): page-rounded grid block + slots/states/worklist + one context struct per
 // participant that has none yet. Scene/catalog/vector capacities (known only after capture) are NOT included;
 // they are visible in StorageBytes() afterwards. UINT32_MAX = not started, incoherent capacity, or overflow.
 uint32_t EstimateActivationBytes(const kntwr_workload::Capacity& capacity);
-// Selected-mode preadmission inside the protected source capture, before ActivateOwned.
-// No allocation, native callbacks or retained geometry cache. Requires immutable
-// model topology, as PrepareScene does; access faults, malformed chains/cycles,
-// unsupported census bounds, incoherent capacity and arithmetic overflow fail
-// closed and zero the result. Does not change the legacy estimator above.
-struct BattleActivationEstimate {
-    uint64_t virtualAllocationBytes = 0; // remaining page-rounded grid/relink VirtualAlloc blocks
-    uint64_t allocatorCapacityBytes = 0; // conservative PEAK allocator-request payload, NOT heap VA
-    uint64_t allocatorAllocationCount = 0; // upper bound on simultaneously live allocator requests
-};
-struct BattleActivationWorkspace {
-    uint64_t capsuleReferences = 0;
-    uint64_t bytes = 0;
-};
-// TEMP live-admission provenance; reason is the existing ModuleError detail.
-// actual/detail are reason-specific failure operands, never byte-count outputs.
-struct BattleActivationFailure { uint32_t reason = 0, actual = 0, detail = 0; };
-static_assert(sizeof(BattleActivationFailure)==12,"TEMP admission failure is three existing-status operands");
-// Includes shared Scene/Catalog, build maps/sets/hash buckets/check tapes and
-// old+new vector backing during growth/compaction, plus containing service contexts
-// and every sweep/resolve/environment scratch vector for `participants` service
-// contexts (one for the selected adapter's owner-only Ports, NOT pool threads).
-// BattleStorage's single arena and already-created adapter/pool objects are separate.
-// Audited release x86 MSVC STL 143 and 145/202604 growth/layout is bounded
-// explicitly and checked at compile time. Other STL/debug ABIs refuse. CRT metadata, fragmentation
-// and segment reservation are NOT deducible from payload: this is a conservative
-// capacity admission charge, never a byte-exact CRT VA reservation prediction.
-// Two bounded source passes: Plan counts raw capsule roots without polygon
-// walks; Estimate collects into caller memory, sorts/uniques roots and counts
-// the canonical native-node union. No heap allocation or native writes.
-// Scratch is writable, 4-byte aligned and at least workspace.bytes; zero allows null.
-// Its written prefix is restored to zero on success AND refusal; unused tail
-// bytes are unchanged. The 98912-byte stack census keeps its 65536-byte margin,
-// owners8192/depth128, grid1048576 and individual chain/cycle2097152 guards.
-bool PlanBattleActivation(void* model, const kntwr_workload::Capacity& capacity,
-    uint32_t participants, BattleActivationWorkspace& workspace, BattleActivationFailure& failure);
-bool EstimateBattleActivation(void* model, const kntwr_workload::Capacity& capacity,
-    uint32_t participants, const BattleActivationWorkspace& workspace, void* scratch,
-    uint64_t scratchBytes, BattleActivationEstimate& estimate, BattleActivationFailure& failure);
 // Movement slot size (all primary-capacity slots are this wide): 448 bytes + 1 state byte + 4 worklist bytes.
 // The slot stores only the proven live-in guard footprint and the proven write footprint of the mover closure.
 constexpr uint32_t kOwnedSlotBytes = 448;
@@ -553,13 +424,6 @@ constexpr uint32_t kOwnedSlotBytes = 448;
 bool CaptureGrid(void* manager);
 const GridView* ReadGrid();
 const GridView* ReadGridForCollision(void* manager);
-// Fresh registry/serial capture using existing scratch storage; invalidates ReadGrid.
-// Clears out on entry and leaves it empty on refusal or fault. Requires ActivateOwned.
-bool CaptureRegistry(void* manager, RegistryView& out);
-// Shared geometry authority for the compact battle deployment. Null until activation succeeds.
-// Native addresses inside these adapter catalogs are never entity identity or canonical order.
-const kntwr_sweep::WorkerScene* ReadBattleScene();
-const kntwr_resolve::WorkerCatalog* ReadBattleCatalog();
 // No counters or mutation; evaluates the actual occurrence, not a cached cohort.
 uint32_t Classify(void* entity);
 // Executes precisely one wrapper/integrator, without selector latch/staging work.
@@ -585,20 +449,6 @@ OwnedLayoutForTest OwnedLayout();
 enum OwnedTestPhase { OwnedTestSerial, OwnedTestPort, OwnedTestReplay };
 using OwnedServiceObserverForTest = void (*)(uint32_t original, Service service, uint32_t ordinal, OwnedTestPhase phase);
 OwnedServiceObserverForTest SetOwnedServiceObserverForTest(OwnedServiceObserverForTest observer);
-// Edge probes use the production observer; both receiver and post-state are complete native-shaped fixture images.
-void ObserveSpatialForTest(uint32_t entity, const void* nativeShapedPost, uint32_t services, uint32_t serviceCount);
-void SetSpatialCounterForTest(SpatialWord word, uint32_t value);
-void FaultNextSpatialObservationForTest();
-enum SpatialPublicationPointForTest : uint32_t { SpatialAfterPair, SpatialBeforePublishExchange, SpatialReadPinned };
-void SetSpatialPublicationHookForTest(void (*hook)(uint32_t));
-void PublishSpatialForTest();
-// Restore the returned delta before invoking any mapped native code or lifecycle entry.
-uint32_t SetSpatialImageDeltaForTest(uint32_t delta);
-// Relink seams: the parallel-apply threshold (cell operations) of this run; the op-log service stub address (what
-// g_serviceTargets holds while relink is on); opening/closing the logging window outside Stage (close flushes and publishes).
-void SetRelinkMinCellsForTest(uint32_t cells);
-uint32_t RelinkStubForTest(uint32_t insert);
-void RelinkWindowForTest(bool open);
 #endif
 static_assert(WordCount == 48, "Stage 1 status is append-only");
 static_assert(GateWordCount == 48, "independent gate diagnostics are append-only");
@@ -610,8 +460,6 @@ static_assert(OwnedPhaseWordCount == 32, "owned phase diagnostics are a separate
 static_assert(OwnedLoadWordCount == 16, "owned activation diagnostics are a separate append-only tail");
 static_assert(StorageWordCount == 11, "storage breakdown is the published memory-row tail");
 static_assert(GridV2WordCount == 16, "Stage C diagnostics are a separate append-only tail");
-static_assert(RelinkWordCount == 32, "relink diagnostics are a separate append-only tail");
 static_assert(CwWordCount == 32, "class-wrapper census is a separate append-only tail");
-static_assert(SpatialWordCount == 24, "spatial census is a separate append-only tail");
 } // namespace kntwr_loco
 #endif

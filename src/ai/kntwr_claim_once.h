@@ -32,7 +32,7 @@ namespace kntwr_claim_once {
 // ai_ctrl_reuse_words[24..31] (KNTWR_AI_CTRL_REUSE_LABELS "claim_*"):
 //  0 calls         gated calls
 //  1 entries       units claimed (0x74F430 calls)
-//  2 masked        entries whose direct recompute was masked (0 in census mode)
+//  2 masked        entries whose direct recompute was masked
 //  3 calls_masked  calls with >= 1 masked entry
 //  4 refused_state masking wanted but 0x55AD60 is true (the memo gate cannot hit)
 //  5 refused_other masking wanted but the first-use latch is unset or the tick is unreadable
@@ -41,14 +41,11 @@ namespace kntwr_claim_once {
 //                  (0x82F3A0(ctrl, 30.0f) -> ctrl+0x758, full membership; saturating), bits 16..31 calls folded into the hash
 //  7 hash          FNV-1a over the controller state at the end of the first kHashCalls calls with E >= 2: E, heading +0x6B0 (u16), ring index +0x704,
 //                  ring sum +0x708, score cache +0x720, memo tick +0x724, published score +0x758 (read after the claim loop, before 0x84B1D0)
-// Census mode (--ai-claim-once-census) runs the same loop WITHOUT masking and publishes the same hash: native and once runs of the same replay
-// (the sim trajectory is deterministic; the claim calls are identical while the AI state is) can be compared hash against hash for the first
-// kHashCalls multi-entry calls, a bit-exact check of every controller output the later code can read.
 constexpr uint32_t kWords = 8;
 enum Word : uint32_t { WCalls, WEntries, WMasked, WCallsMasked, WRefusedState, WRefusedOther, WPacked, WHash };
 extern volatile uint32_t words[kWords];
 constexpr uint32_t kHashCalls = 3000;
-enum Mode : uint32_t { ModeOff, ModeOnce, ModeCensus };
+enum Mode : uint32_t { ModeOff, ModeOnce };
 
 constexpr uint32_t kWorkingList = 0x150F6A4u; // preferred-base address of the child pass's list L (relocated by the runtime)
 

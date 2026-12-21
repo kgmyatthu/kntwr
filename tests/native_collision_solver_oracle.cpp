@@ -861,13 +861,12 @@ static void StartPool(U workers) {
     Require(ntw_pool_init(&pool, &cfg) == NTW_POOL_OK, "real persistent pool starts");
 }
 // Real LAND-class contacts through the production solver: records carry the image's type-8 callback
-// pair (+0x40 = 0x64CAD0, +0x44 = 0x64CC70), so the native stage and the shadow pass run the original
+// pair (+0x40 = 0x64CAD0, +0x44 = 0x64CC70), so the native stage runs the original
 // callback. +0x117 alternates blocking roles inside each cluster, so a plan's WriteR/WriteS depends on
 // its orientation and its keys identify its pair; both-blocked pairs take the availability path
-// (manager bits recorded and revalidated). Checked per worker count 0/1/3/8 and mode: final state equals
+// (manager bits recorded and revalidated). Checked per worker count 0/1/3/8: final state equals
 // the native stage, plan rows are predicted exactly once (counted at prediction), each row equals a
-// serial Predict of its own (R, S), the rows cover the geometric pair set once, shadow agrees with the
-// original on every row, and rows and final +0x13C state are identical across lane counts and modes.
+// serial Predict of its own (R, S), and final +0x13C state is identical across lane counts.
 static U landVtable[18];
 static void MakeLand(Fixture& f) {
     for (U i = 0; i < f.records.size(); ++i) {
@@ -898,10 +897,10 @@ static void LandPlanCases(bool framed) {
     Require(pairs.size() == (framed ? 5760u : 1280u), "LAND cluster world has all within-cluster geometric pairs");
     std::vector<kntwr_contact::Plan> firstRows;
     std::unique_ptr<Fixture> serial;
-    for (U workers : {0u, 1u, 3u, 8u}) for (U mode : {U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)}) {
+    for (U workers : {0u, 1u, 3u, 8u}) {
         currentCase = framed ? "LAND contact plans with collision-record frames" : "LAND contact plans";
         if (workers) StartPool(workers);
-        auto bind = Binding(workers); bind.contact_mode = mode;
+        auto bind = Binding(workers); bind.contact_mode = kntwr_contact::ModeWorkers;
         Require(kntwr_collide::Start(bind), "contact-mode solver starts");
         Fixture expected(spec);
         auto fixture = std::make_unique<Fixture>(spec);
@@ -927,12 +926,8 @@ static void LandPlanCases(bool framed) {
             "every LAND contact is consumed once as a port plan");
         Require(c[kntwr_contact::PredictedWriteR] > 0 && c[kntwr_contact::PredictedWriteS] > 0,
             "fixture distinguishes receiver and argument writes");
-        if (mode == kntwr_contact::ModeShadow)
-            Require(c[kntwr_contact::Compared] == pairs.size() && c[kntwr_contact::Mismatches] == 0,
-                "every row agrees with the original callback on the pair it was replayed for");
-        else
-            Require(c[kntwr_contact::Replays] == pairs.size() && c[kntwr_contact::OwnerCallbacks] == 0,
-                "workers replay every LAND row without the original");
+        Require(c[kntwr_contact::Replays] == pairs.size() && c[kntwr_contact::OwnerCallbacks] == 0,
+            "workers replay every LAND row without the original");
         U rows = 0, predicted = 0;
         const kntwr_contact::Plan* plans = kntwr_collide::ContactPlans(rows, predicted);
         Require(plans && rows == pairs.size() && predicted == rows, "every row predicted exactly once at plan time");
@@ -2025,8 +2020,8 @@ static void FullIdentityCases() {
     Require(kntwr_collide::Stage(reference.manager.data())==0,"full-identity reference completes");
     events=nullptr; kntwr_collide::Stop();
     Require(reference.calls.size()==3,"reference contains all three real overlap contacts");
-    for (U mode=0;mode<5;++mode) {
-        currentCase="full serials1/65537 remain distinct across audit/owned/refused/retired views";
+    for (U mode=0;mode<6;++mode) {
+        currentCase="full serials1/65537 remain distinct across audit/owned/refused/retired/recovered views";
         Fixture actual(spec);
         Put(actual.records[2].bytes,0x2c,U(65537));
         for (Node& node:actual.nodes[2]) node.serial=65537;
@@ -2044,9 +2039,14 @@ static void FullIdentityCases() {
         Require(kntwr_collide::Start(binding) &&
             kntwr_collide::Activate(actual.manager.data(),capacity),"actual high-serial storage activates");
         const U bytes=kntwr_collide::StorageBytes();
-        if (mode==4) {
+        if (mode>=4) {
             kntwr_collide::RetireToOwnerAudit();
             Require(kntwr_collide::StorageBytes()==bytes,"optional retirement retains mandatory audit storage");
+            auto larger=capacity; larger.cells*=2;
+            Require(!kntwr_collide::ResumeFromOwnerAudit(actual.manager.data(),binding,larger,[](U need){ return need!=0; }) &&
+                    kntwr_collide::StorageBytes()==bytes,"post-allocation refusal preserves the high-identity audit");
+            if(mode==5) Require(kntwr_collide::ResumeFromOwnerAudit(actual.manager.data(),binding,capacity,[](U need){ return need==0; }) &&
+                    kntwr_collide::StorageBytes()==bytes,"a matching audit restores the owned read without a second arena");
         }
         events=&actual.calls; ResetFp();
         Require(kntwr_collide::Stage(actual.manager.data())==0,"high-serial real stage completes");
@@ -2055,7 +2055,7 @@ static void FullIdentityCases() {
         kntwr_collide::Sample(words); kntwr_collide::SampleSource(source);
         Require(words[kntwr_collide::SolverTicks]==1 && words[kntwr_collide::NativeQueries]==0 &&
             words[kntwr_collide::FallbackTicks]==0,"high serials never pass through truncated native query");
-        Require(source[kntwr_collide::Source]==(mode==1?kntwr_collide::SourceOwned:kntwr_collide::SourceNativeAudit),
+        Require(source[kntwr_collide::Source]==(mode==1 || mode==5?kntwr_collide::SourceOwned:kntwr_collide::SourceNativeAudit),
             "missing/stale/retired owned input uses the real native-chain audit");
         Require(source[kntwr_collide::OwnedRefusals]==((mode==2 || mode==3)?1u:0u),
             "owned refusal telemetry distinguishes the successful audit fallback");
@@ -2200,7 +2200,7 @@ static void DenseContactGrowthCases() {
     Require(accepted > seed, "dense demand exceeds twice activation.primary, not just twice live count");
     std::unique_ptr<Fixture> serial[2]; // zero-worker, unplanned owner callbacks, reuse and rebuild
     for (U workers : {0u, 1u, 3u, 8u})
-        for (U mode : {U(kntwr_contact::ModeOff), U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)})
+        for (U mode : {U(kntwr_contact::ModeOff), U(kntwr_contact::ModeWorkers)})
             for (B rebuild : {B(0), B(1)}) {
                 currentCase = "measured dense contacts refuse, retain, grow exactly and retry";
                 if (workers) StartPool(workers);
@@ -2303,9 +2303,8 @@ static void DenseContactGrowthCases() {
                     U contact[kntwr_contact::WordCount]; kntwr_contact::Sample(contact);
                     Require(contact[kntwr_contact::Stages] == 1 && contact[kntwr_contact::Contacts] == accepted &&
                         contact[kntwr_contact::OwnerForeignClass] == accepted &&
-                        contact[mode == kntwr_contact::ModeShadow ? kntwr_contact::OwnerKindCallbacks :
-                            kntwr_contact::OwnerCallbacks] == accepted &&
-                        contact[kntwr_contact::Mismatches] == 0 && contact[kntwr_contact::IdentityRefusals] == 0,
+                        contact[kntwr_contact::OwnerCallbacks] == accepted &&
+                        contact[kntwr_contact::IdentityRefusals] == 0,
                         "every initialized grown foreign plan is consumed once through its recording callback");
                     kntwr_contact::Stage stage; ResetFp();
                     Require(kntwr_contact::BeginStage(stage, actual.model.data()), "dense serial plan reference admits");
@@ -3366,10 +3365,12 @@ int main(int argc, char** argv) {
     const bool benchmark = argc == 3 && !std::strcmp(argv[2], "--bench-native-audit");
     const bool tail = argc == 3 && !std::strcmp(argv[2], "--bench-tail");
     const bool order = argc == 3 && !std::strcmp(argv[2], "--bench-order");
-    if (argc != 2 && !benchmark && !tail && !order) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order]\n"); return 2; }
+    const bool recovery = argc == 3 && !std::strcmp(argv[2], "--identity-recovery");
+    if (argc != 2 && !benchmark && !tail && !order && !recovery) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order|--identity-recovery]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
-    if (benchmark || tail || order) {
-        if (order) { SlotOrderCases(true); PacketRowCases(true); ProjectionCases(true); }
+    if (benchmark || tail || order || recovery) {
+        if (recovery) FullIdentityCases();
+        else if (order) { SlotOrderCases(true); PacketRowCases(true); ProjectionCases(true); }
         else if (tail) RepairViewCases(true);
         else NativeAuditBenchmark();
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
@@ -3406,8 +3407,9 @@ int main(int argc, char** argv) {
     }
     // Contact-response wiring: the fixture recorder tables are foreign classes, so every planned
     // contact still runs the original callback; Run() compares callback order with the native stage.
-    for (U mode : {U(kntwr_contact::ModeShadow), U(kntwr_contact::ModeWorkers)}) {
-        currentCase = mode == kntwr_contact::ModeShadow ? "contact shadow wiring" : "contact workers wiring";
+    {
+        constexpr U mode = kntwr_contact::ModeWorkers;
+        currentCase = "contact workers wiring";
         StartPool(3); auto bind = Binding(3); bind.contact_mode = mode;
         Require(kntwr_collide::Start(bind), "contact-mode solver starts");
         TwoRecordCases(); MultiRecordCases(); PlanChunkCases();
@@ -3418,8 +3420,8 @@ int main(int argc, char** argv) {
         Require(contact[kntwr_contact::Contacts] == counters[kntwr_collide::Callbacks] && contact[kntwr_contact::Contacts] > 0,
             "every solver callback is planned exactly once");
         Require(contact[kntwr_contact::OwnerForeignClass] == contact[kntwr_contact::Contacts] &&
-            contact[kntwr_contact::Mismatches] == 0 && contact[kntwr_contact::IdentityRefusals] == 0, "recorder tables plan as foreign classes");
-        Require(contact[mode == kntwr_contact::ModeShadow ? kntwr_contact::OwnerKindCallbacks : kntwr_contact::OwnerCallbacks] ==
+            contact[kntwr_contact::IdentityRefusals] == 0, "recorder tables plan as foreign classes");
+        Require(contact[kntwr_contact::OwnerCallbacks] ==
             contact[kntwr_contact::Contacts], "every foreign plan runs the original callback");
         kntwr_collide::Stop(); Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "real pool drains after contact wiring");
     }

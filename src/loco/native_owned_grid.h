@@ -29,11 +29,4 @@ struct GridView {
     const uint32_t *sig_nodes, *sig_cap, *sig_bump;
     uint32_t bump_bits, mxcsr, cw;
 };
-// Fresh registry identity only; never a geometry publication. Primary null holes
-// retain their indices and unique secondary records follow. Borrowed until the
-// next grid/registry capture attempt (including refusal), or Stop.
-struct RegistryView {
-    uint32_t count;
-    const uint32_t *record, *serial;
-};
 }

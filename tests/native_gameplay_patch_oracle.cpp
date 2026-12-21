@@ -926,6 +926,184 @@ static void RunFilter(const Case& c, uint32_t base) {
     }
 }
 
+static void RootWriteJump(const kntwr_gp_memory& mem, uint32_t from, const void* to) {
+    uint8_t jmp[5] = {0xE9};
+    const uint32_t delta = reinterpret_cast<uint32_t>(to) - (from + 5);
+    std::memcpy(jmp + 1, &delta, 4);
+    Require(mem.write(mem.ctx, from, jmp, sizeof jmp) == 0, "install isolated native ABI seam");
+}
+
+// Exercise both native task writers in the private mapping. The .aistbl writer returns through two
+// continuations in the original function; stop there, before any vertex formatting or rendering.
+static uint8_t* SecondaryTask(void* entry, uint8_t* manager, uint32_t range, uint32_t* batch) {
+    uint8_t* result;
+    __asm {
+        push edi
+        mov edi, manager
+        lea eax, batch
+        xor ecx, ecx
+        push range
+        push ecx
+        push ecx
+        push ecx
+        call entry
+        add esp, 16
+        pop edi
+        mov result, eax
+    }
+    return result;
+}
+
+static uint8_t* consumed[2];
+static unsigned consumedCount;
+static void __fastcall RecordTask(void*, void*, uint8_t* row, void*, void*) {
+    Require(consumedCount < 2, "worker does not pass the exclusive cursor");
+    consumed[consumedCount++] = row;
+}
+
+// Enter the worker's nonempty range loop with a single scheduled range, stopping before its epilogue.
+__declspec(naked) static void __cdecl ConsumeRange(void*, uint32_t*) {
+    __asm {
+        mov eax, [esp + 4]
+        mov edx, [esp + 8]
+        pushad
+        sub esp, 16
+        mov esi, edx
+        xor ebp, ebp
+        call eax
+        add esp, 16
+        popad
+        ret
+    }
+}
+
+static void ExerciseImpostorTasks(const Mapping& m, const kntwr_gp_memory& mem, uint32_t capacity) {
+    auto at = [&](uint32_t va) { return m.base + (va - 0x400000); };
+    auto seam = [&](uint32_t va, const char* bytes, uint32_t size) {
+        Require(mem.write(mem.ctx, reinterpret_cast<uint32_t>(at(va)), bytes, size) == 0, "install private impostor ABI seam");
+    };
+    auto reserve = reinterpret_cast<uint32_t(__thiscall*)(void*, uint32_t)>(at(0x11F4BF0));
+    auto next = reinterpret_cast<uint8_t*(__thiscall*)(void*, uint32_t)>(at(0x11F4C40));
+    auto reset = reinterpret_cast<void(__thiscall*)(void*)>(at(0x11FBAF0));
+    auto setTail = reinterpret_cast<void(__thiscall*)(void*, uint32_t)>(at(0x1240410));
+    constexpr uint32_t demand = 127482, taskBase = 0x800EC;
+    const uint32_t count = taskBase + 44 * capacity;
+    Bytes storage(count + 12, 0xCC);
+    uint8_t* manager = storage.data();
+    auto field = [&](uint32_t off) -> uint32_t& { return *reinterpret_cast<uint32_t*>(manager + off); };
+    // Mark each constructor destination, without running unrelated resource initialization.
+    seam(0x444E70, "\x89\x09\xC3", 3);
+    seam(0x11D93A0, "\x89\x09\xC3", 3);
+    seam(0x11D2015, "\xC3", 1);
+    void* construct = at(0x11D1F8C);
+    __asm {
+        push ebx
+        push esi
+        push edi
+        mov esi, manager
+        lea edi, [esi + 0xE8]
+        call construct
+        pop edi
+        pop esi
+        pop ebx
+    }
+    Require(field(0x800E0) == reinterpret_cast<uint32_t>(manager + 0x800E0) &&
+            field(count - 44) == reinterpret_cast<uint32_t>(manager + count - 44) &&
+            !field(0x800E8) && !field(count) && !field(count + 4), "constructor reaches both last rows and initializes both counters and tail");
+    setTail(manager, 0xABCD1234);
+    Require(reserve(manager, demand) == 0, "first range starts at zero");
+    for (uint32_t i = 0; i < std::min(demand, capacity); ++i)
+        Require(next(manager, 0) == manager + taskBase + i * 44, "native writer returns every valid row at stride 44");
+    if (capacity < demand)
+        Require(!next(manager, 0) && reserve(manager, 1) == UINT32_MAX, "canonical writer drops the observed demand beyond 65536");
+    else
+        Require(reserve(manager, 1) == 1 && next(manager, 1) == manager + taskBase + demand * 44,
+                "all 127482 tasks fit and the next reservation does not overlap");
+    Require(*at(0x1202ABA) == 0x5B, "worker range loop exits to pop ebx");
+    seam(0x1202ABA, "\xC3", 1);
+    Require(*at(0x1202A9B) == 0xE8 && *reinterpret_cast<uint32_t*>(at(0x1202A9C)) == 0x1BD00, "worker calls the row formatter");
+    RootWriteJump(mem, reinterpret_cast<uint32_t>(at(0x121E7A0)), reinterpret_cast<void*>(&RecordTask));
+    const uint32_t cursor = std::min(demand, capacity);
+    field(0xE8) = cursor - 2;
+    uint32_t work[13] = {};
+    work[1] = 1;
+    work[4] = reinterpret_cast<uint32_t>(manager + 0xE8);
+    work[5] = reinterpret_cast<uint32_t>(manager + taskBase);
+    consumedCount = 0;
+    ConsumeRange(at(0x1202A70), work);
+    Require(consumedCount == 2 && consumed[0] == manager + taskBase + (cursor - 2) * 44 &&
+            consumed[1] == manager + taskBase + (cursor - 1) * 44, "native consumer dispatches the same final rows as the producer");
+    reset(manager);
+    Require(!field(0x800E8) && !field(count) && field(count + 4) == 0xABCD1234, "reset preserves trailing state");
+    field(0x800E8) = 65535;
+    Require(reserve(manager, 1) == 65535 && reserve(manager, 1) == UINT32_MAX, "range guard stays at 65536");
+    reset(manager);
+    Require(reserve(manager, capacity - 1) == 0 && reserve(manager, 3) == 1 &&
+            next(manager, 1) == manager + count - 44 && !next(manager, 1) && reserve(manager, 1) == UINT32_MAX,
+            "straddling reservation may fill only the last valid row");
+    seam(0x1222D72, "\x8B\xC7\x5E\xC3", 4); // mov eax,edi; pop esi; ret
+    seam(0x1222DBA, "\x33\xC0\x5E\xC3", 4); // xor eax,eax; pop esi; ret
+    uint32_t batch[7] = {};
+    batch[5] = 8;
+    auto secondary = [&](uint32_t id) { return SecondaryTask(at(0x1222D33), manager, id, batch); };
+    field(0xF4) = capacity - 1;
+    Require(secondary(1) == manager + count - 44 && !secondary(1) && !secondary(65536) &&
+            batch[2] == 1 && field(0xF4) == capacity && field(count) == capacity + 3 &&
+            field(count + 4) == 0xABCD1234 && field(count + 8) == 0xCCCCCCCC,
+            "appended writer checks both bounds before consuming a quad or touching adjacent state");
+}
+
+static void RunImpostorTasks(const Case& c, uint32_t base) {
+    Mapping m;
+    kntwr_gp_report rep;
+    FaultMem fm;
+    FmInit(&fm, 0, 0);
+    kntwr_gp_memory mem = {&fm, FmRead, FmWrite, FmRemalloc, FmProtect};
+    Require(MapStock(c.stock, c.sp, c.pp, base, &m), "map stock for task preflight");
+    kntwr_gp_filter f = {};
+    f.large_battle = 1;
+    f.mode = KNTWR_GP_SKIP;
+    for (unsigned run : {74u, 83u, 88u, 90u, 93u, 96u, 98u}) {
+        f.runs[run / 32] = 1u << (run % 32);
+        Require(kntwr_gp_apply_filtered(&mem, base, c.sp.base, c.blob, c.blobSize, &f, &rep) == KNTWR_GP_E_LAYOUT &&
+                !rep.phase && !fm.writes && rep.fail_run == run, "partial impostor layout refused before remap");
+        f.runs[run / 32] = 0;
+    }
+    Bytes altered(c.blob, c.blob + c.blobSize);
+    altered[altered.size() - 33] ^= 1;
+    Require(kntwr_gp_apply_filtered(&mem, base, c.sp.base, altered.data(), c.blobSize, &f, &rep) != 0 &&
+            !rep.phase && !fm.writes, "noncanonical input refused before remap");
+    const uint8_t bad = 0;
+    Require(fm.inner.write(fm.inner.ctx, base + 0xD5B125, &bad, 1) == 0, "alter allocation operand outside one-byte run");
+    Require(kntwr_gp_apply_filtered(&mem, base, c.sp.base, c.blob, c.blobSize, &f, &rep) != 0 &&
+            !rep.phase && !fm.writes && !rep.rollback, "foreign operand refused without a write");
+    Unmap(&m);
+    for (bool large : {false, true}) {
+        Require(MapStock(c.stock, c.sp, c.pp, base, &m), "map stock for native task writers");
+        f.large_battle = large;
+        kntwr_gp_filter_exclude_d3d9_swap(&f);
+        RequireF(!kntwr_gp_apply_filtered(&mem, base, c.sp.base, c.blob, c.blobSize, &f, &rep), "impostor apply: %s", rep.error);
+        Bytes want = LoaderImage(c.patched, base, "patched");
+        PokeHsOverlay(&want);
+        Bytes stock = LoaderImage(c.stock, base, "stock");
+        for (uint32_t rva : {0xCA6203u, 0xDFD3FFu}) std::memcpy(&want[rva], &stock[rva], 4);
+        if (large) {
+            auto set = [&](uint32_t va, uint32_t value) { std::memcpy(&want[va - c.sp.base], &value, 4); };
+            for (uint32_t va : {0x115B125u, 0x11EBAD0u}) set(va, 0xB800F4);
+            for (uint32_t va : {0x11D200Bu, 0x11F4BF6u, 0x11FBAFEu}) set(va, 0xB800EC);
+            for (uint32_t va : {0x11D2011u, 0x1240046u, 0x1240416u}) set(va, 0xB800F0);
+            for (uint32_t va : {0x11D1FF3u, 0x11F4C00u, 0x11F4C56u, 0x18F401Eu}) set(va, 262144);
+        }
+        Require(!CompareImage("impostor", m.base, want, stock, c.pp, c.sp, false), "only task bounds, allocation/free and moved fields differ");
+        ExerciseImpostorTasks(m, mem, large ? 262144 : 65536);
+        Unmap(&m);
+    }
+    Require(MapStock(c.stock, c.sp, c.pp, base, &m), "map stock for failed expanded write");
+    FmInit(&fm, 3, 2);
+    Require(kntwr_gp_apply_filtered(&mem, base, c.sp.base, c.blob, c.blobSize, &f, &rep) == KNTWR_GP_E_VERIFY &&
+            rep.phase && !rep.rollback, "failed remap readback requires discarding the suspended image, not in-place rollback");
+    Unmap(&m);
+}
 // ---------------------------------------------------------------------------------------------------- native root lifetime
 // Execute the production-installed entry/stub, never the game body: only the continuation at +6 and task::destroy
 // are redirected to controlled ABI seams. A real worker retains model ownership until the test releases its event.
@@ -1146,12 +1324,6 @@ static void RequireRootState() {
             "destructor caller preserves the native nonvolatile register ABI through sized free");
     Require(std::memcmp(gRootFxBefore, gRootFxReturned, 288) == 0,
             "x87, MXCSR and all XMM registers remain intact through the destructor caller return");
-}
-static void RootWriteJump(const kntwr_gp_memory& mem, uint32_t from, const void* to) {
-    uint8_t jmp[5] = {0xE9};
-    const uint32_t delta = reinterpret_cast<uint32_t>(to) - (from + 5);
-    std::memcpy(jmp + 1, &delta, 4);
-    Require(mem.write(mem.ctx, from, jmp, sizeof jmp) == 0, "install isolated native ABI seam");
 }
 static void RunRootScenario(bool oldEntry, bool async, bool pending, bool throughCaller = false) {
     RootFixture f;
@@ -1384,6 +1556,7 @@ int main(int argc, char** argv) {
     RunNegatives(nap, firstNonZero);
     RunDoubleApply(nap, firstNonZero);
     RunFilter(nap, firstNonZero);
+    RunImpostorTasks(nap, firstNonZero);
     RunBlobNegatives(nap);
 
     const char* mp = Arg(argc, argv, "--mss32-patched");

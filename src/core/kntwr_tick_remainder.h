@@ -96,9 +96,8 @@ template<Part part> U __fastcall CurveGate(void* self,void* edx,U output,U timeB
 }
 
 // The builder has authenticated the complete source span on the live image.
-// Check the relocated destinations too, including the existing AI2 join rather
-// than bypassing it. Change only the still-unpublished writable clone.
-inline int Install(uint8_t* tick,U bytes,U delta,U spatialGate) {
+// Check relocated destinations before modifying the unpublished clone.
+inline int Install(uint8_t* tick,U bytes,U delta) {
     if(bytes!=0x1C5) return 0;
     struct Site { U offset; Part part; U expected,gate; };
     const Site sites[]={
@@ -106,7 +105,7 @@ inline int Install(uint8_t* tick,U bytes,U delta,U spatialGate) {
         {0x068,model_c8,0,reinterpret_cast<U>(&Gate<model_c8>)},
         {0x073,model_cc,0,reinterpret_cast<U>(&Gate<model_cc>)},
         {0x07E,call_6f73c0,0x6F73C0+delta,reinterpret_cast<U>(&Gate<call_6f73c0>)},
-        {0x09F,spatial_817d20,spatialGate,reinterpret_cast<U>(&Gate<spatial_817d20>)},
+        {0x09F,spatial_817d20,0x817D20+delta,reinterpret_cast<U>(&Gate<spatial_817d20>)},
         {0x0C0,call_6f3d00,0x6F3D00+delta,reinterpret_cast<U>(&Gate<call_6f3d00>)},
         {0x0CB,call_600910,0x600910+delta,reinterpret_cast<U>(&Gate<call_600910>)},
         {0x112,curve_57e052,0x10E21F0+delta,reinterpret_cast<U>(&CurveGate<curve_57e052>)},

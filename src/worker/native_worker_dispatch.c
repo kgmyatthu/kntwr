@@ -1,7 +1,6 @@
 /* Import-free, CRT-free, position-independent x86 persistent worker dispatcher (see native_worker_dispatch.h).
  *
- * Team model: `workers` persistent Win32 threads sleep on one private auto-reset event each; optional bounded
- * pre-park polling and barrier spinning are disabled when their config budgets are zero. A
+ * Team model: `workers` persistent Win32 threads sleep on one private auto-reset event each. A
  * dispatch publishes {body, ctx, chunks}, resets the atomic claim counter, signals min(workers, chunks-1)
  * events and then claims chunks itself.  Every participant claims the next unclaimed chunk with one
  * interlocked increment, so each index in [0, chunks) runs exactly once.  The barrier is a counter holding one
@@ -22,12 +21,10 @@
 #include "native_worker_dispatch.h"
 
 #pragma intrinsic(__stosd)
-#pragma intrinsic(__rdtsc)
 #pragma intrinsic(_ReadWriteBarrier)
 
 #define NTW_INFINITE 0xFFFFFFFFu
 #define NTW_WAIT_OBJECT_0 0u
-#define NTW_WAIT_TIMEOUT 258u
 #define NTW_STACK_SIZE_PARAM_IS_A_RESERVATION 0x00010000u
 
 typedef ntw_u32(__stdcall* ntw_fn_create_event)(ntw_u32 attrs, ntw_u32 manual, ntw_u32 initial, ntw_u32 name);
@@ -45,34 +42,8 @@ typedef ntw_u32(__stdcall* ntw_fn_thread_init)(ntw_u32 context, ntw_u32 worker_i
 #define AXCHG(x, v) ((ntw_u32)_InterlockedExchange(LONGP(x), (long)(v)))
 #define ACAS(x, nv, cmp) ((ntw_u32)_InterlockedCompareExchange(LONGP(x), (long)(nv), (long)(cmp)))
 
-/* Exactly one optional measurement branch per chunk, with no timestamps on the disabled path. */
-static __forceinline void ntw_body(ntw_fn_body fn, void* ctx, ntw_u32 i, ntw_pool* p, ntw_u32 lane,
-                                  ntw_u32* count, ntw_u64* sum, ntw_u64* maximum)
-{
-    if (p->census_enabled != 0u) {
-        ntw_u64 start;
-        ntw_u64 elapsed;
-        if (p->observe) p->observe(p->observation, lane, NTW_POOL_CHUNK_BEGIN, i);
-        _ReadWriteBarrier();
-        start = __rdtsc();
-        _ReadWriteBarrier();
-        fn(ctx, i);
-        _ReadWriteBarrier();
-        elapsed = __rdtsc() - start;
-        _ReadWriteBarrier();
-        if (p->observe) p->observe(p->observation, lane, NTW_POOL_CHUNK_END, i);
-        ++*count;
-        *sum += elapsed;
-        if (elapsed > *maximum) {
-            *maximum = elapsed;
-        }
-    } else {
-        fn(ctx, i);
-    }
-}
-
 /* Claim and run chunks until none is left; returns how many this thread ran. */
-static ntw_u32 ntw_run(ntw_pool* p, ntw_u32 lane, ntw_u32* count, ntw_u64* sum, ntw_u64* maximum)
+static ntw_u32 ntw_run(ntw_pool* p, ntw_u32 lane)
 {
     ntw_fn_body fn = (ntw_fn_body)RD(p->body);
     void* ctx = (void*)RD(p->ctx);
@@ -81,19 +52,8 @@ static ntw_u32 ntw_run(ntw_pool* p, ntw_u32 lane, ntw_u32* count, ntw_u64* sum, 
     ntw_u32 i;
 
     if (p->observe) p->observe(p->observation, lane, NTW_POOL_ENTER, 0u);
-    if (lane == 0u && p->observe_owner && !p->census_enabled && p->observe) {
-        while ((i = AINC(p->next) - 1u) < chunks) {
-            p->observe(p->observation, lane, NTW_POOL_CHUNK_BEGIN, i);
-            fn(ctx, i);
-            p->observe(p->observation, lane, NTW_POOL_CHUNK_END, i);
-            ++n;
-        }
-    } else for (;;) {
-        i = AINC(p->next) - 1u;
-        if (i >= chunks) {
-            break;
-        }
-        ntw_body(fn, ctx, i, p, lane, count, sum, maximum);
+    while ((i = AINC(p->next) - 1u) < chunks) {
+        fn(ctx, i);
         ++n;
     }
     if (p->observe) p->observe(p->observation, lane, NTW_POOL_LEAVE, n);
@@ -123,48 +83,22 @@ ntw_u32 __stdcall ntw_pool_worker_start(void* param)
     }
 
     for (;;) {
-        result = NTW_WAIT_TIMEOUT;
-        if (p->spin_worker_polls != 0u) {
-            ntw_u32 n;
-            for (n = 0u; n < p->spin_worker_polls; ++n) {
-                ntw_u32 pause;
-                result = ((ntw_fn_wait)p->api.wait_single)(s->wake, 0u);
-                if (result != NTW_WAIT_TIMEOUT) {
-                    break; /* success consumed the event; an error uses the original wait path */
-                }
-                if (n + 1u < p->spin_worker_polls) {
-                    for (pause = 0u; pause < 64u; ++pause) {
-                        _mm_pause();
-                    }
-                }
-            }
-            if (result == NTW_WAIT_OBJECT_0) {
-                AINC(p->st_worker_poll_hits);
-            } else {
-                AINC(p->st_worker_poll_fallbacks);
-            }
-        }
-        if (result != NTW_WAIT_OBJECT_0 &&
-            ((ntw_fn_wait)p->api.wait_single)(s->wake, NTW_INFINITE) != NTW_WAIT_OBJECT_0) {
+        if (((ntw_fn_wait)p->api.wait_single)(s->wake, NTW_INFINITE) != NTW_WAIT_OBJECT_0) {
             AXCHG(s->dead, 1u); /* unwaitable handle: leave; dispatch stops waking this slot */
             return 1u;
         }
         if (RD(p->stop) != 0) {
             return 0u;
         }
-        s->chunks += ntw_run(p, s->index + 1u, &s->dispatch_chunk_count, &s->dispatch_chunk_sum, &s->dispatch_chunk_max);
+        s->chunks += ntw_run(p, s->index + 1u);
         s->wakes++;
-        /* A late signal can overlap the next dispatch. Only this persistent
-         * worker owns its marker; never access the old callback after ADEC. */
-        if (p->observe_owner) RD(s->releasing) = 1u;
         if (ADEC(p->outstanding) == 0u) {
             ((ntw_fn_handle)p->api.set_event)(p->done); /* last token: release the dispatching thread */
         }
-        if (p->observe_owner) RD(s->releasing) = 0u;
     }
 }
 
-/* Join and release everything init created (range slots[0..created)), retaining enabled census rows
+/* Join and release everything init created (range slots[0..created)), retaining
  * and optionally startup diagnostics. No storage is cleared until every worker is joined.
  * Returns 0 on success; nonzero (nothing closed for the unjoinable thread) when a join wait failed. */
 static ntw_u32 ntw_teardown(ntw_pool* p, ntw_u32 preserve_init)
@@ -203,18 +137,17 @@ static ntw_u32 ntw_teardown(ntw_pool* p, ntw_u32 preserve_init)
     if (p->done != 0u) {
         close_handle(p->done);
     }
-    if (preserve_init != 0u || p->census_enabled != 0u) {
-        ntw_u32 completed = preserve_init != 0u ? p->init_completed : 0u;
-        ntw_u32 failed = preserve_init != 0u ? p->init_failed : 0u;
+    if (preserve_init != 0u) {
+        ntw_u32 completed = p->init_completed;
+        ntw_u32 failed = p->init_failed;
         __stosd((unsigned long*)p, 0ul, offsetof(ntw_pool, slots) / 4u);
         p->init_completed = completed;
         p->init_failed = failed;
         for (i = 0; i < NTW_POOL_MAX_WORKERS; ++i) {
-            ntw_u32 result = preserve_init != 0u ? p->slots[i].init_result : 0u;
+            ntw_u32 result = p->slots[i].init_result;
             __stosd((unsigned long*)&p->slots[i], 0ul, sizeof(ntw_pool_slot) / 4u);
             p->slots[i].init_result = result;
         }
-        __stosd((unsigned long*)p->pad5, 0ul, sizeof(p->pad5) / 4u);
     } else {
         __stosd((unsigned long*)p, 0ul, NTW_POOL_BYTES / 4u);
     }
@@ -236,7 +169,8 @@ ntw_u32 __stdcall ntw_pool_init(ntw_pool* pool, const ntw_pool_config* cfg)
     }
     if (cfg->abi != NTW_POOL_ABI || cfg->workers > NTW_POOL_MAX_WORKERS || cfg->api.create_event == 0u ||
         cfg->api.close_handle == 0u || cfg->api.set_event == 0u || cfg->api.wait_single == 0u ||
-        cfg->api.create_thread == 0u || cfg->api.worker_entry == 0u) {
+        cfg->api.create_thread == 0u || cfg->api.worker_entry == 0u ||
+        cfg->reserved[0] || cfg->reserved[1] || cfg->reserved[2]) {
         return NTW_POOL_E_ARG;
     }
     if (ACAS(pool->state, NTW_POOL_S_INIT, NTW_POOL_S_UNINIT) != NTW_POOL_S_UNINIT) {
@@ -255,9 +189,6 @@ ntw_u32 __stdcall ntw_pool_init(ntw_pool* pool, const ntw_pool_config* cfg)
     pool->api.worker_entry = cfg->api.worker_entry;
     pool->thread_init = cfg->thread_init;
     pool->thread_init_context = cfg->thread_init_context;
-    pool->spin_barrier = cfg->spin_barrier;
-    pool->spin_worker_polls = cfg->spin_worker_polls;
-    pool->census_enabled = cfg->census_enabled != 0u;
     create_event = (ntw_fn_create_event)pool->api.create_event;
     create_thread = (ntw_fn_create_thread)pool->api.create_thread;
 
@@ -336,56 +267,12 @@ ntw_u32 __stdcall ntw_pool_shutdown(ntw_pool* pool)
     return NTW_POOL_OK;
 }
 
-/* Only the dispatch owner writes rows, after every worker has published its totals at the barrier.
- * Epoch stores plus compiler barriers let an external reader retry torn 64-bit x86 snapshots. */
-static void ntw_census(ntw_pool* p, ntw_u32 body, ntw_u32 chunks, ntw_u64 wall,
-                       ntw_u64 chunk_sum, ntw_u64 chunk_max)
-{
-    ntw_u32 i;
-    ntw_pool_census_row* row = &p->census_rows[NTW_POOL_CENSUS_KEYED_ROWS];
-    ++p->census_epoch;
-    _ReadWriteBarrier();
-    for (i = 0u; i < NTW_POOL_CENSUS_KEYED_ROWS; ++i) {
-        if (p->census_rows[i].body == body || p->census_rows[i].dispatches == 0u) {
-            row = &p->census_rows[i];
-            break;
-        }
-    }
-    if (row->dispatches == 0u) {
-        ++p->census_row_count;
-        row->body = i < NTW_POOL_CENSUS_KEYED_ROWS ? body : 0u;
-        row->min_chunks = chunks;
-    }
-    ++row->dispatches;
-    row->chunks += chunks;
-    row->wall_sum += wall;
-    if (wall > row->wall_max) {
-        row->wall_max = wall;
-    }
-    row->chunk_sum += chunk_sum;
-    row->straggler_sum += chunk_max;
-    if (chunk_max > row->straggler_max) {
-        row->straggler_max = chunk_max;
-    }
-    if (chunks < row->min_chunks) {
-        row->min_chunks = chunks;
-    }
-    if (chunks > row->max_chunks) {
-        row->max_chunks = chunks;
-    }
-    _ReadWriteBarrier();
-    ++p->census_epoch;
-}
-
-/* One scheduling implementation for measured and unmeasured owning dispatches. */
-static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_u32 chunks, void* ctx,
-                               ntw_u64* main_sum, ntw_u64* main_max)
+static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_u32 chunks, void* ctx)
 {
     ntw_fn_body fn = (ntw_fn_body)body;
     ntw_u32 i;
     ntw_u32 k;
     ntw_u32 woken = 0u;
-    ntw_u32 main_count = 0u;
     pool->st_calls++;
     k = chunks - first - 1u;
     if (k > pool->workers) {
@@ -395,7 +282,7 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_
         pool->st_serial++;
         if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_ENTER, 0u);
         for (i = first; i < chunks; ++i) {
-            ntw_body(fn, ctx, i, pool, 0u, &main_count, main_sum, main_max);
+            fn(ctx, i);
         }
         if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_LEAVE, chunks - first);
         pool->st_main_chunks += chunks - first;
@@ -420,69 +307,26 @@ static void ntw_dispatch_owned(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_
         }
         pool->st_woken += woken;
         pool->st_team++;
-        pool->st_main_chunks += ntw_run(pool, 0u, &main_count, main_sum, main_max);
+        pool->st_main_chunks += ntw_run(pool, 0u);
         if (ADEC(pool->outstanding) != 0u) {
             /* Barrier.  Re-test after every wake: a late SetEvent of an earlier dispatch may leave the
              * event signalled, the counter is the truth. */
-            if (pool->spin_barrier != 0u) {
-                ntw_u32 n = 0u;
-                pool->st_barrier_spins_entered++;
-                while (RD(pool->outstanding) != 0u && ++n < pool->spin_barrier) {
-                    _mm_pause();
-                }
-                if (RD(pool->outstanding) == 0u) {
-                    pool->st_barrier_spin_hits++;
-                }
-            }
             while (RD(pool->outstanding) != 0u) {
-                if (pool->observe_owner && pool->observe)
-                    pool->observe(pool->observation, 0u, NTW_POOL_WAIT_BEGIN, 0u);
                 ((ntw_fn_wait)pool->api.wait_single)(pool->done, NTW_INFINITE);
-                if (pool->observe_owner && pool->observe)
-                    pool->observe(pool->observation, 0u, NTW_POOL_WAIT_END, 0u);
             }
         }
     }
 }
 
 /* Called only after READY -> BUSY ownership. Both public entries share exactly
- * the same jobs, barrier, and optional census; refusal never reaches this body. */
+ * the same jobs and barrier; refusal never reaches this body. */
 static void ntw_dispatch_acquired(ntw_pool* pool, ntw_u32 first, ntw_u32 body, ntw_u32 chunks, void* ctx)
 {
-    ntw_u32 i;
     pool->body = body;
     _ReadWriteBarrier();
     RD(pool->holder_thread) = __readfsdword(0x24); /* Win32 TEB.ClientId.UniqueThread */
     if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_BEGIN, chunks - first);
-    /* One census branch per owning dispatch. Disabled dispatches initialize no timing totals and
-     * touch neither timestamps nor census storage; the chunk path has its own single opt-in branch. */
-    if (pool->census_enabled != 0u) {
-        ntw_u64 main_sum = 0u;
-        ntw_u64 main_max = 0u;
-        ntw_u64 wall_start;
-        ntw_u64 wall;
-        _ReadWriteBarrier();
-        wall_start = __rdtsc();
-        _ReadWriteBarrier();
-        for (i = 0u; i < pool->workers; ++i) {
-            pool->slots[i].dispatch_chunk_count = 0u;
-            pool->slots[i].dispatch_chunk_sum = 0u;
-            pool->slots[i].dispatch_chunk_max = 0u;
-        }
-        ntw_dispatch_owned(pool, first, body, chunks, ctx, &main_sum, &main_max);
-        _ReadWriteBarrier();
-        wall = __rdtsc() - wall_start;
-        _ReadWriteBarrier();
-        for (i = 0u; i < pool->workers; ++i) {
-            main_sum += pool->slots[i].dispatch_chunk_sum;
-            if (pool->slots[i].dispatch_chunk_max > main_max) {
-                main_max = pool->slots[i].dispatch_chunk_max;
-            }
-        }
-        ntw_census(pool, body, chunks - first, wall, main_sum, main_max);
-    } else {
-        ntw_dispatch_owned(pool, first, body, chunks, ctx, 0, 0);
-    }
+    ntw_dispatch_owned(pool, first, body, chunks, ctx);
     if (pool->observe) pool->observe(pool->observation, 0u, NTW_POOL_JOIN, body);
     RD(pool->holder_thread) = 0u;
     AXCHG(pool->state, NTW_POOL_S_READY);
@@ -512,7 +356,7 @@ static void ntw_busy(ntw_pool* pool, ntw_u32 body, ntw_u32 chunks, void* ctx, nt
         do {
             ((ntw_fn_body)body)(ctx, first++);
             if (first == chunks) break;
-        } while (pool->no_rejoin || RD(pool->state) != NTW_POOL_S_READY ||
+        } while (RD(pool->state) != NTW_POOL_S_READY ||
                  ACAS(pool->state, NTW_POOL_S_BUSY, NTW_POOL_S_READY) != NTW_POOL_S_READY);
         if (first == chunks) AINC(pool->st_inline);
     }

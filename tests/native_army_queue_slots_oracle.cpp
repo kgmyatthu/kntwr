@@ -183,9 +183,9 @@ U __fastcall DeclineOffer(U* policy,U,U unit,U target) {
     policy[8]=target;
     return 0;
 }
-void GenerationTrace() {
+void GeneratorOrder() {
     namespace gen=phases::generation;
-    Check(gen::words[1]==511 && gen::words[0]==gen::bytes,"nine mapped generator and row bodies authenticated");
+    for (U target : gen::targets) Check(target != 0,"mapped generator and row bodies authenticated");
     U side[0x4C/4]{},policy[12]{},manager[0x8C/4]{},policyTable[5]{},offers[5]{};
     U targetTable[20]{},target[]={Addr(targetTable),77},rows[4][0x70/4]{},rowList[4]{};
     targetTable[0x48/4]=Addr(&CandidateIndex);
@@ -198,15 +198,13 @@ void GenerationTrace() {
     }
     U obj=Addr(policy);
     manager[0x80/4]=1; manager[0x84/4]=Addr(&obj);
-    const U before=gen::calls[gen::Missile],eval=gen::calls[gen::MissileEligible];
     gen::Generate(Addr(manager));
     using Run=void (__thiscall*)(U,U);
     reinterpret_cast<Run>(NativeAddress(0x792440))(Addr(policy),Addr(target));
     const U order=policy[7]; policy[7]=policy[8]=0;
-    gen::Rows<gen::MissileRows,U>(Addr(policy),0,Addr(target));
-    Check(policy[7]==order && order==(31+2)*31+4 && policy[8]==77 &&
-        gen::calls[gen::Missile]==before+1 && gen::calls[gen::MissileEligible]==eval+3,
-        "generator trace preserves native unit order, eligibility and arguments");
+    reinterpret_cast<Run>(gen::targets[7])(Addr(policy),Addr(target));
+    Check(policy[7]==order && order==(31+2)*31+4 && policy[8]==77,
+        "generator preserves native unit order, eligibility and arguments");
 }
 void ObjectivePairs(U* side,U workers) {
     namespace g=phases::generation;
@@ -350,7 +348,7 @@ void Regeneration(U workers) {
     const U before=sm::regenWords[sm::Culled];
     sm::regeneration=true;
     cr::Begin();
-    if (phases::generation::enabled) GenerationTrace();
+    if (phases::generation::objectives) GeneratorOrder();
     else phases::generation::NextObjective();
     uint64_t oldAlly=0,newAlly=0;
     for (U i=0;i<200;++i) {
@@ -2156,7 +2154,7 @@ void CursorBurst(U workers) {
     sm::insideUnit=false;
     g_cmdTickOwner=0; g_cmdEpochMask=0;
 }
-void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limits=false,bool approaches=false) {
+void Stage(U workers, bool search=false,bool migrate=false,bool limits=false,bool approaches=false) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
         reinterpret_cast<U>(&CreateEventW), reinterpret_cast<U>(&CloseHandle),
@@ -2164,14 +2162,11 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
         reinterpret_cast<U>(&CreateThread), reinterpret_cast<U>(&ntw_pool_worker_start)}};
     Check(ntw_pool_init(&pool, &cfg) == NTW_POOL_OK, "pool start");
     Check(sm::Start(g_delta, true), "worker summaries");
-    sm::batch = !timed;
-    sm::reads = !timed;
-    sm::bidCache = !timed;
-    phases::generation::enabled=migrate && workers!=1 && workers!=8;
+    sm::batch = sm::reads = sm::bidCache = true;
     phases::generation::objectives=migrate;
-    sm::stageRows = sm::projected = !timed;
-    sm::farMoves=sm::ringMoves=sm::destinations=!timed;
-    sm::bursts=!timed;
+    sm::stageRows = sm::projected = true;
+    sm::farMoves=sm::ringMoves=sm::destinations=true;
+    sm::bursts=true;
     qs::solverRows={&ntw_pool_dispatch,Addr(&pool)};
     if (search) {
         for (U n:{200u,790u,801u}) { Search(workers,n); Targets(workers,n); }
@@ -2189,7 +2184,7 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
     }
     Check(qs::Start(g_delta, true, g_clones.entries[KNTWR_CLONE_SOLVER_57AFC0]), "queue workspace");
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
-                        timed, &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance),
+                        &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance),
                         migrate ? g_clones.entries[KNTWR_CLONE_SOLVER_617510] : 0) != 0, "private routes");
     if (migrate) {
         if (approaches) {
@@ -2255,101 +2250,92 @@ void Stage(U workers, bool timed, bool search=false,bool migrate=false,bool limi
         const auto expected = generated;
         qs::command = Addr(live[i].m.cmdObj);
         live[i].Run(i == 4 ? Addr(phases::code + phases::relayoutOffset) :
-                    timed ? reinterpret_cast<U>(&phases::R2) : Addr(phases::code + phases::r2Offset), b);
+                    Addr(phases::code + phases::r2Offset), b);
         Check(generated == expected, "native slot bytes including terrain, gaps and padding");
         const auto why = Diff(a, b);
         Check(why.empty(), why.c_str());
     }
     qs::End();
     U w[qs::Words]; qs::Snapshot(w);
-    std::printf("workers=%u timed=%u precomputed=%u consumed=%u mismatched=%u unused=%u fallback=%u forced=%u/%u\n",
-        workers, timed, w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+    std::printf("workers=%u precomputed=%u consumed=%u mismatched=%u unused=%u fallback=%u forced=%u/%u\n",
+        workers, w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
     Check(w[qs::Precomputed] == 5 && w[qs::Consumed] == 2 && w[qs::Mismatched] == 2 &&
           w[qs::Unused] == 1 && w[qs::Fallbacks] == 2 && w[qs::ForcedUses] == 1 && !w[qs::ForcedFallbacks],
           "worker consume and forced memo paths");
-    if (timed) {
-        for (auto phase : {KNTWR_FORM_PHASE_r2_generate, KNTWR_FORM_PHASE_r2_assign, KNTWR_FORM_PHASE_r2_path,
-                           KNTWR_FORM_PHASE_r2_distance, KNTWR_FORM_PHASE_r2_rebuild, KNTWR_FORM_PHASE_r2_free,
-                           KNTWR_FORM_PHASE_r2_finished, KNTWR_FORM_PHASE_r2_other})
-            Check(phases::totals[phase].calls == 4, "one phase per real R2 command");
-        Check(phases::totals[KNTWR_FORM_PHASE_queue_relayout_forced].calls == 1, "one forced assignment");
-    }
     Summaries(pool, 96, false);
     Summaries(pool, 760, false);
     Summaries(pool, 96, true);
-    if (!timed) {
-        Check(sm::nearest && sm::filter && sm::counts[sm::Nearest]==2 && sm::counts[sm::NearestFallback]==1 &&
-              sm::counts[sm::Cursor],"private navigation and cursor reads used");
-        Candidates(pool,workers);
-        Bids(workers);
-        for (U n : {200u,790u}) Regions(pool,n);
-        for (U n : {200u,790u,801u}) {
-            InitialOrders(pool,workers,n,false);
-            Reissue(workers,n);
-            Reissue(workers,n,true);
-            Limited(pool,n,false);
+    Check(sm::nearest && sm::filter && sm::counts[sm::Nearest]==2 && sm::counts[sm::NearestFallback]==1 &&
+          sm::counts[sm::Cursor],"private navigation and cursor reads used");
+    Candidates(pool,workers);
+    Bids(workers);
+    for (U n : {200u,790u}) Regions(pool,n);
+    for (U n : {200u,790u,801u}) {
+        InitialOrders(pool,workers,n,false);
+        Reissue(workers,n);
+        Reissue(workers,n,true);
+        Limited(pool,n,false);
+    }
+    InitialOrders(pool,workers,790,true);
+    Limited(pool,200,false,false,true);
+    Limited(pool,200,true);
+    Limited(pool,790,false,true);
+    sm::stageRows=true;
+    Limited(pool,200,false);
+    Limited(pool,790,false,true);
+    Check(sm::tail[sm::SnapshotRows]==2,"ordered roster uses current-stage poses and roles");
+    for (U n:{200u,790u}) {
+        OfficerRows(pool,workers,n,false,false);
+        OfficerRows(pool,workers,n,false,true);
+    }
+    OfficerRows(pool,workers,790,true,false);
+    for (U n:{200u,790u}) {
+        Fixture f;
+        f.Init(n,false);
+        auto& m=f.m;
+        U rider=Addr(m.men[4]);
+        SetUnitPredicate(1); // The chain oracle redirects 54C8B0.
+        Put<U>(m.men[3],0,NativeAddress(0x132B7D8));
+        Put<U>(m.men[3],0x66C,1);
+        Put<U>(m.men[3],0x670,Addr(&rider));
+        Put<U>(m.men[4],0,NativeAddress(0x13477F8));
+        U roster=Addr(m.unit), a[0x1B0/4]{};
+        a[0xF0/4]=1; a[0xF4/4]=Addr(&roster);
+        qs::limited=true;
+        qs::BeginBatch(Addr(a),&ntw_pool_dispatch,Addr(&pool));
+        auto& j=qs::jobs[0];
+        Check(j.mounted && j.tail && j.active==n-2 && !j.prefix,"mounted and infantry officers form a tail");
+        Check(reinterpret_cast<bool (__thiscall*)(void*)>(NativeAddress(0x64FA80))(m.men[3]),
+              "mapped rider getter classifies the mount as anchored");
+        ntw_solver::Entry12 out[ntw_solver::kMaxM]{};
+        j.vector=Addr(m.slotVec); qs::command=j.command;
+        Check(qs::CommitPacked(j.formation,j.vector,out,j.requested,n,false,true) &&
+            out[n-2].man==Addr(m.men[3]) && out[n-1].man==rider && out[n-1].slot==Addr(m.slotRecs+36*(n-1)),
+            "same-stage tail preserves native anchor order and slot identity");
+        qs::End(); qs::limited=false;
+        SetUnitPredicate(0);
+    }
+    for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false,true,true);
+    Destinations(pool,workers,790,true,true,true);
+    for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false);
+    for (U n:{200u,790u}) Destinations(pool,workers,n,true);
+    for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false,true);
+    Destinations(pool,workers,790,true,true);
+    for (U n:{200u,790u}) QueuedGeometry(pool,workers,n);
+    for (U n:{200u,790u,801u}) Settled(pool,workers,n,false,false);
+    Settled(pool,workers,200,true,false);
+    Settled(pool,workers,200,false,true);
+    for (bool batch : {true,false}) {
+        if (!batch) {
+            phases::Stop();
+            sm::reads=sm::batch=false;
+            sm::nearest=nullptr;
+            sm::filter=false;
+            Check(phases::Start(NativeAddress(0x581F30),g_delta,g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
+                &qs::Generate,Addr(&qs::Forced),Addr(&qs::Distance))!=0,"clean opt-out paths");
         }
-        InitialOrders(pool,workers,790,true);
-        Limited(pool,200,false,false,true);
-        Limited(pool,200,true);
-        Limited(pool,790,false,true);
-        sm::stageRows=true;
-        Limited(pool,200,false);
-        Limited(pool,790,false,true);
-        Check(sm::tail[sm::SnapshotRows]==2,"ordered roster uses current-stage poses and roles");
-        for (U n:{200u,790u}) {
-            OfficerRows(pool,workers,n,false,false);
-            OfficerRows(pool,workers,n,false,true);
-        }
-        OfficerRows(pool,workers,790,true,false);
-        for (U n:{200u,790u}) {
-            Fixture f;
-            f.Init(n,false);
-            auto& m=f.m;
-            U rider=Addr(m.men[4]);
-            SetUnitPredicate(1); // The chain oracle redirects 54C8B0.
-            Put<U>(m.men[3],0,NativeAddress(0x132B7D8));
-            Put<U>(m.men[3],0x66C,1);
-            Put<U>(m.men[3],0x670,Addr(&rider));
-            Put<U>(m.men[4],0,NativeAddress(0x13477F8));
-            U roster=Addr(m.unit), a[0x1B0/4]{};
-            a[0xF0/4]=1; a[0xF4/4]=Addr(&roster);
-            qs::limited=true;
-            qs::BeginBatch(Addr(a),&ntw_pool_dispatch,Addr(&pool));
-            auto& j=qs::jobs[0];
-            Check(j.mounted && j.tail && j.active==n-2 && !j.prefix,"mounted and infantry officers form a tail");
-            Check(reinterpret_cast<bool (__thiscall*)(void*)>(NativeAddress(0x64FA80))(m.men[3]),
-                  "mapped rider getter classifies the mount as anchored");
-            ntw_solver::Entry12 out[ntw_solver::kMaxM]{};
-            j.vector=Addr(m.slotVec); qs::command=j.command;
-            Check(qs::CommitPacked(j.formation,j.vector,out,j.requested,n,false,true) &&
-                out[n-2].man==Addr(m.men[3]) && out[n-1].man==rider && out[n-1].slot==Addr(m.slotRecs+36*(n-1)),
-                "same-stage tail preserves native anchor order and slot identity");
-            qs::End(); qs::limited=false;
-            SetUnitPredicate(0);
-        }
-        for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false,true,true);
-        Destinations(pool,workers,790,true,true,true);
-        for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false);
-        for (U n:{200u,790u}) Destinations(pool,workers,n,true);
-        for (U n:{200u,790u,801u}) Destinations(pool,workers,n,false,true);
-        Destinations(pool,workers,790,true,true);
-        for (U n:{200u,790u}) QueuedGeometry(pool,workers,n);
-        for (U n:{200u,790u,801u}) Settled(pool,workers,n,false,false);
-        Settled(pool,workers,200,true,false);
-        Settled(pool,workers,200,false,true);
-        for (bool batch : {true,false}) {
-            if (!batch) {
-                phases::Stop();
-                sm::reads=sm::batch=false;
-                sm::nearest=nullptr;
-                sm::filter=false;
-                Check(phases::Start(NativeAddress(0x581F30),g_delta,g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
-                    false,&qs::Generate,Addr(&qs::Forced),Addr(&qs::Distance))!=0,"clean opt-out paths");
-            }
-            BatchCost(pool,workers,200);
-            BatchCost(pool,workers,790);
-        }
+        BatchCost(pool,workers,200);
+        BatchCost(pool,workers,790);
     }
     phases::Stop(); qs::Stop(); sm::Stop();
     Check(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "pool stop");
@@ -2397,7 +2383,7 @@ int main(int argc, char** argv) {
         for (U workers:{0u,1u,3u,8u}) {
             sm::bursts=true;
             Check(as::Start(binding) && as::StartSettled(workers),"migrated owner and helper workspaces");
-            Stage(workers,false,false,true,limits,approaches);
+            Stage(workers,false,true,limits,approaches);
             Check(as::Stop() && CheckCall(0x810C9C,0x555EA0),"migrated solver restores the cursor call");
             qs::solverRows={};
         }
@@ -2405,12 +2391,12 @@ int main(int argc, char** argv) {
     }
     Check(as::Start(binding), "solver start");
     if (search) {
-        for (U workers : {1u,3u}) Stage(workers,false,true);
+        for (U workers : {1u,3u}) Stage(workers,true);
         Check(as::Stop(),"search stop");
         return 0;
     }
     Check(as::StartSettled(3),"bounded per-lane solver workspace");
-    for (U workers : {1u, 3u}) for (bool timed : {false, true}) Stage(workers, timed);
+    for (U workers : {1u, 3u}) Stage(workers);
     Fixture stock, routed;
     stock.Init(80, false); routed.Init(80, false);
     stock.Forced(); routed.Forced();

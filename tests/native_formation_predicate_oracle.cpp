@@ -117,8 +117,8 @@ int main(int argc, char** argv) {
     Require(ReadAll(argv[1], file) && Sha256(file.data(), file.size()) == kImageSha, "stock image hash");
     Require(ReadAll(argv[2], table) && table.size() == 65536 * 8 && Sha256(table.data(), table.size()) == kTableSha, "angle table hash");
     Require(MapImage(file, table), "real overlay and production clones");
-    as::Binding binding = {static_cast<U>(g_delta), as::ModeForward, g_clones.entries[KNTWR_CLONE_SOLVER_18F0A00], g_clones.entries[KNTWR_CLONE_SOLVER_5373F0], nullptr};
-    Require(as::Start(binding), "activate real assignment gate workers OFF");
+    as::Binding binding = {static_cast<U>(g_delta), as::ModeMemo, g_clones.entries[KNTWR_CLONE_SOLVER_18F0A00], g_clones.entries[KNTWR_CLONE_SOLVER_5373F0]};
+    Require(as::Start(binding), "activate real assignment gate in memo mode");
     void* handler = AddVectoredExceptionHandler(1, PredicateObserver); Require(handler != nullptr, "instruction observer installed");
     U totals[4]{}, dispatches = 0;
     for (U unit : {0u, 1u}) for (int layout : {-1, 0}) {

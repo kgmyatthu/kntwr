@@ -1,6 +1,6 @@
 // See native_formation_batch.h.  Every block cites the native VA it mirrors.
 #include "native_formation_batch.h"
-#include "../worker/kntwr_pool_census.h"
+#include "../worker/kntwr_pool_observer.h"
 
 #include <cstring>
 #include <xmmintrin.h>
@@ -238,7 +238,7 @@ Reason Batch::Init(void* storage, size_t storageBytes, const Config& cfg) {
     nat_.vectorAlloc = reinterpret_cast<void*(__cdecl*)(int, int)>(static_cast<uintptr_t>(V(va::kVectorAlloc)));
     nat_.heapFree = reinterpret_cast<void(__cdecl*)(void*)>(static_cast<uintptr_t>(V(va::kHeapFree)));
     constants_ = ns::Constants();
-    kntwr_pool_census::Name(&Batch::Body, "formarmy");
+    kntwr_pool_observer::Name(&Batch::Body, "formarmy");
     initialised_ = true;
     return kOk;
 }

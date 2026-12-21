@@ -56,14 +56,6 @@ extern "C" __declspec(dllexport) __declspec(align(64)) unsigned char kntwr_sampl
 /* Owned-process native fixture only: nonzero thread_id starts the real sampler; zero joins it. */
 extern "C" __declspec(dllexport) uint32_t __stdcall kntwr_sample_stream_probe_v1(uint32_t thread_id, uint32_t scheduling_flags);
 
-struct kntwr_grid_census_status;
-/* Called only with the prior sampler stopped and runtime gates quiesced. */
-void kntwr_grid_census_reset(bool enabled);
-void kntwr_grid_census_snapshot(volatile kntwr_grid_census_status* out);
-void __cdecl kntwr_grid_census_call(uint32_t edge);
-void kntwr_grid_census_tick(uint32_t tick);
-extern volatile uint32_t kntwr_grid_census_site;
-
 /* Monitor-owned lifecycle. SetActive(false) drains the current sample before
    returning; call before publishing RESTORING/FAILED or reclaiming any code.
    Stop joins the sampler before freeing its one histogram allocation. */
@@ -81,13 +73,6 @@ extern volatile uint32_t* kntwr_profile_main_tick_gate;
 /* Publish the same raw entry QPC as the trace before setting the actual gate word. */
 void kntwr_profile_tick_start(uint64_t qpc_start);
 void kntwr_profile_tick_end(uint64_t qpc_end);
-/* --army-storm-sample-ms (KNTWR_ARMY_STORM_SAMPLE_MASK): nonzero threshold makes the selected-site gate admit a sample only once
-   the site has been in progress that many ms. The runtime publishes the site's entry QPC (before it sets the gate word) via
-   kntwr_profile_storm_entry; admitted/rejected count gated sampler visits. Zero: sampler unchanged. */
-extern volatile uint32_t kntwr_profile_storm_threshold_ms;
-extern volatile uint32_t kntwr_profile_storm_admitted;
-extern volatile uint32_t kntwr_profile_storm_rejected;
-void kntwr_profile_storm_entry(uint64_t qpc);
 void kntwr_profile_stop();
 #endif /* __cplusplus */
 #endif

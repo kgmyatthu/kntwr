@@ -179,6 +179,10 @@ void Stop();
 // Retires optional owned publication/contact planning/pool use while keeping mandatory
 // high-serial native-audit storage alive. Owner-only; call before stopping LOCO/the pool.
 void RetireToOwnerAudit();
+// Owner boundary only. Reuse the retained audit arena when possible; budget a full
+// replacement before and after allocation otherwise. Failure leaves the audit live.
+bool ResumeFromOwnerAudit(void* manager,const Binding& requested,const kntwr_workload::Capacity& capacity,
+                          bool (*admit)(uint32_t reservation));
 // Executes the stage. UINT32_MAX is a terminal prewrite capacity/layout refusal, never a stock retry.
 uint32_t __fastcall Stage(void* manager);
 // Universal native-stage gate, including SOFT_ACTIVE and every original-stage fallback.

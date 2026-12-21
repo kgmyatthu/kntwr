@@ -237,8 +237,8 @@ int main(int argc,char** argv) {
     // Poisoned OBB field 2 is ignored by the kernel: still served, identical.
     { float s[9]={50,50,0,2,2,1,0,0,1}; SetShape(s); shape[3]=0x7fc00000u; SetPolygon({{0,0},{4,0},{4,4},{0,4}});
       Require(Compare(kCsr,true,"OBB word +8 is not an input")==kntwr_poly::Served,"+8 ignored"); }
-    // The clone-bound gate: shadow answers natively and must count zero mismatches (AL, x87 status, MXCSR); live answers like native.
-    for(U mode=kntwr_poly::ModeShadow;mode<=kntwr_poly::ModeLive;++mode) {
+    {
+        constexpr U mode=kntwr_poly::ModeLive;
         kntwr_poly::Configure(native,mode);
         for(U round=0;round<60;++round) for(U v:classes) {
             Star(v,R(-20,20),R(-20,20),10,60,round&1); RandomShape(R(-70,70),R(-70,70),!(round&2),round&1);
@@ -248,28 +248,23 @@ int main(int argc,char** argv) {
         const volatile U* w=kntwr_poly::words;
         Require(w[0]==1 && w[1]==mode && w[2]==60*(sizeof(classes)/sizeof(classes[0])) && w[3]>500,"gate counters: version, mode, calls, served");
         Require(w[31]>=100 && w[31]<=20000,"tsc_per_us calibrated");
-        if(mode==kntwr_poly::ModeShadow) {
-            Require(w[8]==w[3] && !w[9] && !w[10] && !w[11],"shadow compares every served call bit-identical");
-            Require(w[29]==w[3] && w[26]==w[28] && w[27]>0 && w[28]>0,"shadow samples every served call: native and fast timed on the same calls");
-        } else {
-            Require(w[29]==w[3]/32 && w[8]==w[29] && !w[9] && !w[10] && !w[11],"live samples every 32nd served call by count and compares it bit-identical");
-            Require(w[26]>0 && w[27]>0 && w[28]>0 && w[26]>=w[28],"live: served time covers the sampled subset");
-            std::printf("live gate: calls=%u served=%u kind=%u fp=%u domain=%u cap=%u busy=%u sampled=%u\n",w[2],w[3],w[4],w[5],w[6],w[7],w[25],w[29]);
-            Require(w[4]==0 && w[6]<=w[2]/50,"live: (almost) no kind/domain refusals on finite random input");
-            // Refusals run native and are timed: a domain-refused polygon (1e9 coordinate) 300 times.
-            const U f0=w[30]; std::vector<std::pair<float,float>> bigPoly={{1e9f,0},{2,2},{3,1}}; SetPolygon(bigPoly); float sh[9]={0,0,0,2,2,1,0,0,1}; SetShape(sh);
-            for(U k=0;k<300;++k) { ResetFp(); const B nn=native(shape,nullptr,verts.data()); ResetFp(); Require(nn==kntwr_poly::Gate(shape,nullptr,verts.data()),"fallback gate result equals native"); }
-            Require(w[6]>=300 && w[30]>f0,"fallback native time accumulates");
-        }
+        Require(w[29]==w[3]/32 && w[8]==w[29] && !w[9] && !w[10] && !w[11],"live samples every 32nd served call by count and compares it bit-identical");
+        Require(w[26]>0 && w[27]>0 && w[28]>0 && w[26]>=w[28],"live: served time covers the sampled subset");
+        std::printf("live gate: calls=%u served=%u kind=%u fp=%u domain=%u cap=%u busy=%u sampled=%u\n",w[2],w[3],w[4],w[5],w[6],w[7],w[25],w[29]);
+        Require(w[4]==0 && w[6]<=w[2]/50,"live: (almost) no kind/domain refusals on finite random input");
+        // Refusals run native and are timed: a domain-refused polygon (1e9 coordinate) 300 times.
+        const U f0=w[30]; std::vector<std::pair<float,float>> bigPoly={{1e9f,0},{2,2},{3,1}}; SetPolygon(bigPoly); float sh[9]={0,0,0,2,2,1,0,0,1}; SetShape(sh);
+        for(U k=0;k<300;++k) { ResetFp(); const B nn=native(shape,nullptr,verts.data()); ResetFp(); Require(nn==kntwr_poly::Gate(shape,nullptr,verts.data()),"fallback gate result equals native"); }
+        Require(w[6]>=300 && w[30]>f0,"fallback native time accumulates");
     }
-    { // Large-ring classes through the gate (shadow): words 21..24 split the served V>256 calls, busy stays zero.
-      kntwr_poly::Configure(native,kntwr_poly::ModeShadow);
+    { // Large-ring classes through the gate: words 21..24 split the served V>256 calls, busy stays zero.
+      kntwr_poly::Configure(native,kntwr_poly::ModeLive);
       const U big[]={300,1025,4096,5000,16385,40000,65536};
       for(U v:big) { Star(v,0,0,10,60,false); { float farS[9]={300,300,0,2,2,1,0,0,1}; SetShape(farS); } // full traversal: the ring is always walked
                      ResetFp(); const B n=native(shape,nullptr,verts.data()); ResetFp(); Require(n==kntwr_poly::Gate(shape,nullptr,verts.data()),"large gate result equals native"); }
       const volatile U* w=kntwr_poly::words;
       Require(w[2]==7 && w[3]==7 && w[18]==7 && w[21]+w[22]+w[23]+w[24]==7 && w[21]==1 && w[22]==2 && w[23]==1 && w[24]==3 && !w[25] &&
-              w[8]==7 && !w[9] && !w[10] && !w[11] && w[14]==65536,"gate V classes above 256 (<=1024,<=4096,<=16384,<=65536), no busy, shadow clean"); }
+              w[14]==65536,"gate V classes above 256 (<=1024,<=4096,<=16384,<=65536), no busy"); }
     kntwr_poly::Configure(native,kntwr_poly::ModeOff);
     { bool zero=true; for(U i=0;i<kntwr_poly::kWords;++i) zero=zero && !kntwr_poly::words[i]; Require(zero,"row all zero when off"); }
     std::printf("coverage: served=%u hit=%u miss=%u kind=%u fp=%u domain=%u cap=%u busy=%u\n",counts[kntwr_poly::Served],hits,misses,counts[kntwr_poly::FallKind],counts[kntwr_poly::FallFp],counts[kntwr_poly::FallDomain],counts[kntwr_poly::FallWalkCap],counts[kntwr_poly::FallBusy]);

@@ -21,27 +21,20 @@
 #include "clones/kntwr_clones.h"
 #include "core/kntwr_entry_patch.h"
 #include "army/native_unit_update_phases.h"
-#include "brain2/native_brain_hot.h"
 #include "core/kntwr_topology.h"
 #include "worker/native_worker_dispatch.h"
 #include "native_ai_ctrl_stage.h"
 #include "clones/kntwr_clone_specs.inc" // generated clone layout metadata (read-only; used to derive emitted entries)
 
 static_assert(NTW_POOL_ABI==4u && NTW_POOL_CONFIG_BYTES==0x38u && sizeof(ntw_pool_config)==0x38u &&
-              offsetof(ntw_pool_config,spin_barrier)==0x2Cu && offsetof(ntw_pool_config,spin_worker_polls)==0x30u &&
-              offsetof(ntw_pool_config,census_enabled)==0x34u,
-              "native worker ABI 4 appends census configuration without moving spin settings");
+              offsetof(ntw_pool_config,reserved)==0x2Cu && sizeof(ntw_pool_config::reserved)==12u,
+              "worker ABI 4 retains its reserved config tail");
 static_assert(NTW_POOL_BYTES==0xF80u && sizeof(ntw_pool)==0xF80u &&
-              offsetof(ntw_pool,spin_barrier)==0x50u && offsetof(ntw_pool,spin_worker_polls)==0x54u &&
-              offsetof(ntw_pool,st_barrier_spins_entered)==0x11Cu && offsetof(ntw_pool,st_barrier_spin_hits)==0x120u &&
-              offsetof(ntw_pool,st_worker_poll_hits)==0x124u && offsetof(ntw_pool,st_worker_poll_fallbacks)==0x128u &&
-              offsetof(ntw_pool,slots)==0x140u && offsetof(ntw_pool,census_rows)==0x900u &&
-              offsetof(ntw_pool,census_enabled)==0xF40u && offsetof(ntw_pool,census_row_count)==0xF44u &&
-              offsetof(ntw_pool,census_epoch)==0xF48u && sizeof(ntw_pool_census_row)==0x40u,
-              "native worker census appends storage without moving existing spin counters or slots");
+              offsetof(ntw_pool,slots)==0x140u && offsetof(ntw_pool,reserved)==0x900u &&
+              sizeof(ntw_pool::reserved)==416u*sizeof(uint32_t), "worker slots and reserved tail retain their ABI 4 offsets");
 
 static_assert(KNTWR_TRACE_ABI==8u && KNTWR_TRACE_ENTRIES==1024u, "trace ABI 8 ring contract");
-static_assert(KNTWR_TRACE_SITES==112u && KNTWR_TIMED_SITES==110u, "trace site capacity and populated range");
+static_assert(KNTWR_TRACE_SITES==112u && KNTWR_TIMED_SITES==110u, "trace and timed site storage capacity");
 static_assert(sizeof(kntwr_trace_entry)==944u, "trace ABI 8 entry layout");
 static_assert(sizeof(kntwr_trace_ring)==966688u, "trace ABI 8 ring layout");
 static_assert(offsetof(kntwr_trace_entry,site_us)==32u && offsetof(kntwr_trace_entry,site_calls)==480u &&
@@ -67,21 +60,13 @@ static_assert(kSiteCallees[18]==0x580390u && kSiteCallees[95]==0x55CB50u &&
 static_assert(kSiteCallees[106]==0x81A790u && kSiteCallees[107]==0x56EE80u &&
               kSiteCallees[108]==0x81A670u && kSiteCallees[109]==0x44u, "collision sites append without renumbering");
 static_assert(KNTWR_AI_ASYNC==0x08u && (KNTWR_ALL&KNTWR_AI_ASYNC)==KNTWR_AI_ASYNC && !(KNTWR_PROFILE&KNTWR_AI_ASYNC), "ai feature bit");
-static_assert(KNTWR_AI_CTRL==0x800u && !(KNTWR_ALL&KNTWR_AI_CTRL) && (KNTWR_VALID_MASK&KNTWR_AI_CTRL), "controller feature is opt-in");
-static_assert(KNTWR_AI_BUDGET_EMA==0x1000u && KNTWR_AI_SAFE_PARK==0x2000u &&
-              !(KNTWR_ALL&(KNTWR_AI_BUDGET_EMA|KNTWR_AI_SAFE_PARK)) &&
-              !(KNTWR_VALID_MASK&(KNTWR_AI_BUDGET_EMA|KNTWR_AI_SAFE_PARK)),
-              "retired policy bits cannot bypass same-tick completion");
 static_assert(KNTWR_BRAIN==0x40u && !(KNTWR_ALL&KNTWR_BRAIN) && !(KNTWR_PROFILE&KNTWR_BRAIN), "brain feature bit is opt-in and outside KNTWR_ALL");
-static_assert(KNTWR_BRAIN2==0x80u && !(KNTWR_ALL&KNTWR_BRAIN2) && (KNTWR_VALID_MASK&KNTWR_BRAIN2)==KNTWR_BRAIN2 && !(KNTWR_PROFILE&KNTWR_BRAIN2) && !(KNTWR_BRAIN&KNTWR_BRAIN2), "brain2 feature bit is an opt-in simulation feature, valid but outside KNTWR_ALL");
-static_assert(KNTWR_VISUAL==0x100u && (KNTWR_ALL&KNTWR_VISUAL)==KNTWR_VISUAL && !(KNTWR_PROFILE&KNTWR_VISUAL) && !(KNTWR_BRAIN2&KNTWR_VISUAL), "visual feature bit is a main-thread feature inside the shipping set KNTWR_ALL");
+static_assert(KNTWR_VISUAL==0x100u && (KNTWR_ALL&KNTWR_VISUAL)==KNTWR_VISUAL && !(KNTWR_PROFILE&KNTWR_VISUAL), "visual feature bit is a main-thread feature inside the shipping set KNTWR_ALL");
 static_assert(KNTWR_COLLIDE==0x200u && (KNTWR_ALL&KNTWR_COLLIDE)==KNTWR_COLLIDE && (KNTWR_VALID_MASK&KNTWR_COLLIDE)==KNTWR_COLLIDE, "collide is part of the shipping set");
-static_assert(KNTWR_COLLIDE_LOD==0x400u && !(KNTWR_ALL&KNTWR_COLLIDE_LOD) &&
-              (KNTWR_VALID_MASK&KNTWR_COLLIDE_LOD)==KNTWR_COLLIDE_LOD, "collision LOD is an opt-in simulation feature");
 static_assert(KNTWR_ALL==(KNTWR_AI_ASYNC|KNTWR_BATCH64|KNTWR_VISUAL|KNTWR_LOCO|KNTWR_COLLIDE), "KNTWR_ALL is exactly the optimization set batch64,ai,visual,loco,collide");
 static_assert(!(KNTWR_ALL&KNTWR_PROFILE) && (KNTWR_VALID_MASK&KNTWR_PROFILE), "profiling stays available only by explicit selection");
 static_assert(KNTWR_BRAIN_SLOTS==23u && KNTWR_BRAIN_FAMILIES==5u && KNTWR_BRAIN_SITE_FIRST==46u && KNTWR_BRAIN_SITES==49u && KNTWR_BRAIN_WORDS==512u, "brain profiling geometry");
-static_assert(sizeof(kntwr_status)==4*(KNTWR_IMPOSTOR_STREAM_WORDS+KNTWR_EFFECT_ERASE_WORDS+
+static_assert(sizeof(kntwr_status)==4*(KNTWR_FAR_CULL_WORDS+KNTWR_EFFECT_COMPACT_WORDS+KNTWR_ACTOR_FRAME_WORDS+KNTWR_IMPOSTOR_STREAM_WORDS+KNTWR_EFFECT_ERASE_WORDS+
     KNTWR_CLOTH_STREAM_WORDS+KNTWR_ARMY_COMPACT_WORDS+KNTWR_POOL_JOIN_WORDS+KNTWR_SOLDIER_LINK_WORDS+KNTWR_LOCO_STREAM_WORDS+KNTWR_POOL_STALL_WORDS+KNTWR_ARMY_POLICY_WORDS+KNTWR_COLLIDE_PROJECTION_WORDS+KNTWR_SOLDIER_ROW_WORDS+KNTWR_ARMY_OBJECTIVE_WORDS+KNTWR_ARMY_GENERATOR_TRACE_WORDS+KNTWR_CONTACT_BATCH_WORDS+KNTWR_POOL_TAIL_WORDS+KNTWR_LOCO_MOTION_WORDS+KNTWR_ARMY_GENERATION_WORDS+KNTWR_COMBAT_STRATA_WORDS+KNTWR_SOLDIER_DETAIL_WORDS+KNTWR_ARMY_BURST_WORDS+KNTWR_SOLDIER_GATE_WORDS+KNTWR_ARMY_LAZY_WORDS+KNTWR_SOLDIER_RECOVERY_WORDS+KNTWR_ARMY_FAR_WORDS+KNTWR_SOLDIER_ORDERED_WORDS+KNTWR_ARMY_RING_WORDS+KNTWR_ARMY_DESTINATION_WORDS+KNTWR_COLLIDE_FOLD_WORDS+KNTWR_AI_SCORE_TERMS_WORDS+KNTWR_GROUP_WORDS+KNTWR_ARMY_ISSUE_WORDS+KNTWR_AI_SCORE_RUN_WORDS+KNTWR_COLLIDE_PACKET_WORDS+KNTWR_ARMY_SETTLED_WORDS+KNTWR_ARMY_COST_WORDS+KNTWR_AVOIDANCE_REFUSAL_WORDS+KNTWR_AVOIDANCE_WORDS+KNTWR_ARMY_PROJECTION_WORDS+29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80+8+8+32+KNTWR_ALLOCATOR_WORDS+2+KNTWR_BRAIN_STATE_WORDS+KNTWR_COLLISION_WORDS+KNTWR_COLLIDE_WORDS+KNTWR_BRAIN2_WORDS+KNTWR_COLLIDE_LOD_WORDS+16+KNTWR_AI_SLICE_BUDGET_WORDS+8+KNTWR_LOCO_WORDS+KNTWR_LOCO_GATE_WORDS+KNTWR_LOCO_SERVICE_WORDS+KNTWR_LOCO_GRID_WORDS+KNTWR_LOCO_PARALLEL_WORDS+KNTWR_SWEEP_WORDS+KNTWR_RESOLVE_WORDS+KNTWR_ENV_WORDS+KNTWR_ENV_TARGET_WORDS+KNTWR_RESOLVE_FRAME_WORDS+KNTWR_LOCO_OWNED_WORDS+KNTWR_LOCO_OWNED_DETAIL_WORDS+KNTWR_LOCO_OWNED_PHASE_WORDS+KNTWR_LOCO_OWNED_LOAD_WORDS+KNTWR_LOCO_GRID_V2_WORDS+KNTWR_COLLIDE_SOURCE_WORDS+KNTWR_MEMORY_WORDS+KNTWR_AI_COMPLETION_WORDS+KNTWR_AI_CENSUS_WORDS+KNTWR_BRAIN2_CENSUS_WORDS+KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS+KNTWR_FIRE_WORDS+KNTWR_BRAIN2_ROUTE_WORDS+KNTWR_FIRE_COMMIT_WORDS+KNTWR_MOVE_NODE_WORDS+KNTWR_MOVE_NODE_EVENT_WORDS+KNTWR_BRAIN2_NODE_TARGET_WORDS+(KNTWR_IDLE_NODE_CLASSES+KNTWR_ACTION_NODE_CLASSES)*(KNTWR_NODE_WORDS+KNTWR_NODE_EVENT_WORDS)+KNTWR_BRAIN2_UNKNOWN_SITE_WORDS+KNTWR_BRAIN_WORKER_WORDS+KNTWR_AI_ASYNC2_WORDS+KNTWR_BRAIN_WORKER_PHASE_WORDS+KNTWR_BRAIN_UNIT_WORDS+KNTWR_COLLIDE_CONTACT_WORDS+KNTWR_GRID_PROBATION_WORDS+KNTWR_AI_ASYNC2_ROUTE_WORDS+KNTWR_ARMY_UNIT_WORDS+KNTWR_VA_WATCH_WORDS+KNTWR_ARMY_B0_WORDS+KNTWR_ARMY_STORM_WORDS+KNTWR_BRAIN_S0_WORDS+KNTWR_AI_DEFERRED_WORDS+KNTWR_AI_CTRL_REUSE_WORDS+KNTWR_LOCO_RELINK_WORDS+KNTWR_LOCO_CW_WORDS+KNTWR_LOCO_GRID_BUILD_WORDS+KNTWR_BRAIN_UNIT_POLICY_WORDS+KNTWR_AI_PREPASS_CENSUS_WORDS+KNTWR_AI_PREPASS_WORDS+KNTWR_AI_SPIRAL_WORDS+KNTWR_ARMY_SOLVER_WORDS+KNTWR_ALLOC_CENSUS_WORDS+KNTWR_ARENA_WORDS+KNTWR_OVERLAY_WORDS+KNTWR_MOUNTED_OFFICER_WORDS+KNTWR_ENGAGE_CENSUS_WORDS+KNTWR_ANIM_GUARD_WORDS+KNTWR_FORMATION_RESIDUAL_WORDS+KNTWR_DRAG_LADDER_WORDS+KNTWR_WOUNDED_WORDS+KNTWR_DEFER_WORDS+KNTWR_CAPACITY_WORDS+KNTWR_TICK_SPIN_WORDS+KNTWR_POOL_CENSUS_WORDS+KNTWR_SNAPSHOT_WORKERS_WORDS+KNTWR_BRAIN_HOT_WORDS+KNTWR_BATTLE_WORDS+KNTWR_LOCO_SPATIAL_WORDS+KNTWR_AI_CTRL_GEOMETRY_WORDS+KNTWR_RENDER_DIAGNOSTIC_WORDS+KNTWR_BRAIN_STAGE_WORDS+KNTWR_ARMY_REGROUP_WORDS+KNTWR_SOLDIER_TAIL_WORDS+KNTWR_UNIT_PHASE_WORDS+KNTWR_LOCO_REPLAY_PHASE_WORDS+KNTWR_QUEUE_PHASE_WORDS+KNTWR_QUEUE_PACK_WORDS+KNTWR_LOCO_STORE_WORDS+KNTWR_SOLDIER_HEAVY_WORDS+KNTWR_ARMY_QUEUE_WORDS+KNTWR_SOLDIER_NODE_WORDS+KNTWR_SOLDIER_WATCHER_WORDS+KNTWR_LOCO_TICK_PASS_WORDS+KNTWR_COLLIDE_PHASE_WORDS+KNTWR_ARMY_SAMPLE_WORDS+KNTWR_AI_CTRL_SCORE_WORDS+KNTWR_COLLIDE_EFFECT_WORDS+KNTWR_LOCO_FUSION_WORDS+KNTWR_COLLIDE_PIPELINE_WORDS+KNTWR_LOCO_REPEAT_WORDS+KNTWR_COLLIDE_TAIL_WORDS+KNTWR_LOCO_GRID_REASON_WORDS+KNTWR_COLLIDE_ORDER_WORDS+KNTWR_SOLDIER_BATCH_WORDS+KNTWR_ARMY_TAIL_WORDS+KNTWR_TICK_REMAINDER_WORDS+KNTWR_LOCO_GRID_MAP_WORDS+KNTWR_SOLDIER_COMPACT_WORDS+KNTWR_LOCO_TAIL_WORDS+KNTWR_LOCO_STALL_WORDS+KNTWR_SOLDIER_MELEE_WORDS+KNTWR_ARMY_CORRIDOR_WORDS+KNTWR_SOLDIER_PATH_WORDS+KNTWR_AVOIDANCE_TRACKER_WORDS+KNTWR_COLLIDE_STALL_WORDS+KNTWR_LOCO_CLOCK_WORDS+KNTWR_SOLDIER_BURST_WORDS+KNTWR_LOCO_WORST_WORDS+KNTWR_POOL_BUSY_WORDS+KNTWR_PLANNER_TAIL_WORDS+KNTWR_COLLIDE_WORST_WORDS+KNTWR_SOLDIER_WINDOW_WORDS+KNTWR_LOCO_STEADY_WORDS+KNTWR_LOCO_GROUND_WORDS)+sizeof(kntwr_grid_census_status), "status ABI preserves all existing words");
 static_assert(KNTWR_AI_SLICE_BUDGET_WORDS==8u && offsetof(kntwr_status,ai_slice_budget_words)==offsetof(kntwr_status,ai_ctrl_words)+16*sizeof(uint32_t), "slice budget words retain their shipped offset");
 static_assert(offsetof(kntwr_status,ai_park_words)==offsetof(kntwr_status,ai_slice_budget_words)+KNTWR_AI_SLICE_BUDGET_WORDS*sizeof(uint32_t) &&
@@ -157,16 +142,12 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,ai_prepass_census_words)+KNTWR_AI_PREPASS_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,ai_prepass_words) && KNTWR_AI_PREPASS_CENSUS_WORDS==82u &&
               offsetof(kntwr_status,ai_prepass_words)+KNTWR_AI_PREPASS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,ai_spiral_words) && KNTWR_AI_PREPASS_WORDS==60u && KNTWR_AI_POLY_WORDS==32u && KNTWR_AI_RECORD_TEST_WORDS==28u &&
               offsetof(kntwr_status,ai_spiral_words)+KNTWR_AI_SPIRAL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_solver_words) && KNTWR_AI_SPIRAL_WORDS==32u &&
-              offsetof(kntwr_status,army_solver_words)+KNTWR_ARMY_SOLVER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,alloc_census_words) && KNTWR_ARMY_SOLVER_WORDS==1054u && KNTWR_ARMY_SOLVER_WORKER_BASE==524u && KNTWR_ARMY_SOLVER_WORKER_WORDS==10u &&
-              KNTWR_FORMATION_RANK_BASE==534u && KNTWR_FORMATION_RANK_WORDS==32u && KNTWR_FORMATION_RANK_BASE+KNTWR_FORMATION_RANK_WORDS==KNTWR_RANK_CENSUS_BASE &&
-              KNTWR_RANK_CENSUS_BASE==566u && KNTWR_RANK_CENSUS_WORDS==488u && KNTWR_RANK_CENSUS_HEADER_WORDS==64u &&
-              KNTWR_RANK_CENSUS_FP_MODES==8u && KNTWR_RANK_CENSUS_FP_WORDS==5u && KNTWR_RANK_CENSUS_TUPLES==16u && KNTWR_RANK_CENSUS_TUPLE_WORDS==24u &&
-              KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_WORDS==KNTWR_ARMY_SOLVER_WORDS &&
+              offsetof(kntwr_status,army_solver_words)+KNTWR_ARMY_SOLVER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,alloc_census_words) && KNTWR_ARMY_SOLVER_WORDS==1054u &&
               offsetof(kntwr_status,alloc_census_words)+KNTWR_ALLOC_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,arena_words) && KNTWR_ALLOC_CENSUS_WORDS==1056u &&
               offsetof(kntwr_status,arena_words)+KNTWR_ARENA_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,overlay_words) && KNTWR_ARENA_WORDS==32u &&
               offsetof(kntwr_status,overlay_words)+KNTWR_OVERLAY_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,mounted_officer_words) && KNTWR_OVERLAY_WORDS==16u &&
               offsetof(kntwr_status,mounted_officer_words)+KNTWR_MOUNTED_OFFICER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,engage_census_words) && KNTWR_MOUNTED_OFFICER_WORDS==16u &&
-              offsetof(kntwr_status,engage_census_words)+KNTWR_ENGAGE_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,anim_guard_words) && KNTWR_ENGAGE_CENSUS_WORDS==6832u && KNTWR_ENGAGE_CENSUS==0x80000u &&
+              offsetof(kntwr_status,engage_census_words)+KNTWR_ENGAGE_CENSUS_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,anim_guard_words) && KNTWR_ENGAGE_CENSUS_WORDS==6832u &&
               offsetof(kntwr_status,anim_guard_words)+KNTWR_ANIM_GUARD_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,army_residual_words) && KNTWR_ANIM_GUARD_WORDS==8u &&
               offsetof(kntwr_status,army_residual_words)+KNTWR_FORMATION_RESIDUAL_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,drag_ladder_words) && KNTWR_FORMATION_RESIDUAL_WORDS==832u &&
               offsetof(kntwr_status,drag_ladder_words)+KNTWR_DRAG_LADDER_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,wounded_words) && KNTWR_DRAG_LADDER_WORDS==16u &&
@@ -262,40 +243,29 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,army_compact_words)+KNTWR_ARMY_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,cloth_stream_words) &&
               offsetof(kntwr_status,cloth_stream_words)+KNTWR_CLOTH_STREAM_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,effect_erase_words) &&
               offsetof(kntwr_status,effect_erase_words)+KNTWR_EFFECT_ERASE_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,impostor_stream_words) &&
-              offsetof(kntwr_status,impostor_stream_words)+KNTWR_IMPOSTOR_STREAM_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              offsetof(kntwr_status,impostor_stream_words)+KNTWR_IMPOSTOR_STREAM_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,actor_frame_words) &&
+              offsetof(kntwr_status,actor_frame_words)+KNTWR_ACTOR_FRAME_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,effect_compact_words) &&
+              offsetof(kntwr_status,effect_compact_words)+KNTWR_EFFECT_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,far_cull_words) &&
+              offsetof(kntwr_status,far_cull_words)+KNTWR_FAR_CULL_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
+              KNTWR_FAR_CULL_WORDS==12 && KNTWR_FAR_CULL==0x10000000u &&
+              (KNTWR_VALID_MASK&KNTWR_FAR_CULL) && !(KNTWR_ALL&KNTWR_FAR_CULL) &&
+              KNTWR_EFFECT_COMPACT_WORDS==16 && KNTWR_EFFECT_COMPACT==0x08000000u &&
+              (KNTWR_VALID_MASK&KNTWR_EFFECT_COMPACT) && !(KNTWR_ALL&KNTWR_EFFECT_COMPACT) &&
+              KNTWR_ACTOR_FRAME_WORDS==8 && KNTWR_ACTOR_FRAME==0x04000000u &&
+              (KNTWR_VALID_MASK&KNTWR_ACTOR_FRAME) && !(KNTWR_ALL&KNTWR_ACTOR_FRAME) &&
               KNTWR_IMPOSTOR_STREAM_WORDS==16u && KNTWR_IMPOSTOR_STREAM_REUSE==0x01000000u &&
               (KNTWR_VALID_MASK&KNTWR_IMPOSTOR_STREAM_REUSE) && !(KNTWR_ALL&KNTWR_IMPOSTOR_STREAM_REUSE) &&
               KNTWR_EFFECT_ERASE_WORDS==8u && KNTWR_ABI==3u &&
               KNTWR_BRAIN_STAGE_WORDS==71u &&
               sizeof(((kntwr_status*)nullptr)->loco_spatial_words)==24u*sizeof(uint32_t) &&
               sizeof(((kntwr_status*)nullptr)->ai_ctrl_geometry_words)==11u*sizeof(uint32_t) &&
-              KNTWR_LOCO_SPATIAL_WORDS==24u && KNTWR_LOCO_SPATIAL_CENSUS==0x2000u &&
+              KNTWR_LOCO_SPATIAL_WORDS==24u &&
               sizeof(((kntwr_status*)nullptr)->battle_words)==KNTWR_BATTLE_WORDS*sizeof(uint32_t) &&
-              KNTWR_BATTLE_WORDS==28u && KNTWR_BATTLE_VERSION==2u &&
+              KNTWR_BATTLE_WORDS==28u &&
               KNTWR_TICK_SPIN_WORDS==16u && KNTWR_POOL_CENSUS_WORDS==437u && KNTWR_SNAPSHOT_WORKERS_WORDS==16u && KNTWR_BRAIN_HOT_WORDS==16u &&
-              KNTWR_POOL_CENSUS_VERSION==1u && KNTWR_POOL_CENSUS_ROWS==25u &&
-              KNTWR_POOL_CENSUS_HEADER_WORDS==12u && KNTWR_POOL_CENSUS_ROW_WORDS==17u &&
               sizeof(((kntwr_status*)nullptr)->pool_census)==437*sizeof(uint32_t) &&
               KNTWR_WOUNDED_WORDS==16u && KNTWR_DEFER_WORDS==16u && KNTWR_CAPACITY_WORDS==9u &&
-              KNTWR_AI_CTRL_FLAGS_VALID==0x41FFFu && KNTWR_AI_CTRL_PHASES==0x10u &&
-              KNTWR_AI_POLY_SHADOW==0x4u && KNTWR_AI_POLY==0x8u && KNTWR_AI_SPIRAL_CENSUS==0x10u && KNTWR_AI_SPIRAL_CAP_SHIFT==16u &&
-              KNTWR_AI_RECORD_TEST_SHADOW==0x20u && KNTWR_AI_RECORD_TEST==0x40u && KNTWR_AI_PREPASS_FLAGS_VALID==0xFFFF007Fu &&
-              KNTWR_AI_ASYNC2==0x20000u && !(KNTWR_ALL&KNTWR_AI_ASYNC2) && (KNTWR_VALID_MASK&KNTWR_AI_ASYNC2)==KNTWR_AI_ASYNC2,
-              "class shadow and target rows append after the existing fire commit tail");
-static_assert(KNTWR_ARMY_UNIT_SHADOW==0x40000u && !(KNTWR_ALL&KNTWR_ARMY_UNIT_SHADOW) &&
-              (KNTWR_VALID_MASK&KNTWR_ARMY_UNIT_SHADOW)==KNTWR_ARMY_UNIT_SHADOW && !(KNTWR_ARMY_UNIT_SHADOW&KNTWR_PROFILE),
-              "army unit shadow is its own opt-in observation bit outside the shipping set");
-static_assert(!(KNTWR_VALID_MASK&0x80000u),"the retired puppet probe mask bit stays refused");
-static_assert(KNTWR_AI_CENSUS==0x10000u && !(KNTWR_ALL&KNTWR_AI_CENSUS) && (KNTWR_VALID_MASK&KNTWR_AI_CENSUS)==KNTWR_AI_CENSUS &&
-              !(KNTWR_AI_CENSUS&(KNTWR_PROFILE|KNTWR_GRID_CENSUS)) && KNTWR_AI_CENSUS_WORDS==768u,
-              "ai census is its own opt-in bit outside the shipping set");
-static_assert(KNTWR_GRID_CENSUS==0x8000u && !(KNTWR_ALL&KNTWR_GRID_CENSUS) &&
-              (KNTWR_VALID_MASK&KNTWR_GRID_CENSUS)==KNTWR_GRID_CENSUS && !(KNTWR_GRID_CENSUS&KNTWR_PROFILE),
-              "grid census is independent of PROFILE and off in the shipping set");
-static_assert(KNTWR_GRID_READERS==64u && KNTWR_GRID_EDGES==512u &&
-              KNTWR_GRID_SITES==113u && KNTWR_GRID_UNKNOWN_SITE==112u &&
-              KNTWR_GRID_PHASES==4u && KNTWR_GRID_THREADS==3u,
-              "grid census reader, edge and attribution capacities are bounded");
+              KNTWR_AI_CENSUS_WORDS==768u, "ABI 3 status retains reserved rows without moving later fields");
 static_assert(sizeof(kntwr_grid_reader_status)==1008u && sizeof(kntwr_grid_edge_status)==32u &&
               sizeof(kntwr_grid_census_status)==80936u &&
               offsetof(kntwr_grid_census_status,readers)==40u &&
@@ -304,7 +274,7 @@ static_assert(sizeof(kntwr_grid_reader_status)==1008u && sizeof(kntwr_grid_edge_
               offsetof(kntwr_grid_reader_status,calls_site)==104u,
               "grid census v1 is a fixed-width append-only status payload");
 static_assert(KNTWR_LOCO==0x4000u && (KNTWR_ALL&KNTWR_LOCO)==KNTWR_LOCO && (KNTWR_VALID_MASK&KNTWR_LOCO)==KNTWR_LOCO &&
-              !(KNTWR_LOCO&(KNTWR_BRAIN|KNTWR_BRAIN2|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD)), "loco is part of the shipping set KNTWR_ALL");
+              !(KNTWR_LOCO&(KNTWR_BRAIN|KNTWR_COLLIDE)), "loco is part of the shipping set KNTWR_ALL");
 static_assert(offsetof(kntwr_status,ai_ctrl_words)==offsetof(kntwr_status,collide_lod_words)+KNTWR_COLLIDE_LOD_WORDS*sizeof(uint32_t) &&
               sizeof(((kntwr_status*)nullptr)->ai_ctrl_words)==16*sizeof(uint32_t), "controller counters preserve all previous offsets");
 static_assert(offsetof(kntwr_status,ai_slice_words)==4*(29+16+16+24+8+192+16+16+64+16+16+32+32+512+32+80), "slice counters preserve all previous offsets");
@@ -332,35 +302,21 @@ static_assert(KNTWR_BRAIN2_WORDS==48u && offsetof(kntwr_status,brain2_words)==of
               "brain2 words are appended after the collide words; the attribution arrays keep the byte positions of the former agents arrays");
 static_assert(offsetof(kntwr_status,collide_lod_words)==offsetof(kntwr_status,brain2_words)+KNTWR_BRAIN2_WORDS*sizeof(uint32_t) &&
               sizeof(((kntwr_status*)nullptr)->collide_lod_words)==16*sizeof(uint32_t), "collision LOD preserves every prior status offset");
-static_assert(KNTWR_ABI==3u && sizeof(kntwr_config)==76 && offsetof(kntwr_config,scheduling_flags)==72 && KNTWR_TICK_SPIN_ASSIST==0x1u && KNTWR_POOL_CENSUS==0x2u && KNTWR_SNAPSHOT_WORKERS==0x4u && KNTWR_BATTLE_DOD==0x8u && KNTWR_ARMY_PARALLEL==0x10u && KNTWR_RECORD_ARENA==0x20u && KNTWR_TIMER_STREAM==0x40u && KNTWR_SAMPLE_STREAM==0x80u && KNTWR_RECORD_ARENA_SHIFT_MASK==0x0FFF0000u && KNTWR_RENDER_DIAGNOSTICS==0x100u && KNTWR_BRAIN_STAGE_CENSUS==0x200u &&
-              KNTWR_SOLDIER_WORK_TRACE==0x400u && KNTWR_SOLDIER_TAIL_PROBE==0x800u && KNTWR_UNIT_UPDATE_PHASES==0x1000u &&
-              KNTWR_SOLDIER_NODE_PHASES==0x2000u && KNTWR_NO_SOLDIER_NODE==0x4000u && KNTWR_NO_SOLDIER_LINKED_PREFIX==0x20000000u && KNTWR_ARMY_SAMPLES==0x40000000u && KNTWR_NO_AI_CTRL_MEMO==0x80000000u && KNTWR_SCHEDULING_FLAGS_VALID==0xFFFFFFFFu &&
-              KNTWR_SCHEDULING_FLAGS_VALID==(KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS|KNTWR_SNAPSHOT_WORKERS|KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL|KNTWR_RECORD_ARENA|KNTWR_TIMER_STREAM|KNTWR_SAMPLE_STREAM|KNTWR_RENDER_DIAGNOSTICS|KNTWR_BRAIN_STAGE_CENSUS|KNTWR_SOLDIER_WORK_TRACE|KNTWR_SOLDIER_TAIL_PROBE|KNTWR_UNIT_UPDATE_PHASES|KNTWR_SOLDIER_NODE_PHASES|KNTWR_NO_SOLDIER_NODE|KNTWR_NO_SOLDIER_SEARCH_WORKERS|KNTWR_NO_SOLDIER_SPAN_CACHE|KNTWR_NO_SOLDIER_LINKED_PREFIX|KNTWR_ARMY_SAMPLES|KNTWR_NO_AI_CTRL_MEMO|KNTWR_RECORD_ARENA_SHIFT_MASK) &&
-              offsetof(kntwr_config,gameplay_flags)==64 && offsetof(kntwr_config,army_solver_flags)==68 && KNTWR_ARMY_SOLVER_WORKERS==0x1u && KNTWR_EXPERIMENTAL_FORMATION_RANK==0x2u && KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED==0x4u && KNTWR_FORMATION_RANK_ADMISSION_CENSUS==0x8u && KNTWR_FORMATION_RANK_FLAGS==0x6u && KNTWR_ARMY_QUEUE_PACK==0x10u && KNTWR_ARMY_QUEUE_SLOTS==0x20u &&
-              KNTWR_NO_ARMY_SEARCH==0x40u && KNTWR_NO_ARMY_LIMITED==0x80u && KNTWR_NO_ARMY_TARGETS==0x100u &&
-              KNTWR_NO_ARMY_INDEX==0x200u && KNTWR_NO_ARMY_BATCH==0x400u && KNTWR_NO_ARMY_ROWS==0x800u &&
-              KNTWR_NO_ARMY_SEED==0x1000u && KNTWR_NO_ARMY_READS==0x2000u && KNTWR_ARMY_SOLVER_FLAGS_VALID==0xFFFFFFFFu &&
-              KNTWR_DRAG_LADDER==0x1u && KNTWR_WOUNDED==0x2u && KNTWR_LARGE_BATTLE==0x4u && KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u && KNTWR_DEFERRED_TICK_JOIN==0x8u && KNTWR_GAMEPLAY_FLAGS_VALID==(KNTWR_DRAG_LADDER|KNTWR_WOUNDED|KNTWR_LARGE_BATTLE|KNTWR_DEFERRED_TICK_JOIN|KNTWR_NO_AVOIDANCE|KNTWR_NO_AVOIDANCE_TRACKERS|KNTWR_NO_TICK_CLOCKS|KNTWR_NO_POOL_REJOIN|KNTWR_POOL_STALL_PROBE|KNTWR_NO_GROUP_BATCH|KNTWR_NO_COMBAT_VISITS|KNTWR_WOUNDED_PCT_MASK) && offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 && offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 && KNTWR_VA_WATCH==1u && KNTWR_VA_WATCH_FLAGS_VALID==(KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK|KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB|KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE|KNTWR_ALLOC_FIX|KNTWR_MOUNTED_OFFICER|KNTWR_MOUNTED_OFFICER_WIDEN|KNTWR_ENGAGE_CENSUS|KNTWR_FORMATION_CENSUS|KNTWR_VA_FLOOR_MASK|KNTWR_VA_HOLE_MASK) && KNTWR_FORMATION_CENSUS==0x100000u && KNTWR_ARMY_STORM_CENSUS==2u && KNTWR_ARMY_STORM_SAMPLE_MASK==0xFF00u && KNTWR_TICK_PCORE==4u && KNTWR_TICK_CORE_AB==8u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARMY_SOLVER_SHADOW==0x20u && KNTWR_ALLOC_CENSUS==0x40u && KNTWR_ARENA_RELEASE==0x80u && KNTWR_HEAP_OPTIMIZE==0x10000u && KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u && offsetof(kntwr_config,collide_lod_m)==32 && offsetof(kntwr_config,loco_flags)==36 &&
-              offsetof(kntwr_config,collide_flags)==44 && KNTWR_COLLIDE_CONTACT_SHADOW==1u && KNTWR_COLLIDE_CONTACT_WORKERS==2u &&
-              KNTWR_COLLIDE_NO_DENSE_REDISTRIBUTION==4u && KNTWR_COLLIDE_NO_VALIDATION_WORKERS==8u &&
-              KNTWR_COLLIDE_NO_EFFECT_LOG==16u && KNTWR_COLLIDE_NO_FUSED_GATHER==32u &&
-              KNTWR_COLLIDE_NO_PIPELINE==64u && KNTWR_COLLIDE_NO_STREAM==128u &&
-              KNTWR_COLLIDE_NO_TAIL==256u && KNTWR_COLLIDE_NO_SLOT_ORDER==512u && KNTWR_COLLIDE_FLAGS_VALID==16383u &&
-              offsetof(kntwr_config,brain_flags)==40 && KNTWR_BRAIN2_VERSION==2u &&
-              KNTWR_BRAIN_CENSUS==1u && KNTWR_BRAIN_TIMING==2u &&
-              KNTWR_BRAIN_NODE_SHADOW==4u && KNTWR_BRAIN_FIRE_SHADOW==8u && KNTWR_BRAIN_PARALLEL==16u &&
-              KNTWR_BRAIN_FINALIZER_SHADOW==32u && KNTWR_BRAIN_QUIET==64u && KNTWR_BRAIN_UNIT_SHADOW==128u && KNTWR_BRAIN_S0==256u &&
-              KNTWR_BRAIN_UNIT_FATIGUE==512u && KNTWR_BRAIN_UNIT_FATIGUE_SHADOW==1024u && KNTWR_BRAIN_UNIT_POSTURE==2048u &&
-              KNTWR_BRAIN_UNIT_POSTURE_SHADOW==4096u && KNTWR_BRAIN_UNIT_ENGAGE==8192u && KNTWR_BRAIN_UNIT_ENGAGE_SHADOW==16384u &&
-              KNTWR_BRAIN_LOCALITY==32768u && KNTWR_BRAIN_LOCALITY_MARK==524288u &&
-              KNTWR_BRAIN_LEGACY_FLAGS_VALID==0x0008ffffu && KNTWR_BRAIN_HOT_FINALIZER==0x00100000u &&
-              KNTWR_BRAIN_HOT_DISPATCH==0x00200000u && KNTWR_BRAIN_HOT_STEP==0x00400000u &&
-              KNTWR_BRAIN_HOT_MODIFIER==0x00800000u && KNTWR_BRAIN_HOT_HELPER==0x01000000u &&
-              KNTWR_BRAIN_HOT_TERRAIN==0x02000000u && KNTWR_BRAIN_HOT_MASK==0x03f00000u &&
-              KNTWR_BRAIN_KERNEL_SHADOW==0x04000000u && KNTWR_NO_SOLDIER_LINKS==0x10000u && KNTWR_BRAIN_FLAGS_VALID==0xfff9ffffu,
-              "brain flags append without moving existing configuration fields");
-static_assert((KNTWR_COLLIDE_CENSUS&KNTWR_COLLIDE_LOD_METRES_MASK)==0 &&
-              (KNTWR_COLLIDE_CENSUS|KNTWR_COLLIDE_LOD_METRES_MASK)==UINT32_MAX, "census flag keeps collide_lod_m self-contained");
+static_assert(KNTWR_ABI==3u && sizeof(kntwr_config)==76 && offsetof(kntwr_config,scheduling_flags)==72 &&
+              offsetof(kntwr_config,gameplay_flags)==64 && offsetof(kntwr_config,army_solver_flags)==68 &&
+              offsetof(kntwr_config,ai_prepass_flags)==60 && offsetof(kntwr_config,ai_ctrl_flags)==56 &&
+              offsetof(kntwr_config,ai_deferred)==52 && offsetof(kntwr_config,va_watch_flags)==48 &&
+              offsetof(kntwr_config,collide_flags)==44 && offsetof(kntwr_config,brain_flags)==40 &&
+              offsetof(kntwr_config,loco_flags)==36 && offsetof(kntwr_config,collide_lod_m)==32,
+              "ABI 3 configuration offsets include the reserved words");
+static_assert(KNTWR_TIMER_STREAM==0x40u && KNTWR_SAMPLE_STREAM==0x80u && KNTWR_RENDER_DIAGNOSTICS==0x100u &&
+              KNTWR_ARMY_SAMPLES==0x40000000u && KNTWR_ARMY_QUEUE_PACK==0x10u && KNTWR_ARMY_QUEUE_SLOTS==0x20u &&
+              KNTWR_DRAG_LADDER==1u && KNTWR_WOUNDED==2u && KNTWR_LARGE_BATTLE==4u &&
+              KNTWR_WOUNDED_PCT_SHIFT==8u && KNTWR_WOUNDED_PCT_MASK==0x7F00u &&
+              KNTWR_VA_WATCH==1u && KNTWR_ARMY_SOLVER_MEMO==0x10u && KNTWR_ARENA_RELEASE==0x80u &&
+              KNTWR_ALLOC_FIX==0x200000u && KNTWR_VA_FLOOR_SHIFT==22u && KNTWR_VA_HOLE_SHIFT==27u &&
+              KNTWR_COLLIDE_CONTACT_WORKERS==2u && KNTWR_AI_POLY==8u && KNTWR_AI_RECORD_TEST==0x40u,
+              "supported flags retain their ABI 3 positions");
 
 using U=uint32_t;
 static uint8_t* image;
@@ -1123,41 +1079,11 @@ static bool AllCollisionWordsZero(const kntwr_status& s) {
     for(unsigned i=0;i<KNTWR_COLLISION_WORDS;++i) if(s.collision_words[i]) return false;
     return true;
 }
-static bool AllTickSpinWordsZero(const kntwr_status& s) {
-    for(unsigned i=0;i<KNTWR_TICK_SPIN_WORDS;++i) if(s.tick_spin_words[i]) return false;
-    return true;
-}
-static bool AllPoolCensusWordsZero(const kntwr_status& s) {
-    for(unsigned i=0;i<KNTWR_POOL_CENSUS_WORDS;++i) if(s.pool_census[i]) return false;
-    return true;
-}
 static bool AllCollideWordsZero(const kntwr_status& s) {
     for(unsigned i=0;i<KNTWR_COLLIDE_WORDS;++i) if(s.collide_words[i]) return false;
     for(unsigned i=0;i<KNTWR_COLLIDE_SOURCE_WORDS;++i) if(s.collide_source_words[i]) return false;
+    for(U word:s.collide_contact_words) if(word) return false;
     return true;
-}
-static bool GridCensusWithoutCalls(const kntwr_status& s, bool enabled) {
-    const auto& c=s.grid_census;
-    if(!enabled) {
-        static const kntwr_grid_census_status zero={};
-        return !memcmp(&c,&zero,sizeof(c));
-    }
-    if(c.version!=1u || !c.reader_count || c.reader_count>KNTWR_GRID_READERS ||
-       !c.edge_count || c.edge_count>KNTWR_GRID_EDGES || c.routed_ticks || c.edge_dropped) return false;
-    for(U i=0;i<c.reader_count;++i) {
-        const auto& r=c.readers[i];
-        if(r.va>=r.end || (i && r.va<=c.readers[i-1].va) ||
-           r.route_calls || r.route_tick_calls || r.entry_calls || r.entry_tick_calls) return false;
-        for(U j=0;j<KNTWR_GRID_PHASES;++j) if(r.calls_phase[j]) return false;
-        for(U j=0;j<KNTWR_GRID_THREADS;++j) if(r.calls_thread[j]) return false;
-        for(U j=0;j<KNTWR_GRID_SITES;++j) if(r.calls_site[j]) return false;
-    }
-    for(U i=0;i<c.edge_count;++i) {
-        const auto& e=c.edges[i];
-        if(e.reader>=c.reader_count || !e.site || !e.source_clone ||
-           e.route>KNTWR_GRID_ROUTE_OTHER || e.route_calls || e.route_tick_calls) return false;
-    }
-    return true; // Sampler attempts/failures/occupancy may advance independently of exact calls.
 }
 // Work excludes loco 0,42..45, gate 0/4, service 0/1, grid 0/16/18 (version/generation/storage bytes) and parallel 0/1 metadata.
 static bool AllLocoWorkWordsZero(const kntwr_status& s) {
@@ -1213,9 +1139,8 @@ static bool AllLocoWordsZero(const kntwr_status& s) {
 static bool LocoServiceMetadata(const kntwr_status& s, bool clone, bool quiet=false) {
     return s.loco_service_words[0]==1u && s.loco_service_words[1]==((clone && !quiet) ? 1u : 0u);
 }
-// Stage C grid v2 metadata: version 2 and enabled/verify mirror the effective flags while LOCO is active; every later word is work.
-static bool LocoGridV2Metadata(const kntwr_status& s, bool grid, bool verify) {
-    return s.loco_grid_v2_words[0]==2u && s.loco_grid_v2_words[1]==(grid ? 1u : 0u) && s.loco_grid_v2_words[2]==(verify ? 1u : 0u);
+static bool LocoGridV2Metadata(const kntwr_status& s, bool grid) {
+    return s.loco_grid_v2_words[0]==2u && s.loco_grid_v2_words[1]==U(grid) && !s.loco_grid_v2_words[2];
 }
 // Detail tail: version 1, quiet_enabled mirrors --loco-quiet, every other word is work. Quiet requires owned services.
 static bool LocoOwnedMetadata(const kntwr_status& s, bool parallel, bool owned=false, bool quiet=false, bool grid=false) {
@@ -1236,21 +1161,6 @@ static bool LocoPortMetadata(const kntwr_status& s, bool ports) {
            s.env_words[0]==enabled && s.env_words[1]==enabled &&
            s.env_words[30]==(ports ? s.loco_words[43] : 0u);
 }
-static bool AllCollideLodWordsZero(const kntwr_status& s) {
-    for(unsigned i=0;i<KNTWR_COLLIDE_LOD_WORDS;++i) if(s.collide_lod_words[i]) return false;
-    return true;
-}
-// No dispatch means every BRAIN2 v2 work/attribution/census word stays zero.
-static bool AllBrain2WordsZero(const kntwr_status& s) {
-    for(unsigned i=0;i<KNTWR_BRAIN2_WORDS;++i) if(s.brain2_words[i]) return false;
-    for(unsigned i=0;i<32;++i) if(s.brain2_reason_words[i]) return false;
-    for(unsigned i=0;i<80;++i) if(s.brain2_gate_words[i]) return false;
-    for(unsigned i=0;i<KNTWR_BRAIN2_CENSUS_WORDS;++i) if(s.brain2_census_words[i]) return false;
-    for(unsigned i=0;i<KNTWR_BRAIN_UNIT_WORDS;++i) if(s.brain_unit_words[i]) return false;
-    for(unsigned i=0;i<KNTWR_COLLIDE_CONTACT_WORDS;++i) if(s.collide_contact_words[i]) return false;
-    return true;
-}
-
 // KNTWR_VISUAL: the runtime publishes the host thunk into the single read-only .rdata word holding the relocated original 0x779E60.
 // The test finds that slot by an independent scan of the mapped real image and never takes its address from the runtime.
 constexpr U kVisualOriginalVa=0x779e60;
@@ -1404,7 +1314,7 @@ static BOOL WINAPI TestMemoryStatus(LPMEMORYSTATUSEX memory) {
     if(!GlobalMemoryStatusEx(memory)) return FALSE;
     const LONG call=InterlockedIncrement(&virtualMemoryCalls);
     const LONG lowAfter=InterlockedCompareExchange(&virtualLowAfter,0,0);
-    memory->ullAvailVirtual=lowAfter && call>=lowAfter ? 255ull<<20 :
+    memory->ullAvailVirtual=lowAfter && call>=lowAfter ? 127ull<<20 :
         static_cast<ULONGLONG>(InterlockedCompareExchange64(&virtualAvailOverride,0,0));
     return TRUE;
 }
@@ -1433,13 +1343,13 @@ static int VirtualBudgetFixture(bool post,kntwr_start_fn start,kntwr_stop_fn sto
     // Admission failure is terminal for this DLL lifetime. Each refusal mode
     // runs in its own child rather than restarting a Failed runtime.
     if(!failures) {
-        InterlockedExchange64(&virtualAvailOverride,post ? 2ll<<30 : 255ll<<20);
+        InterlockedExchange64(&virtualAvailOverride,post ? 2ll<<30 : 127ll<<20);
         InterlockedExchange(&virtualMemoryCalls,0);
         // Activation floor, thread reserve, collision reserve, and movement
         // reserve pass; pressure arrives at the final pre-publication check.
         InterlockedExchange(&virtualLowAfter,post ? 5 : 0);
         config.enabled_mask=KNTWR_LOCO|KNTWR_COLLIDE; config.workers=2;
-        config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID_VERIFY;
+        config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID;
         BindLocoScene(true);
         Check(start(&config)==0,"low-VA admission is monitored asynchronously");
         bool failed=false;
@@ -1451,7 +1361,7 @@ static int VirtualBudgetFixture(bool post,kntwr_start_fn start,kntwr_stop_fn sto
         Check(failed && snapshot.error==KNTWR_ERROR_VA_BUDGET && !snapshot.active_mask &&
               snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==1 &&
               snapshot.memory_words[KNTWR_MEM_LATCH_REASON]==KNTWR_LATCH_REASON_TOTAL,"low VA refuses activation without enabling a feature epoch");
-        Check(MemoryValue(snapshot,post ? KNTWR_MEM_POST_ALLOC_AVAIL_LO : KNTWR_MEM_ACTIVATION_AVAIL_LO)==255ull<<20,
+        Check(MemoryValue(snapshot,post ? KNTWR_MEM_POST_ALLOC_AVAIL_LO : KNTWR_MEM_ACTIVATION_AVAIL_LO)==127ull<<20,
               "the failing available-VA sample is retained exactly");
         Check((snapshot.memory_words[KNTWR_MEM_LOCO_BYTES]>0)==(post!=0) &&
               (snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES]>0)==(post!=0),
@@ -1474,7 +1384,7 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
     InterlockedExchange(&virtualMemoryCalls,0); InterlockedExchange(&virtualLowAfter,0);
     root[0x2829c]=1; BindLocoScene(true);
     config.enabled_mask=KNTWR_BATCH64|owned; config.workers=2;
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID_VERIFY;
+    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID;
     Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"periodic pressure starts real owned modules plus an unrelated feature");
     kntwr_status before={}, snapshot={};
     Check(ReadState(state,before),"capture allocated owned storage before pressure");
@@ -1492,11 +1402,11 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
     // A single low sample is filtered by the 2-sample jitter guard when VA recovers before the next sample;
     // 2 consecutive samples latch and retire.
     const U preDipSamples=before.memory_words[KNTWR_MEM_SAMPLES];
-    InterlockedExchange64(&virtualAvailOverride,255ll<<20);
+    InterlockedExchange64(&virtualAvailOverride,127ll<<20);
     bool oneDip=false;
     for(const ULONGLONG end=GetTickCount64()+2000;GetTickCount64()<end;Sleep(5))
         if(ReadState(state,snapshot) && snapshot.memory_words[KNTWR_MEM_SAMPLES]>preDipSamples) { oneDip=true; break; }
-    InterlockedExchange64(&virtualAvailOverride,2ll<<30);
+    InterlockedExchange64(&virtualAvailOverride,128ll<<20);
     Check(oneDip && !snapshot.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK] && !snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS] &&
           !snapshot.memory_words[KNTWR_MEM_LATCH_REASON] && snapshot.active_mask==(KNTWR_BATCH64|owned),
           "single periodic low-VA sample does not trip the 2-sample latch");
@@ -1505,7 +1415,7 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
     for(const ULONGLONG end=GetTickCount64()+2000;GetTickCount64()<end;Sleep(5))
         if(ReadState(state,snapshot) && snapshot.memory_words[KNTWR_MEM_SAMPLES]>postRecoverySamples) { recoveredOnce=true; break; }
     Check(recoveredOnce && !snapshot.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK],"recovery resets the breach streak before sustained pressure");
-    InterlockedExchange64(&virtualAvailOverride,255ll<<20);
+    InterlockedExchange64(&virtualAvailOverride,127ll<<20);
     bool retired=false;
     for(const ULONGLONG end=GetTickCount64()+4000;GetTickCount64()<end;Sleep(5))
         if(ReadState(state,snapshot) && snapshot.memory_words[KNTWR_MEM_BUDGET_RELEASES]==1) { retired=true; break; }
@@ -1516,7 +1426,7 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
           !snapshot.memory_words[KNTWR_MEM_BUDGET_RELEASE_PENDING] &&
           snapshot.memory_words[KNTWR_MEM_LATCH_REASON]==KNTWR_LATCH_REASON_TOTAL &&
           snapshot.memory_words[KNTWR_MEM_MIN_LARGEST_HOLE]>=KNTWR_MEMORY_MIN_LARGEST_HOLE &&
-          MemoryValue(snapshot,KNTWR_MEM_MIN_AVAIL_LO)==255ull<<20,"pressure latches one exact budget refusal and completes quiescent retirement");
+          MemoryValue(snapshot,KNTWR_MEM_MIN_AVAIL_LO)==127ull<<20,"pressure latches one exact budget refusal and completes quiescent retirement");
     Check(!snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] &&
           snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES]==before.memory_words[KNTWR_MEM_COLLIDE_BYTES] &&
           snapshot.memory_words[KNTWR_MEM_RELEASED_LOCO_BYTES]==before.memory_words[KNTWR_MEM_LOCO_BYTES] &&
@@ -1536,7 +1446,7 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
           snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==1 && snapshot.memory_words[KNTWR_MEM_BUDGET_RELEASES]==1 &&
           !snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] &&
           snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES]==before.memory_words[KNTWR_MEM_COLLIDE_BYTES],
-          "restored VA does not re-enable owned stages or release the retained native-audit safety arena");
+          "one good sample is insufficient to re-enable stages or release the native-audit arena");
     Check(snapshot.loco_owned_load_words[0]==1,"retired owned activation counters survive later monitoring samples");
     Put(model,0,0); // Identity loss, not a scheduler-mode change, ends the battle.
     bool waiting=false;
@@ -1547,7 +1457,7 @@ static int PeriodicBudgetFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
     Check(WaitActive(state,KNTWR_BATCH64) && ReadState(state,snapshot) &&
           snapshot.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK]==owned &&
           !snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] && !snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES],
-          "a new battle generation preserves the sticky native fallback");
+          "the next generation stays native pending fresh workload and headroom admission");
     Check(stop(nullptr)==0,"periodic fallback stops cleanly");
     Put(locoGrid,0x14,15); // valid 16-by-16 coordinates with native row stride 32
     Check(start(&config)==0 && WaitActive(state,config.enabled_mask) && ReadState(state,snapshot) &&
@@ -1651,137 +1561,6 @@ static int LocoOwnedActivationRefusalFixture(kntwr_start_fn start,kntwr_stop_fn 
     printf("native host lifecycle (owned activation refusal): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
-struct BattleNativeViewProof;
-static bool ObserveOwnedEmptyBirth(volatile kntwr_status* state,BattleNativeViewProof* proof=nullptr);
-static int BattleOwnedLifecycleFixture(kntwr_start_fn start,kntwr_stop_fn stop,
-                                       volatile kntwr_status* state,kntwr_config config) {
-    root[0x2829c]=1;
-    BindLocoScene(true);
-    Put(armyManager,8,A(model));
-    config.enabled_mask=KNTWR_LOCO;
-    config.main_thread_id=GetCurrentThreadId();
-    config.scheduling_flags=KNTWR_BATTLE_DOD;
-    config.loco_flags=0;
-    U* taskSlot=At(0x132e954);
-    const U taskOriginal=*taskSlot;
-    kntwr_status snapshot={};
-    // Primary clones remain process-resident for pending native return paths and restart reuse.
-    // The selected epoch must release its own arenas and worker stacks, not those shared clones.
-    const auto ownedResourcesReleased=[](const kntwr_status& value) {
-        const U* memory=value.memory_words;
-        const bool released=!value.storage_bytes && memory[KNTWR_MEM_CLONE_BYTES] &&
-            value.retained_bytes==memory[KNTWR_MEM_CLONE_BYTES] &&
-            !memory[KNTWR_MEM_LOCO_BYTES] && !memory[KNTWR_MEM_COLLIDE_BYTES] &&
-            !memory[KNTWR_MEM_POOL_STACK_BYTES] && !memory[KNTWR_MEM_OTHER_BYTES];
-        if(!released)
-            fprintf(stderr,"owned teardown storage=%u retained=%u clones=%u loco=%u collide=%u pool=%u other=%u\n",
-                    value.storage_bytes,value.retained_bytes,memory[KNTWR_MEM_CLONE_BYTES],
-                    memory[KNTWR_MEM_LOCO_BYTES],memory[KNTWR_MEM_COLLIDE_BYTES],
-                    memory[KNTWR_MEM_POOL_STACK_BYTES],memory[KNTWR_MEM_OTHER_BYTES]);
-        return released;
-    };
-    const U workerCounts[]={0u,2u,0u};
-    for(U workers:workerCounts) {
-        config.workers=workers;
-        const U worldIdentity=*reinterpret_cast<U*>(model);
-        Put(model,0,0); // keep the monitor at WAITING_BATTLE until the authoritative empty birth is observed
-        const U startResult=start(&config);
-        const bool birthed=startResult==0 && ObserveOwnedEmptyBirth(state);
-        Put(model,0,worldIdentity);
-        Check(birthed,"selected owned battle observes its authoritative empty SYSTEM birth");
-        const bool admitted=birthed && WaitActive(state,KNTWR_LOCO);
-        if(!admitted) {
-            const bool readable=ReadState(state,snapshot);
-            fprintf(stderr,"owned Start workers=%u result=%u readable=%u phase=%u error=%u detail=%08X mask=%08X receipt=%u/%u arena=%u\n",
-                    workers,startResult,readable?1u:0u,snapshot.phase,snapshot.error,snapshot.error_detail,
-                    snapshot.active_mask,snapshot.battle_words[0],snapshot.battle_words[21],snapshot.battle_words[12]);
-        }
-        Check(admitted,
-              "selected owned battle admits an empty real scene with serial or persistent-worker execution");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_ACTIVE &&
-              (snapshot.active_mask&KNTWR_LOCO) && !snapshot.error && snapshot.retained_bytes &&
-              snapshot.battle_words[0]==KNTWR_BATTLE_VERSION && snapshot.battle_words[21]==1 && snapshot.battle_words[12],
-              "owned activation publishes one live runtime epoch and real reserved resources");
-        Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
-              !snapshot.active_mask && ownedResourcesReleased(snapshot) && *taskSlot==taskOriginal && ReadOnly(taskSlot) &&
-              snapshot.battle_words[0]==KNTWR_BATTLE_VERSION && snapshot.battle_words[21]==0 && snapshot.battle_words[12],
-              "owned Stop drains work, retires state/presentation and restores the native task route before reactivation");
-    }
-    config.enabled_mask=KNTWR_BATCH64;
-    config.scheduling_flags=0;
-    config.workers=0;
-    Check(start(&config)==0 && WaitActive(state,KNTWR_BATCH64),
-          "the same process can start an unrelated default-off runtime after owned battle teardown");
-    bool receiptCleared=ReadState(state,snapshot);
-    for(U word:snapshot.battle_words) receiptCleared=receiptCleared && word==0;
-    Check(receiptCleared,"a new nonselected Start cannot inherit proof, coverage or allocation receipts from the prior selected run");
-    Check(stop(nullptr)==0,"default-off restart releases its native epoch");
-    config.enabled_mask=KNTWR_LOCO;
-    config.scheduling_flags=KNTWR_BATTLE_DOD;
-    config.workers=0;
-    const U priorGeneration=snapshot.generation;
-    const U freshWorldIdentity=*reinterpret_cast<U*>(model);
-    Put(model,0,0);
-    const U freshStart=start(&config);
-    const bool freshBirth=freshStart==0 && ObserveOwnedEmptyBirth(state);
-    Put(model,0,freshWorldIdentity);
-    Check(freshBirth,"selected restart observes a fresh authoritative empty SYSTEM birth");
-    const bool freshActive=freshBirth && WaitActive(state,KNTWR_LOCO);
-    const bool freshRead=freshActive && ReadState(state,snapshot);
-    const bool freshProof=freshRead && !snapshot.error &&
-        snapshot.battle_words[0]==KNTWR_BATTLE_VERSION && snapshot.battle_words[21]==1 &&
-        snapshot.battle_words[12] && snapshot.retained_bytes;
-    if(!freshProof) {
-        fprintf(stderr,"owned fresh Start result=%u active-wait=%u read-attempted=%u readable=%u prior-generation=%u\n",
-                freshStart,freshActive?1u:0u,freshActive?1u:0u,freshRead?1u:0u,priorGeneration);
-        const auto dump=[](const char* label,bool readable,const kntwr_status& value) {
-            fprintf(stderr,"owned fresh %s readable=%u sequence=%u generation=%u phase=%u error=%u detail=%08X mask=%08X version=%u expected-version=%u battle-active=%u arena=%u/%u retained=%u other=%u\n",
-                    label,readable?1u:0u,value.sequence,value.generation,value.phase,value.error,value.error_detail,
-                    value.active_mask,value.battle_words[0],static_cast<U>(KNTWR_BATTLE_VERSION),
-                    value.battle_words[21],value.battle_words[12],value.battle_words[13],value.retained_bytes,
-                    value.memory_words[KNTWR_MEM_OTHER_BYTES]);
-        };
-        dump("assertion-snapshot",freshRead,snapshot);
-        kntwr_status followup{};
-        const bool followupRead=ReadState(state,followup);
-        dump("diagnostic-followup",followupRead,followup);
-        fflush(stderr);
-    }
-    Check(freshProof,"selected activation after default-off restart publishes a fresh owned receipt");
-    Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
-          !snapshot.active_mask && ownedResourcesReleased(snapshot) && snapshot.battle_words[21]==0 &&
-          *taskSlot==taskOriginal && ReadOnly(taskSlot),
-          "fresh selected teardown leaves historical proof for the following failed-admission reset");
-    BindLocoScene(false);
-    config.workers=0;
-    Check(start(&config)==0,"selected owned battle accepts asynchronous scene admission, not native fallback");
-    bool failed=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(1)) {
-        if(!ReadState(state,snapshot)) continue;
-        PumpActivation(snapshot);
-        if(snapshot.phase==KNTWR_FAILED) { failed=true; break; }
-    }
-    Check(failed && !snapshot.active_mask && snapshot.error &&
-          *taskSlot==taskOriginal && ReadOnly(taskSlot),
-          "missing authority fails selected activation closed and rolls back the temporary native route");
-    bool failedReceiptCleared=true;
-    for(U word:snapshot.battle_words) failedReceiptCleared=failedReceiptCleared && word==0;
-    Check(failedReceiptCleared,"a failed selected admission cannot report old successful owned-state coverage");
-    Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-          snapshot.error && !snapshot.active_mask && ownedResourcesReleased(snapshot) &&
-          *taskSlot==taskOriginal && ReadOnly(taskSlot),
-          "failed selected activation drains its resources without erasing its terminal failure");
-    BindLocoScene(true);
-    Check(start(&config)==1 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-          snapshot.error && !snapshot.active_mask && ownedResourcesReleased(snapshot) &&
-          *taskSlot==taskOriginal && ReadOnly(taskSlot),
-          "a terminal failed runtime refuses restart even when the missing scene has been repaired");
-    failedReceiptCleared=true;
-    for(U word:snapshot.battle_words) failedReceiptCleared=failedReceiptCleared && word==0;
-    Check(failedReceiptCleared,"a refused restart cannot resurrect the earlier owned receipt");
-    printf("native host lifecycle (owned battle): checks=%u failures=%u\n",checks,failures);
-    return failures ? 1 : 0;
-}
 using ArenaPoseFn=void (__fastcall*)(U,void*,U);
 using ArenaTailFn=void (__cdecl*)(void*,void*,void*);
 static U* PrepareVisualArena(ArenaPoseFn pose=TestArenaPose,ArenaTailFn tail=TestArenaTail) {
@@ -1869,195 +1648,6 @@ static int VisualArenaFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile k
     printf("native host lifecycle (per-worker native arenas): checks=%u failures=%u max_dispatch_us=%u\n",checks,failures,maxDispatchUs);
     return failures ? 1 : 0;
 }
-// Hold the installed snapshot dispatch across the visual entry, not a simulated pool state.
-static struct {
-    HANDLE entered,release,snapshot,stopping;
-    StopCall stop;
-    volatile kntwr_status* state;
-    U caller,csr,count;
-    unsigned short cw;
-    bool hold,foreign,fault,shard;
-    volatile LONG visits[kArenaItems],helpers;
-    U* buffers[kArenaItems][3];
-    unsigned char last;
-} busyVisual;
-static void __fastcall HoldSnapshot(void*,void*,void*,void*,U) {
-    SetEvent(busyVisual.entered);
-    if(WaitForSingleObject(busyVisual.release,10000)!=WAIT_OBJECT_0) InterlockedIncrement(&arenaProblems);
-}
-static DWORD WINAPI DispatchSnapshot(void*) {
-    U items[257]={A(arenaItems)},owner[4]={0,0,0,A(items)},context[0x294/4]={};
-    context[0x28c/4]=context[0x290/4]=A(arenaContext);
-    U task[]={A(At(0x1345364)),257,0,1,A(owner),A(context),0,0};
-    reinterpret_cast<U (__fastcall*)(void*,void*)>(*At(0x1345368))(task,nullptr);
-    return 0;
-}
-static unsigned short VisualControl() {
-    unsigned short cw;
-    __asm fnstcw word ptr [cw]
-    return cw;
-}
-static U __fastcall VisualTrue(U) { return 1; }
-static U VisualBytes(U i) { return i<32 ? 32768u : 64u; }
-static void __fastcall BusyPose(U context,void*,U item) {
-    auto& b=busyVisual;
-    const U index=(item-A(arenaItems))/sizeof(arenaItems[0]);
-    if(index>=b.count || InterlockedIncrement(&b.visits[index])!=1) {
-        InterlockedIncrement(&arenaProblems);
-        return;
-    }
-    const bool helper=GetCurrentThreadId()!=b.caller;
-    const bool threaded=b.shard && index>=32;
-    if((helper && !threaded) || VisualControl()!=b.cw || (_mm_getcsr()&~63u)!=(b.csr&~63u))
-        InterlockedIncrement(&arenaProblems);
-    reinterpret_cast<void (__fastcall*)(U)>(At(0x75d280))(context);
-    for(U i=0;i<3;++i) {
-        U* arena=reinterpret_cast<U*>(ArenaAddress(i));
-        if(!!arena[7]!=threaded || !!arena[8]!=threaded ||
-           arena[11]!=(threaded ? 2u : (b.foreign && i==2 ? 1u : 0u)))
-            InterlockedIncrement(&arenaProblems);
-        U* buffer=reinterpret_cast<U* (__fastcall*)(U,void*,U,U)>(At(0x10e9dc0))(A(arena),nullptr,VisualBytes(index),4);
-        b.buffers[index][i]=buffer;
-        for(U w=0;w<VisualBytes(index)/4;++w) buffer[w]=item+i+w;
-        if(index==31 && arena[0]==arena[1]) InterlockedIncrement(&arenaProblems);
-    }
-    if(helper) {
-        InterlockedIncrement(&b.helpers);
-        SetEvent(arenaOverlap);
-    } else if(threaded && WaitForSingleObject(arenaOverlap,3000)!=WAIT_OBJECT_0) {
-        InterlockedIncrement(&arenaProblems);
-        SetEvent(arenaOverlap);
-    }
-    if(threaded && index==32) {
-        // The other participant must finish the last logical item before this chunk returns.
-        const volatile unsigned char* finalStatus=arenaStatus+b.count-1;
-        const ULONGLONG deadline=GetTickCount64()+3000;
-        while(*finalStatus!=1 && GetTickCount64()<deadline) SwitchToThread();
-        if(*finalStatus!=1) InterlockedIncrement(&arenaProblems);
-    }
-    if(index==31 && b.snapshot && !b.hold) {
-        if(b.stop.stop) {
-            b.stopping=CreateThread(nullptr,0,ConcurrentStop,&b.stop,0,nullptr);
-            const ULONGLONG deadline=GetTickCount64()+3000;
-            while(b.state->phase!=KNTWR_RESTORING && GetTickCount64()<deadline) Sleep(1);
-            Check(b.state->phase==KNTWR_RESTORING && WaitForSingleObject(b.stopping,0)==WAIT_TIMEOUT,
-                  "Stop waits for the visual prefix owner");
-        }
-        SetEvent(b.release);
-        Check(WaitForSingleObject(b.snapshot,3000)==WAIT_OBJECT_0,"snapshot owner joins before suffix");
-        if(b.fault) RaiseException(0xe0000042,0,0,nullptr);
-    }
-}
-static void __cdecl BusyTail(void*,void*,void* last) {
-    busyVisual.last=*static_cast<unsigned char*>(last);
-    ++arenaTails;
-    for(U i=0;i<3;++i) {
-        const U* arena=reinterpret_cast<U*>(ArenaAddress(i));
-        if(arena[7] || arena[8] || arena[11]!=(busyVisual.foreign && i==2 ? 1u : 0u))
-            ++arenaProblems;
-    }
-}
-static int VisualBusyFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,
-                             volatile kntwr_status* state,kntwr_config config) {
-    auto& b=busyVisual;
-    const bool zero=!strcmp(mode,"zero"),legacy=!strcmp(mode,"legacy"),stopping=!strcmp(mode,"stop");
-    b.hold=!strcmp(mode,"held");
-    b.count=!strcmp(mode,"single") ? 64u : 128u;
-    b.caller=GetCurrentThreadId();
-    b.state=state;
-    U* slot=PrepareVisualArena(BusyPose,BusyTail);
-    if(!slot || failures) return 1;
-    Check(RedirectImage(0x79ff50,reinterpret_cast<const void*>(&HoldSnapshot)),"install snapshot body barrier");
-    U empty[2][7]={},methods[18]={},receiver[]={A(methods)};
-    methods[16]=A(reinterpret_cast<const void*>(&VisualTrue));
-    methods[17]=A(reinterpret_cast<const void*>(&TestArenaVirtualZero));
-    alignas(4) uint8_t lastEntity[sizeof(arenaEntity)]={};
-    Put(lastEntity,0,A(arenaEntityMethods));
-    lastEntity[0xec]=0x5a;
-    arenaItems[b.count-1][2]=A(lastEntity);
-    arenaRecords[b.count-1][1]=A(receiver);
-    Put(arenaContext,0x1e8,A(empty[0])); Put(arenaContext,0x1ec,A(empty[1]));
-    Put(arenaSelf,0xf8,b.count);
-    root[0x2829c]=0;
-    config.enabled_mask=KNTWR_VISUAL;
-    config.main_thread_id=b.caller;
-    config.workers=zero ? 0 : 1;
-    config.scheduling_flags=KNTWR_SNAPSHOT_WORKERS;
-    if(legacy) config.gameplay_flags|=KNTWR_NO_POOL_REJOIN;
-    if(start(&config) || !WaitActive(state,KNTWR_VISUAL)) return 1;
-    const U savedCsr=_mm_getcsr();
-    const unsigned short savedCw=VisualControl(),wanted=static_cast<unsigned short>(savedCw^0x400);
-    b.cw=wanted; b.csr=savedCsr^0x2000;
-    __asm fldcw word ptr [wanted]
-    _mm_setcsr(b.csr);
-    unsigned char expected[kArenaItems]={};
-    const bool fault=!strcmp(mode,"fault");
-    for(U pass=0;pass<=(fault ? 2u : 1u);++pass) {
-        b.foreign=pass && !strcmp(mode,"foreign");
-        b.fault=pass==1 && fault;
-        b.shard=pass && (!strcmp(mode,"rejoin") || stopping);
-        if(stopping && pass) b.stop.stop=stop;
-        // The animation root resets outside 75D280. Leave both context cursors for the real reset.
-        U* rootArena=reinterpret_cast<U*>(arenaRoot);
-        rootArena[1]=rootArena[0];
-        if(rootArena[0]) *reinterpret_cast<U*>(rootArena[0]+0xf4244)=0;
-        arenaContext[0x16c]=0;
-        for(U i=0;i<3;++i) {
-            U* arena=reinterpret_cast<U*>(ArenaAddress(i));
-            arena[11]=b.foreign && i==2 ? 1u : 0u;
-            arenaBuckets[i][0]=arenaBuckets[i][1]=arena[0];
-        }
-        memset(arenaStatus,0xcc,b.count);
-        for(U i=0;i<b.count;++i) b.visits[i]=0;
-        b.last=0;
-        if(pass==1 && !zero) {
-            b.entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-            b.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-            b.snapshot=CreateThread(nullptr,0,DispatchSnapshot,nullptr,0,nullptr);
-            if(!b.snapshot || WaitForSingleObject(b.entered,3000)!=WAIT_OBJECT_0) return 1;
-        }
-        reinterpret_cast<void (__fastcall*)(void*,void*,U)>(pass ? *slot : A(At(kVisualOriginalVa)))(arenaSelf,nullptr,0);
-        if(b.snapshot) {
-            if(b.hold) Check(WaitForSingleObject(b.snapshot,0)==WAIT_TIMEOUT,"snapshot remains busy through tail");
-            SetEvent(b.release);
-            if(WaitForSingleObject(b.snapshot,3000)!=WAIT_OBJECT_0) return 1;
-            CloseHandle(b.snapshot); CloseHandle(b.entered); CloseHandle(b.release);
-            b.snapshot=nullptr;
-        }
-        Check(VisualControl()==b.cw && _mm_getcsr()==b.csr,"caller FP controls preserved");
-        Check(arenaTails==static_cast<LONG>(pass+1) && b.last==0x5a && arenaStatus[b.count-1]==1,
-              "one restored serial tail receives the last logical entity byte");
-        if(!pass) memcpy(expected,arenaStatus,b.count);
-        bool intact=true;
-        for(U j=0;j<b.count;++j) {
-            intact&=b.visits[j]==1 && arenaStatus[j]==(b.fault && j==31 ? 0xcc : expected[j]);
-            for(U i=0;i<3;++i) for(U w=0;w<VisualBytes(j)/4;++w)
-                intact&=b.buffers[j][i] && b.buffers[j][i][w]==A(arenaItems[j])+i+w;
-        }
-        Check(intact && !arenaProblems && !!b.helpers==b.shard,"exact indexed outputs, live prefix buffers and actual helper use");
-    }
-    __asm fldcw word ptr [savedCw]
-    _mm_setcsr(savedCsr);
-    if(stopping) {
-        Check(WaitForSingleObject(b.stopping,5000)==WAIT_OBJECT_0 && !b.stop.result,"Stop joins the visual suffix");
-        CloseHandle(b.stopping);
-    } else {
-        static kntwr_status snapshot;
-        const ULONGLONG deadline=GetTickCount64()+3000;
-        do {
-            if(ReadState(state,snapshot) && snapshot.visual_words[1]+snapshot.visual_words[2]==(fault ? 2u : 1u)) break;
-            Sleep(1);
-        } while(GetTickCount64()<deadline);
-        const auto& v=snapshot.visual_words;
-        Check(v[0]==(fault ? 2u : 1u) && v[1]==b.shard && v[4]==(zero || legacy ? 0u : b.count/32) &&
-              v[14]==b.shard && v[15]==b.foreign && v[8]==fault && (!fault || v[12]==31),
-              "BUSY prefix, native fallback, arena refusal and sticky fault counters");
-        Check(!stop(nullptr),"visual busy fixture stops");
-    }
-    ReleaseVisualArena();
-    printf("visual busy %s: checks=%u failures=%u\n",mode,checks,failures);
-    return failures ? 1 : 0;
-}
 // Synthetic native planner: retain an element pointer in a native frame past the former 40 ms cap.
 // Destruction changes that receiver's virtual table and owner link between tick boundaries.
 // A stale dispatch is observable without freeing the fixture's storage or suppressing a real purecall.
@@ -2104,28 +1694,13 @@ enum TimerGateProbe : U {
     TimerGateCollisionFallback=2u,
     TimerGateLocoNormal=3u,
     TimerGateLocoFallback=4u,
-    TimerGateControllerDispatch=5u,
-    TimerGateControllerRefusal=6u,
     TimerGateCollisionMixed=7u,
-    TimerGateOwnedCollision=8u,
-    TimerGateCensus=9u,
-    TimerGateOwnedLoco=10u,
-    TimerGateBrainStage=11u,
     TimerGateSuppressObservation=0x100u,
     TimerGateWrongObservation=0x200u,
-    TimerGateSkipControllerFallbackTarget=0x400u,
-    TimerGateWrongControllerFallbackTarget=0x800u,
     TimerGateBranchCollisionNormal=1u<<0,
     TimerGateBranchCollisionFallback=1u<<1,
     TimerGateBranchLocoNormal=1u<<2,
-    TimerGateBranchLocoFallback=1u<<3,
-    TimerGateBranchControllerDispatch=1u<<4,
-    TimerGateBranchControllerRefusal=1u<<5,
-    TimerGateBranchOwnedCollision=1u<<6,
-    TimerGateBranchOwnedLoco=1u<<7,
-    TimerGateBranchCensus=1u<<8,
-    TimerGateBranchControllerFallbackTarget=1u<<9,
-    TimerGateBranchControllerWrongTarget=1u<<10
+    TimerGateBranchLocoFallback=1u<<3
 };
 struct AiInstalledTimerCall {
     kntwr_timer_installed_dispatch_probe_fn boundary;
@@ -2479,13 +2054,13 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
     const DWORD rawPathBytes=GetEnvironmentVariableA("KNTWR_TIMER_ROUTE_MATRIX_RAW",rawPath,sizeof(rawPath));
     const bool rawRequested=rawPathBytes && rawPathBytes<sizeof(rawPath);
     uint8_t* rawCopies=rawRequested ? static_cast<uint8_t*>(VirtualAlloc(nullptr,
-        24u*KNTWR_TIMER_FRAME_MAX_BYTES,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)) : nullptr;
-    U rawCopyBytes[24]{},rawCopyCount=0;
+        10u*KNTWR_TIMER_FRAME_MAX_BYTES,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)) : nullptr;
+    U rawCopyBytes[10]{},rawCopyCount=0;
     struct Witness {
         bool status=false,data=false;
-        uint64_t epoch=0,invocation=0,hits5=0,hits13=0,hits33=0,hits106=0;
-        U route5=0,route13=0,route33=0,route106=0,quality5=0,branches=0;
-        U status5=0,status13=0,status33=0,status106=0,caps106=0,arming106=0;
+        uint64_t epoch=0,invocation=0,hits5=0,hits13=0;
+        U route5=0,route13=0,quality5=0;
+        bool reservedSitesIdle=true;
         const uint8_t* statusFrame=nullptr; const uint8_t* dataFrame=nullptr;
         U statusBytes=0,dataBytes=0;
     };
@@ -2503,13 +2078,12 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
                     const uint16_t type=TimerRead16(frame+20);
                     const uint64_t epoch=TimerRead64(frame+48);
                     if(lane==0 && type==KNTWR_TIMER_FRAME_STATUS && epoch>=witness.epoch) {
-                        const uint8_t* row5=TimerRow(frame,5); const uint8_t* row13=TimerRow(frame,13);
-                        const uint8_t* row33=TimerRow(frame,33); const uint8_t* row106=TimerRow(frame,106);
                         witness={}; witness.status=true; witness.epoch=epoch;
                         witness.statusFrame=frame; witness.statusBytes=TimerRead32(slot+4);
-                        witness.status5=TimerRead32(row5+20); witness.status13=TimerRead32(row13+20);
-                        witness.status33=TimerRead32(row33+20); witness.status106=TimerRead32(row106+20);
-                        witness.caps106=TimerRead32(row106+4); witness.arming106=TimerRead32(row106+8);
+                        for(U site=106;site<110;++site) {
+                            const uint8_t* row=TimerRow(frame,site);
+                            if(TimerRead32(row+4) || TimerRead32(row+8) || TimerRead32(row+20)) witness.reservedSitesIdle=false;
+                        }
                     }
                 }
             }
@@ -2524,13 +2098,10 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
                     if(TimerRead16(frame+20)!=KNTWR_TIMER_FRAME_DATA || TimerRead64(frame+48)!=witness.epoch ||
                        TimerRead32(frame+60)!=tid || !TimerRead64(frame+72)) continue;
                     const uint8_t* row5=TimerRow(frame,5); const uint8_t* row13=TimerRow(frame,13);
-                    const uint8_t* row33=TimerRow(frame,33); const uint8_t* row106=TimerRow(frame,106);
                     witness.data=true; witness.invocation=TimerRead64(frame+72);
                     witness.dataFrame=frame; witness.dataBytes=TimerRead32(slot+4);
                     witness.route5=TimerRead32(row5+20); witness.route13=TimerRead32(row13+20);
-                    witness.route33=TimerRead32(row33+20); witness.route106=TimerRead32(row106+20);
                     witness.hits5=TimerRead64(row5+24); witness.hits13=TimerRead64(row13+24);
-                    witness.hits33=TimerRead64(row33+24); witness.hits106=TimerRead64(row106+24);
                     witness.quality5=TimerRead32(row5+12);
                 }
             }
@@ -2538,28 +2109,23 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
         return witness;
     };
     U positiveCount=0;
-    const auto run=[&](const char* label,U enabled,U scheduling,U collideLod,U scenario,U branchMask,
-                       U site,U expectedRoute,uint64_t expectedHits,bool record=true) {
+    const auto run=[&](const char* label,U enabled,U scenario,U branchMask,U site,U expectedRoute,uint64_t expectedHits) {
         kntwr_config next=config;
-        next.enabled_mask=enabled; next.scheduling_flags=KNTWR_TIMER_STREAM|scheduling;
-        next.collide_lod_m=collideLod; next.main_thread_id=tid; next.workers=0;
+        next.enabled_mask=enabled; next.scheduling_flags=KNTWR_TIMER_STREAM;
         const U startResult=start(&next);
         const bool active=startResult==0 && WaitActive(state,next.enabled_mask);
         Check(active,label);
         const U branches=active && probe ? probe(model,scenario) : 0;
         Check((branches&branchMask)==branchMask,"production gate branch evidence matches the requested route scenario");
         Witness witness=latest();
-        witness.branches=branches;
-        Check(witness.status && witness.data && witness.epoch && witness.invocation,
-              "STATUS precedes branch-sensitive installed-gate DATA");
+        Check(witness.status && witness.reservedSitesIdle && witness.data && witness.epoch && witness.invocation,
+              "STATUS leaves reserved sites unarmed before installed-gate DATA");
         U route=0; uint64_t hits=0;
         if(site==5) { route=witness.route5; hits=witness.hits5; }
         else if(site==13) { route=witness.route13; hits=witness.hits13; }
-        else if(site==33) { route=witness.route33; hits=witness.hits33; }
-        else { route=witness.route106; hits=witness.hits106; }
         Check(route==expectedRoute && hits==expectedHits,
               "DATA route and hit count agree with the independently recorded production gate branch");
-        if(record && rawCopies && rawCopyCount+2<=sizeof(rawCopyBytes)/sizeof(rawCopyBytes[0]) &&
+        if(rawCopies && rawCopyCount+2<=sizeof(rawCopyBytes)/sizeof(rawCopyBytes[0]) &&
            witness.statusFrame && witness.dataFrame && witness.statusBytes<=KNTWR_TIMER_FRAME_MAX_BYTES &&
            witness.dataBytes<=KNTWR_TIMER_FRAME_MAX_BYTES) {
             memcpy(rawCopies+rawCopyCount*KNTWR_TIMER_FRAME_MAX_BYTES,witness.statusFrame,witness.statusBytes);
@@ -2568,44 +2134,28 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
             rawCopyBytes[rawCopyCount++]=witness.dataBytes;
         }
         Check(stop(nullptr)==0,"branch-sensitive installed route generation stops cleanly");
-        if(record) ++positiveCount;
+        ++positiveCount;
         return witness;
     };
-    const Witness collision=run("collision normal gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+    const Witness collision=run("collision normal gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,
         TimerGateCollisionNormal,TimerGateBranchCollisionNormal,5,5u,1);
-    const Witness collisionFallback=run("collision fallback gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+    const Witness collisionFallback=run("collision fallback gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,
         TimerGateCollisionFallback,TimerGateBranchCollisionFallback,5,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
-    const Witness loco=run("LOCO normal gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
+    const Witness loco=run("LOCO normal gate activates",KNTWR_PROFILE|KNTWR_LOCO,
         TimerGateLocoNormal,TimerGateBranchLocoNormal,13,7u,1);
-    const Witness locoFallback=run("LOCO fallback gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
+    const Witness locoFallback=run("LOCO fallback gate activates",KNTWR_PROFILE|KNTWR_LOCO,
         TimerGateLocoFallback,TimerGateBranchLocoFallback,13,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
-    const Witness controller=run("controller dispatch gate activates",KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,0,0,
-        TimerGateControllerDispatch,TimerGateBranchControllerDispatch,33,10u,1);
-    const Witness controllerRefusal=run("controller refusal gate activates",KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,0,0,
-        TimerGateControllerRefusal,TimerGateBranchControllerRefusal|TimerGateBranchControllerFallbackTarget,
-        33,1u|KNTWR_TIMER_ROUTE_FALLBACK_OBSERVED,1);
-    const Witness mixed=run("collision mixed-route gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
+    const Witness mixed=run("collision mixed-route gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,
         TimerGateCollisionMixed,TimerGateBranchCollisionNormal|TimerGateBranchCollisionFallback,5,UINT32_MAX,2);
     Check((mixed.quality5&(KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN))==
           (KNTWR_TIMER_QUALITY_PARTIAL|KNTWR_TIMER_QUALITY_COVERAGE_UNKNOWN),
           "mixed installed collision routes retain partial/coverage-unknown quality");
-    const Witness owned=run("owned BATTLE_DOD collision gate activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,0,
-        TimerGateOwnedCollision,TimerGateBranchOwnedCollision,5,6u,1);
-    const Witness ownedLoco=run("owned BATTLE_DOD movement gate activates",KNTWR_PROFILE|KNTWR_LOCO,0,0,
-        TimerGateOwnedLoco,TimerGateBranchOwnedLoco,13,8u,1);
-    const Witness censusDisabled=run("requested collision census with COLLIDE activates",KNTWR_PROFILE|KNTWR_COLLIDE,0,
-        KNTWR_COLLIDE_CENSUS,TimerGateCensus,TimerGateBranchCensus,106,0u,0);
-    Check(!censusDisabled.status106 && !censusDisabled.caps106 && !censusDisabled.arming106,
-          "requested-but-COLLIDE-disabled census remains unavailable rather than measured zero");
-    const Witness censusEnabled=run("requested collision census without COLLIDE activates",KNTWR_PROFILE,0,
-        KNTWR_COLLIDE_CENSUS,TimerGateCensus,TimerGateBranchCensus,106,1u,1);
-    Check(censusEnabled.status106==1u && (censusEnabled.caps106&KNTWR_TIMER_CAP_REQUIRED)==KNTWR_TIMER_CAP_REQUIRED &&
-          censusEnabled.arming106==KNTWR_TIMER_ARMED_AT_START,
-          "requested census positive control is declared, armed and observed");
     const auto negative=[&](U mutation,const char* label) {
         kntwr_config next=config; next.enabled_mask=KNTWR_PROFILE|KNTWR_COLLIDE;
         next.scheduling_flags=KNTWR_TIMER_STREAM; next.main_thread_id=tid; next.workers=0;
         Check(start(&next)==0 && WaitActive(state,next.enabled_mask),label);
+        if(probe) for(U retired:{5u,6u,8u,9u,10u,11u})
+            Check(!probe(model,retired),"retired timer gate scenario is refused");
         const U branches=probe ? probe(model,TimerGateCollisionFallback|mutation) : 0;
         const Witness witness=latest();
         Check((branches&TimerGateBranchCollisionFallback)!=0 && witness.status && witness.data,
@@ -2616,23 +2166,6 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
     };
     negative(TimerGateSuppressObservation,"missing-observation negative control activates");
     negative(TimerGateWrongObservation,"wrong-observation negative control activates");
-    const auto controllerTransferNegative=[&](U mutation,U expectedDestination,const char* label) {
-        kntwr_config next=config; next.enabled_mask=KNTWR_PROFILE|KNTWR_AI_ASYNC|KNTWR_AI_CTRL;
-        next.scheduling_flags=KNTWR_TIMER_STREAM; next.main_thread_id=tid; next.workers=0;
-        Check(start(&next)==0 && WaitActive(state,next.enabled_mask),label);
-        const U branches=probe ? probe(model,TimerGateControllerRefusal|mutation) : 0;
-        Check((branches&TimerGateBranchControllerRefusal)!=0,
-              "controller transfer negative still executes the refusal observation branch");
-        Check((branches&TimerGateBranchControllerFallbackTarget)==0 &&
-              (branches&TimerGateBranchControllerWrongTarget)==expectedDestination,
-              "controller transfer witness rejects a skipped or wrong downstream destination");
-        Check(stop(nullptr)==0,"controller transfer negative generation stops cleanly");
-        return branches;
-    };
-    const U skippedControllerTarget=controllerTransferNegative(TimerGateSkipControllerFallbackTarget,0,
-        "skipped controller fallback destination negative activates");
-    const U wrongControllerTarget=controllerTransferNegative(TimerGateWrongControllerFallbackTarget,TimerGateBranchControllerWrongTarget,
-        "wrong controller fallback destination negative activates");
     if(rawRequested) {
         printf("installed gate route raw frames: copied=%u expected=%u\n",rawCopyCount,positiveCount*2);
         HANDLE raw=CreateFileA(rawPath,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -2646,24 +2179,19 @@ static int InstalledTimerRouteMatrixFixture(kntwr_start_fn start,kntwr_stop_fn s
         Check(written,"raw branch-sensitive route witness persists every positive STATUS/DATA prefix without claiming completeness");
     }
     if(rawCopies) VirtualFree(rawCopies,0,MEM_RELEASE);
-    printf("installed gate route matrix: tid=%u collision(epoch=%llu invocation=%llu normal=%u fallback=%u) loco(epoch=%llu invocation=%llu normal=%u fallback=%u) controller=%u refusal=%u controller_target=%u skipped_target=%u wrong_target=%u mixed=%u owned=%u/%u census=%u/%u positives=%u\n",
+    printf("installed gate route matrix: tid=%u collision(epoch=%llu invocation=%llu normal=%u fallback=%u) loco(epoch=%llu invocation=%llu normal=%u fallback=%u) mixed=%u positives=%u\n",
            tid,static_cast<unsigned long long>(collision.epoch),static_cast<unsigned long long>(collision.invocation),
            collision.route5,collisionFallback.route5,static_cast<unsigned long long>(loco.epoch),
            static_cast<unsigned long long>(loco.invocation),loco.route13,locoFallback.route13,
-           controller.route33,controllerRefusal.route33,
-           (controllerRefusal.branches&TimerGateBranchControllerFallbackTarget)!=0,
-           (skippedControllerTarget&TimerGateBranchControllerFallbackTarget)!=0,
-           (wrongControllerTarget&TimerGateBranchControllerWrongTarget)!=0,
-           mixed.route5,owned.route5,ownedLoco.route13,
-           censusDisabled.route106,censusEnabled.route106,positiveCount);
+           mixed.route5,positiveCount);
     return failures ? 1 : 0;
 }
-static int AiCompletionFixture(bool controller,kntwr_start_fn start,kntwr_stop_fn stop,
+static int AiCompletionFixture(kntwr_start_fn start,kntwr_stop_fn stop,
                                volatile kntwr_status* state,kntwr_config config) {
     auto boundary=reinterpret_cast<kntwr_ai_boundary_fn>(GetProcAddress(runtimeModule,"kntwr_ai_boundary"));
     Check(boundary!=nullptr,"AI lifecycle completion boundary export exists");
     root[0x2829c]=0; Put(model,0xB0,A(armyManager));
-    config.enabled_mask=KNTWR_AI_ASYNC|(controller ? KNTWR_AI_CTRL : 0);
+    config.enabled_mask=KNTWR_AI_ASYNC;
     config.workers=0;
     Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"AI completion fixture activates in synchronous mode");
     kntwr_status modeState={};
@@ -2765,81 +2293,6 @@ static int ProfileSelectionFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     return failures ? 1 : 0;
 }
 
-static int GridCensusFixture(bool lateEnable,kntwr_start_fn start,kntwr_stop_fn stop,
-                             volatile kntwr_status* state,kntwr_config config) {
-    auto profile=reinterpret_cast<volatile kntwr_profile_status*>(GetProcAddress(runtimeModule,"kntwr_profile"));
-    Check(profile!=nullptr,"canonical profiler export present for grid census");
-    U* taskSlot=At(0x132e954);
-    const U taskOriginal=*taskSlot;
-    root[0x2829c]=1; BindLocoScene(true);
-    kntwr_status snapshot={};
-    if(lateEnable) {
-        config.enabled_mask=KNTWR_LOCO;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"build resident clones with census disabled");
-        Check(stop(nullptr)==0,"stop disabled-first generation");
-        config.enabled_mask|=KNTWR_GRID_CENSUS; config.main_thread_id=GetCurrentThreadId();
-        Check(start(&config)==0,"late census request reaches asynchronous clone admission");
-        bool refused=false;
-        for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(1))
-            if(ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED) { refused=true; break; }
-        Check(refused && snapshot.error && snapshot.error_detail==0x7f000001u && !snapshot.active_mask,
-              "late census enable refuses non-instrumented resident clones rather than claiming coverage");
-        Check(stop(nullptr)==0 && *taskSlot==taskOriginal && ReadOnly(taskSlot),
-              "late census refusal leaves the original tick slot intact");
-        return failures ? 1 : 0;
-    }
-    struct Cycle { U mask, flags, workers; };
-    const Cycle cycles[]={
-        {KNTWR_LOCO|KNTWR_GRID_CENSUS,0,0},
-        {KNTWR_LOCO,0,0},
-        {KNTWR_LOCO|KNTWR_GRID_CENSUS,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL,2},
-        {KNTWR_LOCO|KNTWR_PROFILE|KNTWR_GRID_CENSUS,KNTWR_LOCO_CLONE,1},
-        {KNTWR_BATCH64,0,0}
-    };
-    for(U i=0;i<2*(sizeof(cycles)/sizeof(cycles[0])) && !failures;++i) {
-        const auto& c=cycles[i%(sizeof(cycles)/sizeof(cycles[0]))];
-        config.enabled_mask=c.mask; config.loco_flags=c.flags; config.workers=c.workers;
-        config.main_thread_id=(c.mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS)) ? GetCurrentThreadId() : 0;
-        Check(start(&config)==0 && WaitActive(state,c.mask),"census-first mixed cycle activates exactly the requested mask");
-        Check(ReadState(state,snapshot) && snapshot.requested_mask==c.mask &&
-              GridCensusWithoutCalls(snapshot,(c.mask&KNTWR_GRID_CENSUS)!=0),
-              "census metadata is bounded, route/entry counts stay zero without work, and disabled starts clear the tail");
-        if(c.mask&KNTWR_GRID_CENSUS)
-            Check(profile && profile->abi==KNTWR_PROFILE_ABI && profile->size==sizeof(kntwr_profile_status) &&
-                  profile->hist_va && profile->tick_hist_va,
-                  "census-only starts canonical sampler storage without setting PROFILE");
-        Check(stop(nullptr)==0 && *taskSlot==taskOriginal && ReadOnly(taskSlot),
-              "census cycle stops sampler and restores the tick route");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask &&
-              GridCensusWithoutCalls(snapshot,(c.mask&KNTWR_GRID_CENSUS)!=0),
-              "census stop retains metadata and zero route/entry counts, never treating occupancy as calls");
-    }
-    return failures ? 1 : 0;
-}
-
-// ---- KNTWR_AI_CENSUS: pinned vtable-slot gates + AI_CONTROLLER clone-call gate, in the owned (relocated) image --------------------------
-// Same table as src/ai/kntwr_ai_census.cpp, restated here from the audited image scan: delegate replacement virtual 0x6EA520 is slot 19 of five
-// vtables, its sibling 0x6B3010 slot 20 of three; observer vtables 0x13432A0/0x1343318 slot 0 hold the `ret 4` no-op 0x44A780; delegate
-// destructors 0x69D710/0x69D750 are slot 0 of 0x13376FC/0x13376AC.
-struct CensusPin { U vtable, slot, original, target; };
-static const CensusPin kCensusPins[12]={
-    {0x13378F8,19,0x6EA520,0},{0x1337998,19,0x6EA520,0},{0x1337BB8,19,0x6EA520,0},{0x1337C30,19,0x6EA520,0},{0x1349C18,19,0x6EA520,0},
-    {0x1337BB8,20,0x6B3010,1},{0x1337C30,20,0x6B3010,1},{0x1349C18,20,0x6B3010,1},
-    {0x13432A0,0,0x44A780,2},{0x1343318,0,0x44A780,3},{0x13376FC,0,0x69D710,4},{0x13376AC,0,0x69D750,5}};
-static const U kCensusTargetOriginal[7]={0x6EA520,0x6B3010,0x44A780,0x44A780,0x69D710,0x69D750,0x7492F0};
-constexpr U kCensusHeaderWords=16, kCensusTargetWords=104, kCensusRangeBase=16+7*104;
-static U* CensusCell(unsigned i) { return At(kCensusPins[i].vtable+4*kCensusPins[i].slot); }
-// The observer slot-0 original is `ret 4`: calling through the (gated) slot is harmless in the owned image.
-static void CallNoop(U word) { reinterpret_cast<void (__stdcall*)(U)>(static_cast<uintptr_t>(word))(0); }
-static U* aiCensusProbeCell;
-static void __fastcall AiCensusProbe(AiFakeUnit*,void*) { if(aiCensusProbeCell) CallNoop(*aiCensusProbeCell); }
-static DWORD WINAPI CensusHelper(void* cell) { CallNoop(*static_cast<U*>(cell)); return 0; }
-// Each gate ends in `jmp dword ptr [abs]`; the cell holds the forwarded original.
-static U GateForward(U gate) {
-    const uint8_t* p=reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(gate));
-    for(unsigned i=0;i<96;++i) if(p[i]==0xFF && p[i+1]==0x25) { U cell; memcpy(&cell,p+i+2,4); return *reinterpret_cast<const U*>(static_cast<uintptr_t>(cell)); }
-    return 0;
-}
 static bool CloneBranch(U clone,U offset,uint8_t opcode,U& target) {
     const uint8_t* p=reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(clone+offset));
     int32_t rel; memcpy(&rel,p+1,4);
@@ -2851,419 +2304,6 @@ template<class F> static bool WaitFor(volatile kntwr_status* state,kntwr_status&
         if(ReadState(state,out) && ok(out)) return true;
     return false;
 }
-static int AiCensusFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
-    auto siteCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
-    auto boundary=reinterpret_cast<kntwr_ai_boundary_fn>(GetProcAddress(runtimeModule,"kntwr_ai_boundary"));
-    Check(siteCallee!=nullptr && boundary!=nullptr,"census fixture exports present");
-    if(!siteCallee || !boundary) return 1;
-    root[0x2829c]=1; Put(model,0xB0,A(armyManager));
-    const U controllerOriginal=0x7C8BD0+delta;
-    for(unsigned i=0;i<12;++i)
-        Check(*CensusCell(i)==kCensusPins[i].original+delta && ReadOnly(CensusCell(i)),"census pin holds the pinned original word and is read-only before start");
-    // 1. AI alone never touches a census slot, never clones the controller into the site, and leaves every census word zero.
-    config.enabled_mask=KNTWR_AI_ASYNC; config.workers=0; config.main_thread_id=GetCurrentThreadId();
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai without census activates");
-    for(unsigned i=0;i<12;++i) Check(*CensusCell(i)==kCensusPins[i].original+delta,"ai alone leaves census slots untouched");
-    Check(siteCallee(33)==controllerOriginal,"ai alone keeps the original controller callee");
-    kntwr_status snapshot={};
-    bool zero=ReadState(state,snapshot);
-    for(unsigned i=0;i<KNTWR_AI_CENSUS_WORDS;++i) zero=zero && !snapshot.ai_census_words[i];
-    Check(zero,"census words are all zero without the feature");
-    Check(stop(nullptr)==0,"stop ai-only generation");
-    // 2. Census generation.
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_CENSUS;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai census activates (sampler thread admitted)");
-    U gates[7]={};
-    for(unsigned i=0;i<12;++i) {
-        const U word=*CensusCell(i);
-        Check(word!=kCensusPins[i].original+delta && InRuntime(word) && ReadOnly(CensusCell(i)),"census slot holds a read-only runtime gate");
-        const U target=kCensusPins[i].target;
-        if(!gates[target]) gates[target]=word;
-        Check(gates[target]==word,"every slot of one target holds the same gate");
-        Check(GateForward(word)==kCensusTargetOriginal[target]+delta,"gate forwards to the exact pinned original");
-    }
-    for(unsigned a=0;a<6;++a) for(unsigned b=a+1;b<6;++b) Check(gates[a]!=gates[b],"each target has its own gate");
-    const U clone=siteCallee(33);
-    U callTarget=0, rebuildGate=0;
-    Check(clone!=controllerOriginal && !InRuntime(clone),"census binds the AI_CONTROLLER clone at site 33");
-    Check(CloneBranch(clone,0x8A,0xE8,callTarget) && InRuntime(callTarget),"clone call at 0x7C8C5A reaches a runtime gate");
-    rebuildGate=callTarget;
-    Check(CloneBranch(clone,0xB3,0xE8,callTarget) && callTarget==rebuildGate,"clone call at 0x7C8C83 reaches the same gate");
-    Check(GateForward(rebuildGate)==0x7492F0+delta,"rebuild gate forwards to the original planner rebuild 0x7492F0");
-    Check(CloneBranch(clone,0x0A,0xE8,callTarget) && callTarget==0x7C8CB0+delta,"other controller calls are untouched direct calls");
-    Check(CloneBranch(clone,0x1E,0xE9,callTarget) && callTarget==0x7C8F70+delta,"controller tail jump stays original");
-    {
-        const uint8_t* jump=reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(clone+0x2F));
-        U table; memcpy(&table,jump+3,4);
-        bool inside=jump[0]==0xFF && jump[1]==0x24 && jump[2]==0x85 && table==clone+0xBC;
-        for(unsigned i=0;i<9 && inside;++i) {
-            U entry; memcpy(&entry,reinterpret_cast<const void*>(static_cast<uintptr_t>(table+4*i)),4);
-            inside=entry>=clone && entry<clone+0xBC;
-        }
-        Check(inside,"controller switch table is rebased into the clone");
-    }
-    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.ai_census_words[0]==1 && s.ai_census_words[7]==12; }),
-          "census publishes version 1 with all twelve slots owned");
-    Check(snapshot.ai_census_words[1]==7 && snapshot.ai_census_words[2]==256 && snapshot.ai_census_words[4]==8 &&
-          snapshot.ai_census_words[8]==12 && snapshot.ai_census_words[9]==3 && snapshot.ai_census_words[5]==0,"census geometry metadata and zero calls before any caller");
-    for(unsigned t=0;t<7;++t) {
-        const U* row=snapshot.ai_census_words+kCensusHeaderWords+t*kCensusTargetWords;
-        U slots=0; for(const CensusPin& pin:kCensusPins) slots+=pin.target==t;
-        Check(row[0]==kCensusTargetOriginal[t] && row[1]==slots,"target row names its original and slot count");
-    }
-    // Calls through the gated slots. Observer slot 0 is a `ret 4` no-op, so the whole call chain is safe in the owned image.
-    {   // (a) register/flag/stack preservation from the test thread (class main_render, outside tick).
-        U gate=*CensusCell(8), r[6]={}, carry=0;
-        __asm {
-            pushfd
-            pushad
-            stc
-            mov eax, 0x11111111
-            mov ecx, 0x22222222
-            mov edx, 0x33333333
-            mov ebx, 0x44444444
-            mov esi, 0x55555555
-            mov edi, 0x66666666
-            push 0xABCD
-            call dword ptr [gate]
-            mov dword ptr [r+0], eax
-            mov dword ptr [r+4], ecx
-            mov dword ptr [r+8], edx
-            mov dword ptr [r+12], ebx
-            mov dword ptr [r+16], esi
-            mov dword ptr [r+20], edi
-            setc byte ptr [carry]
-            popad
-            popfd
-        }
-        Check(r[0]==0x11111111 && r[1]==0x22222222 && r[2]==0x33333333 && r[3]==0x44444444 && r[4]==0x55555555 && r[5]==0x66666666 && (carry&0xFF)==1,
-              "gate preserves every general register and the flags and forwards ret 4 unchanged");
-    }
-    // (b) the AI worker, inside a planner job dispatched through the lifecycle boundary.
-    U live[11]={}, destroyed[11]={};
-    live[10]=A(reinterpret_cast<void*>(&AiCensusProbe)); destroyed[10]=A(reinterpret_cast<void*>(&AiFakeDestroyed));
-    Check(RedirectImage(0x7D99F0,reinterpret_cast<const void*>(&AiFakeThink)),"install synthetic planner in owned image");
-    AiFakePlanner planner={}; AiFakeUnit unit={live,&planner};
-    planner.units[0]=&unit; planner.count=1; planner.delayMs=1;
-    aiCensusProbeCell=CensusCell(8);
-    Check(boundary(model,&planner,1)==1 && planner.calls==1 && planner.thread!=GetCurrentThreadId(),"synthetic planner runs on the AI worker");
-    aiCensusProbeCell=nullptr;
-    // (c) an unrelated thread (class other) through observer vtable 0x1343318.
-    HANDLE helper=CreateThread(nullptr,0,CensusHelper,CensusCell(9),0,nullptr);
-    Check(helper!=nullptr && WaitForSingleObject(helper,3000)==WAIT_OBJECT_0,"helper thread calls through the second observer slot");
-    if(helper) CloseHandle(helper);
-    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.ai_census_words[5]==3; }),"census publishes the three calls");
-    {
-        const U* w=snapshot.ai_census_words;
-        const U* t2=w+kCensusHeaderWords+2*kCensusTargetWords;
-        const U* t3=w+kCensusHeaderWords+3*kCensusTargetWords;
-        Check(w[3]==3 && w[6]==0 && w[13]==0 && w[14]==3 && w[12]==0,"three distinct callers, none dropped, all outside any tick");
-        Check(t2[2]==2 && t2[3]==0 && t2[4]==1 && t2[5]==1 && t2[6]==0 && t2[7]==0,"observer 0x13432A0: one AI-worker and one main/render call");
-        Check(t3[2]==1 && t3[3]==0 && t3[4]==0 && t3[5]==0 && t3[6]==1,"observer 0x1343318: one other-thread call");
-        const U exe=A(GetModuleHandleA(nullptr));
-        auto nt=reinterpret_cast<const IMAGE_NT_HEADERS32*>(exe+reinterpret_cast<const IMAGE_DOS_HEADER*>(static_cast<uintptr_t>(exe))->e_lfanew);
-        unsigned rows=0; bool placed=true;
-        for(unsigned k=0;k<8;++k) {
-            const U* c=t2+8+k*12; // caller rows follow the 8-word target header
-            if(!c[2]) continue;
-            ++rows;
-            placed=placed && c[1]==2 && c[0]>=exe && c[0]-exe<nt->OptionalHeader.SizeOfImage && c[7]==0 && c[8]==c[2] && c[9]==c[2];
-        }
-        Check(rows==2 && placed,"each caller row names a raw return address inside the test, outside-tick site code 0");
-        for(unsigned t=0;t<7;++t) if(t!=2 && t!=3) Check(w[kCensusHeaderWords+t*kCensusTargetWords+2]==0,"untouched targets stay at zero");
-    }
-    Check(stop(nullptr)==0,"census generation stops");
-    for(unsigned i=0;i<12;++i)
-        Check(*CensusCell(i)==kCensusPins[i].original+delta && ReadOnly(CensusCell(i)),"stop restores every census word exactly and its read-only protection");
-    Check(siteCallee(33)==controllerOriginal,"stop restores the original controller callee");
-    Check(ReadState(state,snapshot) && snapshot.ai_census_words[0]==1 && snapshot.ai_census_words[5]==3 && snapshot.ai_census_words[7]==0,
-          "final totals are retained after stop with no slot owned");
-    return failures ? 1 : 0;
-}
-
-// ---- KNTWR_AI_ASYNC2 boundary schedule ------------------------------------------------------------------------------------
-// Every kntwr_ai_async2_boundary call is one synthetic tick: the blocking tick-start lifetime join, site-34 queueing, a
-// tick-side callback, the optional TICK quadtree join and the tick-end publish. The planner 0x7D99F0, the delegate
-// destructor 0x69D750 (slot 0 of 0x13376AC, ret 4), the observer owner destructor 0x73E180 (slot 2 of 0x1343318, ret 4)
-// and the observer 0x6A95A0 (slot 16 of 0x13376FC, ret 0xC) are redirected in the owned image to probes. No installed
-// executable is patched.
-// Schedule the real drained-worker -> fallback handoff without changing an OS result or runtime state.
-// Stages: 1 count drain signals; 2 drain signalled; 3 parked after unlock; 4 owner armed; 5 wake sent.
-struct Ai2Handoff {
-    U owner, worker;
-    volatile LONG stage, signals, waits, errors;
-    HANDLE drained, release, settled, wake;
-};
-static Ai2Handoff ai2Handoff;
-static BOOL WINAPI Ai2HandoffSetEvent(HANDLE event) {
-    const BOOL result=SetEvent(event);
-    const U thread=GetCurrentThreadId();
-    const LONG stage=InterlockedCompareExchange(&ai2Handoff.stage,0,0);
-    if(result && thread==ai2Handoff.worker && stage==1) {
-        // WorkerEnd idle, WorkerNext idle, then WorkerNext drained (still under its queue lock).
-        if(InterlockedIncrement(&ai2Handoff.signals)==3) InterlockedExchange(&ai2Handoff.stage,2);
-    } else if(result && thread==ai2Handoff.owner && stage==4) {
-        ai2Handoff.wake=event;
-        InterlockedExchange(&ai2Handoff.stage,5);
-        SetEvent(ai2Handoff.release);
-        if(WaitForSingleObject(ai2Handoff.settled,5000)!=WAIT_OBJECT_0)
-            InterlockedIncrement(&ai2Handoff.errors);
-    }
-    return result;
-}
-static VOID WINAPI Ai2HandoffUnlock(PSRWLOCK lock) {
-    ReleaseSRWLockExclusive(lock); // the owner must be able to finish T16 before the worker parks
-    if(GetCurrentThreadId()==ai2Handoff.worker &&
-       InterlockedCompareExchange(&ai2Handoff.stage,3,2)==2) {
-        SetEvent(ai2Handoff.drained);
-        if(WaitForSingleObject(ai2Handoff.release,5000)!=WAIT_OBJECT_0)
-            InterlockedIncrement(&ai2Handoff.errors);
-    }
-}
-static DWORD WINAPI Ai2HandoffWait(HANDLE event,DWORD timeout) {
-    if(GetCurrentThreadId()==ai2Handoff.worker &&
-       InterlockedCompareExchange(&ai2Handoff.stage,0,0)==5 && event==ai2Handoff.wake &&
-       InterlockedIncrement(&ai2Handoff.waits)==2)
-        SetEvent(ai2Handoff.settled);
-    return WaitForSingleObject(event,timeout);
-}
-struct Ai2Planner {
-    volatile U calls; volatile LONG started; U delayMs, thread, destroyFromWorker, walk, hash;
-    HANDLE entered,release;
-};
-struct Ai2Probe { volatile LONG calls; U thread, thinksAtEntry; Ai2Planner* planner; };
-static Ai2Probe ai2Probe;
-static U* Ai2DestroyCell() { return At(0x13376AC); }
-static U* Ai2OwnerCell() { return At(0x1343318+4*2); }
-static U* Ai2ObserverCell() { return At(0x13376FC+4*16); }
-static void* __fastcall Ai2FakeDestroy(void* self,void*,U) {
-    ai2Probe.thread=GetCurrentThreadId();
-    ai2Probe.thinksAtEntry=ai2Probe.planner ? ai2Probe.planner->calls : 0;
-    InterlockedIncrement(&ai2Probe.calls);
-    return self;
-}
-static void __fastcall Ai2FakeDirectDestroy(void*,void*) {
-    ai2Probe.thread=GetCurrentThreadId();
-    ai2Probe.thinksAtEntry=ai2Probe.planner ? ai2Probe.planner->calls : 0;
-    InterlockedIncrement(&ai2Probe.calls);
-}
-static U Ai2DirectTarget(U siteVa) {
-    const uint8_t* p=reinterpret_cast<const uint8_t*>(At(siteVa));
-    U rel=0; memcpy(&rel,p+1,4);
-    return (siteVa+delta)+5u+rel;
-}
-static void CallDirectSite(U siteVa) {
-    U object=0;
-    reinterpret_cast<void (__fastcall*)(void*,void*)>(static_cast<uintptr_t>(Ai2DirectTarget(siteVa)))(&object,nullptr);
-}
-struct Ai2DirectSite { U va, target; uint8_t opcode; };
-static const Ai2DirectSite kAi2DirectSites[19]={
-    {0x73924C,0x8254D0,0xE8},{0x7394D0,0x8254D0,0xE8},{0x7395E5,0x8254D0,0xE8},{0x73967C,0x8254D0,0xE8},{0x73E059,0x8254D0,0xE8},
-    {0x73E0EC,0x8254D0,0xE8},{0x76BA18,0x8254D0,0xE8},{0x826293,0x8254D0,0xE8},{0x85DC1A,0x8254D0,0xE8},{0x739439,0x8254D0,0xE9},
-    {0x69E173,0x69C720,0xE8},{0x825AEC,0x69C720,0xE8},{0x825BBC,0x69C720,0xE8},{0x825C2F,0x69C720,0xE8},{0x825CBC,0x69C720,0xE8},
-    {0x825CDC,0x69C720,0xE8},{0x825CFC,0x69C720,0xE8},{0x825D3C,0x69C720,0xE8},{0x82566B,0x69C720,0xE9},
-};
-static bool Ai2DirectSitesState(bool gated) {
-    for(const Ai2DirectSite& s:kAi2DirectSites) {
-        const uint8_t* p=reinterpret_cast<const uint8_t*>(At(s.va));
-        if(p[0]!=s.opcode) return false;
-        const U target=Ai2DirectTarget(s.va);
-        if(gated ? !InRuntime(target) : target!=s.target+delta) return false;
-    }
-    return true;
-}
-static void CallDeleting(U* cell) {
-    U object=0;
-    reinterpret_cast<void* (__fastcall*)(void*,void*,U)>(static_cast<uintptr_t>(*cell))(&object,nullptr,0);
-}
-static void CallDestroySlot() { CallDeleting(Ai2DestroyCell()); }
-static volatile LONG ai2ObserverCalls;
-static U ai2ObserverThread[4];
-static U __fastcall Ai2FakeObserver(void*,void*,U,U,U) {
-    const LONG n=InterlockedIncrement(&ai2ObserverCalls);
-    if(n<=4) ai2ObserverThread[n-1]=GetCurrentThreadId();
-    return 0;
-}
-static void CallObserverSlot() {
-    U object=0;
-    reinterpret_cast<U (__fastcall*)(void*,void*,U,U,U)>(static_cast<uintptr_t>(*Ai2ObserverCell()))(&object,nullptr,1,2,3);
-}
-
-// AI-thread private walk vs shared-global mutation. The AI worker, inside a think, runs the real AI2_WALK clone
-// (7F1D40 family: AI2_GATHER, AI2_809110, kept originals 7EE620/6DC9A0/448B90/7FA540; vector growth through the owned
-// image's 444B40/FF7EF0 fixture) on a synthetic static interest tree while another thread keeps sentinels in the ORIGINAL
-// scratch the clones were rebased away from.
-// Layouts (recovered from 7F1D40/804DD0/809110/7FA540/7EE620/6DC9A0): walker[0]=obj, obj+8=model, model+0xBC=tree holder,
-// [holder+0x24]+0x1C=root node; node +4..+0x18 = min xyz/max xyz, +0x1C interest list, +0x20 four children (leaf: 0);
-// interest +0 type (0x10 = owner record), +0xC owner, +0x14 next; owner +8 tag, +0xC vtable (slot 0: live predicate,
-// ecx=owner+0xC), +0x1C LOS flag; query[0]=1 = box from the points at +0x28/+0x30/+0x38, query+0x40 mode 2 = report each
-// gathered owner with flag 1 through 808F90(query, owner+8) (redirected to a recorder returning 0).
-struct Ai2Node { U pad; float minX, minY, minZ, maxX, maxY, maxZ; U list, child[4]; };
-struct Ai2Owner { U pad[2]; U tag, vtable, live, pad2[2], los; };
-struct Ai2Interest { U type, pad[2], owner, pad2, next; };
-static_assert(sizeof(Ai2Node)==0x30 && offsetof(Ai2Node,list)==0x1C && offsetof(Ai2Node,child)==0x20 &&
-              offsetof(Ai2Owner,tag)==8 && offsetof(Ai2Owner,vtable)==0xC && offsetof(Ai2Owner,los)==0x1C &&
-              offsetof(Ai2Interest,owner)==0xC && offsetof(Ai2Interest,next)==0x14, "synthetic tree layouts");
-constexpr U kAi2WalkIterations=2000, kAi2Hits=5;
-static const U kAi2ExpectedHits[kAi2Hits]={0x100,0x200,0x302,0x303,0x220};
-struct Ai2WalkTest {
-    kntwr_ai_async2_private_entry_fn entry;
-    U walker[1], query[0x20], aux[8], hits[16];
-    volatile U hitCount;
-    U walkEntry, observerEntry, badEntry, thread, correct, wrong;
-};
-static Ai2WalkTest ai2Walk;
-static uint8_t ai2WalkObj[0x28200], ai2WalkModel[0x100], ai2WalkHolder[0x40], ai2WalkTreeRef[0x40];
-static Ai2Node ai2Nodes[13];
-static Ai2Owner ai2Owners[12];
-static Ai2Interest ai2Interests[12];
-static U ai2OwnerVtable[1];
-static bool __fastcall Ai2OwnerLive(const U* sub) { return sub[1]!=0; } // sub = owner+0xC, sub[1] = owner+0x10
-static U __fastcall Ai2RecordLos(void*,void*,U ownerTag) {
-    const U n=ai2Walk.hitCount;
-    if(n<16) ai2Walk.hits[n]=ownerTag;
-    ai2Walk.hitCount=n+1;
-    return 0; // not blocked: the walk reports every gathered owner
-}
-static volatile LONG ai2CtorCalls;
-static U ai2CtorSelf[8], ai2CtorThread[8];
-static U __fastcall Ai2FakeSearchCtor(U self,void*) {
-    const LONG n=InterlockedIncrement(&ai2CtorCalls);
-    if(n<=8) { ai2CtorSelf[n-1]=self; ai2CtorThread[n-1]=GetCurrentThreadId(); }
-    return self;
-}
-static void Ai2BuildTree() {
-    auto node=[](U i,float x0,float z0,float x1,float z1) {
-        Ai2Node& n=ai2Nodes[i]; n={}; n.minX=x0; n.minZ=z0; n.maxX=x1; n.maxZ=z1; n.minY=-10; n.maxY=10;
-    };
-    auto interest=[](U i,U node,U type,U tag,bool live,U los) {
-        ai2Owners[i]={}; ai2Owners[i].tag=tag; ai2Owners[i].vtable=A(ai2OwnerVtable); ai2Owners[i].live=live ? 1 : 0; ai2Owners[i].los=los;
-        ai2Interests[i]={}; ai2Interests[i].type=type; ai2Interests[i].owner=A(&ai2Owners[i]);
-        ai2Interests[i].next=ai2Nodes[node].list; ai2Nodes[node].list=A(&ai2Interests[i]); // push front
-    };
-    ai2OwnerVtable[0]=A(reinterpret_cast<const void*>(&Ai2OwnerLive));
-    enum { R, C0, C1, C2, C3, G0, G1, G2, G3 };
-    node(R,0,0,100,100); node(C0,0,0,50,50); node(C1,50,0,100,50); node(C2,0,50,50,100); node(C3,50,50,100,100);
-    node(G0,0,0,25,25); node(G1,25,0,50,25); node(G2,0,25,25,50); node(G3,25,25,40,50);
-    for(U k=0;k<4;++k) { ai2Nodes[R].child[k]=A(&ai2Nodes[C0+k]); ai2Nodes[C0].child[k]=A(&ai2Nodes[G0+k]); }
-    // Query box x[5,45] z[5,55]: R, C0, G0, G1, G2, C2 overlap partially; G3 is contained (7FA540); C1, C3 are rejected.
-    interest(0,R,0x10,0x100,true,1);
-    interest(3,C0,0x08,0x202,true,1);  // type outside the 0x10 mask: never gathered
-    interest(2,C0,0x10,0x201,false,1); // live predicate false: never gathered
-    interest(1,C0,0x10,0x200,true,1);  // list order: 0x200, 0x201, 0x202
-    interest(4,G0,0x10,0x300,true,0);  // gathered, LOS flag 0: not reported
-    interest(5,G2,0x10,0x302,true,1);
-    interest(6,G3,0x10,0x303,true,1);
-    interest(7,C1,0x10,0x210,true,1);  // rejected node
-    interest(8,C2,0x10,0x220,true,1);
-    interest(9,C3,0x10,0x230,true,1);  // rejected node
-    Put(ai2WalkTreeRef,0x1C,A(&ai2Nodes[R])); Put(ai2WalkHolder,0x24,A(ai2WalkTreeRef)); Put(ai2WalkModel,0xBC,A(ai2WalkHolder));
-    Put(ai2WalkObj,8,A(ai2WalkModel)); Put(ai2WalkObj,0x281AC,A(ai2Walk.aux)); ai2Walk.aux[6]=1; // [[obj+281AC]+18] != 0
-    ai2Walk.walker[0]=A(ai2WalkObj);
-    const float points[6]={5,5,45,10,20,55};
-    ai2Walk.query[0]=1; memcpy(&ai2Walk.query[10],points,sizeof(points)); ai2Walk.query[16]=2;
-}
-static void Ai2WalkThink() {
-    Ai2WalkTest& t=ai2Walk;
-    t.thread=GetCurrentThreadId();
-    t.walkEntry=t.entry(KNTWR_CLONE_AI2_WALK);
-    t.observerEntry=t.entry(KNTWR_CLONE_AI2_6A95A0);
-    t.badEntry=t.entry(KNTWR_CLONE_TICK);
-    if(!t.walkEntry) return;
-    const auto walk=reinterpret_cast<U (__fastcall*)(void*,void*,void*)>(static_cast<uintptr_t>(t.walkEntry)); // thiscall, ret 4
-    for(U i=0;i<kAi2WalkIterations;++i) {
-        t.hitCount=0;
-        const U result=walk(t.walker,nullptr,t.query)&0xFF;
-        bool ok=result==0 && t.hitCount==kAi2Hits;
-        for(U k=0;ok && k<kAi2Hits;++k) ok=t.hits[k]==kAi2ExpectedHits[k];
-        ++(ok ? t.correct : t.wrong);
-    }
-}
-struct Ai2Region { U va, bytes; };
-static const Ai2Region kAi2Regions[4]={{0x15AFBA8,0x214},{0x15BBF4C,0x14},{0x14D0A6C,0x14},{0x150B5F8,0x100}};
-static U Ai2Sentinel(U va) { return 0xA5000000u^va; }
-static volatile LONG ai2MutatorStop, ai2MutatorPasses, ai2MutatorClobbers;
-static void Ai2FillSentinels() {
-    for(const Ai2Region& r:kAi2Regions) for(U o=0;o<r.bytes;o+=4) *reinterpret_cast<volatile U*>(At(r.va+o))=Ai2Sentinel(r.va+o);
-}
-static U Ai2SentinelMismatches() {
-    U bad=0;
-    for(const Ai2Region& r:kAi2Regions) for(U o=0;o<r.bytes;o+=4) bad+=*reinterpret_cast<volatile U*>(At(r.va+o))!=Ai2Sentinel(r.va+o);
-    return bad;
-}
-static DWORD WINAPI Ai2Mutator(void*) { // shared-global writer: any foreign write between two passes is a clobber
-    while(!ai2MutatorStop) {
-        for(const Ai2Region& r:kAi2Regions)
-            for(U o=0;o<r.bytes;o+=4) {
-                volatile U* p=reinterpret_cast<volatile U*>(At(r.va+o));
-                if(*p!=Ai2Sentinel(r.va+o)) InterlockedIncrement(&ai2MutatorClobbers);
-                *p=Ai2Sentinel(r.va+o);
-            }
-        InterlockedIncrement(&ai2MutatorPasses);
-    }
-    return 0;
-}
-
-static void __fastcall Ai2FakeThink(Ai2Planner* planner,void*,U flag) {
-    planner->thread=GetCurrentThreadId();
-    InterlockedIncrement(&planner->started);
-    if(planner->entered) SetEvent(planner->entered);
-    if(planner->release) WaitForSingleObject(planner->release,5000);
-    if(planner->destroyFromWorker) CallDestroySlot(); // worker-side delegate destruction inside the think: marshalled
-    if(planner->walk) Ai2WalkThink();
-    Sleep(planner->delayMs);
-    const U next=planner->calls+1u;
-    planner->hash=((planner->hash^(flag+0x9e3779b9u))*16777619u)^next;
-    planner->calls=next;
-}
-static DWORD WINAPI Ai2DestroyHelper(void* cell) { CallDeleting(static_cast<U*>(cell)); return 0; }
-static DWORD WINAPI Ai2DirectDestroyHelper(void* rawSite) { CallDirectSite(static_cast<U>(reinterpret_cast<uintptr_t>(rawSite))); return 0; }
-struct Ai2Mid { Ai2Planner* planner; ULONGLONG begin, elapsed; U thinksAtMid, hashAtMid, sleepMs, directSite; bool destroy, observer; };
-static void __stdcall Ai2MidTick(void* raw) {
-    Ai2Mid& m=*static_cast<Ai2Mid*>(raw);
-    m.elapsed=GetTickCount64()-m.begin;
-    m.thinksAtMid=m.planner->calls;
-    m.hashAtMid=m.planner->hash;
-    if(m.sleepMs) Sleep(m.sleepMs);
-    if(m.destroy) CallDestroySlot();             // tick-owner writer: the batch has already been joined at the tick start
-    if(m.directSite) CallDirectSite(m.directSite); // tick-owner direct destructor site: publishes staged calls before joining
-    if(m.observer) CallObserverSlot();           // routed observer slot on the tick thread: original
-}
-static bool Ai2WaitCalls(const Ai2Planner& p,U calls,U ms) {
-    const ULONGLONG end=GetTickCount64()+ms;
-    while(p.calls<calls) { if(GetTickCount64()>=end) return false; Sleep(1); }
-    return true;
-}
-static bool Ai2WaitStarted(const Ai2Planner& p,LONG started,U ms) {
-    const ULONGLONG end=GetTickCount64()+ms;
-    while(p.started<started) { if(GetTickCount64()>=end) return false; Sleep(1); }
-    return true;
-}
-// A non-tick owner/delegate destructor started while the published batch runs: it must not enter before every queued
-// call of that batch returned (thinksAtEntry), and it must block while they run.
-static void Ai2TeardownWhileThinking(Ai2Planner& p,U* cell,LONG started,U callsAtEntry,LONG probeCalls,const char* what) {
-    Check(Ai2WaitStarted(p,started,3000),what);
-    DWORD helperId=0;
-    HANDLE helper=CreateThread(nullptr,0,Ai2DestroyHelper,cell,0,&helperId);
-    Check(helper && WaitForSingleObject(helper,40)==WAIT_TIMEOUT,what);
-    if(helper) { WaitForSingleObject(helper,15000); CloseHandle(helper); }
-    Check(ai2Probe.calls==probeCalls && ai2Probe.thinksAtEntry==callsAtEntry && ai2Probe.thread==helperId,what);
-    Sleep(50); // the lease release resumes the worker, which reports idle before the next tick start
-}
-static void Ai2DirectTeardownWhileThinking(Ai2Planner& p,U siteVa,LONG started,U callsAtEntry,LONG probeCalls,const char* what) {
-    Check(Ai2WaitStarted(p,started,3000),what);
-    DWORD helperId=0;
-    HANDLE helper=CreateThread(nullptr,0,Ai2DirectDestroyHelper,reinterpret_cast<void*>(static_cast<uintptr_t>(siteVa)),0,&helperId);
-    Check(helper && WaitForSingleObject(helper,40)==WAIT_TIMEOUT,what);
-    if(helper) { WaitForSingleObject(helper,15000); CloseHandle(helper); }
-    Check(ai2Probe.calls==probeCalls && ai2Probe.thinksAtEntry==callsAtEntry && ai2Probe.thread==helperId,what);
-    Sleep(50);
-}
-
-// ---- --ai-prepass-census / --ai-presize: ten pinned node-think slots + the walk-state slot (census) and the 0x56A610 slot (presize) in the owned
-// image: untouched without the flags, published read-only while active, restored on stop with the row retained; an out-of-scope call through a
-// node gate runs the original 0x7D7BF0 unchanged and records nothing.
-static const U kPrepassNodeSlots[10]={0x13429b4,0x13429e8,0x1342a1c,0x1342a50,0x1342a84,0x1342ac4,0x1342afc,0x1342b34,0x1342b6c,0x1342bac};
 // Secondary planner's virtual think calls the real, installed fallback claim slot.
 static U plannerClaimThread;
 static void __fastcall PlannerClaim(void* obs,void*) {
@@ -3288,910 +2328,71 @@ static int PlannerInlineFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
     Put(obs,0,A(obsVt)); Put(obs,0x2c,A(kind)); Put(obs,0x68,2); Put(obs,0x70,A(members)); Put(obs,0x78,A(ctrlVt));
     for(U i=0;i<2;++i) { Put(unit[i],0x2c,A(kind)); Put(unit[i],0xb34,6+i); }
     planner[0x9c/4]=planner[0xb0/4]=1; planner[0xa0/4]=A(&primary); planner[0xb4/4]=A(&secondary);
-    LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
-    // The live monitor detaches on a model tick rewind, including between
-    // activation and the first probe in a restarted fixture generation.
+    config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST;
+    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE;
+    U reference[8]={},referencePlanner[0xc0/4]={};
     U tick=0;
     Put(model,0x58,tick);
-    for(bool census:{false,true}) for(U workers:{1u,3u}) {
-        U reference[8]={},referencePlanner[0xc0/4]={};
-        for(bool local:{false,true}) {
-            config.workers=workers;
-            config.ai_prepass_flags=census?KNTWR_AI_PREPASS_CENSUS:KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST;
-            config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|(local?0:KNTWR_NO_AI_PLANNER_INLINE);
-            Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"planner scheduling activates");
-            if(failures) return 1;
-            nodeVt[4]=*At(kPrepassNodeSlots[0]);
-            At(0x150f6a4)[2]=2; At(0x150f6a4)[3]=A(rows);
-            planner[0xb8/4]=0;
-            LARGE_INTEGER begin,end; QueryPerformanceCounter(&begin);
-            bool valid=true;
-            for(U n=0;n<repeats;++n) {
-                rows[0][1]=rows[0][2]=rows[1][1]=rows[1][2]=0;
-                members[0]=members[1]=0; Put(obs,0x6c,0); Put(model,0x58,++tick);
-                boundary(model,planner,0);
-                valid=valid && planner[0xb8/4]==n+1 && (plannerClaimThread==GetCurrentThreadId())==local &&
-                    rows[0][1]==A(obs) && rows[1][1]==A(obs) && rows[0][2]==1 && rows[1][2]==1 &&
-                    members[0]==A(unit[0]) && members[1]==A(unit[1]);
-            }
-            QueryPerformanceCounter(&end);
-            Check(valid,"native round robin and two ordered claims ran once on the selected thread");
-            Check(stop(nullptr)==0,"stop joins planner");
-            kntwr_status s={}; Check(ReadState(state,s),"planner status retained");
-            const auto* w=s.planner_tail_words;
-            Check(w[0]==(local?repeats:0) && w[1]==(local?0:repeats) &&
-                  s.ai_completion_words[0]==w[1] && s.ai_completion_words[3]==w[1],
-                  "only worker handoffs have matching completion barriers");
-            Check(s.ai_ctrl_reuse_words[24]==repeats && s.ai_ctrl_reuse_words[25]==2*repeats &&
-                  s.ai_prepass_census_words[1]==(census?repeats:0) && s.ai_prepass_census_words[2]==(census?repeats:0),
-                  "planner claim and prepass hooks see the same native scope");
-            if(!local) {
-                memcpy(reference,s.ai_ctrl_reuse_words+24,sizeof reference); memcpy(referencePlanner,planner,sizeof planner);
-            } else Check(!memcmp(reference,s.ai_ctrl_reuse_words+24,sizeof reference) && !memcmp(referencePlanner,planner,sizeof planner),
-                         "native planner bytes and claim state hash match worker handoff");
-            printf("planner workers=%u census=%d inline=%d mapped_tick_us=%.3f think_us=%u barrier_us=%u calls=%u\n",
-                workers,census,local,1e6*(end.QuadPart-begin.QuadPart)/freq.QuadPart/repeats,
-                local?w[2]:s.ai_completion_words[1],s.ai_completion_words[4],repeats);
+    for(U workers:{1u,3u}) {
+        config.workers=workers;
+        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"planner scheduling activates");
+        if(failures) return 1;
+        nodeVt[4]=*At(0x13429b4);
+        At(0x150f6a4)[2]=2; At(0x150f6a4)[3]=A(rows);
+        planner[0xb8/4]=0;
+        for(U n=0;n<repeats;++n) {
+            rows[0][1]=rows[0][2]=rows[1][1]=rows[1][2]=0;
+            members[0]=members[1]=0; Put(obs,0x6c,0); Put(model,0x58,++tick);
+            plannerClaimThread=0;
+            boundary(model,planner,0);
+            Check(planner[0xb8/4]==n+1 && plannerClaimThread==GetCurrentThreadId() &&
+                  rows[0][1]==A(obs) && rows[1][1]==A(obs) && rows[0][2]==1 && rows[1][2]==1 &&
+                  members[0]==A(unit[0]) && members[1]==A(unit[1]),
+                  "native round robin makes two ordered claims inline");
         }
+        Check(stop(nullptr)==0,"stop joins planner");
+        kntwr_status snapshot{};
+        Check(ReadState(state,snapshot) && snapshot.planner_tail_words[0]==repeats && !snapshot.planner_tail_words[1] &&
+              !snapshot.ai_completion_words[0] && !snapshot.ai_completion_words[3] &&
+              snapshot.ai_ctrl_reuse_words[24]==repeats && snapshot.ai_ctrl_reuse_words[25]==2*repeats,
+              "inline claims execute without worker handoff or completion barrier");
+        if(workers==1) {
+            memcpy(reference,snapshot.ai_ctrl_reuse_words+24,sizeof reference);
+            memcpy(referencePlanner,planner,sizeof planner);
+        } else Check(!memcmp(reference,snapshot.ai_ctrl_reuse_words+24,sizeof reference) &&
+                     !memcmp(referencePlanner,planner,sizeof planner),"planner and claim state match across pool sizes");
     }
-    return failures?1:0;
+    return failures ? 1 : 0;
 }
 static int AiPrepassFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
     root[0x2829c]=1; Put(model,0xB0,A(armyManager));
-    const U nodeOriginal=0x7D7BF0+delta, presizeOriginal=0x56A610+delta, walkOriginal=0x702BB0+delta;
-    U* presizeSlot=At(0x13247EC); U* walkSlot=At(0x133e2dc);
-    for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal && ReadOnly(At(slot)),"prepass node slot holds the pinned 0x7D7BF0 and is read-only before start");
-    Check(*presizeSlot==presizeOriginal && ReadOnly(presizeSlot) && *walkSlot==walkOriginal,"presize and walk-state slots pristine before start");
-    config.enabled_mask=KNTWR_AI_ASYNC; config.workers=0; config.main_thread_id=GetCurrentThreadId(); config.ai_prepass_flags=0;
-    // 1. AI alone: nothing published, row all zero.
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai without prepass flags activates");
-    for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal,"no flags leave the node slots untouched");
-    Check(*presizeSlot==presizeOriginal && *walkSlot==walkOriginal,"no flags leave the presize and walk slots untouched");
-    kntwr_status snapshot={};
-    bool zero=ReadState(state,snapshot);
-    for(unsigned i=0;i<KNTWR_AI_PREPASS_CENSUS_WORDS;++i) zero=zero && !snapshot.ai_prepass_census_words[i];
-    for(unsigned i=0;i<KNTWR_AI_PREPASS_WORDS;++i) zero=zero && !snapshot.ai_prepass_words[i];
-    Check(zero,"prepass row is all zero without the flags");
-    Check(stop(nullptr)==0,"stop prepass-free generation");
-    // 2. Census.
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai prepass census activates");
-    const U gate=*At(kPrepassNodeSlots[0]);
-    Check(gate!=nodeOriginal && InRuntime(gate),"census node slot holds a runtime gate");
-    for(U slot:kPrepassNodeSlots) Check(*At(slot)==gate && ReadOnly(At(slot)),"all ten node slots hold the same read-only gate");
-    Check(*walkSlot!=walkOriginal && InRuntime(*walkSlot),"census publishes the walk-state gate");
-    Check(*presizeSlot==presizeOriginal,"census alone leaves the presize slot untouched");
-    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.ai_prepass_census_words[0]==1 && s.ai_prepass_census_words[63]==KNTWR_AI_PREPASS_CENSUS; }),
-          "census row publishes version 1 and the latched flag");
-    {   // Out of any site-34 scope: the gate tail-jumps the original think (one child with an empty guard, nothing to do).
-        static uint8_t nodeBuf[0x200], childBuf[0x100]; static U childList[1];
-        childList[0]=A(childBuf); Put(nodeBuf,0x48,1); Put(nodeBuf,0x4C,A(childList));
-        const U g=gate; const void* node=nodeBuf; U esiBefore=0, esiAfter=0, ediBefore=0, ediAfter=0;
-        __asm {
-            pushad
-            mov esi, 0x55555555
-            mov edi, 0x66666666
-            mov esiBefore, esi
-            mov ediBefore, edi
-            mov ecx, node
-            call dword ptr [g]
-            mov esiAfter, esi
-            mov ediAfter, edi
-            popad
-        }
-        Check(esiAfter==esiBefore && ediAfter==ediBefore,"out-of-scope node gate preserves the callee-saved registers");
-        Check(ReadState(state,snapshot) && snapshot.ai_prepass_census_words[2]==0 && snapshot.ai_prepass_census_words[3]==0,
-              "out-of-scope node think records nothing");
-    }
-    Check(stop(nullptr)==0,"stop census generation");
-    for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal && ReadOnly(At(slot)),"stop restores every node slot read-only");
-    Check(*walkSlot==walkOriginal && *presizeSlot==presizeOriginal,"stop restores the walk-state slot");
-    Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && snapshot.ai_prepass_census_words[0]==1,"stop retains the census row");
-    // 3. Presize alone.
-    config.ai_prepass_flags=KNTWR_AI_PRESIZE;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai presize activates");
-    Check(*presizeSlot!=presizeOriginal && !InRuntime(*presizeSlot) && ReadOnly(presizeSlot),"presize publishes the PRESIZE clone chain entry read-only");
-    for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal,"presize alone leaves the node slots untouched");
-    Check(*walkSlot==walkOriginal,"presize alone leaves the walk-state slot untouched");
-    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.ai_prepass_census_words[0]==1 && s.ai_prepass_census_words[63]==KNTWR_AI_PRESIZE; }),
-          "presize row publishes version 1 and the latched flag");
-    Check(stop(nullptr)==0 && *presizeSlot==presizeOriginal,"stop restores the presize slot");
-    // 4. Both.
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_PRESIZE;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"census+presize activates");
-    Check(*presizeSlot!=presizeOriginal && *At(kPrepassNodeSlots[9])!=nodeOriginal,"both sets of slots published");
-    Check(stop(nullptr)==0 && *presizeSlot==presizeOriginal && *At(kPrepassNodeSlots[9])==nodeOriginal && *walkSlot==walkOriginal,"stop restores both sets");
-    // 5. --ai-poly-shadow / --ai-poly: the observer slot 0x13376FC+0x40 and the walk-state slot are published read-only, the node slots are not, the
-    // row publishes version 1 and its mode, stop restores both slots and retains the row; a later generation without the bits zeroes it.
-    {
-        U* observerSlot=At(0x13376fc+4*16); const U observerOriginal=0x6A95A0+delta;
-        Check(*observerSlot==observerOriginal && ReadOnly(observerSlot),"observer slot pristine before the poly modes");
-        const U modes[2]={KNTWR_AI_POLY_SHADOW,KNTWR_AI_POLY};
-        for(U k=0;k<2;++k) {
-            config.ai_prepass_flags=modes[k];
-            Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai poly mode activates");
-            Check(*observerSlot!=observerOriginal && InRuntime(*observerSlot) && ReadOnly(observerSlot),"poly publishes the read-only observer gate");
-            Check(*walkSlot!=walkOriginal && InRuntime(*walkSlot) && *presizeSlot==presizeOriginal,"poly publishes the walk-state gate, not the presize slot");
-            for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal,"poly leaves the node slots untouched");
-            bool published=false;
-            for(U i=0;i<300 && !published;++i) { if(ReadState(state,snapshot) && snapshot.ai_prepass_words[0]==1 && snapshot.ai_prepass_words[1]==k+1) published=true; else Sleep(10); }
-            Check(published,"poly row publishes version 1 and its mode (1 shadow, 2 live)");
-            bool censusZero=true; for(unsigned i=0;i<KNTWR_AI_PREPASS_CENSUS_WORDS;++i) censusZero=censusZero && !snapshot.ai_prepass_census_words[i];
-            Check(censusZero,"poly leaves the census row zero");
-            Check(stop(nullptr)==0 && *observerSlot==observerOriginal && ReadOnly(observerSlot) && *walkSlot==walkOriginal,"stop restores the observer and walk-state slots");
-            Check(ReadState(state,snapshot) && snapshot.ai_prepass_words[0]==1,"stop retains the poly row");
-        }
-        config.ai_prepass_flags=0;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai without prepass flags activates after the poly generations");
-        bool rowZero=ReadState(state,snapshot);
-        for(unsigned i=0;i<KNTWR_AI_PREPASS_WORDS;++i) rowZero=rowZero && !snapshot.ai_prepass_words[i];
-        Check(rowZero && *observerSlot==observerOriginal,"poly row is all zero and the observer slot pristine without the bits");
-        Check(stop(nullptr)==0,"stop poly-free generation");
-    }
-    // 5b. --ai-record-test-shadow / --ai-record-test (on top of --ai-poly): the alternate delegate slot 0x13376EC (= 0x6A99E0) is published read-only
-    // next to the default observer slot, both restored by stop; words 32..59 of the prepass row publish version 1 and the mode; a generation without
-    // the bits zeroes them.
-    {
-        U* altSlot=At(0x13376ac+4*16); U* observerSlot=At(0x13376fc+4*16);
-        const U altOriginal=0x6A99E0+delta, observerOriginal=0x6A95A0+delta;
-        Check(*altSlot==altOriginal && ReadOnly(altSlot),"alternate delegate slot pristine before the record-test modes");
-        const U modes[2]={KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST_SHADOW,KNTWR_AI_POLY_SHADOW|KNTWR_AI_RECORD_TEST};
-        for(U k=0;k<2;++k) {
-            config.ai_prepass_flags=modes[k];
-            Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai record-test mode activates");
-            Check(*altSlot!=altOriginal && InRuntime(*altSlot) && ReadOnly(altSlot),"record-test publishes the read-only alternate delegate gate");
-            Check(*observerSlot!=observerOriginal && InRuntime(*observerSlot),"record-test keeps the poly observer gate");
-            bool published=false;
-            for(U i=0;i<300 && !published;++i) {
-                if(ReadState(state,snapshot) && snapshot.ai_prepass_words[KNTWR_AI_POLY_WORDS]==1 && snapshot.ai_prepass_words[KNTWR_AI_POLY_WORDS+1]==(k==0?1u:2u)) published=true;
-                else Sleep(10);
-            }
-            Check(published,"record-test row publishes version 1 and its own mode (1 shadow, 2 live)");
-            Check(snapshot.ai_prepass_words[0]==1 && snapshot.ai_prepass_words[1]==(k==0?2u:1u),"record-test leaves the poly row mode independent");
-            Check(stop(nullptr)==0 && *altSlot==altOriginal && ReadOnly(altSlot) && *observerSlot==observerOriginal,"stop restores the alternate delegate and observer slots");
-        }
-        config.ai_prepass_flags=KNTWR_AI_POLY;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai poly without record-test bits activates");
-        bool recordZero=ReadState(state,snapshot);
-        for(unsigned i=0;i<KNTWR_AI_RECORD_TEST_WORDS;++i) recordZero=recordZero && !snapshot.ai_prepass_words[KNTWR_AI_POLY_WORDS+i];
-        Check(recordZero && *altSlot==altOriginal,"record-test row is zero and the alternate slot pristine without the bits");
-        Check(stop(nullptr)==0,"stop record-test-free generation");
-    }
-    // 6. --ai-spiral-census / --ai-spiral-cap-m: the observer slot plus the fallback observer (0x1343318 slot 16) and inline controller
-    // (0x1349C18 slot 28) gates are published read-only, the walk-state slot is not (R2 routing unchanged); the row publishes version 1 and the
-    // cap; stop restores all three slots and retains the row; a generation without the bits zeroes it.
-    {
-        U* observerSlot=At(0x13376fc+4*16); U* fallbackSlot=At(0x1343318+4*16); U* controllerSlot=At(0x1349c18+4*28);
-        const U observerOriginal=0x6A95A0+delta, fallbackOriginal=0x7524A0+delta, controllerOriginal=0x826E80+delta;
-        Check(*observerSlot==observerOriginal && *fallbackSlot==fallbackOriginal && *controllerSlot==controllerOriginal &&
-              ReadOnly(fallbackSlot) && ReadOnly(controllerSlot),"spiral slots pristine before start");
-        const U modes[3]={KNTWR_AI_SPIRAL_CENSUS,200u<<KNTWR_AI_SPIRAL_CAP_SHIFT,KNTWR_AI_POLY|KNTWR_AI_SPIRAL_CENSUS|(20u<<KNTWR_AI_SPIRAL_CAP_SHIFT)};
-        const U caps[3]={0,200,20};
-        for(U k=0;k<3;++k) {
-            config.ai_prepass_flags=modes[k];
-            Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai spiral mode activates");
-            Check(*observerSlot!=observerOriginal && InRuntime(*observerSlot) && ReadOnly(observerSlot),"spiral publishes the read-only observer gate");
-            Check(*fallbackSlot!=fallbackOriginal && InRuntime(*fallbackSlot) && ReadOnly(fallbackSlot),"spiral publishes the read-only fallback gate");
-            Check(*controllerSlot!=controllerOriginal && InRuntime(*controllerSlot) && ReadOnly(controllerSlot),"spiral publishes the read-only controller gate");
-            Check((*walkSlot!=walkOriginal)==((modes[k]&KNTWR_AI_POLY)!=0),"spiral alone leaves the walk-state slot untouched");
-            for(U slot:kPrepassNodeSlots) Check(*At(slot)==nodeOriginal,"spiral leaves the node slots untouched");
-            bool published=false;
-            for(U i=0;i<300 && !published;++i) { if(ReadState(state,snapshot) && snapshot.ai_spiral_words[0]==1 && snapshot.ai_spiral_words[1]==caps[k]) published=true; else Sleep(10); }
-            Check(published,"spiral row publishes version 1 and the cap");
-            Check(stop(nullptr)==0 && *observerSlot==observerOriginal && *fallbackSlot==fallbackOriginal && *controllerSlot==controllerOriginal &&
-                  ReadOnly(fallbackSlot) && ReadOnly(controllerSlot) && *walkSlot==walkOriginal,"stop restores the spiral slots");
-            Check(ReadState(state,snapshot) && snapshot.ai_spiral_words[0]==1 && snapshot.ai_spiral_words[1]==caps[k],"stop retains the spiral row");
-        }
-        config.ai_prepass_flags=0;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai without prepass flags activates after the spiral generations");
-        bool rowZero=ReadState(state,snapshot);
-        for(unsigned i=0;i<KNTWR_AI_SPIRAL_WORDS;++i) rowZero=rowZero && !snapshot.ai_spiral_words[i];
-        Check(rowZero && *fallbackSlot==fallbackOriginal && *controllerSlot==controllerOriginal,"spiral row is all zero and its slots pristine without the bits");
-        Check(stop(nullptr)==0,"stop spiral-free generation");
+    config.enabled_mask=KNTWR_AI_ASYNC;
+    config.main_thread_id=GetCurrentThreadId();
+    const U observerOriginal=0x6A95A0+delta, altOriginal=0x6A99E0+delta, walkOriginal=0x702BB0+delta;
+    U* observer=At(0x13376fc+4*16); U* alternate=At(0x13376ac+4*16); U* walk=At(0x133e2dc);
+    kntwr_status snapshot{};
+    for(U flags:{KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST,KNTWR_AI_POLY,0u}) {
+        Check(*observer==observerOriginal && *alternate==altOriginal && *walk==walkOriginal,"planner slots pristine before start");
+        config.ai_prepass_flags=flags;
+        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"planner generation activates");
+        const bool record=(flags&KNTWR_AI_RECORD_TEST)!=0;
+        Check(ReadOnly(observer) && ReadOnly(alternate) && ReadOnly(walk) &&
+              (flags ? InRuntime(*observer) && InRuntime(*walk) : *observer==observerOriginal && *walk==walkOriginal) &&
+              (record ? InRuntime(*alternate) : *alternate==altOriginal),"only selected planner gates are published read-only");
+        Check(WaitFor(state,snapshot,[&](const kntwr_status& row) {
+            const auto* words=row.ai_prepass_words;
+            return words[0]==U(flags!=0) && words[1]==(flags ? 2u : 0u) &&
+                   words[KNTWR_AI_POLY_WORDS]==U(record) && words[KNTWR_AI_POLY_WORDS+1]==(record ? 2u : 0u);
+        }),"live planner rows reflect the current generation");
+        Check(stop(nullptr)==0 && *observer==observerOriginal && *alternate==altOriginal && *walk==walkOriginal &&
+              ReadOnly(observer) && ReadOnly(alternate) && ReadOnly(walk),"stop restores every planner slot read-only");
+        Check(ReadState(state,snapshot) && snapshot.ai_prepass_words[0]==U(flags!=0),"stop retains the planner row");
+        for(U i=flags ? KNTWR_AI_POLY_WORDS : 0u;!record && i<KNTWR_AI_PREPASS_WORDS;++i)
+            Check(!snapshot.ai_prepass_words[i],"restart clears disabled planner rows");
     }
     return failures ? 1 : 0;
-}
-static int AiAsync2Fixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
-    auto boundary=reinterpret_cast<kntwr_ai_async2_boundary_fn>(GetProcAddress(runtimeModule,"kntwr_ai_async2_boundary"));
-    auto siteCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
-    ai2Walk.entry=reinterpret_cast<kntwr_ai_async2_private_entry_fn>(GetProcAddress(runtimeModule,"kntwr_ai_async2_private_entry"));
-    Check(boundary!=nullptr && siteCallee!=nullptr && ai2Walk.entry!=nullptr,"ai_async2 lifecycle exports present");
-    if(!boundary || !siteCallee || !ai2Walk.entry) return 1;
-    root[0x2829c]=0; Put(model,0xB0,A(armyManager));
-    config.workers=0; config.main_thread_id=GetCurrentThreadId();
-    config.enabled_mask=KNTWR_AI_ASYNC2; Check(start(&config)==1,"ai_async2 without ai is refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2|KNTWR_AI_CTRL; Check(start(&config)==1,"ai_async2 with ai_ctrl is refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2|KNTWR_AI_CENSUS; Check(start(&config)==1,"ai_async2 with ai_census is refused");
-    const U destroyOriginal=*Ai2DestroyCell(), walkOriginal=*At(0x133E2DC), observerOriginal=*Ai2ObserverCell(),
-            ownerOriginal=*Ai2OwnerCell();
-    Check(destroyOriginal==0x69D750+delta && walkOriginal==0x702BB0+delta && observerOriginal==0x6A95A0+delta &&
-          ownerOriginal==0x73E180+delta,"pinned originals before start");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai_async2 activates in synchronous mode");
-    kntwr_status modeState={};
-    Check(ReadState(state,modeState),"AI_ASYNC2 initial generation is readable");
-    const U modeGeneration=modeState.generation, modeWorker=modeState.ai_slice_words[7];
-    // Probes go in only after the first activation validated and copied the clone sources (0x7D99F0 and 0x6A95A0 are
-    // sources); the resident clones call the probed entries as kept externals.
-    Check(RedirectImage(0x7D99F0,reinterpret_cast<const void*>(&Ai2FakeThink)) &&
-          RedirectImage(0x69D750,reinterpret_cast<const void*>(&Ai2FakeDestroy)) &&
-          RedirectImage(0x73E180,reinterpret_cast<const void*>(&Ai2FakeDestroy)) &&
-          RedirectImage(0x6A95A0,reinterpret_cast<const void*>(&Ai2FakeObserver)) &&
-          RedirectImage(0x7E6C30,reinterpret_cast<const void*>(&Ai2FakeSearchCtor)) &&
-          RedirectImage(0x808F90,reinterpret_cast<const void*>(&Ai2RecordLos)),
-          "install planner, delegate/owner destructor, observer, search-object ctor and LOS recorder probes");
-    Check(InRuntime(*Ai2DestroyCell()) && ReadOnly(Ai2DestroyCell()) && InRuntime(*At(0x133E2DC)) &&
-          InRuntime(*Ai2ObserverCell()) && ReadOnly(Ai2ObserverCell()) && InRuntime(*Ai2OwnerCell()) && ReadOnly(Ai2OwnerCell()) &&
-          InRuntime(*At(0x1349C18+4*26)) && InRuntime(*At(0x134B48C+4*2)),
-          "delegate, owner-destructor, walk-entry and observer slots hold read-only runtime gates");
-    Check(InRuntime(siteCallee(33)) && InRuntime(siteCallee(34)),"site 33 join gate and site 34 queueing gate are bound");
-    Ai2Planner p={};
-    ai2Probe={}; ai2Probe.planner=&p;
-    const U owner=GetCurrentThreadId();
-    Ai2Mid m={};
-    auto tick=[&](Ai2Planner* planner,U delayMs,U options,Ai2Mid* mid) {
-        if(planner) p.delayMs=delayMs; // a null-planner tick must not retime a think still queued or running
-        if(mid) { const Ai2Mid keep=*mid; *mid={}; mid->planner=&p; mid->sleepMs=keep.sleepMs; mid->destroy=keep.destroy;
-                  mid->observer=keep.observer; mid->directSite=keep.directSite; mid->begin=GetTickCount64(); }
-        return boundary(model,planner,1,mid ? &Ai2MidTick : nullptr,mid,options);
-    };
-    // T1: site 34 queues and returns; nothing runs during the admitting tick (published only at its end); the think
-    // runs on the AI worker in the inter-tick window. The tick-side observer call keeps the original.
-    m={}; m.sleepMs=50; m.observer=true;
-    Check(tick(&p,0,0,&m)==1 && m.elapsed<100 && m.thinksAtMid==0,"T1: site 34 queued and returned; no think ran inside the admitting tick");
-    Check(Ai2WaitCalls(p,1,3000) && p.thread!=owner,"T1: the think ran once on the AI worker after the tick end");
-    CallObserverSlot(); // outside any tick: class other
-    Check(ai2ObserverCalls==2 && ai2ObserverThread[0]==owner && ai2ObserverThread[1]==owner,"observer slot: tick and other threads run the original");
-    Sleep(50); // let the worker report idle so the next start join counts the batch as complete
-    Check(tick(nullptr,0,0,nullptr)==1,"T2: tick start counts the complete batch without stalling");
-    // T3/T4: a think longer than the window: the next tick start blocks until it returns (no think crosses into a tick).
-    p.entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    p.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    Check(p.entered && p.release,"create pending-mode-transition planner rendezvous");
-    Check(tick(&p,300,0,nullptr)==1 && p.entered && WaitForSingleObject(p.entered,3000)==WAIT_OBJECT_0,
-          "T3: long think enters its controlled inter-tick rendezvous");
-    root[0x2829c]=1;
-    Sleep(80);
-    Check(ReadState(state,modeState) && modeState.phase==KNTWR_ACTIVE && modeState.generation==modeGeneration &&
-          modeState.ai_slice_words[7]==modeWorker && p.calls==1,
-          "pending AI_ASYNC2 batch survives sync-to-async without worker replacement");
-    if(p.release) SetEvent(p.release);
-    m={};
-    Check(tick(nullptr,0,2,&m)==1 && m.thinksAtMid==2 && p.calls==2,"T4: the tick-start lifetime join waited for the whole think");
-    // T5/T6: a tick-owner structural writer runs after the start join, never concurrently with the think.
-    if(p.entered) ResetEvent(p.entered);
-    if(p.release) ResetEvent(p.release);
-    Check(tick(&p,150,0,nullptr)==1 && p.entered && WaitForSingleObject(p.entered,3000)==WAIT_OBJECT_0,
-          "T5: think enters its controlled inter-tick rendezvous");
-    root[0x2829c]=0;
-    Sleep(80);
-    Check(ReadState(state,modeState) && modeState.phase==KNTWR_ACTIVE && modeState.generation==modeGeneration &&
-          modeState.ai_slice_words[7]==modeWorker && p.calls==2,
-          "pending AI_ASYNC2 batch survives async-to-sync without worker replacement");
-    if(p.release) SetEvent(p.release);
-    m={}; m.destroy=true;
-    Check(tick(nullptr,0,2,&m)==1 && ai2Probe.calls==1 && ai2Probe.thread==owner && ai2Probe.thinksAtEntry==3 && p.calls==3,
-          "T6: tick-side destructor ran only after the think completed");
-    if(p.entered) CloseHandle(p.entered);
-    if(p.release) CloseHandle(p.release);
-    p.entered=p.release=nullptr;
-    // T7: a main/render delegate destructor waits for the executing think (owner teardown lease).
-    Check(tick(&p,150,0,nullptr)==1,"T7: think queued");
-    Ai2TeardownWhileThinking(p,Ai2DestroyCell(),4,4,2,"T7: non-tick delegate destructor blocks until the think returned");
-    Check(tick(nullptr,0,0,nullptr)==1,"T8: tick start counts the drained batch as complete");
-    // T9: owner teardown while a think runs and a second call of the same batch is still queued: the observer owner
-    // destructor (0x1343318 slot 2 -> 0x73E180) enters only after BOTH calls returned -- the queued call holds a raw
-    // planner pointer, so waiting for the executing call alone would let it run on a destroyed owner.
-    Check(tick(&p,100,1,nullptr)==1,"T9: two thinks queued in one tick");
-    Ai2TeardownWhileThinking(p,Ai2OwnerCell(),5,6,3,"T9: owner teardown waits for the whole published batch, not only the executing call");
-    Check(tick(nullptr,0,0,nullptr)==1,"T10: drained batch complete at tick start");
-    // T11/T12: the worker's own destructor call is marshalled; posted in the window it is served by the next tick start.
-    p.destroyFromWorker=1;
-    Check(tick(&p,20,0,nullptr)==1,"T11: think queued");
-    Sleep(100);
-    Check(ai2Probe.calls==3,"T11: the marshalled call waits for a servicing thread");
-    Check(tick(nullptr,0,2,nullptr)==1 && ai2Probe.calls==4 && ai2Probe.thread==owner && ai2Probe.thinksAtEntry==6 && p.calls==7,
-          "T12: the tick-start join executed the worker's destructor call and drained the think");
-    p.destroyFromWorker=0;
-    // T13/T14: two admissions in one tick both run in FIFO order (nothing is skipped).
-    Check(tick(&p,10,1,nullptr)==1 && Ai2WaitCalls(p,9,3000),"T13: both queued thinks ran");
-    Sleep(50);
-    Check(tick(nullptr,0,0,nullptr)==1,"T14: complete batch counted at the tick start");
-    // T15/T16: watchdog. A join waiting more than 5 s records deadlock_suspected and the sticky fallback; it is not aborted.
-    U* handoffSet=ModuleImport(runtimeModule,"SetEvent");
-    U* handoffWait=ModuleImport(runtimeModule,"WaitForSingleObject");
-    U* handoffUnlock=ModuleImport(runtimeModule,"ReleaseSRWLockExclusive");
-    ai2Handoff={}; ai2Handoff.owner=owner; ai2Handoff.worker=p.thread;
-    ai2Handoff.drained=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    ai2Handoff.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    ai2Handoff.settled=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    HANDLE handoffThread=OpenThread(SYNCHRONIZE,FALSE,p.thread);
-    const bool handoffReady=handoffSet && handoffWait && handoffUnlock && ai2Handoff.drained &&
-                            ai2Handoff.release && ai2Handoff.settled && handoffThread;
-    Check(handoffReady,"watchdog handoff has real runtime imports and owned synchronization handles");
-    if(!handoffReady) {
-        stop(nullptr);
-        if(handoffThread) CloseHandle(handoffThread);
-        if(ai2Handoff.drained) CloseHandle(ai2Handoff.drained);
-        if(ai2Handoff.release) CloseHandle(ai2Handoff.release);
-        if(ai2Handoff.settled) CloseHandle(ai2Handoff.settled);
-        return 1;
-    }
-    const U handoffSetOriginal=*handoffSet, handoffWaitOriginal=*handoffWait, handoffUnlockOriginal=*handoffUnlock;
-    const bool handoffInstalled=Replace(handoffSet,A(reinterpret_cast<void*>(&Ai2HandoffSetEvent))) &&
-        Replace(handoffWait,A(reinterpret_cast<void*>(&Ai2HandoffWait))) &&
-        Replace(handoffUnlock,A(reinterpret_cast<void*>(&Ai2HandoffUnlock)));
-    Check(handoffInstalled,"install real-call-only drained-worker handoff rendezvous");
-    if(handoffInstalled) InterlockedExchange(&ai2Handoff.stage,1);
-    Check(tick(&p,5600,0,nullptr)==1,"T15: very long think queued");
-    Check(tick(nullptr,0,2,nullptr)==1 && p.calls==10,"T16: the waiting tick-start join was not aborted");
-    const bool handoffParked=handoffInstalled && WaitForSingleObject(ai2Handoff.drained,3000)==WAIT_OBJECT_0;
-    Check(handoffParked,"T16: worker parks only after signalling drain and releasing the real queue lock");
-    if(handoffParked) InterlockedExchange(&ai2Handoff.stage,4);
-    // T17: sticky fallback: the planner now runs through the synchronous same-call barrier.
-    m={};
-    const U fallbackTick=tick(&p,10,0,&m);
-    Check(fallbackTick==1 && m.thinksAtMid==11 && p.calls==11,"T17: fallback think completes before site 34 returns");
-    if(fallbackTick!=1 || m.thinksAtMid!=11 || p.calls!=11)
-        fprintf(stderr,"ai_async2 forced handoff: tick=%u mid=%u calls=%u signals=%ld waits=%ld errors=%ld\n",
-                fallbackTick,m.thinksAtMid,p.calls,ai2Handoff.signals,ai2Handoff.waits,ai2Handoff.errors);
-    SetEvent(ai2Handoff.release); // also unblock a failed admission or rendezvous before Stop
-    Check(handoffParked && ai2Handoff.waits==2 && !ai2Handoff.errors,
-          "T17: fallback completes exactly once before the worker consumes its leftover wake and waits again");
-    kntwr_status snapshot={};
-    Check(stop(nullptr)==0,"ai_async2 generation stops");
-    const bool handoffJoined=WaitForSingleObject(handoffThread,5000)==WAIT_OBJECT_0;
-    Check(handoffJoined,"handoff worker terminates before imports and synchronization handles are retired");
-    if(!handoffJoined) ExitProcess(1); // no executing wrapper may observe retired fixture handles
-    InterlockedExchange(&ai2Handoff.stage,0);
-    const bool restoredSet=Replace(handoffSet,handoffSetOriginal), restoredWait=Replace(handoffWait,handoffWaitOriginal),
-               restoredUnlock=Replace(handoffUnlock,handoffUnlockOriginal);
-    Check(restoredSet && restoredWait && restoredUnlock,"restore all real handoff imports after worker drain");
-    CloseHandle(handoffThread);
-    CloseHandle(ai2Handoff.drained); CloseHandle(ai2Handoff.release); CloseHandle(ai2Handoff.settled);
-    Check(*Ai2DestroyCell()==destroyOriginal && ReadOnly(Ai2DestroyCell()) && *At(0x133E2DC)==walkOriginal &&
-          *Ai2ObserverCell()==observerOriginal && ReadOnly(Ai2ObserverCell()) && *Ai2OwnerCell()==ownerOriginal &&
-          ReadOnly(Ai2OwnerCell()),"stop restores the pinned slot words and their protection");
-    Check(ReadState(state,snapshot),"ai_async2 telemetry readable after stop");
-    {
-        const U* w=snapshot.ai_async2_words;
-        const U* q=snapshot.ai_async2_route_words;
-        U think=0, overlap=0, join=0, fn=0;
-        for(U i=0;i<12;++i) { think+=w[20+i]; overlap+=w[32+i]; join+=w[44+i]; }
-        for(U i=26;i<47;++i) fn+=q[i];
-        Check(w[0]==3 && w[1]==8 && w[2]==10 && w[3]==0 && w[4]==0 && w[5]==1 && w[19]==0,
-              "eight published batches, ten async completions, one fallback join");
-        Check(w[6]>=1 && w[7]==1 && w[8]==1,"watchdog recorded deadlock_suspected, sticky fallback and one fallback think");
-        Check(w[9]==1 && w[80+5]==1 && w[12]>=w[11],"one worker destructor call marshalled");
-        Check(think==10 && overlap==8 && join==8 && w[14]>=5600000u && w[18]>=5000000u,
-              "one think sample per async think; one overlap and one join-wait sample per batch");
-        Check(w[56+2*5]==2 && w[56+2*5+1]>=50000u && w[89]==2 && w[94]==2,"two owner-teardown leases waited for their batches");
-        Check(w[88]==1 && w[92]==0 && w[93]==0,"spotting route reported unresolved; nothing serviced or aborted by stop");
-        Check(q[0]==3 && q[1]==2 && q[2]==17 && q[3]==10 && q[4]==8 && q[6]==0 && q[7]==0,"route row: ticks, queued, batches");
-        Check(q[8]==8 && q[9]==4 && q[10]==1 && q[16]==0,"four batches complete before the next tick start; one start-join marshal service");
-        Check(q[11]==4 && q[12]>=5600000u && q[13]>=5000000u && q[14]==16 && q[15]==16,
-              "four tick-start stalls reported separately (last at tick 16); fallback at tick 16");
-        Check(q[18]==0 && q[19]==0 && q[20]==0 && q[21]==0 && q[22]==0 && q[23]==0 && q[24]==1 && q[25]==1,
-              "route matrix: one tick and one other observer call, no walk-slot entry");
-        Check(fn==0 && q[47+9]==1 && q[60]==0 && q[64]==0,"no private clone entered, pin 9 marshalled once, no scratch constructed");
-        printf("ai_async2 fixture: max_think_us=%u start_stalls=%u start_stall_sum_us=%u marshal_wait_max_us=%u deadlock=%u\n",
-               w[14],q[11],q[12],w[12],w[6]);
-    }
-
-    // Second generation: the fallback is sticky only for its generation; the AI-thread private walk runs on the real
-    // clones against a synthetic tree while the original scratch is continuously rewritten by another thread; then the
-    // generation stops with a worker marshal pending and no tick to service it.
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"second ai_async2 generation activates");
-    Check(ai2CtorCalls==0,"no private search object is constructed at activation");
-    Ai2BuildTree();
-    Check(ai2Walk.entry(KNTWR_CLONE_AI2_WALK)==0,"private clone entries are refused to a non-worker thread");
-    m={};
-    Check(tick(&p,10,0,&m)==1 && m.thinksAtMid==11 && Ai2WaitCalls(p,12,3000),"new generation queues asynchronously again");
-    Check(tick(nullptr,0,0,nullptr)==1,"second generation joins its first batch");
-    Ai2FillSentinels();
-    ai2MutatorStop=0; ai2MutatorPasses=0; ai2MutatorClobbers=0;
-    HANDLE mutator=CreateThread(nullptr,0,Ai2Mutator,nullptr,0,nullptr);
-    { const ULONGLONG end=GetTickCount64()+1000; while(mutator && ai2MutatorPasses<2 && GetTickCount64()<end) Sleep(1); }
-    p.walk=1;
-    Check(mutator && tick(&p,0,0,nullptr)==1 && tick(nullptr,0,0,nullptr)==1 && p.calls==13,"walk think queued and joined");
-    p.walk=0;
-    const LONG passes=ai2MutatorPasses;
-    InterlockedExchange(&ai2MutatorStop,1);
-    if(mutator) { WaitForSingleObject(mutator,5000); CloseHandle(mutator); }
-    Check(ai2Walk.thread==p.thread && ai2Walk.thread!=owner && ai2Walk.walkEntry && ai2Walk.walkEntry!=0x7F1D40+delta &&
-          ai2Walk.observerEntry && ai2Walk.badEntry==0,"the AI worker inside a think receives the private walk and observer entries");
-    Check(ai2Walk.correct==kAi2WalkIterations && ai2Walk.wrong==0,
-          "every private walk gathered exactly the expected owners (partial, contained, rejected nodes; mask, predicate, LOS flag)");
-    Check(passes>0 && ai2MutatorClobbers==0 && Ai2SentinelMismatches()==0,
-          "the private walk never wrote the original search objects, walk/gather/lookup vectors or observer object");
-    const U congruent[3]={0x15AFBA8u&15u,0x15AFCA8u&15u,0x150B5F8u&15u}, originals[3]={0x15AFBA8,0x15AFCA8,0x150B5F8};
-    bool constructed=ai2CtorCalls==3;
-    for(U i=0;constructed && i<3;++i)
-        constructed=ai2CtorThread[i]==p.thread && (ai2CtorSelf[i]&15u)==congruent[i] && InRuntime(ai2CtorSelf[i]) &&
-                    ai2CtorSelf[i]!=A(At(originals[i]));
-    Check(constructed,"the three private search objects were constructed once, lazily, on the AI worker, congruent mod 16");
-    // Stop with an inter-tick marshal pending and the receivers still bound: no tick comes, so the stopping thread
-    // services the call itself after the grace period; the think returns and stop completes.
-    p.destroyFromWorker=1;
-    Check(tick(&p,0,0,nullptr)==1,"stop-pending: think queued");
-    Sleep(100);
-    Check(ai2Probe.calls==4 && p.calls==13,"stop-pending: the worker is blocked in its marshalled call");
-    const ULONGLONG stopBegin=GetTickCount64();
-    Check(stop(nullptr)==0 && GetTickCount64()-stopBegin<5000,"stop-pending: stop drains the pending marshal instead of timing out");
-    Check(ai2Probe.calls==5 && ai2Probe.thread!=owner && ai2Probe.thread!=p.thread && p.calls==14,
-          "stop-pending: the stopping thread executed the call while the receivers were bound; the think returned");
-    p.destroyFromWorker=0;
-    Check(*Ai2DestroyCell()==destroyOriginal && *Ai2OwnerCell()==ownerOriginal && *Ai2ObserverCell()==observerOriginal,
-          "stop-pending: slots restored after the drain");
-    Check(ReadState(state,snapshot),"second generation telemetry readable");
-    {
-        const U* w=snapshot.ai_async2_words;
-        const U* q=snapshot.ai_async2_route_words;
-        U otherFn=0;
-        for(U i=26;i<47;++i) if(i!=29 && i!=30 && i!=45) otherFn+=q[i];
-        Check(w[7]==0 && w[1]==3 && w[2]==3 && w[92]==1 && w[93]==0,"fallback reset at activation; three batches; one stop-serviced marshal");
-        Check(q[29]==kAi2WalkIterations && q[30]==kAi2WalkIterations && q[45]==9*kAi2WalkIterations && otherFn==0,
-              "route counters: one AI2_WALK and AI2_GATHER entry per walk, nine AI2_809110 node visits per walk");
-        Check(q[64]==3 && q[63]>=6 && q[62]>=6 && w[90]==2 && w[91]==1,"private vectors grew in the private images; scratch constructed");
-    }
-    // Third generation: the battle disappears (world unbound) with a worker marshal pending. The monitor's world-loss
-    // deactivation aborts the call (EAX = 0, the original is NOT executed on destroyed receivers) so the think returns.
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"third ai_async2 generation activates");
-    p.destroyFromWorker=1;
-    Check(tick(&p,0,0,nullptr)==1,"world-loss: think queued");
-    Sleep(100);
-    Check(ai2Probe.calls==5 && p.calls==14,"world-loss: the worker is blocked in its marshalled call");
-    Put(model,0,0); // the model no longer names the root: the battle is gone
-    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.phase==KNTWR_WAITING_BATTLE; }) && Ai2WaitCalls(p,15,3000),
-          "world-loss: the monitor deactivated and the think returned");
-    Check(ai2Probe.calls==5,"world-loss: the aborted call never executed the destructor");
-    Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.ai_async2_words[93]==1 && snapshot.ai_async2_words[92]==0,
-          "world-loss: one aborted marshal recorded; stop succeeds");
-    Put(model,0,A(root));
-    p.destroyFromWorker=0;
-
-    // Fourth generation: direct-call owner-teardown gates (0x8254D0 and 0x69C720, 19 rel32 call/jmp sites), same-tick
-    // staged-then-teardown publish order, and coexistence with --brain-target-cull and --ai-claim-once.
-    Check(Ai2DirectSitesState(false),"stop restored all 19 direct-call teardown sites to their stock targets");
-    Check(RedirectImage(0x8254D0,reinterpret_cast<const void*>(&Ai2FakeDirectDestroy)) &&
-          RedirectImage(0x69C720,reinterpret_cast<const void*>(&Ai2FakeDirectDestroy)),
-          "install direct-call operation (0x8254D0) and delegate (0x69C720) destructor probes");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2;
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL|KNTWR_AI_CLAIM_ONCE;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),
-          "fourth ai_async2 generation activates with brain-target-cull and ai-claim-once");
-    Check(Ai2DirectSitesState(true),"activation retargets all 19 direct-call/jmp teardown sites into runtime gates");
-    // Direct-call teardown on a non-tick thread with NO think in flight: immediate execution under lease.
-    {
-        DWORD helperId=0;
-        HANDLE h1=CreateThread(nullptr,0,Ai2DirectDestroyHelper,reinterpret_cast<void*>(static_cast<uintptr_t>(0x73924Cu)),0,&helperId);
-        Check(h1 && WaitForSingleObject(h1,3000)==WAIT_OBJECT_0,"direct 0x8254D0 teardown with no think in flight completes immediately");
-        if(h1) CloseHandle(h1);
-        Check(ai2Probe.calls==6 && ai2Probe.thinksAtEntry==15 && ai2Probe.thread==helperId,
-              "direct 0x8254D0 no-flight call ran on the helper thread");
-        HANDLE h2=CreateThread(nullptr,0,Ai2DirectDestroyHelper,reinterpret_cast<void*>(static_cast<uintptr_t>(0x825AECu)),0,&helperId);
-        Check(h2 && WaitForSingleObject(h2,3000)==WAIT_OBJECT_0,"direct 0x69C720 teardown with no think in flight completes immediately");
-        if(h2) CloseHandle(h2);
-        Check(ai2Probe.calls==7 && ai2Probe.thinksAtEntry==15 && ai2Probe.thread==helperId,
-              "direct 0x69C720 no-flight call ran on the helper thread");
-    }
-    // Non-tick direct-call teardown DURING an in-flight two-think batch: 0x8254D0 call site (0x73924C), 0x8254D0 tail-jmp
-    // site (0x739439), and 0x69C720 call site (0x825AEC) must each block until the whole published batch has drained.
-    Check(tick(&p,100,1,nullptr)==1,"direct 0x8254D0 call-site: two thinks queued in one tick");
-    Ai2DirectTeardownWhileThinking(p,0x73924C,17,17,8,"direct 0x8254D0 call site (0x73924C) waits for the whole published batch");
-    Check(tick(nullptr,0,0,nullptr)==1,"direct 0x8254D0 call-site batch joined at tick start");
-    Check(tick(&p,100,1,nullptr)==1,"direct 0x8254D0 jmp-site: two thinks queued in one tick");
-    Ai2DirectTeardownWhileThinking(p,0x739439,19,19,9,"direct 0x8254D0 tail-jmp site (0x739439) waits for the whole published batch");
-    Check(tick(nullptr,0,0,nullptr)==1,"direct 0x8254D0 jmp-site batch joined at tick start");
-    Check(tick(&p,100,1,nullptr)==1,"direct 0x69C720 call-site: two thinks queued in one tick");
-    Ai2DirectTeardownWhileThinking(p,0x825AEC,21,21,10,"direct 0x69C720 call site (0x825AEC) waits for the whole published batch");
-    Check(tick(nullptr,0,0,nullptr)==1,"direct 0x69C720 call-site batch joined at tick start");
-    // Same-tick staged-then-teardown: a think staged at site 34 earlier in the SAME tick is published and joined by a
-    // subsequent tick-owner KDestroy before the destructor body runs (synchronous order, counted in word 95).
-    m={}; m.directSite=0x73924C;
-    Check(tick(&p,20,0,&m)==1 && m.thinksAtMid==21 && ai2Probe.calls==11 && ai2Probe.thread==owner &&
-          ai2Probe.thinksAtEntry==22 && p.calls==22,
-          "same-tick staged think is published and completed before tick-owner direct teardown enters");
-    Check(stop(nullptr)==0 && Ai2DirectSitesState(false),"fourth generation stops and restores all 19 direct-call sites");
-    Check(ReadState(state,snapshot) && snapshot.ai_async2_words[94]==5 && snapshot.ai_async2_words[95]==1,
-          "fourth generation recorded 5 owner-teardown leases and 1 staged-teardown publish");
-    config.ai_ctrl_flags=0;
-
-    // Fifth & sixth generations: repeated battle start/stop cycles and determinism under artificial worker delay.
-    // Two runs of the same 5-tick scripted admission sequence (flags 1, 0, 1, 1, 0; options 0, 1, 0, 1, 0 -> 7 thinks):
-    // Run 0 uses 0 ms worker delay with a 30 ms inter-tick gap (0 seam stalls); Run 1 injects 35 ms worker delay per think
-    // with 0 ms inter-tick gap (every batch spans the window and blocks the tick-start seam). Both runs must produce
-    // byte-identical per-tick (calls, hash) observations at every tick seam and reset cleanly across start/stop cycles.
-    U traceCalls[2][6]={}, traceHash[2][6]={}, runStalls[2]={}, runComplete[2]={};
-    const U scriptFlags[5]={1,0,1,1,0}, scriptOpts[5]={0,1,0,1,0};
-    for(U run=0;run<2;++run) {
-        p={}; p.hash=2166136261u;
-        ai2Probe={}; ai2Probe.planner=&p;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask) && Ai2DirectSitesState(true),
-              "determinism cycle: generation activates and installs all 19 direct-call gates");
-        Check(ReadState(state,snapshot) && snapshot.ai_async2_words[1]==0 && snapshot.ai_async2_words[2]==0 &&
-              snapshot.ai_async2_words[94]==0 && snapshot.ai_async2_words[95]==0,
-              "determinism cycle: owner and schedule counters reset at activation");
-        for(U t=0;t<5;++t) {
-            p.delayMs=run ? 35u : 0u;
-            m={}; m.planner=&p; m.begin=GetTickCount64();
-            Check(boundary(model,&p,scriptFlags[t],&Ai2MidTick,&m,scriptOpts[t])==1,"determinism cycle: scripted tick");
-            traceCalls[run][t]=m.thinksAtMid;
-            traceHash[run][t]=m.hashAtMid;
-            if(!run) Sleep(30);
-        }
-        m={}; m.planner=&p; m.begin=GetTickCount64();
-        Check(boundary(model,nullptr,0,&Ai2MidTick,&m,0)==1,"determinism cycle: final join tick");
-        traceCalls[run][5]=m.thinksAtMid;
-        traceHash[run][5]=m.hashAtMid;
-        Check(stop(nullptr)==0 && Ai2DirectSitesState(false) &&
-              *Ai2DestroyCell()==destroyOriginal && *Ai2OwnerCell()==ownerOriginal && *Ai2ObserverCell()==observerOriginal,
-              "determinism cycle: stop restores all 19 direct sites and all pinned vtable slots");
-        Check(ReadState(state,snapshot),"determinism cycle: telemetry readable after stop");
-        runStalls[run]=snapshot.ai_async2_route_words[11];
-        runComplete[run]=snapshot.ai_async2_route_words[9];
-    }
-    Check(runComplete[0]==5 && runStalls[0]==0 && runStalls[1]==5,
-          "determinism cycle: fast run completed all 5 batches in-window; slow run stalled at all 5 tick-start seams");
-    Check(traceCalls[0][5]==7 && memcmp(traceCalls[0],traceCalls[1],sizeof(traceCalls[0]))==0 &&
-          memcmp(traceHash[0],traceHash[1],sizeof(traceHash[0]))==0,
-          "determinism cycle: per-tick think counts and stateful hashes are byte-identical regardless of worker delay");
-    return failures ? 1 : 0;
-}
-
-// ---- KNTWR_AI_ASYNC2 deferred schedule (--ai-deferred) -------------------------------------------------------------------
-// A synthetic planner (P+9C/A0 node list, P+B0/B4 second array, P+B8 round-robin counter, P->vt+8->+64->+80 full-walk
-// gate) whose node bodies record their order. 0x7CD010 / 0x7CCF80 are redirected in the owned image to recorders;
-// decomposable nodes carry 0x7D7BF0 in their think slot (redirected to a trap: the driver must never call it), whole
-// nodes a recording think. Every tick's callback appends a tick marker after the start seam joined the slice, so the
-// log is the exact interleaving of slices and ticks. The scenario runs under four perturbations (workers 1/8, sleeps in
-// the worker's node bodies, sleeps on the tick thread) and must produce the identical log and counters each time.
-struct DfChild { U vtable, id, pad[10], f30, pad2[3], f40, marshal; };
-struct DfNode { U vtable, id, current, pad[15], childCount, children, pendingCount, pending[4], childArray[4]; };
-static_assert(offsetof(DfChild,f30)==0x30 && offsetof(DfChild,f40)==0x40 && offsetof(DfNode,childCount)==0x48 &&
-              offsetof(DfNode,children)==0x4C, "synthetic planner node layouts");
-static char dfLog[4096];
-static size_t dfLen;
-static volatile LONG dfCalls, dfOverlaps, dfThinkBodyCalls, dfPlannerCalls;
-static U dfChildSleepMs, dfMidSleepMs, dfWorkerThread, dfDestroyThread;
-static void DfNote(const char* format,U value) {
-    if(dfLen<sizeof(dfLog)) dfLen+=static_cast<size_t>(_snprintf_s(dfLog+dfLen,sizeof(dfLog)-dfLen,_TRUNCATE,format,value));
-    InterlockedIncrement(&dfCalls);
-}
-static void __fastcall DfPassA(DfNode* n,void*) { dfWorkerThread=GetCurrentThreadId(); DfNote(" A%u",n->id); }
-static void __fastcall DfPassB(DfNode* n,void*) { DfNote(" B%u",n->id); }
-static void __fastcall DfGenerate(DfNode* n,void*) {
-    DfNote(" G%u",n->id);
-    for(U i=0;i<n->pendingCount;++i) n->childArray[i]=n->pending[i];
-    n->childCount=n->pendingCount; n->children=A(n->childArray);
-}
-static U __fastcall DfCurrent(DfNode* n,void*) { return n->current; }
-static void __fastcall DfWhole(DfNode* n,void*) { DfNote(" W%u",n->id); if(dfChildSleepMs) Sleep(dfChildSleepMs); }
-static void __fastcall DfChildThink(DfChild* c,void*) {
-    DfNote(" C%u",c->id);
-    if(dfChildSleepMs) Sleep(dfChildSleepMs);
-    if(c->marshal) CallDestroySlot(); // worker-side delegate destruction inside a slice: marshalled to the next seam
-}
-static void* __fastcall DfDestroy(void* self,void*,U) { dfDestroyThread=GetCurrentThreadId(); DfNote(" D",0); return self; }
-static void __fastcall DfThinkBody(void*,void*) { InterlockedIncrement(&dfThinkBodyCalls); }
-static void __fastcall DfPlannerBody(void*,void*,U) { InterlockedIncrement(&dfPlannerCalls); }
-static U dfDecomposableVt[11], dfWholeVt[11], dfChildVt[11], dfPlannerVt[4], dfGateA[32], dfGateB[40];
-static DfNode dfNodes[5]; // N0..N3 (array 1), M0 (array 2, id 10)
-static DfChild dfChildren[5]; // 11, 12 (flags zero), 13 of N1; 21, 22 of M0
-static U dfArray1[4], dfArray2[1], dfPlanner[0x40];
-static void DfBuild() {
-    dfDecomposableVt[0]=A(reinterpret_cast<const void*>(&DfGenerate)); dfDecomposableVt[4]=0x7D7BF0+delta;
-    dfDecomposableVt[8]=A(reinterpret_cast<const void*>(&DfCurrent));
-    dfWholeVt[4]=A(reinterpret_cast<const void*>(&DfWhole)); dfWholeVt[8]=A(reinterpret_cast<const void*>(&DfCurrent));
-    dfChildVt[10]=A(reinterpret_cast<const void*>(&DfChildThink));
-    const U childIds[5]={11,12,13,21,22};
-    for(U i=0;i<5;++i) { dfChildren[i]={}; dfChildren[i].vtable=A(dfChildVt); dfChildren[i].id=childIds[i]; dfChildren[i].f30=i==1 ? 0 : 1; }
-    const U nodeIds[5]={0,1,2,3,10};
-    for(U i=0;i<5;++i) { dfNodes[i]={}; dfNodes[i].vtable=A(i==3 ? dfWholeVt : dfDecomposableVt); dfNodes[i].id=nodeIds[i]; }
-    dfNodes[0].current=1;
-    dfNodes[1].pendingCount=3; for(U i=0;i<3;++i) dfNodes[1].pending[i]=A(&dfChildren[i]);
-    dfNodes[4].pendingCount=2; dfNodes[4].pending[0]=A(&dfChildren[3]); dfNodes[4].pending[1]=A(&dfChildren[4]);
-    for(U i=0;i<4;++i) dfArray1[i]=A(&dfNodes[i]);
-    dfArray2[0]=A(&dfNodes[4]);
-    memset(dfPlanner,0,sizeof(dfPlanner)); memset(dfGateA,0,sizeof(dfGateA)); memset(dfGateB,0,sizeof(dfGateB));
-    dfPlannerVt[2]=A(dfGateA); dfGateA[0x64/4]=A(dfGateB); dfGateB[0x80/4]=0; // full walk enabled
-    dfPlanner[0]=A(dfPlannerVt);
-    dfPlanner[0x9C/4]=4; dfPlanner[0xA0/4]=A(dfArray1); dfPlanner[0xB0/4]=1; dfPlanner[0xB4/4]=A(dfArray2); dfPlanner[0xB8/4]=0;
-    dfLen=0; dfLog[0]=0; dfCalls=dfOverlaps=0;
-}
-// Tick-thread callback (after site 34): the marker, an optional sleep that must not overlap any node body, and the
-// scheduled mutations of the live planner state between slices.
-static void __stdcall DfMid(void* raw) {
-    const U tick=*static_cast<U*>(raw);
-    const LONG before=dfCalls;
-    DfNote(" T%u",tick);
-    if(dfMidSleepMs) Sleep(dfMidSleepMs);
-    if(tick==3) { dfNodes[4].childArray[0]=A(&dfChildren[4]); dfNodes[4].childCount=1; } // M0 loses child 21
-    if(tick==5) { dfArray1[2]=A(&dfNodes[3]); dfPlanner[0x9C/4]=3; }                     // N2 leaves the node list
-    if(tick==7) dfChildren[4].marshal=1;
-    if(tick==8) dfChildren[4].marshal=0;
-    if(dfCalls!=before+1) InterlockedIncrement(&dfOverlaps);
-}
-static const char kDfExpected[]=
-    " T1 A0 A1 A2 A3 B0 B1 B2 B3 G1 B1 C11 T2 C13 G10 B10 T3 C22 T4 A0 A1 A2 A3 B0 B1 B2 B3 C11 C13 T5 W3"
-    " T6 A0 A1 A3 B0 B1 B3 W3 C22 T7 A0 A1 A3 B0 B1 B3 C22 D T8 A0 A1 A3 B0 B1 B3 C11 C13 T9"
-    " T10 A0 A1 A3 B0 B1 B3 W3 C22 T11";
-// Deferred-row words that are functions of the schedule only (everything except the timing words).
-static const U kDfDeterministic[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,21,24,25,26,27,28,29,30,31,39,40,41,42,43,
-                                   44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59};
-static int AiDeferredFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
-    auto boundary=reinterpret_cast<kntwr_ai_async2_boundary_fn>(GetProcAddress(runtimeModule,"kntwr_ai_async2_boundary"));
-    auto siteCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
-    Check(boundary!=nullptr && siteCallee!=nullptr,"ai_deferred lifecycle exports present");
-    if(!boundary || !siteCallee) return 1;
-    root[0x2829c]=1; Put(model,0xB0,A(armyManager));
-    config.workers=0; config.main_thread_id=GetCurrentThreadId();
-    const U deferred=1u|(2u<<KNTWR_AI_DEFERRED_BUDGET_SHIFT);
-    config.enabled_mask=KNTWR_AI_ASYNC; config.ai_deferred=deferred;
-    Check(start(&config)==1,"ai_deferred without ai_async2 is refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2|KNTWR_AI_CTRL; Check(start(&config)==1,"ai_deferred with ai_ctrl is refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2|KNTWR_AI_CENSUS; Check(start(&config)==1,"ai_deferred with ai_census is refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2;
-    config.ai_deferred=2u<<KNTWR_AI_DEFERRED_BUDGET_SHIFT; Check(start(&config)==1,"K = 0 is refused");
-    config.ai_deferred=(KNTWR_AI_DEFERRED_MAX_K+1)|(2u<<KNTWR_AI_DEFERRED_BUDGET_SHIFT); Check(start(&config)==1,"K above the maximum is refused");
-    config.ai_deferred=1u; Check(start(&config)==1,"budget 0 is refused");
-    config.ai_deferred=deferred|0x1000000u; Check(start(&config)==1,"unknown ai_deferred bits are refused");
-    const U destroyOriginal=*Ai2DestroyCell();
-    U tickIndex=0, gapMs=0;
-    auto tick=[&](U* planner,U flag,U options) {
-        if(gapMs) Sleep(gapMs); // a long inter-tick window: slices finish before the seam instead of stalling it
-        ++tickIndex;
-        return boundary(model,planner,flag,&DfMid,&tickIndex,options);
-    };
-    kntwr_status reference={};
-    char referenceLog[sizeof(dfLog)]={};
-    // workers, sleep in the worker's node bodies, sleep on the tick thread, sleep between ticks
-    struct Run { U workers, childSleepMs, midSleepMs, gapMs; };
-    const Run runs[5]={{1,0,0,0},{8,0,0,0},{1,15,0,0},{8,0,15,0},{8,0,0,20}};
-    for(U r=0;r<5;++r) {
-        config.workers=runs[r].workers; config.ai_deferred=deferred;
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"ai_deferred generation activates");
-        if(r==0) {
-            // Probes go in only after the first activation validated and copied the clone sources.
-            Check(RedirectImage(0x7CD010,reinterpret_cast<const void*>(&DfPassA)) &&
-                  RedirectImage(0x7CCF80,reinterpret_cast<const void*>(&DfPassB)) &&
-                  RedirectImage(0x7D7BF0,reinterpret_cast<const void*>(&DfThinkBody)) &&
-                  RedirectImage(0x7D99F0,reinterpret_cast<const void*>(&DfPlannerBody)) &&
-                  RedirectImage(0x69D750,reinterpret_cast<const void*>(&DfDestroy)),
-                  "install node-body, think-body trap, planner trap and destructor probes");
-            Check(InRuntime(siteCallee(34)) && InRuntime(*Ai2DestroyCell()),"site 34 and the delegate destructor slot are gated");
-        }
-        DfBuild(); tickIndex=0;
-        dfChildSleepMs=runs[r].childSleepMs; dfMidSleepMs=runs[r].midSleepMs; gapMs=runs[r].gapMs;
-        const U owner=GetCurrentThreadId();
-        U* p=dfPlanner;
-        Check(tick(p,0,0)==1,"tick 1: site 34 admits; the think is deferred");
-        tick(p,1,0);  // busy refusal; the refused full-walk flag is owed
-        tick(p,0,0);  // busy refusal; M0 loses child 21 between slices
-        tick(p,0,0);  // think 1 consumed late (3 ticks); think 2 admitted with the owed full walk
-        tick(p,0,0);  // busy refusal; N2 leaves the node list between slices
-        tick(p,0,0);  // think 2 consumed late (2 ticks); think 3 admitted, finishes in one slice
-        tick(p,0,0);  // think 3 consumed on time; think 4 marshals the destructor from its slice
-        tick(p,0,0);  // the seam served the marshal; think 4 consumed on time; think 5 blocks on the budget
-        tick(nullptr,0,0); // planner not presented: think 5 is abandoned before the slice
-        tick(p,0,1);  // think 6 admitted, the second same-tick admission is a busy refusal
-        tick(nullptr,0,0); // think 6 consumed on time
-        Check(stop(nullptr)==0,"ai_deferred generation stops");
-        Check(*Ai2DestroyCell()==destroyOriginal && ReadOnly(Ai2DestroyCell()),"stop restores the gated destructor slot");
-        kntwr_status snapshot={};
-        Check(ReadState(state,snapshot),"ai_deferred telemetry readable after stop");
-        Check(dfLen<sizeof(dfLog) && !strcmp(dfLog,kDfExpected),"node order and slice/tick interleaving match the driver contract");
-        if(strcmp(dfLog,kDfExpected)) fprintf(stderr,"run %u log:%s\n",r,dfLog);
-        Check(dfOverlaps==0,"no node body ran while a tick was in progress");
-        Check(dfThinkBodyCalls==0 && dfPlannerCalls==0,"the driver never entered 0x7D7BF0 or the whole planner 0x7D99F0");
-        Check(dfWorkerThread && dfWorkerThread!=owner && dfDestroyThread==owner,"node bodies ran on the AI worker; the marshal was served by the tick");
-        const U* d=snapshot.ai_deferred_words;
-        Check(d[0]==1 && d[1]==1 && d[2]==2 && d[3]==6 && d[4]==4 && d[5]==0,"admitted 6, busy refusals 4, K=1, B=2");
-        Check(d[6]==5 && d[7]==3 && d[8]==2 && d[9]==1 && d[10]==0,"consumed 5 (3 on time, 2 late); one think abandoned unseen");
-        Check(d[11]==9 && d[12]==4 && d[13]==1 && d[14]==2 && d[15]==1 && d[16]==0,
-              "9 slices, 4 budget hits; one node skipped and two relocated on resume; one child skipped");
-        Check(d[17]+d[18]==9 && d[21]==1 && d[24]==1 && d[25]==0,"every slice joined at a seam; one seam marshal service; one carried flag");
-        Check(d[26]==20 && d[27]==22 && d[28]==12 && d[29]==2 && d[30]==10 && d[31]==3,"per-kind node calls");
-        Check(d[41]==3 && d[42]==3 && d[40]==11 && d[43]==0,"spanned max 3, slices max 3, last consumption at tick 11, nothing outstanding");
-        Check(d[44]==3 && d[45]==1 && d[46]==1 && d[52]==3 && d[53]==1 && d[54]==1,"histograms of ticks spanned and slices per think");
-        Check(snapshot.ai_async2_route_words[1]==3 && snapshot.ai_async2_words[1]==9 && snapshot.ai_async2_words[2]==9 &&
-              snapshot.ai_async2_words[6]==0,"route schedule 3; one dispatch and one completion per slice; no watchdog");
-        printf("ai_deferred fixture run %u (workers=%u child_sleep=%u mid_sleep=%u gap=%u): slices=%u slice_max_us=%u "
-               "slice_sum_us=%u seam_waits=%u seam_complete=%u seam_wait_sum_us=%u unit_max_us=%u\n",r,runs[r].workers,
-               runs[r].childSleepMs,runs[r].midSleepMs,runs[r].gapMs,d[11],d[22],d[23],d[17],d[18],d[19],d[38]);
-        if(r==0) { reference=snapshot; memcpy(referenceLog,dfLog,sizeof(dfLog)); continue; }
-        bool same=!strcmp(referenceLog,dfLog);
-        for(U w:kDfDeterministic) same=same && reference.ai_deferred_words[w]==d[w];
-        Check(same,"identical log, consumption hash and schedule counters under scheduling perturbations and worker counts");
-    }
-    // K = 2, B = 1: a finished think is consumed only at the seam two ticks after its admission; the planner is busy in
-    // between. Stop with a think parked between slices (no native frame) completes and drops it.
-    {
-        static DfNode x={};
-        static U arrayX[1];
-        DfBuild(); x={}; x.vtable=A(dfWholeVt); x.id=9; arrayX[0]=A(&x);
-        dfPlanner[0x9C/4]=1; dfPlanner[0xA0/4]=A(arrayX); dfPlanner[0xB0/4]=1; dfPlanner[0xB4/4]=A(arrayX);
-        dfChildSleepMs=dfMidSleepMs=0; gapMs=0; tickIndex=0;
-        config.workers=1; config.ai_deferred=2u|(1u<<KNTWR_AI_DEFERRED_BUDGET_SHIFT);
-        Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"K=2 generation activates");
-        for(U t=0;t<4;++t) tick(dfPlanner,0,0);
-        Sleep(50);
-        const ULONGLONG stopBegin=GetTickCount64();
-        Check(stop(nullptr)==0 && GetTickCount64()-stopBegin<5000,"stop with a think parked between slices completes");
-        kntwr_status snapshot={};
-        Check(ReadState(state,snapshot),"K=2 telemetry readable");
-        const U* d=snapshot.ai_deferred_words;
-        Check(!strcmp(dfLog," T1 A9 B9 W9 T2 W9 T3 A9 B9 W9 T4 W9"),"K=2: two slices per think, consumption at the second seam");
-        if(strcmp(dfLog," T1 A9 B9 W9 T2 W9 T3 A9 B9 W9 T4 W9")) fprintf(stderr,"K=2 log:%s\n",dfLog);
-        Check(d[1]==2 && d[2]==1 && d[3]==2 && d[4]==2 && d[6]==1 && d[7]==1 && d[8]==0 && d[11]==4 && d[12]==2 &&
-              d[45]==1 && d[53]==1 && d[40]==3,"K=2: admitted 2, busy 2, one on-time consumption spanning 2 ticks after 2 slices");
-    }
-    return failures ? 1 : 0;
-}
-
-// --grid-probation: the real runtime's vectored handler traps, logs and resumes accesses to a synthetic
-// PAGE_NOACCESS range armed through the same handler path the owner window uses for the native cell heads.
-typedef U (__stdcall *kntwr_grid_probation_probe_fn)(void* base,U bytes);
-static __declspec(noinline) U ProbationRead(const volatile U* p) { return *p; }
-static __declspec(noinline) void ProbationWrite(volatile U* p,U value) { *p=value; }
-// Distinct instruction (different displacement) so the foreign-thread trap forms its own {EIP, caller} row.
-static __declspec(noinline) U ProbationReadNext(const volatile U* p) { return p[1]; }
-static DWORD WINAPI ProbationReader(void* raw) { return ProbationReadNext(static_cast<const volatile U*>(raw)); }
-static volatile LONG probationSpinStop;
-static DWORD WINAPI ProbationSpinReader(void* raw) { // keeps faulting while the main thread toggles and retires
-    U sum=0;
-    while(!probationSpinStop) sum^=ProbationReadNext(static_cast<const volatile U*>(raw));
-    return sum&1;
-}
-static volatile LONG probationGate, probationReady;
-static DWORD WINAPI ProbationGatedReader(void* raw) { // spin-gate: both threads' faults land before any restore
-    InterlockedIncrement(&probationReady);
-    while(!probationGate) YieldProcessor();
-    return ProbationReadNext(static_cast<const volatile U*>(raw));
 }
 static U PageProtection(const void* p) { MEMORY_BASIC_INFORMATION m={}; return VirtualQuery(p,&m,sizeof(m)) ? m.Protect : 0; }
-static int GridProbationFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
-    auto probe=reinterpret_cast<kntwr_grid_probation_probe_fn>(GetProcAddress(runtimeModule,"kntwr_grid_probation_probe"));
-    Check(probe!=nullptr,"grid probation probe export present");
-    if(!probe) return 1;
-    root[0x2829c]=1; BindLocoScene(true);
-    config.enabled_mask=KNTWR_LOCO; config.workers=2; config.main_thread_id=GetCurrentThreadId();
-    const U owned=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES;
-    config.loco_flags=owned|KNTWR_LOCO_GRID_PROBATION; Check(start(&config)==1,"probation without the owned grid is refused");
-    config.enabled_mask=KNTWR_LOCO|KNTWR_BALLISTICS; config.loco_flags=owned|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_PROBATION;
-    Check(start(&config)==1,"probation with the ballistics query cache is refused");
-    config.enabled_mask=KNTWR_BATCH64; config.loco_flags=KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_PROBATION;
-    Check(start(&config)==1,"probation without the loco feature is refused");
-    U* pages=static_cast<U*>(VirtualAlloc(nullptr,4*4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    Check(pages!=nullptr,"synthetic probation pages allocated");
-    if(!pages) return 1;
-    for(U i=0;i<4*1024;++i) pages[i]=0xC0DE0000u+i;
-    Check(probe(pages,4*4096)==0,"probe refused while no probation generation runs");
-    config.enabled_mask=KNTWR_LOCO; config.loco_flags=owned|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_PROBATION;
-    Check(start(&config)==0 && WaitActive(state,KNTWR_LOCO),"probation generation activates with owned grid");
-    kntwr_status snapshot={};
-    Check(ReadState(state,snapshot) && snapshot.grid_probation_words[0]==1 && snapshot.grid_probation_words[1]==1 &&
-          snapshot.grid_probation_words[2]==0 && snapshot.grid_probation_words[4]==0,
-          "detector starts enabled, idle and unarmed until the first owner window closes");
-    Check(probe(pages,4*4096)==1,"synthetic range armed through the probation handler");
-    Check(probe(pages,4*4096)==0,"a second synthetic arm is refused");
-    Check(PageProtection(pages)==PAGE_NOACCESS && PageProtection(pages+3*1024)==PAGE_NOACCESS,"armed pages are PAGE_NOACCESS");
-    // Main thread: one read (page 0) and one write (page 1), each trapped once, values intact, then resumed.
-    Check(ProbationRead(pages+7)==0xC0DE0007u,"trapped read resumes with the original value");
-    ProbationWrite(pages+1024+5,0x5EED0005u);
-    Check(pages[1024+5]==0x5EED0005u,"trapped write resumes and lands");
-    Check(ProbationRead(pages+9)==0xC0DE0009u,"a restored page no longer traps");
-    Check(PageProtection(pages)==PAGE_READWRITE && PageProtection(pages+1024)==PAGE_READWRITE &&
-          PageProtection(pages+2*1024)==PAGE_NOACCESS,"only the trapped pages were restored");
-    // A foreign thread (no runtime thread class) traps on page 2.
-    HANDLE reader=CreateThread(nullptr,0,ProbationReader,pages+2*1024+2,0,nullptr);
-    DWORD readerValue=0;
-    Check(reader && WaitForSingleObject(reader,5000)==WAIT_OBJECT_0 && GetExitCodeThread(reader,&readerValue) &&
-          readerValue==0xC0DE0803u,"foreign-thread trap resumes with the original value");
-    if(reader) CloseHandle(reader);
-    Check(probe(nullptr,0)==1,"synthetic range disarmed");
-    Check(PageProtection(pages+3*1024)==PAGE_READWRITE,"disarm restores the untouched page");
-    bool published=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(5))
-        if(ReadState(state,snapshot) && snapshot.grid_probation_words[6]==3 && snapshot.grid_probation_words[31]==1) { published=true; break; }
-    const U* w=snapshot.grid_probation_words;
-    Check(published && w[7]==3 && w[8]==0 && w[9]==1 && w[10]==0 && w[11]==0,"three cell traps (one write), no restore failure or foreign fault");
-    Check(w[4]==1 && w[5]==0 && w[14]==4 && w[15]==0 && w[3]==1 && w[30]==1,"one probe arm of four isolated pages; no owner window ran");
-    Check(w[25]==0 && w[26]==0 && w[27]==0 && w[28]==2 && w[29]==1,"thread classes: two main-thread traps, one foreign-thread trap");
-    Check(w[12]==3 && w[13]==0,"three distinct caller rows recorded, none dropped");
-    U rows=0, mainMask=0, otherMask=0, writes=0;
-    for(U i=0;i<KNTWR_GRID_PROBATION_CALLERS;++i) {
-        const U* row=w+KNTWR_GRID_PROBATION_HEADER_WORDS+8*i;
-        if(!row[4]) continue;
-        ++rows; writes+=row[5];
-        Check(row[0] && (row[2]&0xF)==3 && row[4]>=1 && (row[2]>>16)==0,"test-module EIP rows carry no clone id");
-        if((row[2]>>8)&(1u<<3)) ++mainMask;
-        if((row[2]>>8)&(1u<<4)) ++otherMask;
-        Check(!(row[6]&0x80000000u),"no routed tick was executing at the trap");
-    }
-    Check(rows==3 && mainMask==2 && otherMask==1 && writes==1,"rows attribute two main-thread and one foreign-thread instruction");
-    // Two threads fault the SAME armed page concurrently. A spin-gate releases both faulting instructions within
-    // nanoseconds, well before either vectored handler reaches VirtualProtect, so both threads genuinely trap;
-    // the second handler then sees the restore race (page already PAGE_READWRITE) and resumes. Re-arm per
-    // iteration (the page is open again after a restore) and require at least one double-trap iteration.
-    const U samePageTrapsBefore=3, kSamePageIterations=12;
-    U iter=0;
-    for(;iter<kSamePageIterations;++iter) {
-        Check(probe(pages,4*4096)==1,"synthetic range re-armed for the same-page race");
-        probationGate=0; probationReady=0;
-        HANDLE pair[2]={};
-        for(U t=0;t<2;++t) pair[t]=CreateThread(nullptr,0,ProbationGatedReader,pages+1024+9,0,nullptr);
-        DWORD pairValues[2]={};
-        // Both readers must be parked at the gate before release, otherwise one thread's whole trap/restore
-        // cycle can complete before the other's first instruction and the page is already open.
-        for(const ULONGLONG readyEnd=GetTickCount64()+2000;probationReady!=2 && GetTickCount64()<readyEnd;Sleep(0)) {}
-        Check(probationReady==2,"same-page readers reached the gate");
-        probationGate=1;
-        Check(pair[0] && pair[1] && WaitForMultipleObjects(2,pair,TRUE,5000)==WAIT_OBJECT_0 &&
-              GetExitCodeThread(pair[0],&pairValues[0]) && GetExitCodeThread(pair[1],&pairValues[1]) &&
-              pairValues[0]==0xC0DE040Au && pairValues[1]==0xC0DE040Au,"same-page faults on two threads both resume");
-        if(pair[0]) CloseHandle(pair[0]);
-        if(pair[1]) CloseHandle(pair[1]);
-        if(iter+1<kSamePageIterations) Check(probe(nullptr,0)==1,"same-page iteration disarmed");
-    }
-    published=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(5))
-        if(ReadState(state,snapshot) && snapshot.grid_probation_words[30]==1+iter &&
-           snapshot.grid_probation_words[31]==iter) { published=true; break; }
-    w=snapshot.grid_probation_words;
-    const U trapsAfterSamePage=w[6];
-    Check(published && trapsAfterSamePage>samePageTrapsBefore+iter && trapsAfterSamePage<=samePageTrapsBefore+2*iter,
-          "gated iterations each trapped once or twice, at least one double (both handlers raced the restore)");
-    Check(w[12]==3 && w[29]==trapsAfterSamePage-2 && w[10]==0 && w[11]==0,
-          "same-page traps merged into the existing row; no restore failure or foreign fault");
-    // Retirement with a fault stream in flight: the spin reader keeps trapping page 2 while the main thread
-    // re-arms it behind the handler and then retires the whole span; every raised trap must stay resumable.
-    probationSpinStop=0;
-    HANDLE spinner=CreateThread(nullptr,0,ProbationSpinReader,pages+2*1024+2,0,nullptr);
-    Check(spinner!=nullptr,"pending-fault reader started");
-    const ULONGLONG toggleEnd=GetTickCount64()+60;
-    while(GetTickCount64()<toggleEnd) {
-        DWORD old=0;
-        VirtualProtect(pages+2*1024,4096,PAGE_NOACCESS,&old);
-        VirtualProtect(pages+2*1024,4096,PAGE_READWRITE,&old);
-    }
-    Check(probe(nullptr,0)==1,"span retired while faults were in flight");
-    probationSpinStop=1;
-    Check(spinner && WaitForSingleObject(spinner,5000)==WAIT_OBJECT_0,"pending-fault reader survived retirement");
-    if(spinner) CloseHandle(spinner);
-    published=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(5))
-        if(ReadState(state,snapshot) && snapshot.grid_probation_words[31]==iter+1) { published=true; break; }
-    w=snapshot.grid_probation_words;
-    Check(published && w[6]>=trapsAfterSamePage && w[10]==0 && w[11]==0,
-          "retirement under a pending fault stream: no restore failure or foreign fault");
-    // Allocation reuse: the same address range recommitted for a new owner is never claimed by the detector.
-    const U trapsBeforeReuse=w[6];
-    Check(VirtualFree(pages,0,MEM_RELEASE)!=0,"synthetic pages released before reuse");
-    pages=static_cast<U*>(VirtualAlloc(pages,4*4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    Check(pages!=nullptr,"same-address range reallocated");
-    if(!pages) return 1;
-    for(U i=0;i<4*1024;++i) pages[i]=0xF00D0000u+i;
-    HANDLE reuser=CreateThread(nullptr,0,ProbationReader,pages+2*1024+2,0,nullptr);
-    DWORD reusedValue=0;
-    Check(reuser && WaitForSingleObject(reuser,5000)==WAIT_OBJECT_0 && GetExitCodeThread(reuser,&reusedValue) &&
-          reusedValue==0xF00D0803u,"reused allocation reads without interference");
-    if(reuser) CloseHandle(reuser);
-    Check(ProbationRead(pages+7)==0xF00D0007u,"reused allocation read on the main thread");
-    published=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(5))
-        if(ReadState(state,snapshot) && snapshot.grid_probation_words[6]==trapsBeforeReuse) { published=true; break; }
-    Check(published && snapshot.grid_probation_words[11]==0,"reused allocation produced no detector activity");
-    Check(stop(nullptr)==0,"probation generation stops");
-    Check(ReadState(state,snapshot) && snapshot.grid_probation_words[6]==trapsBeforeReuse && snapshot.grid_probation_words[2]==4,
-          "final detector totals are retained and the state is retired after stop");
-    Check(probe(pages,4096)==0,"probe refused after stop");
-    Check(VirtualFree(pages,0,MEM_RELEASE)!=0,"synthetic pages released");
-    printf("native host lifecycle (grid probation): checks=%u failures=%u\n",checks,failures);
-    return failures ? 1 : 0;
-}
-
 // Cavalry attack-intent entry hook (native flush 0x542AE0) beside the attack-row slot gate (0x1324080 slot 0). Each scenario runs in a
 // child process because a refused install or refused restoration leaves the runtime FAILED for the life of its process. Only the private
 // mapped image is observed or patched; the installed flush is never called (no valid receiver exists in this fixture).
@@ -4347,130 +2548,6 @@ static int CavalryEntryFixture(const char* mode,kntwr_start_fn start,kntwr_stop_
         Check(CavalryPatchBytes(kCavalryEntryVa,kCavalryEntryStock,sizeof(kCavalryEntryStock)),"restore the stock flush entry");
     }
     printf("native host lifecycle (cavalry entry %s): checks=%u failures=%u\n",mode+16,checks,failures);
-    return failures ? 1 : 0;
-}
-
-struct BrainHotSite {
-    U va, bit;
-    uint8_t stock[10];
-    U span;
-};
-static const BrainHotSite kBrainHotSites[] = {
-    {0x819770,KNTWR_BRAIN_HOT_FINALIZER,{0x83,0xec,0x34,0x53,0x8b,0xd9,0x56,0x57},6},
-    {0x585D10,KNTWR_BRAIN_HOT_DISPATCH,{0x56,0x57,0x8b,0xf9,0x8b,0xb7,0x64,0x02,0x00,0x00},10},
-    {0x66CE00,KNTWR_BRAIN_HOT_STEP,{0x83,0xec,0x40,0x57,0x8b,0xf9,0x6a,0x20},6},
-    {0x602E00,KNTWR_BRAIN_HOT_MODIFIER,{0x51,0x56,0x8b,0xf1,0x8b,0x46,0x04,0x8b},7},
-    {0x63C440,KNTWR_BRAIN_HOT_HELPER,{0x56,0x8b,0xf1,0x80,0xbe,0xec,0x00,0x00,0x00,0x01},10},
-    {0x64C5F0,KNTWR_BRAIN_HOT_TERRAIN,{0x83,0xec,0x0c,0x8b,0x54,0x24,0x10,0x53},7}
-};
-static bool BrainHotStock(const BrainHotSite& s) {
-    return !memcmp(At(s.va),s.stock,s.span<8 ? 8 : s.span);
-}
-static bool BrainHotHooked(const BrainHotSite& s) {
-    const uint8_t* p=reinterpret_cast<const uint8_t*>(At(s.va));
-    U relative=0; memcpy(&relative,p+1,sizeof(relative));
-    return p[0]==0xE9 && !memcmp(p+5,s.stock+5,3) && InRuntime(A(p)+5+relative) &&
-           (s.span<=8 || !memcmp(p+8,s.stock+8,s.span-8));
-}
-static bool BrainHotAllStock(U mask) {
-    for(const BrainHotSite& s:kBrainHotSites) if((s.bit&mask) && !BrainHotStock(s)) return false;
-    return true;
-}
-static bool BrainHotAllHooked(U mask) {
-    for(const BrainHotSite& s:kBrainHotSites) if((s.bit&mask) && !BrainHotHooked(s)) return false;
-    return true;
-}
-static int BrainHotFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
-    const bool lifecycle=!strcmp(mode,"--brain-hot-lifecycle"), foreign=!strcmp(mode,"--brain-hot-foreign"),
-               lateConflict=!strcmp(mode,"--brain-hot-late-conflict"),
-               stopConflict=!strcmp(mode,"--brain-hot-stop-conflict");
-    if(!lifecycle && !foreign && !lateConflict && !stopConflict) { fprintf(stderr,"unknown child mode %s\n",mode); return 2; }
-    config.enabled_mask=KNTWR_BATCH64; config.main_thread_id=0; config.workers=0;
-    config.brain_flags=foreign ? KNTWR_BRAIN_HOT_FINALIZER|KNTWR_BRAIN_HOT_DISPATCH|KNTWR_BRAIN_HOT_STEP :
-                       stopConflict ? KNTWR_BRAIN_HOT_FINALIZER : KNTWR_BRAIN_HOT_MASK;
-    Put(model,0xB0,A(armyManager)); root[0x2829c]=1; Put(model,0,A(root));
-    Check(BrainHotAllStock(KNTWR_BRAIN_HOT_MASK),"brain-hot fixture starts with all six stock entries");
-    kntwr_status snapshot={};
-    if(lifecycle) {
-        for(unsigned cycle=0;cycle<8 && !failures;++cycle) {
-            const U requested=cycle<2 ? KNTWR_BRAIN_HOT_MASK : kBrainHotSites[cycle-2].bit;
-            config.brain_flags=requested;
-            config.enabled_mask=KNTWR_BATCH64 | (cycle==1 ? KNTWR_CAVALRY_ORBIT : 0u);
-            Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"brain-hot start activates without BRAIN/BRAIN2");
-            Check(BrainHotAllHooked(requested) && BrainHotAllStock(KNTWR_BRAIN_HOT_MASK&~requested),
-                  "only requested brain-hot entries point directly to resident native bodies");
-            if(cycle==1) Check(CavalryEntryHooked() && CavalryGatesPublished(),"brain-hot entries coexist with the requested cavalry entry and gates");
-            Check(ReadState(state,snapshot) && snapshot.brain_hot_words[kntwr_brain_hot::Version]==1 &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::Requested]==requested &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::Installed]==requested &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::Bound]==KNTWR_BRAIN_HOT_MASK &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::BindFailMask]==0 &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::InstallFailMask]==0 &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::BoundImage]==A(image),
-                  "brain-hot status publishes requested, bound, installed and immutable image");
-            Check(stop(nullptr)==0,"brain-hot stop restores all entries");
-            Check(BrainHotAllStock(KNTWR_BRAIN_HOT_MASK),"brain-hot stop restores every stock span bit-exactly");
-            if(cycle==1) Check(CavalryEntryStockBytes() && CavalryGatesWithdrawn(0),"combined stop independently restores cavalry hooks");
-            Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::Installed]==0 &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::RestoreOkMask]==KNTWR_BRAIN_HOT_MASK &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::RestoreFailMask]==0 &&
-                  snapshot.brain_hot_words[kntwr_brain_hot::RestoreAttempts]==cycle+1,
-                  "brain-hot final status retains exact restoration diagnostics");
-        }
-    } else if(foreign) {
-        const BrainHotSite& failed=kBrainHotSites[1];
-        Check(RedirectImage(failed.va,reinterpret_cast<const void*>(&ForeignWorker)),"foreign dispatch entry patch installed");
-        uint8_t foreignBytes[10]; memcpy(foreignBytes,At(failed.va),sizeof(foreignBytes));
-        Check(start(&config)==0,"brain-hot start accepted for asynchronous foreign-entry refusal");
-        Check(CavalryWaitFailed(state,snapshot) && snapshot.error==kSlotConflict,"foreign dispatch entry fails activation closed");
-        Check(BrainHotStock(kBrainHotSites[0]) && BrainHotStock(kBrainHotSites[2]),
-              "full prevalidation leaves finalizer and step untouched when dispatch is foreign");
-        Check(!memcmp(At(failed.va),foreignBytes,sizeof(foreignBytes)),"foreign dispatch bytes remain untouched");
-        Check(snapshot.brain_hot_words[kntwr_brain_hot::Installed]==0 &&
-              snapshot.brain_hot_words[kntwr_brain_hot::InstallFailMask]==KNTWR_BRAIN_HOT_DISPATCH &&
-              snapshot.brain_hot_words[kntwr_brain_hot::InstallFailVa]==A(At(failed.va)) &&
-              snapshot.brain_hot_words[kntwr_brain_hot::RollbackRestoredMask]==0 &&
-              snapshot.brain_hot_words[kntwr_brain_hot::RollbackFailedMask]==0,
-              "startup prevalidation status identifies the foreign entry before any publication");
-        Check(start(&config)!=0,"failed brain-hot activation prevents immediate restart");
-        Check(stop(nullptr)==0,"stop after refused brain-hot startup is clean");
-        Check(CavalryPatchBytes(failed.va,failed.stock,failed.span),"restore foreign dispatch fixture");
-    } else if(lateConflict) {
-        constexpr U guardVa=0xE5F760;
-        uint8_t guardStock[8]; memcpy(guardStock,At(guardVa),sizeof(guardStock));
-        Check(RedirectImage(guardVa,reinterpret_cast<const void*>(&ForeignWorker)),
-              "foreign always-on picker entry forces a late startup refusal");
-        uint8_t foreignBytes[8]; memcpy(foreignBytes,At(guardVa),sizeof(foreignBytes));
-        Check(start(&config)==0,"brain-hot startup accepted before later picker conflict");
-        Check(CavalryWaitFailed(state,snapshot) && snapshot.error==kSlotConflict,
-              "later startup hook refusal is visible");
-        Check(snapshot.brain_hot_words[kntwr_brain_hot::InstallAttempts]==1 &&
-              snapshot.brain_hot_words[kntwr_brain_hot::Installed]==0 &&
-              snapshot.brain_hot_words[kntwr_brain_hot::RestoreOkMask]==KNTWR_BRAIN_HOT_MASK &&
-              BrainHotAllStock(KNTWR_BRAIN_HOT_MASK),
-              "late startup failure rolls every installed brain-hot entry back through production teardown");
-        Check(!memcmp(At(guardVa),foreignBytes,sizeof(foreignBytes)),
-              "late startup rollback does not overwrite the foreign picker");
-        Check(stop(nullptr)==0,"late startup rollback leaves no owned hook outstanding");
-        Check(CavalryPatchBytes(guardVa,guardStock,sizeof(guardStock)),"restore late-conflict picker fixture");
-    } else {
-        const BrainHotSite& failed=kBrainHotSites[0];
-        Check(start(&config)==0 && WaitActive(state,KNTWR_BATCH64),"brain-hot finalizer active for stop conflict");
-        Check(BrainHotHooked(failed) && RedirectImage(failed.va,reinterpret_cast<const void*>(&ForeignWorker)),
-              "foreign patch replaces live finalizer hook");
-        uint8_t foreignBytes[10]; memcpy(foreignBytes,At(failed.va),sizeof(foreignBytes));
-        Check(stop(nullptr)!=0,"foreign live finalizer patch refuses stop restoration");
-        Check(!memcmp(At(failed.va),foreignBytes,sizeof(foreignBytes)),"stop never overwrites foreign finalizer patch");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-              snapshot.brain_hot_words[kntwr_brain_hot::Installed]==KNTWR_BRAIN_HOT_FINALIZER &&
-              snapshot.brain_hot_words[kntwr_brain_hot::RestoreFailMask]==KNTWR_BRAIN_HOT_FINALIZER &&
-              snapshot.brain_hot_words[kntwr_brain_hot::RestoreFailVa]==A(At(failed.va)),
-              "restore refusal retains installed binding and exact failure diagnostics");
-        Check(start(&config)!=0,"foreign restore refusal prevents unsafe reuse");
-        Check(CavalryPatchBytes(failed.va,failed.stock,8),"restore foreign finalizer fixture");
-    }
-    printf("native host lifecycle (brain hot %s): checks=%u failures=%u\n",mode+12,checks,failures);
     return failures ? 1 : 0;
 }
 
@@ -4749,6 +2826,172 @@ static bool SyncDrainInFlight(kntwr_stop_fn stop,volatile kntwr_status* state,ui
     return entered && draining && !syncGuardErrors && resumed && (nextModel || (stopping && ending.result==0));
 }
 
+struct EffectStopCase {
+    U* vtable;
+    HANDLE entered, stopping;
+    volatile kntwr_status* state;
+    kntwr_status& snapshot;
+    StopCall call;
+    U alloc, free, calls;
+    bool parked;
+};
+static DWORD WINAPI StopOnEffect(void* value) {
+    auto& test=*static_cast<EffectStopCase*>(value);
+    if(WaitForSingleObject(test.entered,5000)!=WAIT_OBJECT_0) return 1;
+    return ConcurrentStop(&test.call);
+}
+static void __fastcall EffectStopListener(EffectStopCase* test,void*,U,U) {
+    ++test->calls;
+    const ULONGLONG begin=GetTickCount64();
+    auto& s=test->snapshot;
+    Check(SetEvent(test->entered) && WaitFor(test->state,s,[](const kntwr_status& row) {
+        return row.effect_compact_words[12] || row.phase==KNTWR_FAILED || row.phase==KNTWR_STOPPED;
+    }) && s.effect_compact_words[12] && s.effect_compact_words[1] && s.effect_erase_words[1] &&
+        !s.error && WaitForSingleObject(test->stopping,0)==WAIT_TIMEOUT &&
+        *At(0x13ede3c)==test->alloc && *At(0x13ede40)==test->free,
+        "Stop observes the in-flight listener without detaching its gates or changing provider slots");
+    if(test->parked)
+        Check(WaitForSingleObject(test->stopping,18000)==WAIT_OBJECT_0 && GetTickCount64()-begin>=15000,
+              "parked listener outlives the real stop budget, not just the first busy probe");
+}
+static void CallEffectListener(EffectStopCase* receiver) {
+    U* site=At(0x11b1f50);
+    __asm {
+        lea esi,receiver
+        call dword ptr [site]
+    }
+}
+static int EffectStopFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    root[0x2829c]=1;
+    config.enabled_mask=KNTWR_EFFECT_ERASE|KNTWR_EFFECT_COMPACT;
+    U vtable[4]={0,0,0,A(reinterpret_cast<void*>(&EffectStopListener))};
+    const U alloc=*At(0x13ede3c),free=*At(0x13ede40);
+    const U stockListener=*At(0x11b1f50),stockErase=*At(0x124b241);
+    static kntwr_status s;
+    for(bool parked:{false,true}) {
+        Check(start(&config)==0 && WaitActive(state,config.enabled_mask) && ReadState(state,s) &&
+              !s.effect_compact_words[12] && !s.effect_erase_words[7],
+              "start or restart with fresh effect admission and counters");
+        if(failures) return 1;
+        const U listener=*At(0x11b1f50),erase=*At(0x124b241);
+        EffectStopCase test{vtable,CreateEventW(nullptr,TRUE,FALSE,nullptr),nullptr,state,s,
+                            {stop,UINT32_MAX},*At(0x13ede3c),*At(0x13ede40),0,parked};
+        // Bound the mapped call at the first byte of its native continuation.
+        const uint8_t ret=0xc3,resume=*reinterpret_cast<uint8_t*>(At(0x11b1f59));
+        Check(test.entered && listener!=stockListener && erase!=stockErase &&
+              test.alloc==alloc && test.free==free && CavalryPatchBytes(0x11b1f59,&ret,1),
+              "arm the mapped listener without changing native provider slots");
+        if(failures) return 1;
+        test.stopping=CreateThread(nullptr,0,StopOnEffect,&test,0,nullptr);
+        if(!test.stopping) return 1;
+        CallEffectListener(&test);
+        if(WaitForSingleObject(test.stopping,18000)!=WAIT_OBJECT_0) ExitProcess(1);
+        CloseHandle(test.stopping); CloseHandle(test.entered);
+        Check(CavalryPatchBytes(0x11b1f59,&resume,1) && test.calls==1 && ReadState(state,s) &&
+              s.effect_compact_words[12],"one listener dispatch and final busy-stop accounting");
+        if(parked) {
+            Check(test.call.result==8 && s.phase==KNTWR_FAILED && s.error==8 && s.error_detail==ERROR_BUSY &&
+                  s.active_mask==config.enabled_mask && s.effect_compact_words[1] && s.effect_erase_words[1] &&
+                  *At(0x11b1f50)==listener && *At(0x124b241)==erase &&
+                  *At(0x13ede3c)==test.alloc && *At(0x13ede40)==test.free && start(&config)==1,
+                  "timeout retains both effect gates with providers untouched and refuses restart");
+        } else {
+            Check(!test.call.result && s.phase==KNTWR_STOPPED && !s.error && !s.active_mask &&
+                  !s.effect_compact_words[1] && !s.effect_erase_words[1] &&
+                  *At(0x11b1f50)==stockListener && *At(0x124b241)==stockErase &&
+                  *At(0x13ede3c)==alloc && *At(0x13ede40)==free,
+                  "returning listener drains, restores both effect gates and preserves providers");
+        }
+        if(failures) return 1;
+    }
+    return 0;
+}
+
+static int FrameCandidatesFixture(U conflict,kntwr_start_fn start,kntwr_stop_fn stop,
+                                  volatile kntwr_status* state,kntwr_config config) {
+    constexpr U effects=KNTWR_EFFECT_ERASE|KNTWR_EFFECT_COMPACT, all=KNTWR_ACTOR_FRAME|effects|KNTWR_FAR_CULL;
+    struct Site { U bit,va,len; uint8_t stock[10]; };
+    Site sites[]={{KNTWR_EFFECT_ERASE,0x124B241,6,{}},{KNTWR_EFFECT_ERASE,0x11F4420,5,{}},
+                  {effects,0x124B200,8,{}},{KNTWR_EFFECT_COMPACT,0x11B1F50,5,{}},
+                  {KNTWR_ACTOR_FRAME,0x78BF70,8,{}},{KNTWR_ACTOR_FRAME,0x1340F60,4,{}},
+                  {KNTWR_ACTOR_FRAME,0x1340F88,4,{}},{KNTWR_FAR_CULL,0x789C25,10,{}},
+                  {KNTWR_FAR_CULL,0x78B900,8,{}},{KNTWR_FAR_CULL,0x73A970,5,{}}};
+    for(auto& site:sites) memcpy(site.stock,At(site.va),site.len);
+    auto checkSites=[&](U mask) {
+        for(const auto& site:sites)
+            Check((memcmp(site.stock,At(site.va),site.len)!=0)==bool(mask&site.bit),
+                  "every selected frame site is owned and all other sites stay stock");
+    };
+    static kntwr_status s;
+    root[0x2829c]=1;
+    config.enabled_mask=KNTWR_ACTOR_FRAME;
+    Check(start(&config)==1,"actor dispatch needs the main thread");
+    config.main_thread_id=GetCurrentThreadId();
+    config.enabled_mask=effects;
+    Check(SetEnvironmentVariableW(L"KNTWR_EFFECT_ELIGIBILITY_TRACE",L"1") && start(&config)==1 &&
+          SetEnvironmentVariableW(L"KNTWR_EFFECT_ELIGIBILITY_TRACE",L"0"),"passive observation excludes active compaction");
+    checkSites(0);
+    if(conflict) {
+        auto& site=sites[conflict-1];
+        if(site.bit==KNTWR_FAR_CULL) {
+            // Build the resident clone from intact bytes before contesting the stock gate.
+            config.enabled_mask=KNTWR_BATCH64;
+            Check(start(&config)==0 && WaitActive(state) && stop(nullptr)==0,"prime stock batch clone");
+        }
+        site.stock[0]^=1;
+        config.enabled_mask=all;
+        const bool actor=site.bit==KNTWR_ACTOR_FRAME;
+        Check(CavalryPatchBytes(site.va,site.stock,1) && start(&config)==0 && CavalryWaitFailed(state,s) &&
+              s.error==kSlotConflict && !s.active_mask && s.error_detail &&
+              (site.bit==KNTWR_FAR_CULL ? s.far_cull_words[11]==site.va && s.error_detail==site.va :
+               actor ? s.actor_frame_words[7]==s.error_detail && s.error_detail==(site.va==0x78BF70 ? 0x78BF43 : site.va)
+                     : s.effect_erase_words[7]==s.error_detail && s.effect_compact_words[14]==s.error_detail) &&
+              !s.actor_frame_words[1] && !s.effect_erase_words[1] && !s.effect_compact_words[1] && !s.far_cull_words[1],
+              "foreign frame owner refuses the whole install and publishes rollback");
+        Check(stop(nullptr)==0,"join refused frame install");
+        checkSites(0);
+        site.stock[0]^=1;
+        Check(CavalryPatchBytes(site.va,site.stock,1),"restore contested frame site");
+        return failures ? 1 : 0;
+    }
+    auto checkRows=[&](U mask,bool live) {
+        const U actor=!!(mask&KNTWR_ACTOR_FRAME),effect=!!(mask&KNTWR_EFFECT_ERASE);
+        const U actorRow[KNTWR_ACTOR_FRAME_WORDS]={2*actor,live ? 3*actor : 0};
+        const U effectRow[KNTWR_EFFECT_ERASE_WORDS]={effect,live ? effect : 0};
+        const U compact=!!(mask&KNTWR_EFFECT_COMPACT);
+        const U compactRow[KNTWR_EFFECT_COMPACT_WORDS]={compact,live ? compact : 0};
+        const U cull=!!(mask&KNTWR_FAR_CULL);
+        const U cullRow[KNTWR_FAR_CULL_WORDS]={cull,live ? cull : 0};
+        Check(!memcmp(s.far_cull_words,cullRow,sizeof cullRow),"far cull owns only this start's gates and counters");
+        Check(!memcmp(s.actor_frame_words,actorRow,sizeof actorRow) &&
+              !memcmp(s.effect_erase_words,effectRow,sizeof effectRow) &&
+              !memcmp(s.effect_compact_words,compactRow,sizeof compactRow),"idle frame counters and ownership follow this start only");
+        checkSites(live ? mask : 0);
+    };
+    const U masks[]={KNTWR_EFFECT_ERASE,KNTWR_EFFECT_COMPACT,effects,KNTWR_ACTOR_FRAME,KNTWR_FAR_CULL,
+                     all|KNTWR_BATCH64,KNTWR_BATCH64,KNTWR_PROFILE,all,all|KNTWR_AI_ASYNC};
+    for(U mask:masks) {
+        const bool large=(mask&KNTWR_AI_ASYNC)!=0;
+        if(large) {
+            *At(0x14A418C)=0;
+            config.gameplay_flags=KNTWR_LARGE_BATTLE;
+            Check(BootstrapLargeRender()==0,"bootstrap large renderer before publishing the battle");
+        }
+        config.enabled_mask=mask;
+        const U phase=large ? KNTWR_WAITING_BATTLE : KNTWR_ACTIVE;
+        Check(start(&config)==0 && WaitFor(state,s,[&](const kntwr_status& row) {
+            PumpActivation(row);
+            return row.phase==phase || row.phase==KNTWR_FAILED;
+        }) && s.phase==phase && s.requested_mask==mask && s.active_mask==(large ? 0 : mask),
+              "frame ownership follows normal, mixed, profile and large starts");
+        checkRows(mask,true);
+        Check(stop(nullptr)==0 && ReadState(state,s) && s.phase==KNTWR_STOPPED,"stop frame candidates");
+        checkRows(mask,false);
+        if(failures) break;
+    }
+    return failures ? 1 : 0;
+}
+
 static int RenderHookFixture(U feature,bool rollback,kntwr_start_fn start,kntwr_stop_fn stop,
                               volatile kntwr_status* state,kntwr_config config) {
     auto* snapshot=static_cast<kntwr_status*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(kntwr_status)));
@@ -4947,55 +3190,6 @@ static int SyncNativeFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     Check(start(&config)==0 && SyncWaitActive(state,config.enabled_mask,replacement),"restart for foreign-model native fallback");
     memcpy(foreign,replacement,sizeof(foreign));
     Check(SyncDrainInFlight(stop,state,foreign),"foreign-model native fallback also drains before stop");
-    config.enabled_mask|=KNTWR_AI_ASYNC2;
-    root[0x2829c]=1;
-    Check(start(&config)==0 && SyncWaitActive(state,config.enabled_mask,replacement,0,true) &&
-          activationBoundaries==capturesBefore,
-          "native TASK route captures AI_ASYNC2 and collision activation without an exported boundary");
-    auto ai2Boundary=reinterpret_cast<kntwr_ai_async2_boundary_fn>(GetProcAddress(runtimeModule,"kntwr_ai_async2_boundary"));
-    Check(ai2Boundary && RedirectImage(0x7D99F0,reinterpret_cast<const void*>(&Ai2FakeThink)),
-          "install the existing planner standin after clone validation");
-    Ai2Planner planner={};
-    planner.entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    planner.release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    const bool producerReady=ai2Boundary && planner.entered && planner.release;
-    Check(producerReady,"create deterministic native-consumer AI rendezvous");
-    if(producerReady) {
-        // The exported boundary only produces the pending batch; consumers
-        // execute the real sync CALL or complete native TASK body.
-        for(U taskRoute=0;taskRoute<2;++taskRoute) {
-            ResetEvent(planner.entered); ResetEvent(planner.release);
-            root[0x2829c]=static_cast<uint8_t>(taskRoute);
-            Check(ai2Boundary(replacement,&planner,1,nullptr,nullptr,0)==1 &&
-                  WaitForSingleObject(planner.entered,3000)==WAIT_OBJECT_0 && planner.calls==taskRoute,
-                  "producer publishes a genuinely in-flight inter-tick planner batch");
-            U ticksBefore=0;
-            const bool sampled=WaitFor(state,snapshot,[&](const kntwr_status& s){
-                return s.ai_async2_route_words[3]>=taskRoute+1;
-            });
-            if(sampled) ticksBefore=snapshot.ai_async2_route_words[2];
-            uint8_t out[3]={0xCC,0xCC,0xCC};
-            replacement[0x60]=0;
-            SyncTickCall consumer={replacement,out,{0,0},0,taskRoute!=0};
-            HANDLE thread=CreateThread(nullptr,0,&SyncTickThread,&consumer,0,nullptr);
-            const bool joined=thread && sampled && WaitFor(state,snapshot,[&](const kntwr_status& s){
-                return s.ai_async2_route_words[2]>ticksBefore && s.ai_async2_route_words[8]>taskRoute;
-            });
-            Check(joined && WaitForSingleObject(thread,80)==WAIT_TIMEOUT &&
-                  planner.calls==taskRoute && !replacement[0x60],
-                  "observed native sync/task tick-start join precedes its real tick body");
-            SetEvent(planner.release);
-            const bool completed=thread && WaitForSingleObject(thread,5000)==WAIT_OBJECT_0;
-            Check(completed && planner.calls==taskRoute+1 && replacement[0x60]==1 && !memcmp(out,nativeOut,3),
-                  "planner completion releases each native consumer with unchanged tick results");
-            if(thread && !completed) ExitProcess(1);
-            if(thread) CloseHandle(thread);
-        }
-    }
-    if(planner.release) SetEvent(planner.release);
-    Check(stop(nullptr)==0,"native AI_ASYNC2 consumer generation joins before planner teardown");
-    if(planner.entered) CloseHandle(planner.entered);
-    if(planner.release) CloseHandle(planner.release);
     root[0x2829c]=0;
     Check(start(&config)==0,"start a generation whose collision capture is still pending");
     bool capturePending=false;
@@ -5019,1348 +3213,6 @@ static int SyncNativeFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     printf("native host lifecycle (sync native): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
-
-// Adversarial scheduling inside a REAL native tick, not a claim about stock
-// phase order: the private output page pauses the native output-store instruction
-// while its real TickGate owner/epoch is still live. All formation calls below
-// enter the unmodified 539C90 wrapper and publish a nonempty native entry vector.
-struct BattleTransitionScene {
-    alignas(16) unsigned char formation[0x2800]{}, unit[0x1000]{}, men[2][0x700]{};
-    U vtable[64]{}, members[2]{}, entries[6]{}, slots[6]{}, slotRecords[18]{}, cache[2]{};
-    void Prepare() {
-        vtable[0xF4/4]=static_cast<U>(reinterpret_cast<uintptr_t>(At(0x64FA80)));
-        vtable[0xA8/4]=static_cast<U>(reinterpret_cast<uintptr_t>(At(0x461180)));
-        for(U i=0;i<2;++i) {
-            *reinterpret_cast<U*>(men[i])=reinterpret_cast<U>(vtable);
-            *reinterpret_cast<float*>(men[i]+0x48)=static_cast<float>(i*20);
-            members[i]=reinterpret_cast<U>(men[i]);
-            *reinterpret_cast<float*>(slotRecords+i*9+1)=static_cast<float>((1-i)*20);
-        }
-        *reinterpret_cast<U*>(formation+4)=reinterpret_cast<U>(root);
-        *reinterpret_cast<U*>(formation+0x14)=2;
-        *reinterpret_cast<U*>(formation+0x1C)=reinterpret_cast<U>(members);
-        *reinterpret_cast<U*>(formation+0x510)=reinterpret_cast<U>(unit);
-        *reinterpret_cast<U*>(formation+0x51C)=2;
-        *reinterpret_cast<U*>(formation+0x524)=reinterpret_cast<U>(entries);
-        cache[1]=reinterpret_cast<U>(formation);
-        slots[1]=slots[2]=2; slots[3]=reinterpret_cast<U>(slotRecords);
-        ResetEntries();
-    }
-    void ResetEntries() {
-        *reinterpret_cast<U*>(formation+0x18)=2;
-        *reinterpret_cast<U*>(formation+0x520)=0;
-        memset(entries,0xCD,sizeof(entries));
-    }
-    void Assign() {
-        using CacheAssign=void (__thiscall*)(void*,U,U,U);
-        reinterpret_cast<CacheAssign>(At(0x539C90))(cache,reinterpret_cast<U>(slots),1,
-                                                 reinterpret_cast<U>(formation+0x518));
-    }
-    bool Published() const {
-        return *reinterpret_cast<const U*>(formation+0x520)==2 &&
-            entries[0]==members[1] && entries[3]==members[0] &&
-            entries[1]==reinterpret_cast<U>(slotRecords) &&
-            entries[4]==reinterpret_cast<U>(slotRecords+9) && !entries[2] && !entries[5];
-    }
-};
-// Hold a genuine capture wait across the fixture's actual native invocation.
-// Earlier census captures are released individually; the first ACTIVE read is
-// made before the monitor can return from the final capture and sample counters.
-struct BattleActivationRendezvous {
-    volatile kntwr_status* state;
-    U* taskSlot;
-    U originalTask;
-    volatile LONG armed, held, errors;
-    HANDLE parked, release;
-};
-static BattleActivationRendezvous battleActivationRendezvous;
-static VOID WINAPI BattleActivationSleep(DWORD milliseconds) {
-    Sleep(milliseconds);
-    auto& rendezvous=battleActivationRendezvous;
-    if(milliseconds!=1 || !InterlockedCompareExchange(&rendezvous.armed,0,0)) return;
-    kntwr_status snapshot{};
-    if(!ReadState(rendezvous.state,snapshot) || GetCurrentThreadId()!=snapshot.monitor_thread ||
-       snapshot.phase!=KNTWR_ACTIVATING || *rendezvous.taskSlot==rendezvous.originalTask) return;
-    InterlockedExchange(&rendezvous.held,1);
-    SetEvent(rendezvous.parked);
-    if(WaitForSingleObject(rendezvous.release,5000)!=WAIT_OBJECT_0)
-        InterlockedIncrement(&rendezvous.errors);
-    InterlockedExchange(&rendezvous.held,0);
-}
-struct BattleStopRendezvous {
-    volatile kntwr_status* state;
-    U monitor;
-    volatile LONG stage, entrant, parked, errors;
-    HANDLE closed, startEntrant, parkedEntrant, releaseMonitor, releaseEntrant;
-    unsigned char* output;
-};
-static BattleStopRendezvous battleStopRendezvous;
-static ULONGLONG WINAPI BattleStopClock() {
-    const ULONGLONG result=GetTickCount64(); // preserve the real clock and API result
-    auto& rendezvous=battleStopRendezvous;
-    if(GetCurrentThreadId()==rendezvous.monitor && InterlockedCompareExchange(&rendezvous.stage,0,0)==1) {
-        kntwr_status snapshot{};
-        if(ReadState(rendezvous.state,snapshot) && snapshot.phase==KNTWR_RESTORING &&
-           InterlockedCompareExchange(&rendezvous.stage,2,1)==1) {
-            SetEvent(rendezvous.closed);
-            if(WaitForSingleObject(rendezvous.releaseMonitor,5000)!=WAIT_OBJECT_0)
-                InterlockedIncrement(&rendezvous.errors);
-        }
-    }
-    return result;
-}
-static VOID WINAPI BattleStopSleep(DWORD milliseconds) {
-    Sleep(milliseconds); // do not fabricate a sleep, wait result or completion
-    auto& rendezvous=battleStopRendezvous;
-    if(GetCurrentThreadId()==static_cast<U>(InterlockedCompareExchange(&rendezvous.entrant,0,0)) &&
-       InterlockedCompareExchange(&rendezvous.stage,0,0)==2 &&
-       InterlockedCompareExchange(&rendezvous.parked,1,0)==0) {
-        SetEvent(rendezvous.parkedEntrant);
-        if(WaitForSingleObject(rendezvous.releaseEntrant,5000)!=WAIT_OBJECT_0)
-            InterlockedIncrement(&rendezvous.errors);
-    }
-}
-static DWORD WINAPI BattleNextNativeTick(void*) {
-    auto& rendezvous=battleStopRendezvous;
-    InterlockedExchange(&rendezvous.entrant,GetCurrentThreadId());
-    if(WaitForSingleObject(rendezvous.startEntrant,5000)!=WAIT_OBJECT_0) {
-        InterlockedIncrement(&rendezvous.errors); return 0;
-    }
-    U frame[2]{};
-    SyncNativeCall(model,rendezvous.output,frame);
-    return 0;
-}
-struct BattleTransitionFault {
-    BattleTransitionScene* scene;
-    volatile kntwr_status* state;
-    unsigned char* output;
-    const unsigned char* stockCache;
-    HANDLE stopEntered;
-    bool duringStop;
-    U faults, published, restoring, errors;
-};
-static BattleTransitionFault* battleTransitionFault;
-static LONG CALLBACK BattleTransitionException(EXCEPTION_POINTERS* exception) {
-    auto* fault=battleTransitionFault;
-    if(!fault || exception->ExceptionRecord->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION ||
-       exception->ExceptionRecord->NumberParameters<2 ||
-       exception->ExceptionRecord->ExceptionInformation[0]!=1) return EXCEPTION_CONTINUE_SEARCH;
-    const uintptr_t address=exception->ExceptionRecord->ExceptionInformation[1];
-    auto& rendezvous=battleStopRendezvous;
-    const bool ownerOutput=address>=reinterpret_cast<uintptr_t>(fault->output) &&
-        address<reinterpret_cast<uintptr_t>(fault->output)+3;
-    const bool entrantOutput=rendezvous.output && address>=reinterpret_cast<uintptr_t>(rendezvous.output) &&
-        address<reinterpret_cast<uintptr_t>(rendezvous.output)+3;
-    if(!ownerOutput && !entrantOutput) return EXCEPTION_CONTINUE_SEARCH;
-    DWORD previous=0;
-    if(!VirtualProtect(ownerOutput ? fault->output : rendezvous.output,4096,PAGE_READWRITE,&previous))
-        return EXCEPTION_CONTINUE_SEARCH;
-    // Workload census may need an earlier real tick. Only the invocation that
-    // actually arms the selected assignment route carries this ownership proof.
-    if(!memcmp(At(0x539CA5),fault->stockCache,8)) return EXCEPTION_CONTINUE_EXECUTION;
-    ++fault->faults;
-    if(fault->duringStop && ownerOutput) {
-        SetEvent(fault->stopEntered);
-        const ULONGLONG deadline=GetTickCount64()+3000;
-        kntwr_status snapshot{};
-        do {
-            if(ReadState(fault->state,snapshot) && snapshot.phase==KNTWR_RESTORING) {
-                ++fault->restoring; break;
-            }
-            Sleep(1);
-        } while(GetTickCount64()<deadline);
-        if(!fault->restoring) ++fault->errors;
-        if(WaitForSingleObject(rendezvous.closed,3000)!=WAIT_OBJECT_0) ++fault->errors;
-        SetEvent(rendezvous.startEntrant);
-        if(WaitForSingleObject(rendezvous.parkedEntrant,3000)!=WAIT_OBJECT_0) ++fault->errors;
-    }
-    fault->scene->Assign();
-    if(fault->scene->Published()) ++fault->published;
-    else ++fault->errors;
-    if(fault->duringStop && ownerOutput) SetEvent(rendezvous.releaseMonitor);
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-struct BattleTransitionStop {
-    kntwr_stop_fn stop;
-    HANDLE entered;
-    U result;
-};
-static DWORD WINAPI BattleTransitionStopThread(void* argument) {
-    auto* call=static_cast<BattleTransitionStop*>(argument);
-    if(WaitForSingleObject(call->entered,5000)==WAIT_OBJECT_0) call->result=call->stop(nullptr);
-    else call->result=UINT32_MAX;
-    return 0;
-}
-static bool BattleTransitionReleased(const kntwr_status& snapshot) {
-    return !snapshot.storage_bytes && snapshot.memory_words[KNTWR_MEM_CLONE_BYTES] &&
-        snapshot.retained_bytes==snapshot.memory_words[KNTWR_MEM_CLONE_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_POOL_STACK_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_OTHER_BYTES];
-}
-static int BattleOwnedTransitionFixture(U mode,kntwr_start_fn start,kntwr_stop_fn stop,
-                                       volatile kntwr_status* state,kntwr_config config) {
-    const bool activation=mode==0, conflict=mode==2;
-    const U capturesBefore=activationBoundaries;
-    const unsigned char nativeCall[]={0xE8,0x0E,0x4A,0xF8,0xFF,0x66,0x8B,0x08};
-    Check(!memcmp(At(0x5F952D),nativeCall,sizeof(nativeCall)),
-          "owned transition enters the authenticated native synchronous tick CALL");
-    unsigned char continuation[5]{}, resume[5]={0xE9};
-    memcpy(continuation,At(0x5F9545),sizeof(continuation));
-    const U resumeTarget=reinterpret_cast<U>(&SyncNativeResume);
-    const U resumeSite=reinterpret_cast<U>(At(0x5F9545));
-    *reinterpret_cast<U*>(resume+1)=resumeTarget-resumeSite-5;
-    Check(CavalryPatchBytes(0x5F9545,resume,sizeof(resume)),
-          "install private post-copy continuation, leaving the actual tick CALL unchanged");
-    syncNativeCallAddress=reinterpret_cast<U>(At(0x5F952D));
-    U* taskSlot=At(0x132E954);
-    const U originalTask=*taskSlot;
-    unsigned char ordinaryOriginal[8]{}, cacheOriginal[8]{}, ordinaryOwned[8]{}, cacheOwned[8]{};
-    memcpy(ordinaryOriginal,At(0x555CEB),8); memcpy(cacheOriginal,At(0x539CA5),8);
-    *reinterpret_cast<U*>(root+0x2829C)=0;
-    *reinterpret_cast<U*>(armyManager+0x14)=8;
-    *reinterpret_cast<U*>(model+0x140)=0;
-    *reinterpret_cast<U*>(model+0x58)=777;
-    BindLocoScene(true);
-    config.enabled_mask=KNTWR_LOCO;
-    config.main_thread_id=GetCurrentThreadId();
-    config.scheduling_flags=KNTWR_BATTLE_DOD;
-    config.loco_flags=0; config.workers=2;
-    BattleTransitionScene scene{}; scene.Prepare();
-    auto* output=static_cast<unsigned char*>(VirtualAlloc(nullptr,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    HANDLE stopEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    BattleTransitionFault fault{&scene,state,output,cacheOriginal,stopEntered,false,0,0,0,0};
-    battleTransitionFault=&fault;
-    void* handler=AddVectoredExceptionHandler(1,&BattleTransitionException);
-    Check(output && stopEntered && handler,"allocate bounded native-output rendezvous prerequisites");
-    if(!output || !stopEntered || !handler) {
-        battleTransitionFault=nullptr;
-        if(handler) RemoveVectoredExceptionHandler(handler);
-        if(output) VirtualFree(output,0,MEM_RELEASE);
-        if(stopEntered) CloseHandle(stopEntered);
-        CavalryPatchBytes(0x5F9545,continuation,sizeof(continuation));
-        return 1;
-    }
-    auto& activationRendezvous=battleActivationRendezvous;
-    U* activationSleepCell=nullptr;
-    U activationSleepOriginal=0;
-    bool activationSleepInstalled=false;
-    if(activation) {
-        activationRendezvous={};
-        activationRendezvous.state=state;
-        activationRendezvous.taskSlot=taskSlot;
-        activationRendezvous.originalTask=originalTask;
-        activationRendezvous.parked=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-        activationRendezvous.release=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-        activationSleepCell=ModuleImport(runtimeModule,"Sleep");
-        activationSleepOriginal=activationSleepCell ? *activationSleepCell : 0;
-        const bool prepared=activationRendezvous.parked && activationRendezvous.release && activationSleepCell;
-        activationSleepInstalled=prepared &&
-            Replace(activationSleepCell,A(reinterpret_cast<void*>(&BattleActivationSleep)));
-        Check(activationSleepInstalled,"install real capture-wait scheduling before selected activation");
-        if(activationSleepInstalled) InterlockedExchange(&activationRendezvous.armed,1);
-    }
-    const auto retireActivationRendezvous=[&]() {
-        if(activationSleepInstalled)
-            Check(Replace(activationSleepCell,activationSleepOriginal),
-                  "restore the real capture-wait import after monitor drain");
-        if(activationRendezvous.parked) CloseHandle(activationRendezvous.parked);
-        if(activationRendezvous.release) CloseHandle(activationRendezvous.release);
-        activationRendezvous={};
-    };
-    const U worldIdentity=*reinterpret_cast<U*>(model);
-    Put(model,0,0); // prevent activation from outrunning the test-owned empty-birth observer
-    const U started=start(&config);
-    Check(started==0,"accept selected native transition activation");
-    // Every fresh selected generation needs the authoritative constructor-owned empty
-    // SYSTEM birth (installed 0x593DBC observer) before owned activation can bind.
-    const bool birthed=started==0 && ObserveOwnedEmptyBirth(state);
-    Put(model,0,worldIdentity);
-    Check(birthed,"selected owned transition observes its authoritative empty SYSTEM birth");
-    kntwr_status snapshot{};
-    unsigned char frame[0x100]{};
-    DWORD previous=0;
-    bool armed=false, active=false;
-    if(activation) {
-        const ULONGLONG deadline=GetTickCount64()+5000;
-        bool pending=false, observedActive=false;
-        while(activationSleepInstalled && GetTickCount64()<deadline &&
-              WaitForSingleObject(activationRendezvous.parked,3000)==WAIT_OBJECT_0) {
-            pending=true;
-            armed=VirtualProtect(output,4096,PAGE_NOACCESS,&previous)!=0;
-            if(armed) SyncNativeCall(model,output,frame);
-            const bool readable=ReadState(state,snapshot);
-            if(readable && snapshot.phase==KNTWR_ACTIVE) {
-                observedActive=true;
-                Check(activationRendezvous.held==1 && !activationRendezvous.errors &&
-                      !snapshot.error && snapshot.active_mask==KNTWR_LOCO &&
-                      snapshot.battle_words[0]==KNTWR_BATTLE_VERSION && snapshot.battle_words[21]==1 &&
-                      snapshot.battle_words[12] && snapshot.retained_bytes &&
-                      snapshot.memory_words[KNTWR_MEM_OTHER_BYTES],
-                      "first ACTIVE publication includes fresh owned proof before the monitor's first counter sample");
-                break;
-            }
-            SetEvent(activationRendezvous.release);
-            if(!armed || !readable || snapshot.phase==KNTWR_FAILED) break;
-        }
-        InterlockedExchange(&activationRendezvous.armed,0);
-        if(activationRendezvous.release) SetEvent(activationRendezvous.release);
-        Check(observedActive && !activationRendezvous.errors,
-              "bounded real capture waits reach the final activation publication");
-        Check(pending && armed,"arm private output stores in actual native activation invocations");
-        Check(armed && fault.faults==1 && fault.published==1 && !fault.errors &&
-              output[0]==1 && !output[1] && !output[2] && model[0x60]==1,
-              "first activation invocation keeps a real epoch through nonempty native formation publication");
-    }
-    active=SyncWaitActive(state,KNTWR_LOCO,model);
-    if(!active) {
-        const bool readable=ReadState(state,snapshot);
-        fprintf(stderr,"owned transition mode=%u readable=%u phase=%u error=%u detail=%08X mask=%08X receipt=%u/%u\n",
-                mode,readable?1u:0u,snapshot.phase,snapshot.error,snapshot.error_detail,
-                snapshot.active_mask,snapshot.battle_words[0],snapshot.battle_words[21]);
-    }
-    Check(active && activationBoundaries==capturesBefore,
-          "selected admission uses real native ticks, never an exported activation boundary");
-    if(active && conflict) {
-        armed=VirtualProtect(output,4096,PAGE_NOACCESS,&previous)!=0;
-        Check(armed,"arm an actual owned assignment before introducing a restoration conflict");
-        if(armed) SyncNativeCall(model,output,frame);
-        Check(fault.faults==1 && fault.published==1 && !fault.errors && scene.Published(),
-              "terminal conflict starts from a genuinely published nonempty owned assignment");
-    }
-    const U priorAssignments=activation || conflict ? 1u : 0u;
-    Check(active && WaitFor(state,snapshot,[&](const kntwr_status& value) {
-              return value.battle_words[0]==KNTWR_BATTLE_VERSION && value.battle_words[21]==1 &&
-                  value.battle_words[24]==priorAssignments && value.battle_words[25]==priorAssignments &&
-                  value.battle_words[26]==4*priorAssignments && value.battle_words[27]==2*priorAssignments;
-          }),"public receipt records actual native assignment, solver, aligned cost rows and entries");
-    if(!active) {
-        stop(nullptr);
-        if(activation) retireActivationRendezvous();
-        battleTransitionFault=nullptr;
-        RemoveVectoredExceptionHandler(handler);
-        CloseHandle(stopEntered); VirtualFree(output,0,MEM_RELEASE);
-        CavalryPatchBytes(0x5F9545,continuation,sizeof(continuation));
-        return 1;
-    }
-    memcpy(ordinaryOwned,At(0x555CEB),8);
-    memcpy(cacheOwned,At(0x539CA5),8);
-    const U ownedTask=*taskSlot;
-    if(conflict) {
-        const kntwr_status active=snapshot;
-        unsigned char foreign[8]{}; memcpy(foreign,ordinaryOwned,8); foreign[7]^=0x40;
-        Check(memcmp(ordinaryOwned,ordinaryOriginal,8)!=0 &&
-              CavalryPatchBytes(0x555CEB,foreign,8),
-              "introduce exactly one private owned assignment-patch ownership mismatch");
-        const U refused=stop(nullptr);
-        Check(refused==5 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-              snapshot.error==5 && snapshot.error_detail==KNTWR_BATTLE_DOD &&
-              snapshot.active_mask==active.active_mask && snapshot.storage_bytes==active.storage_bytes &&
-              snapshot.retained_bytes==active.retained_bytes && snapshot.battle_words[21]==1 &&
-              !memcmp(snapshot.battle_words,active.battle_words,sizeof(snapshot.battle_words)) &&
-              !memcmp(At(0x555CEB),foreign,8) && !memcmp(At(0x539CA5),cacheOwned,8) &&
-              *taskSlot==ownedTask && ReadOnly(taskSlot),
-              "one refused assignment restoration retains all selected storage, dependencies and owned proof");
-        Check(CavalryPatchBytes(0x555CEB,ordinaryOwned,8),
-              "repair only the fixture-owned mismatch without inventing a runtime recovery API");
-        Check(stop(nullptr)==5 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-              snapshot.active_mask==active.active_mask && snapshot.storage_bytes==active.storage_bytes &&
-              snapshot.retained_bytes==active.retained_bytes &&
-              !memcmp(snapshot.battle_words,active.battle_words,sizeof(snapshot.battle_words)),
-              "terminal failed public Stop does not implicitly retry module retirement after byte repair");
-        Check(start(&config)==1 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-              snapshot.active_mask==active.active_mask && snapshot.storage_bytes==active.storage_bytes &&
-              snapshot.retained_bytes==active.retained_bytes &&
-              !memcmp(snapshot.battle_words,active.battle_words,sizeof(snapshot.battle_words)),
-              "refused restart cannot reset a retained terminal generation's proof or storage");
-    } else if(!activation) {
-        scene.ResetEntries(); fault.duringStop=true;
-        auto& rendezvous=battleStopRendezvous;
-        rendezvous={}; rendezvous.state=state; rendezvous.monitor=snapshot.monitor_thread;
-        rendezvous.output=output+4096;
-        rendezvous.closed=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        rendezvous.startEntrant=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        rendezvous.parkedEntrant=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        rendezvous.releaseMonitor=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        rendezvous.releaseEntrant=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        U* clockCell=ModuleImport(runtimeModule,"GetTickCount64");
-        U* sleepCell=ModuleImport(runtimeModule,"Sleep");
-        const U clockOriginal=clockCell ? *clockCell : 0, sleepOriginal=sleepCell ? *sleepCell : 0;
-        const bool prepared=clockCell && sleepCell && rendezvous.closed && rendezvous.startEntrant &&
-            rendezvous.parkedEntrant && rendezvous.releaseMonitor && rendezvous.releaseEntrant &&
-            VirtualProtect(rendezvous.output,4096,PAGE_NOACCESS,&previous);
-        const bool clockInstalled=prepared && Replace(clockCell,A(reinterpret_cast<void*>(&BattleStopClock)));
-        const bool sleepInstalled=prepared && Replace(sleepCell,A(reinterpret_cast<void*>(&BattleStopSleep)));
-        Check(prepared && clockInstalled && sleepInstalled,
-              "prepare real clock/sleep import rendezvous for a native entrant after admission closes");
-        if(clockInstalled && sleepInstalled) InterlockedExchange(&rendezvous.stage,1);
-        HANDLE entrant=prepared && clockInstalled && sleepInstalled ?
-            CreateThread(nullptr,0,&BattleNextNativeTick,nullptr,0,nullptr) : nullptr;
-        Check(entrant!=nullptr,"create the next real native synchronous invocation");
-        BattleTransitionStop call{stop,stopEntered,UINT32_MAX};
-        HANDLE thread=CreateThread(nullptr,0,&BattleTransitionStopThread,&call,0,nullptr);
-        Check(thread!=nullptr,"create a bounded real public Stop contender");
-        armed=thread && entrant && clockInstalled && sleepInstalled &&
-            VirtualProtect(output,4096,PAGE_NOACCESS,&previous);
-        Check(armed,"arm a native output store while Stop contends with its actual tick owner");
-        if(armed) SyncNativeCall(model,output,frame);
-        else SetEvent(rendezvous.releaseMonitor);
-        SetEvent(stopEntered);
-        const bool drained=thread && WaitForSingleObject(thread,5000)==WAIT_OBJECT_0;
-        Check(drained,"public Stop drains the in-flight native output owner before fixture teardown");
-        if(thread && !drained) ExitProcess(1);
-        SetEvent(rendezvous.releaseMonitor); SetEvent(rendezvous.releaseEntrant);
-        SetEvent(rendezvous.startEntrant);
-        const bool entrantDrained=!entrant || WaitForSingleObject(entrant,5000)==WAIT_OBJECT_0;
-        Check(entrant && entrantDrained && rendezvous.parked==1 && !rendezvous.errors &&
-              rendezvous.output[0]==1 && !rendezvous.output[1] && !rendezvous.output[2],
-              "a genuine next native invocation parks outside admission and resumes as native-only after cleanup");
-        if(!entrantDrained) ExitProcess(1);
-        if(entrant) CloseHandle(entrant);
-        InterlockedExchange(&rendezvous.stage,0);
-        const bool clockRestored=!clockInstalled || Replace(clockCell,clockOriginal);
-        const bool sleepRestored=!sleepInstalled || Replace(sleepCell,sleepOriginal);
-        Check(clockRestored && sleepRestored,"restore real-call rendezvous imports after monitor and entrant drain");
-        if(rendezvous.closed) CloseHandle(rendezvous.closed);
-        if(rendezvous.startEntrant) CloseHandle(rendezvous.startEntrant);
-        if(rendezvous.parkedEntrant) CloseHandle(rendezvous.parkedEntrant);
-        if(rendezvous.releaseMonitor) CloseHandle(rendezvous.releaseMonitor);
-        if(rendezvous.releaseEntrant) CloseHandle(rendezvous.releaseEntrant);
-        rendezvous={};
-        if(thread) CloseHandle(thread);
-        if(!thread) stop(nullptr);
-        Check(call.result==0 && fault.faults==1 && fault.published==1 &&
-              fault.restoring==1 && !fault.errors && scene.Published() &&
-              output[0]==1 && !output[1] && !output[2],
-              "nonempty actual assignment survives Stop transition inside the still-live native epoch");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask &&
-              BattleTransitionReleased(snapshot) && *taskSlot==originalTask && ReadOnly(taskSlot) &&
-              !memcmp(At(0x555CEB),ordinaryOriginal,8) && !memcmp(At(0x539CA5),cacheOriginal,8) &&
-              snapshot.battle_words[21]==0 && snapshot.battle_words[24]==1 &&
-              snapshot.battle_words[25]==1 && snapshot.battle_words[26]==4 && snapshot.battle_words[27]==2,
-              "successful Stop restores both native routes and retires storage after the observed assignment");
-    } else {
-        Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
-              !snapshot.active_mask && BattleTransitionReleased(snapshot) && *taskSlot==originalTask &&
-              ReadOnly(taskSlot) && !memcmp(At(0x555CEB),ordinaryOriginal,8) &&
-              !memcmp(At(0x539CA5),cacheOriginal,8) && snapshot.battle_words[21]==0 &&
-              snapshot.battle_words[24]==1 && snapshot.battle_words[27]==2,
-              "first activation's genuine assignment survives ordinary final receipt publication and drained Stop");
-    }
-    if(activation) retireActivationRendezvous();
-    battleTransitionFault=nullptr;
-    RemoveVectoredExceptionHandler(handler);
-    CloseHandle(stopEntered); VirtualFree(output,0,MEM_RELEASE);
-    Check(CavalryPatchBytes(0x5F9545,continuation,sizeof(continuation)),
-          "restore the fixture-owned post-copy continuation after all native frames drained");
-    printf("native host lifecycle (owned %s): checks=%u failures=%u\n",
-           conflict ? "stop conflict" : activation ? "activation" : "stop transition",checks,failures);
-    return failures ? 1 : 0;
-}
-// Terminal children observe real refusal paths. Their IAT seams forward every
-// OS call; they never supply an owner, epoch, completion or successful restore.
-struct NativeViewAllocationProof {
-    NativeViewAllocationProof* next;
-    uint64_t bytes;
-};
-struct NativeViewProofView {
-    U system, model, outer, context;
-    uint64_t systemGeneration, generation;
-};
-struct NativeViewRecordProof {
-    NativeViewRecordProof *next, *parent, *gate, *contexts, *current;
-    NativeViewProofView view;
-    volatile LONG readers, references, state;
-    U writer, writerDepth;
-    LONG resumeState;
-    bool retiring, ended;
-};
-static_assert(sizeof(NativeViewAllocationProof)==16 && sizeof(NativeViewRecordProof)==88,
-              "native-view proof mirrors the pinned Win32 allocation and record layouts");
-struct BattleNativeViewProof {
-    NativeViewAllocationProof* blocks[2];
-    NativeViewRecordProof *system, *observation;
-    HANDLE heaps[2];
-    DWORD flags[2];
-    SIZE_T requested[2];
-    U count;
-    bool overflow, valid;
-    uint64_t systemGeneration, observationGeneration, bytes;
-};
-using NativeViewHeapAlloc=LPVOID (WINAPI*)(HANDLE,DWORD,SIZE_T);
-static NativeViewHeapAlloc nativeViewHeapAllocOriginal;
-static BattleNativeViewProof* nativeViewBirthCapture;
-static DWORD nativeViewBirthThread;
-static LPVOID WINAPI CaptureNativeViewHeapAlloc(HANDLE heap,DWORD flags,SIZE_T bytes) {
-    LPVOID result=nativeViewHeapAllocOriginal(heap,flags,bytes);
-    auto* proof=nativeViewBirthCapture;
-    if(proof && GetCurrentThreadId()==nativeViewBirthThread) {
-        const U index=proof->count++;
-        if(index<2) {
-            proof->blocks[index]=static_cast<NativeViewAllocationProof*>(result);
-            proof->heaps[index]=heap; proof->flags[index]=flags; proof->requested[index]=bytes;
-        } else proof->overflow=true;
-    }
-    return result;
-}
-static LONG NativeViewLoad(const volatile LONG& value) {
-    return InterlockedCompareExchange(const_cast<volatile LONG*>(&value),0,0);
-}
-static bool NativeViewProofLive(const BattleNativeViewProof& proof) {
-    if(!proof.valid || proof.count!=2 || proof.overflow || !proof.system || !proof.observation) return false;
-    const HANDLE heap=GetProcessHeap();
-    SIZE_T sizes[2]{};
-    for(U i=0;i<2;++i) {
-        if(!proof.blocks[i] || proof.heaps[i]!=heap || proof.flags[i]!=HEAP_ZERO_MEMORY ||
-           proof.requested[i]!=sizeof(NativeViewAllocationProof)+sizeof(NativeViewRecordProof) ||
-           !HeapValidate(heap,0,proof.blocks[i])) return false;
-        sizes[i]=HeapSize(heap,0,proof.blocks[i]);
-        if(sizes[i]==static_cast<SIZE_T>(-1) || proof.blocks[i]->bytes!=sizes[i]) return false;
-    }
-    const auto* systemBlock=proof.blocks[0]; const auto* observationBlock=proof.blocks[1];
-    const auto* system=proof.system; const auto* observation=proof.observation;
-    return proof.bytes==static_cast<uint64_t>(sizes[0])+sizes[1] &&
-        systemBlock->next==nullptr && observationBlock->next==systemBlock &&
-        system==reinterpret_cast<const NativeViewRecordProof*>(systemBlock+1) &&
-        observation==reinterpret_cast<const NativeViewRecordProof*>(observationBlock+1) &&
-        system->next==nullptr && !system->parent && system->gate==system &&
-        system->contexts==observation && system->current==observation &&
-        system->view.system==A(root) && system->view.model==A(model) &&
-        !system->view.outer && !system->view.context &&
-        system->view.systemGeneration==proof.systemGeneration && !system->view.generation &&
-        !NativeViewLoad(system->readers) && !NativeViewLoad(system->references) &&
-        NativeViewLoad(system->state)==2 && !system->writer && !system->writerDepth &&
-        !system->resumeState && !system->retiring && !system->ended &&
-        !observation->next && observation->parent==system && observation->gate==observation &&
-        !observation->contexts && !observation->current &&
-        observation->view.system==A(root) && observation->view.model==A(model) &&
-        !observation->view.outer && !observation->view.context &&
-        observation->view.systemGeneration==proof.systemGeneration &&
-        observation->view.generation==proof.observationGeneration &&
-        proof.observationGeneration>proof.systemGeneration &&
-        !NativeViewLoad(observation->readers) && !NativeViewLoad(observation->references) &&
-        NativeViewLoad(observation->state)==2 && !observation->writer && !observation->writerDepth &&
-        !observation->resumeState && !observation->retiring && !observation->ended;
-}
-static bool SealNativeViewProof(BattleNativeViewProof& proof) {
-    if(proof.count!=2 || proof.overflow || !proof.blocks[0] || !proof.blocks[1]) return false;
-    proof.system=reinterpret_cast<NativeViewRecordProof*>(proof.blocks[0]+1);
-    proof.observation=reinterpret_cast<NativeViewRecordProof*>(proof.blocks[1]+1);
-    const SIZE_T systemBytes=HeapSize(GetProcessHeap(),0,proof.blocks[0]);
-    const SIZE_T observationBytes=HeapSize(GetProcessHeap(),0,proof.blocks[1]);
-    if(systemBytes==static_cast<SIZE_T>(-1) || observationBytes==static_cast<SIZE_T>(-1)) return false;
-    proof.systemGeneration=proof.system->view.systemGeneration;
-    proof.observationGeneration=proof.observation->view.generation;
-    proof.bytes=static_cast<uint64_t>(systemBytes)+observationBytes;
-    proof.valid=true;
-    if(!NativeViewProofLive(proof)) proof.valid=false;
-    return proof.valid;
-}
-struct BattleTerminalRendezvous {
-    volatile kntwr_status* state;
-    U monitor, generation, mode, taskOriginal, taskForeign, raiseOriginal;
-    volatile LONG stage, injected, parked, entrant, errors, removalCalls, cleanupComplete;
-    uintptr_t removalCaller, ordinaryCaller;
-    HANDLE proof, startEntrant, parkedEntrant;
-    U* taskSlot;
-    unsigned char ordinaryOriginal[8], cacheOriginal[8], routeOwned[8], routeForeign[8];
-    unsigned char* output;
-    U savedRoute;
-    kntwr_status active;
-    BattleNativeViewProof nativeView;
-    bool releasedAtReturn;
-};
-static BattleTerminalRendezvous battleTerminal;
-static bool BattleOrdinaryRemoval(const BattleTerminalRendezvous& context,const kntwr_status& snapshot) {
-    const uint64_t clone=snapshot.memory_words[KNTWR_MEM_CLONE_BYTES];
-    return context.generation && snapshot.generation==context.generation &&
-        snapshot.monitor_thread==context.monitor && !snapshot.root && !snapshot.model && !snapshot.active_mask &&
-        NativeViewProofLive(context.nativeView) && context.nativeView.bytes<=UINT32_MAX &&
-        snapshot.storage_bytes==context.nativeView.bytes &&
-        snapshot.memory_words[KNTWR_MEM_OTHER_BYTES]==context.nativeView.bytes && clone &&
-        static_cast<uint64_t>(snapshot.retained_bytes)==clone+context.nativeView.bytes &&
-        !snapshot.memory_words[KNTWR_MEM_LOCO_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_COLLIDE_BYTES] &&
-        !snapshot.memory_words[KNTWR_MEM_POOL_STACK_BYTES] && !snapshot.battle_words[21] &&
-        *context.taskSlot==context.taskOriginal && ReadOnly(context.taskSlot) &&
-        !memcmp(At(0x555CEB),context.ordinaryOriginal,8) &&
-        !memcmp(At(0x539CA5),context.cacheOriginal,8) &&
-        !memcmp(At(0x57DF40),context.routeOwned,8);
-}
-static __declspec(noinline) ULONGLONG WINAPI BattleTerminalClock() {
-    const uintptr_t caller=reinterpret_cast<uintptr_t>(_ReturnAddress());
-    const ULONGLONG result=GetTickCount64();
-    auto& context=battleTerminal;
-    if(GetCurrentThreadId()!=context.monitor) return result;
-    kntwr_status snapshot{};
-    if(!ReadState(context.state,snapshot) || snapshot.phase!=KNTWR_RESTORING) return result;
-    if(context.mode==0 && InterlockedCompareExchange(&context.stage,2,1)==1) {
-        if(Replace(context.taskSlot,context.taskForeign)) InterlockedExchange(&context.injected,1);
-        else InterlockedIncrement(&context.errors);
-    } else if(context.mode==1 && !snapshot.root && !snapshot.model && !snapshot.active_mask) {
-        const LONG stage=InterlockedCompareExchange(&context.stage,0,0);
-        const bool released=BattleTransitionReleased(snapshot);
-        const bool ordinary=(stage==-1 || (stage==1 && !context.injected)) &&
-            BattleOrdinaryRemoval(context,snapshot);
-        if(stage==0 && released) {
-            // Learn the last real deadline during an actual terminal Stop.
-            context.removalCaller=caller;
-        } else if(stage==-1 && ordinary) {
-            // The first such caller during actual world loss is ordinary removal.
-            if(!context.ordinaryCaller) context.ordinaryCaller=caller;
-        } else if(stage==1 && !context.injected && ordinary && caller==context.ordinaryCaller) {
-            InterlockedIncrement(&context.removalCalls);
-            if(CavalryPatchBytes(0x57DF40,context.routeForeign,8))
-                InterlockedExchange(&context.injected,1);
-            else InterlockedIncrement(&context.errors);
-            SetEvent(context.startEntrant);
-            if(WaitForSingleObject(context.parkedEntrant,3000)!=WAIT_OBJECT_0)
-                InterlockedIncrement(&context.errors);
-        } else if(stage==1 && context.injected && released && caller==context.removalCaller) {
-            InterlockedIncrement(&context.removalCalls);
-            InterlockedExchange(&context.cleanupComplete,1);
-        }
-    }
-    return result;
-}
-static VOID WINAPI BattleTerminalSleep(DWORD milliseconds) {
-    Sleep(milliseconds);
-    auto& context=battleTerminal;
-    if(GetCurrentThreadId()==static_cast<U>(InterlockedCompareExchange(&context.entrant,0,0)) &&
-       InterlockedCompareExchange(&context.parked,1,0)==0)
-        SetEvent(context.parkedEntrant);
-}
-static DWORD WINAPI BattleTerminalNative(void*) {
-    auto& context=battleTerminal;
-    InterlockedExchange(&context.entrant,GetCurrentThreadId());
-    if(WaitForSingleObject(context.startEntrant,5000)!=WAIT_OBJECT_0) {
-        InterlockedIncrement(&context.errors); return 0;
-    }
-    using NativeTick=U (__fastcall*)(void*,void*,U,U);
-    U frame[2]{};
-    const U result=reinterpret_cast<NativeTick>(context.savedRoute)(model,nullptr,A(context.output),A(frame));
-    kntwr_status snapshot{};
-    context.releasedAtReturn=ReadState(context.state,snapshot) &&
-        InterlockedCompareExchange(&context.cleanupComplete,0,0)==1 &&
-        !snapshot.root && !snapshot.model && !snapshot.active_mask &&
-        BattleTransitionReleased(snapshot) && result==A(context.output) &&
-        context.output[0]==1 && !context.output[1] && !context.output[2];
-    return 0;
-}
-static VOID WINAPI BattleTerminalRaise(PEXCEPTION_RECORD record,PCONTEXT registers,DWORD flags) {
-    auto& context=battleTerminal;
-    kntwr_status snapshot{};
-    const bool readable=ReadState(context.state,snapshot);
-    // Admission is already disabled, but failed TASK restoration must leave the
-    // actual owned arena and its live dependencies allocated, not merely a receipt.
-    const bool observed=readable && snapshot.phase==KNTWR_FAILED &&
-        snapshot.error==6 && snapshot.error_detail==A(context.taskSlot) &&
-        snapshot.active_mask==0 &&
-        snapshot.storage_bytes==context.active.storage_bytes &&
-        snapshot.retained_bytes==context.active.retained_bytes &&
-        snapshot.memory_words[KNTWR_MEM_OTHER_BYTES]!=0 &&
-        snapshot.memory_words[KNTWR_MEM_OTHER_BYTES]==context.active.memory_words[KNTWR_MEM_OTHER_BYTES] &&
-        snapshot.memory_words[KNTWR_MEM_LOCO_BYTES]==context.active.memory_words[KNTWR_MEM_LOCO_BYTES] &&
-        snapshot.memory_words[KNTWR_MEM_POOL_STACK_BYTES]==context.active.memory_words[KNTWR_MEM_POOL_STACK_BYTES] &&
-        snapshot.battle_words[21]==1 &&
-        !memcmp(snapshot.battle_words,context.active.battle_words,sizeof(snapshot.battle_words)) &&
-        !memcmp(At(0x555CEB),context.ordinaryOriginal,8) &&
-        !memcmp(At(0x539CA5),context.cacheOriginal,8) &&
-        *context.taskSlot==context.taskForeign && ReadOnly(context.taskSlot) &&
-        context.injected==1 && !context.errors && !record && !registers && !flags;
-    if(!observed) {
-        U ordinary[2]{}, cache[2]{}, ordinaryExpected[2]{}, cacheExpected[2]{};
-        memcpy(ordinary,At(0x555CEB),8); memcpy(cache,At(0x539CA5),8);
-        memcpy(ordinaryExpected,context.ordinaryOriginal,8); memcpy(cacheExpected,context.cacheOriginal,8);
-        fprintf(stderr,"cleanup-fatal read=%u phase=%u expected-phase=%u error=%u detail=%08X expected-detail=%08X mask=%08X expected-mask=%08X baseline-mask=%08X\n",
-                readable?1u:0u,snapshot.phase,static_cast<U>(KNTWR_FAILED),snapshot.error,snapshot.error_detail,
-                A(context.taskSlot),snapshot.active_mask,0u,context.active.active_mask);
-        fprintf(stderr,"cleanup-fatal root/model=%08X/%08X storage=%u expected-storage=%u retained=%u expected-retained=%u receipt-version=%u arena=%u battle-active=%u\n",
-                snapshot.root,snapshot.model,snapshot.storage_bytes,context.active.storage_bytes,
-                snapshot.retained_bytes,context.active.retained_bytes,snapshot.battle_words[0],
-                snapshot.battle_words[12],snapshot.battle_words[21]);
-        fprintf(stderr,"cleanup-fatal current-other=%u expected-other=%u current-loco=%u expected-loco=%u current-pool=%u expected-pool=%u\n",
-                snapshot.memory_words[KNTWR_MEM_OTHER_BYTES],context.active.memory_words[KNTWR_MEM_OTHER_BYTES],
-                snapshot.memory_words[KNTWR_MEM_LOCO_BYTES],context.active.memory_words[KNTWR_MEM_LOCO_BYTES],
-                snapshot.memory_words[KNTWR_MEM_POOL_STACK_BYTES],context.active.memory_words[KNTWR_MEM_POOL_STACK_BYTES]);
-        fprintf(stderr,"cleanup-fatal task=%08X expected-task=%08X readonly=%u injected=%ld errors=%ld record=%p context=%p flags=%08lX\n",
-                *context.taskSlot,context.taskForeign,ReadOnly(context.taskSlot)?1u:0u,
-                context.injected,context.errors,record,registers,flags);
-        fprintf(stderr,"cleanup-fatal ordinary=%08X/%08X expected=%08X/%08X cache=%08X/%08X expected=%08X/%08X\n",
-                ordinary[0],ordinary[1],ordinaryExpected[0],ordinaryExpected[1],
-                cache[0],cache[1],cacheExpected[0],cacheExpected[1]);
-        for(U i=0;i<KNTWR_BATTLE_WORDS;++i) if(snapshot.battle_words[i]!=context.active.battle_words[i])
-            fprintf(stderr,"cleanup-fatal receipt[%u]=%u expected=%u\n",i,snapshot.battle_words[i],context.active.battle_words[i]);
-        fflush(stderr);
-    }
-    Check(observed,"post-pair cleanup refusal publishes FAILED and live resources before genuine fail-fast");
-    if(observed && !failures) SetEvent(context.proof);
-    using Raise=VOID (WINAPI*)(PEXCEPTION_RECORD,PCONTEXT,DWORD);
-    reinterpret_cast<Raise>(context.raiseOriginal)(record,registers,flags);
-}
-static int BattleOwnedTerminalFixture(bool fatal,HANDLE proof,kntwr_start_fn start,kntwr_stop_fn stop,
-                                     volatile kntwr_status* state,kntwr_config config) {
-    auto& context=battleTerminal;
-    context={}; context.state=state; context.mode=fatal?0u:1u; context.proof=proof;
-    context.taskSlot=At(0x132E954); const U originalTask=*context.taskSlot;
-    context.taskOriginal=originalTask;
-    context.taskForeign=A(reinterpret_cast<void*>(&ForeignWorker));
-    memcpy(context.ordinaryOriginal,At(0x555CEB),8); memcpy(context.cacheOriginal,At(0x539CA5),8);
-    unsigned char continuation[5]{}, resume[5]={0xE9};
-    memcpy(continuation,At(0x5F9545),5);
-    *reinterpret_cast<U*>(resume+1)=A(reinterpret_cast<void*>(&SyncNativeResume))-A(At(0x5F9545))-5;
-    const bool continuationInstalled=CavalryPatchBytes(0x5F9545,resume,5);
-    syncNativeCallAddress=A(At(0x5F952D));
-    root[0x2829C]=0; Put(armyManager,0x14,8); Put(model,0x140,0); Put(model,0x58,777);
-    BindLocoScene(true);
-    config.enabled_mask=KNTWR_LOCO; config.main_thread_id=GetCurrentThreadId();
-    config.scheduling_flags=KNTWR_BATTLE_DOD; config.loco_flags=0; config.workers=2;
-    BattleTransitionScene scene{}; scene.Prepare();
-    auto* output=static_cast<unsigned char*>(VirtualAlloc(nullptr,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-    BattleTransitionFault fault{&scene,state,output,context.cacheOriginal,nullptr,false,0,0,0,0};
-    battleTransitionFault=&fault;
-    void* handler=AddVectoredExceptionHandler(1,&BattleTransitionException);
-    U* clockCell=ModuleImport(runtimeModule,"GetTickCount64");
-    U* sleepCell=ModuleImport(runtimeModule,"Sleep");
-    U* raiseCell=ModuleImport(runtimeModule,"RaiseFailFastException");
-    const U clockOriginal=clockCell?*clockCell:0, sleepOriginal=sleepCell?*sleepCell:0;
-    context.raiseOriginal=raiseCell?*raiseCell:0;
-    const bool prerequisites=continuationInstalled && output && handler && clockCell &&
-        (fatal ? proof && raiseCell : sleepCell);
-    Check(prerequisites,"prepare real terminal-refusal native and OS-call prerequisites");
-    if(!prerequisites) {
-        battleTransitionFault=nullptr;
-        if(handler) RemoveVectoredExceptionHandler(handler);
-        if(output) VirtualFree(output,0,MEM_RELEASE);
-        if(continuationInstalled) CavalryPatchBytes(0x5F9545,continuation,5);
-        return 1;
-    }
-    bool clockInstalled=false, sleepInstalled=false, raiseInstalled=false;
-    HANDLE entrant=nullptr;
-    kntwr_status snapshot{}; U frame[2]{}; DWORD previous=0;
-    const auto activate=[&] {
-        Put(model,0x58,777);
-        const U worldIdentity=*reinterpret_cast<U*>(model);
-        Put(model,0,0);
-        const U result=start(&config);
-        // Each fresh selected generation is born through the installed 0x593DBC
-        // empty SYSTEM observer before owned activation may bind its model.
-        const bool birthed=result==0 && ObserveOwnedEmptyBirth(state,&context.nativeView);
-        Put(model,0,worldIdentity);
-        Check(birthed,"terminal fixture generation observes its authoritative empty SYSTEM birth");
-        bool admitted=birthed && SyncWaitActive(state,KNTWR_LOCO,model);
-        if(admitted) {
-            admitted=ReadState(state,snapshot);
-            if(admitted) {
-                context.generation=snapshot.generation;
-                memcpy(context.routeOwned,At(0x57DF40),8);
-            }
-        }
-        Check(admitted,"terminal fixture admits through the real native synchronous tick");
-        if(!admitted) {
-            const bool readable=ReadState(state,snapshot);
-            fprintf(stderr,"terminal Start result=%u readable=%u phase=%u error=%u detail=%08X\n",
-                    result,readable?1u:0u,snapshot.phase,snapshot.error,snapshot.error_detail);
-        }
-        return admitted;
-    };
-    bool active=activate();
-    if(active && !fatal) {
-        ReadState(state,snapshot); context.monitor=snapshot.monitor_thread;
-        clockInstalled=Replace(clockCell,A(reinterpret_cast<void*>(&BattleTerminalClock)));
-        Check(clockInstalled,"observe genuine final clock caller during a clean calibration Stop");
-        const U result=stop(nullptr);
-        Check(result==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
-              BattleTransitionReleased(snapshot) && context.removalCaller,
-              "learn the last real removal deadline only after successful complete cleanup");
-        active=clockInstalled && context.removalCaller && activate();
-        if(active) {
-            ReadState(state,snapshot); context.monitor=snapshot.monitor_thread;
-            InterlockedExchange(&context.stage,-1);
-            const U savedRoot=*reinterpret_cast<U*>(engine+0xF8);
-            Put(engine,0xF8,0); // a real missing world, without destroying the owned model
-            const bool waiting=WaitFor(state,snapshot,[](const kntwr_status& value) {
-                return value.phase==KNTWR_WAITING_BATTLE || value.phase==KNTWR_FAILED;
-            }) && snapshot.phase==KNTWR_WAITING_BATTLE;
-            const bool learned=waiting && context.ordinaryCaller;
-            InterlockedExchange(&context.stage,-2); // public Stop cannot supply a missing ordinary deadline
-            const U ordinaryStop=stop(nullptr);
-            Put(engine,0xF8,savedRoot);
-            Check(waiting && ordinaryStop==0 && ReadState(state,snapshot) &&
-                  snapshot.phase==KNTWR_STOPPED && BattleTransitionReleased(snapshot) && learned,
-                  "learn ordinary removal from genuine world loss independently of terminal compiler inlining");
-            active=waiting && ordinaryStop==0 && learned && activate();
-        }
-    }
-    if(active) {
-        scene.ResetEntries(); fault.faults=fault.published=fault.errors=0;
-        const bool armed=VirtualProtect(output,4096,PAGE_NOACCESS,&previous)!=0;
-        Check(armed,"arm an actual native assignment before terminal refusal");
-        if(armed) SyncNativeCall(model,output,frame);
-        Check(fault.faults==1 && fault.published==1 && !fault.errors && scene.Published(),
-              "terminal refusal begins with actual nonempty owned formation publication");
-        Check(WaitFor(state,snapshot,[](const kntwr_status& value) {
-                  return value.battle_words[24]==1 && value.battle_words[25]==1 &&
-                      value.battle_words[26]==4 && value.battle_words[27]==2;
-              }),"terminal starting receipt includes the real solver and published entries");
-        context.active=snapshot; context.monitor=snapshot.monitor_thread;
-        if(fatal) {
-            clockInstalled=Replace(clockCell,A(reinterpret_cast<void*>(&BattleTerminalClock)));
-            raiseInstalled=Replace(raiseCell,A(reinterpret_cast<void*>(&BattleTerminalRaise)));
-            Check(clockInstalled && raiseInstalled,"observe real post-commit fatal publication and forward the real OS raise");
-            if(clockInstalled && raiseInstalled) InterlockedExchange(&context.stage,1);
-            stop(nullptr);
-            Check(false,"genuine post-pair cleanup failure must terminate, not return or park");
-        } else {
-            memcpy(context.routeForeign,context.routeOwned,8); context.routeForeign[7]^=0x40;
-            int32_t displacement=0; memcpy(&displacement,context.routeOwned+1,4);
-            context.savedRoute=A(At(0x57DF40))+5+displacement;
-            context.output=output+4096;
-            context.startEntrant=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-            context.parkedEntrant=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-            sleepInstalled=Replace(sleepCell,A(reinterpret_cast<void*>(&BattleTerminalSleep)));
-            const bool prepared=context.routeOwned[0]==0xE9 && context.startEntrant &&
-                context.parkedEntrant && sleepInstalled;
-            Check(prepared,"retain the actual native route and prepare a genuine admission waiter");
-            if(prepared) entrant=CreateThread(nullptr,0,&BattleTerminalNative,nullptr,0,nullptr);
-            Check(entrant!=nullptr,"create a late saved-native-route entrant without an owned epoch");
-            if(entrant) {
-                InterlockedExchange(&context.stage,1);
-                Put(model,0x58,0); // real model tick regression drives ordinary/inter-world Deactivate
-                Check(WaitFor(state,snapshot,[](const kntwr_status& value) {
-                          return value.phase==KNTWR_FAILED;
-                      }),"ordinary entry-removal refusal reaches terminal FAILED cleanup");
-            }
-            const U result=stop(nullptr);
-            SetEvent(context.startEntrant);
-            const bool drained=!entrant || WaitForSingleObject(entrant,5000)==WAIT_OBJECT_0;
-            Check(drained,"late native bridge execution drains before fixture release");
-            if(!drained) ExitProcess(1);
-            if(entrant) CloseHandle(entrant);
-            Check(result==6 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
-                  snapshot.error==6 && snapshot.error_detail==A(At(0x57DF40)) &&
-                  !snapshot.root && !snapshot.model && !snapshot.active_mask &&
-                  BattleTransitionReleased(snapshot) && !snapshot.battle_words[21] &&
-                  context.injected==1 && context.removalCalls>=2 && context.parked==1 &&
-                  context.cleanupComplete==1 && context.releasedAtReturn && !context.errors &&
-                  *context.taskSlot==originalTask && ReadOnly(context.taskSlot) &&
-                  !memcmp(At(0x555CEB),context.ordinaryOriginal,8) &&
-                  !memcmp(At(0x539CA5),context.cacheOriginal,8) &&
-                  !memcmp(At(0x57DF40),context.routeForeign,8),
-                  "ordinary refusal retains only released-state native forwarding through terminal cleanup");
-            const kntwr_status cleaned=snapshot;
-            unsigned char lateOutput[3]{}; U lateFrame[2]{};
-            using NativeTick=U (__fastcall*)(void*,void*,U,U);
-            Check(reinterpret_cast<NativeTick>(context.savedRoute)(model,nullptr,A(lateOutput),A(lateFrame))==A(lateOutput) &&
-                  lateOutput[0]==1 && !lateOutput[1] && !lateOutput[2] &&
-                  ReadState(state,snapshot) && BattleTransitionReleased(snapshot) &&
-                  !memcmp(snapshot.battle_words,cleaned.battle_words,sizeof(snapshot.battle_words)),
-                  "a late saved real route executes native output without touching retired owned counters");
-            Check(CavalryPatchBytes(0x57DF40,context.routeOwned,8),
-                  "repair only the test-owned final-entry mismatch, retaining the resident bridge");
-            Check(start(&config)==1 && stop(nullptr)==6 && ReadState(state,snapshot) &&
-                  snapshot.phase==KNTWR_FAILED && BattleTransitionReleased(snapshot) &&
-                  !memcmp(snapshot.battle_words,cleaned.battle_words,sizeof(snapshot.battle_words)) &&
-                  !memcmp(At(0x57DF40),context.routeOwned,8),
-                  "terminal cleaned refusal rejects restart and does not retry restoration after byte repair");
-        }
-    } else stop(nullptr);
-    const bool clockRestored=!clockInstalled || Replace(clockCell,clockOriginal);
-    const bool sleepRestored=!sleepInstalled || Replace(sleepCell,sleepOriginal);
-    const bool raiseRestored=!raiseInstalled || Replace(raiseCell,context.raiseOriginal);
-    Check(clockRestored && sleepRestored && raiseRestored,"restore terminal OS-call imports after real monitor drain");
-    if(context.startEntrant) CloseHandle(context.startEntrant);
-    if(context.parkedEntrant) CloseHandle(context.parkedEntrant);
-    battleTransitionFault=nullptr; RemoveVectoredExceptionHandler(handler);
-    VirtualFree(output,0,MEM_RELEASE);
-    Check(CavalryPatchBytes(0x5F9545,continuation,5),"restore private post-copy continuation after terminal frames drain");
-    printf("native host lifecycle (owned terminal %s): checks=%u failures=%u\n",fatal?"fatal":"native-only",checks,failures);
-    return failures?1:0;
-}
-
-// INITIAL native Publish versus the actual native display retirement, not a
-// post-ACTIVE tick tail and not a G/model destructor. The destroyer enters the
-// real holder vtable slot 2 (0x73E300 -> 739A20 -> 73A660(holder+0x70) -> 126E016(ctx,0x298)),
-// i.e. whatever entry the runtime has installed there. Every native body runs:
-// item vt0 (73E760 -> 73A970 -> 7C4B20, which early-returns for X+slot*F0+C0==-1),
-// the sub-object destructors, the 61A700-layout critical-section teardown and the
-// FF7EF0/126E016 free requests. The fixture allocator only turns requests that
-// NATIVE code makes for fixture-owned pages into real VirtualFree(MEM_DECOMMIT);
-// the item page is never freed by this fixture and is not claimed freed.
-struct BattleDisplayRetire {
-    enum Kind : U { kItem, kX, kY, kMap, kCtx, kKinds };
-    volatile kntwr_status* state;
-    uint8_t* page[kKinds];
-    alignas(16) U holder[0x128/4];
-    alignas(16) uint8_t record[0x700];
-    uint8_t normal[0x3C];
-    HANDLE startReader, readerParked, releaseReader, firstFree;
-    volatile LONG readerId, destroyId, faulted, stepping, itemRead, errors, quit;
-    volatile LONG freeRequests[kKinds], retired[kKinds], order[2*kKinds], orderCount;
-    volatile LONG sizeMismatch, staleReads, staleThread, destroyerItemFaults, destroyReturned;
-    U faultIp, staleAddress, staleIp, staleKind, destroyEntry, destroyResult;
-    volatile LONG readerStage, readerReads, readerReadFailures, readerTicks, readerReturns, readerTrapStage;
-    U readerPhase, readerError, readerDetail, readerRoot, readerModel, readerResult, readerOutput;
-    U readerTrapCode, readerTrapIp, readerTrapAddress;
-};
-static BattleDisplayRetire* battleDisplayRetire;
-static BattleDisplayRetire::Kind DisplayRetireKind(const BattleDisplayRetire& context,U address) {
-    for(U kind=0;kind<BattleDisplayRetire::kKinds;++kind) {
-        const U base=A(context.page[kind]);
-        if(address>=base && address-base<4096) return static_cast<BattleDisplayRetire::Kind>(kind);
-    }
-    return BattleDisplayRetire::kKinds;
-}
-static LONG CALLBACK BattleDisplayRetireException(EXCEPTION_POINTERS* exception) {
-    auto* context=battleDisplayRetire;
-    if(!context) return EXCEPTION_CONTINUE_SEARCH;
-    auto& fault=*exception->ExceptionRecord;
-    const DWORD thread=GetCurrentThreadId();
-    const bool reader=thread==static_cast<DWORD>(context->readerId);
-    if(reader) {
-        context->readerTrapCode=fault.ExceptionCode; context->readerTrapIp=A(fault.ExceptionAddress);
-        context->readerTrapAddress=fault.NumberParameters>=2 ? static_cast<U>(fault.ExceptionInformation[1]) : 0;
-    }
-    if(reader && fault.ExceptionCode==EXCEPTION_SINGLE_STEP && InterlockedExchange(&context->stepping,0)) {
-        exception->ContextRecord->EFlags&=~0x100u;
-        InterlockedExchange(&context->readerTrapStage,2);
-        const U resumed=exception->ContextRecord->Eip;
-        if(resumed>context->faultIp && resumed-context->faultIp<=15u)
-            InterlockedExchange(&context->itemRead,1); // the actual item+14 instruction completed
-        else InterlockedOr(&context->errors,32); // an unwind/handler trap is not read evidence
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if(fault.ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || fault.NumberParameters<2) return EXCEPTION_CONTINUE_SEARCH;
-    const U address=static_cast<U>(fault.ExceptionInformation[1]);
-    const U item=A(context->page[BattleDisplayRetire::kItem]);
-    if(reader && fault.ExceptionInformation[0]==0 && address==item+0x14u &&
-       !InterlockedCompareExchange(&context->faulted,1,0)) {
-        context->faultIp=A(fault.ExceptionAddress);
-        InterlockedExchange(&context->readerTrapStage,1);
-        SetEvent(context->readerParked);
-        if(WaitForSingleObject(context->releaseReader,5000)!=WAIT_OBJECT_0)
-            InterlockedOr(&context->errors,1);
-        DWORD previous=0;
-        if(!VirtualProtect(context->page[BattleDisplayRetire::kItem],4096,PAGE_READWRITE,&previous))
-            InterlockedOr(&context->errors,2);
-        // The same instruction runs again under a one-shot trap: its completion
-        // is observed, not assumed, and a stale-page fault is never swallowed here.
-        InterlockedExchange(&context->stepping,1);
-        exception->ContextRecord->EFlags|=0x100u;
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if(thread==static_cast<DWORD>(context->destroyId) && address>=item && address-item<4096 &&
-       !context->retired[BattleDisplayRetire::kItem]) {
-        // Real item vt0 read/write by the native destructor: the owned page is an
-        // ordinary live object once native code reaches it, so open only this page.
-        DWORD previous=0;
-        if(VirtualProtect(context->page[BattleDisplayRetire::kItem],4096,PAGE_READWRITE,&previous)) {
-            InterlockedIncrement(&context->destroyerItemFaults);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        InterlockedOr(&context->errors,64);
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    const auto kind=DisplayRetireKind(*context,address);
-    if(kind!=BattleDisplayRetire::kKinds && context->retired[kind] && context->staleReads<8) {
-        // A touch of a page native code already asked to free is the use-after-free
-        // itself. Record the real address/IP, then give the page back zeroed so the
-        // child reaches its assertions instead of dying at the first stale access.
-        if(!InterlockedCompareExchange(&context->staleReads,1,0)) {
-            context->staleAddress=address; context->staleIp=A(fault.ExceptionAddress);
-            context->staleKind=kind; InterlockedExchange(&context->staleThread,static_cast<LONG>(thread));
-        } else InterlockedIncrement(&context->staleReads);
-        if(VirtualAlloc(context->page[kind],4096,MEM_COMMIT,PAGE_READWRITE)) return EXCEPTION_CONTINUE_EXECUTION;
-        InterlockedOr(&context->errors,128);
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-// Native FF7EF0/126E016 requests for a fixture-owned page become a real decommit.
-// Anything else stays on the process-heap fixtures the owned image already uses.
-static bool BattleDisplayRetireTrack(void* block,U bytes,bool sized) {
-    auto* context=battleDisplayRetire;
-    if(!context || !block) return false;
-    for(U kind=0;kind<BattleDisplayRetire::kKinds;++kind) {
-        if(block!=context->page[kind]) continue;
-        if(sized!=(kind==BattleDisplayRetire::kCtx) || (sized && bytes!=0x298u))
-            InterlockedIncrement(&context->sizeMismatch);
-        const LONG sequence=InterlockedIncrement(&context->orderCount)-1;
-        if(sequence>=0 && static_cast<U>(sequence)<2*BattleDisplayRetire::kKinds)
-            InterlockedExchange(&context->order[sequence],static_cast<LONG>(kind));
-        InterlockedIncrement(&context->freeRequests[kind]);
-        InterlockedExchange(&context->retired[kind],1);
-        if(!VirtualFree(block,4096,MEM_DECOMMIT)) InterlockedOr(&context->errors,256);
-        SetEvent(context->firstFree);
-        return true;
-    }
-    return false;
-}
-static void __cdecl BattleDisplayRetireFree(void* block) {
-    if(!BattleDisplayRetireTrack(block,0,false)) TestFree(block);
-}
-static void __cdecl BattleDisplayRetireSizedFree(void* block,U bytes) {
-    if(!BattleDisplayRetireTrack(block,bytes,true)) TestCapacityFree(block,bytes);
-}
-static DWORD WINAPI BattleDisplayRetireReader(void* raw) {
-    auto& context=*static_cast<BattleDisplayRetire*>(raw);
-    InterlockedExchange(&context.readerStage,1); // entered, before the existing start-event wait
-    if(WaitForSingleObject(context.startReader,5000)!=WAIT_OBJECT_0) {
-        InterlockedOr(&context.errors,16); return 0;
-    }
-    InterlockedExchange(&context.readerStage,2); // start event consumed, polling runtime phase
-    U frame[2]{}; uint8_t output[3]{};
-    kntwr_status snapshot{};
-    for(const ULONGLONG end=GetTickCount64()+6000;GetTickCount64()<end && !context.quit;Sleep(1)) {
-        if(!ReadState(context.state,snapshot)) { InterlockedIncrement(&context.readerReadFailures); continue; }
-        context.readerPhase=snapshot.phase; context.readerError=snapshot.error; context.readerDetail=snapshot.error_detail;
-        context.readerRoot=snapshot.root; context.readerModel=snapshot.model;
-        InterlockedIncrement(&context.readerReads);
-        if(snapshot.phase==KNTWR_FAILED || snapshot.phase==KNTWR_STOPPED) break;
-        if(snapshot.phase==KNTWR_ACTIVATING) {
-            InterlockedExchange(&context.readerStage,3); // inside the actual native tick helper
-            InterlockedIncrement(&context.readerTicks);
-            context.readerResult=SyncNativeCall(model,output,frame);
-            context.readerOutput=output[0]|(static_cast<U>(output[1])<<8)|(static_cast<U>(output[2])<<16);
-            InterlockedIncrement(&context.readerReturns);
-            InterlockedExchange(&context.readerStage,4); // native tick helper returned
-            // One real native tick carries the held initial Publish; later ticks
-            // would read a context the destroyer has legitimately retired.
-            if(context.faulted) break;
-        }
-    }
-    InterlockedExchange(&context.readerStage,5); // polling ended (deadline, quit or terminal phase)
-    return 0;
-}
-static DWORD WINAPI BattleDisplayRetireNative(void* raw) {
-    auto& context=*static_cast<BattleDisplayRetire*>(raw);
-    InterlockedExchange(&context.destroyId,static_cast<LONG>(GetCurrentThreadId()));
-    // Slot 2 of the live holder vtable, read at call time: the stock 73E300 or any
-    // entry the runtime has installed over it. Flag 0: no holder delete.
-    context.destroyEntry=*reinterpret_cast<U*>(static_cast<uintptr_t>(context.holder[0]+8));
-    using Destroy=U (__thiscall*)(void*,U);
-    context.destroyResult=reinterpret_cast<Destroy>(static_cast<uintptr_t>(context.destroyEntry))(context.holder,0);
-    InterlockedExchange(&context.destroyReturned,1);
-    return 0;
-}
-static U birthSavedEsp, birthEmptyEntry, birthDisplayEntry;
-static void BirthManagerFunction() {}
-// Enter the actual constructor-owned empty store 593DBC (EBP=system) and the completed
-// live-birth store 549199 (EAX=system, ECX=outer, EBX=manager) with the native register
-// contract. Their unmodified continuations 593DC6/5491A1 are replaced only in this private
-// mapping, after the runtime published WAITING_BATTLE, so each adapter returns to the test.
-static __declspec(naked) void __stdcall BirthEmptyCall(void*) {
-    __asm {
-        pushfd
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        mov [esp+200h],esi
-        mov birthSavedEsp,esp
-        mov ebp,[esi+40]
-        jmp dword ptr [birthEmptyEntry]
-    }
-}
-static __declspec(naked) void BirthEmptyResume() {
-    __asm {
-        mov esp, birthSavedEsp
-        fxrstor [esp]
-        mov esp,[esp+200h]
-        popad
-        popfd
-        ret 4
-    }
-}
-static bool ObserveOwnedEmptyBirth(volatile kntwr_status* state,BattleNativeViewProof* proof) {
-    // Deterministic lifecycle discriminator: a delayed observer must still see the
-    // authoritative WAITING_BATTLE boundary when the fixture withholds world identity.
-    // This is test-only and inert unless the environment variable is set explicitly.
-    wchar_t delayText[16]{};
-    const DWORD delayChars=GetEnvironmentVariableW(L"KNTWR_TEST_LATE_BIRTH_HELPER_MS",delayText,
-                                                     static_cast<DWORD>(sizeof delayText/sizeof delayText[0]));
-    if(delayChars && delayChars<sizeof delayText/sizeof delayText[0]) {
-        unsigned delay=0;
-        bool digits=true;
-        for(DWORD i=0;i<delayChars;++i) {
-            if(delayText[i]<L'0' || delayText[i]>L'9') { digits=false; break; }
-            delay=delay*10u+static_cast<unsigned>(delayText[i]-L'0');
-        }
-        if(digits && delay && delay<=5000) Sleep(delay);
-    }
-    kntwr_status waiting{};
-    bool reached=false;
-    for(const ULONGLONG end=GetTickCount64()+3000;GetTickCount64()<end;Sleep(1)) {
-        if(!ReadState(state,waiting)) continue;
-        if(waiting.phase==KNTWR_WAITING_BATTLE || waiting.phase==KNTWR_FAILED) { reached=true; break; }
-    }
-    if(!reached || waiting.phase!=KNTWR_WAITING_BATTLE || waiting.error ||
-       *reinterpret_cast<uint8_t*>(At(0x593DBC))!=0xE9) return false;
-    uint8_t resumeStock[5];
-    memcpy(resumeStock,At(0x593DC6),sizeof(resumeStock));
-    if(!RedirectImage(0x593DC6,reinterpret_cast<void*>(&BirthEmptyResume))) return false;
-    U* heapAllocCell=proof ? ModuleImport(runtimeModule,"HeapAlloc") : nullptr;
-    const U heapAllocOriginal=heapAllocCell ? *heapAllocCell : 0;
-    bool captureInstalled=!proof;
-    if(proof) {
-        *proof={};
-        nativeViewHeapAllocOriginal=reinterpret_cast<NativeViewHeapAlloc>(static_cast<uintptr_t>(heapAllocOriginal));
-        nativeViewBirthCapture=proof; nativeViewBirthThread=GetCurrentThreadId();
-        captureInstalled=heapAllocCell && nativeViewHeapAllocOriginal &&
-            Replace(heapAllocCell,A(reinterpret_cast<void*>(&CaptureNativeViewHeapAlloc)));
-        if(!captureInstalled) nativeViewBirthCapture=nullptr;
-    }
-    if(!captureInstalled) {
-        CavalryPatchBytes(0x593DC6,resumeStock,sizeof(resumeStock));
-        return false;
-    }
-    birthEmptyEntry=A(At(0x593DBC));
-    BirthEmptyCall(root);
-    nativeViewBirthCapture=nullptr;
-    const bool captureRestored=!proof || Replace(heapAllocCell,heapAllocOriginal);
-    const bool resumeRestored=CavalryPatchBytes(0x593DC6,resumeStock,sizeof(resumeStock));
-    return captureRestored && resumeRestored && (!proof || SealNativeViewProof(*proof));
-}
-static __declspec(naked) void __stdcall BirthDisplayCall(void*,void*,void*) {
-    __asm {
-        pushfd
-        pushad
-        mov esi,esp
-        sub esp,210h
-        and esp,0FFFFFFF0h
-        fxsave [esp]
-        mov [esp+200h],esi
-        mov birthSavedEsp,esp
-        mov eax,[esi+40]
-        mov ecx,[esi+44]
-        mov ebx,[esi+48]
-        jmp dword ptr [birthDisplayEntry]
-    }
-}
-static __declspec(naked) void BirthDisplayResume() {
-    __asm {
-        mov esp, birthSavedEsp
-        fxrstor [esp]
-        mov esp,[esp+200h]
-        popad
-        popfd
-        ret 12
-    }
-}
-static int BattleInitialDisplayRetireFixture(kntwr_start_fn start,kntwr_stop_fn stop,
-    volatile kntwr_status* state,kntwr_config config) {
-    BattleDisplayRetire context{};
-    context.state=state;
-    bool pages=true;
-    for(U kind=0;kind<BattleDisplayRetire::kKinds;++kind) {
-        context.page[kind]=static_cast<uint8_t*>(VirtualAlloc(nullptr,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
-        pages=pages && context.page[kind];
-    }
-    context.startReader=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    context.readerParked=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    context.releaseReader=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    context.firstFree=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    const HANDLE events[]={context.startReader,context.readerParked,context.releaseReader,context.firstFree};
-    bool eventsReady=true;
-    for(HANDLE event:events) eventsReady=eventsReady && event;
-    constexpr U holderVtableVa=0x1340104, itemVtableVa=0x1340910, emptyStringVa=0x14A2F50;
-    uint8_t *const item=context.page[BattleDisplayRetire::kItem], *const x=context.page[BattleDisplayRetire::kX],
-            *const y=context.page[BattleDisplayRetire::kY], *const map=context.page[BattleDisplayRetire::kMap],
-            *const ctx=context.page[BattleDisplayRetire::kCtx];
-    // The native image's IAT is raw in this private mapping: bind only the two real OS calls
-    // 61A700/4C3A10 make for their critical sections (no result is substituted).
-    const bool prepared=pages && eventsReady &&
-        *At(holderVtableVa+8)==A(At(0x73E300)) && *At(itemVtableVa)==A(At(0x73E760)) &&
-        Replace(At(0x13071BC),A(reinterpret_cast<void*>(&InitializeCriticalSectionAndSpinCount))) &&
-        Replace(At(0x13071C0),A(reinterpret_cast<void*>(&DeleteCriticalSection))) &&
-        RedirectImage(0x10D3140,reinterpret_cast<void*>(&TestCapacityAllocate)) &&
-        RedirectImage(0xFF7EF0,reinterpret_cast<void*>(&BattleDisplayRetireFree)) &&
-        RedirectImage(0x126E016,reinterpret_cast<void*>(&BattleDisplayRetireSizedFree));
-    Check(prepared,"prepare actual holder/display layout and fixture allocator for native-requested page frees");
-    const auto cleanupPrepare=[&] {
-        for(HANDLE event:events) if(event) CloseHandle(event);
-        for(U kind=0;kind<BattleDisplayRetire::kKinds;++kind) if(context.page[kind]) VirtualFree(context.page[kind],0,MEM_RELEASE);
-    };
-    if(!prepared) { cleanupPrepare(); return 1; }
-    BindLocoScene(true); // no model+C4 bitmap: this race never reaches G, and an unowned C4 without an avoid group is refused by workload capture (0xCA0C0000)
-    Put(armyManager,8,A(model)); Put(armyManager,0x14,8); Put(model,0x140,0);
-    root[0x2829C]=1;
-    Put(model,0,0); // no world identity until the native birth stores have been entered
-    // Registered completed item for slot 2, with its native X/Y registration. X+2*F0+C0==-1
-    // is the legitimate no-device state 7C4B20 early-returns on during item vt0.
-    const U sentinel=emptyStringVa+delta;
-    const U xSlot=A(x+2*0xF0), ySlot=A(y+2*0xFC);
-    Put(item,0,A(At(itemVtableVa))); Put(item,4,A(root)); Put(item,8,A(context.record));
-    Put(item,0x14,xSlot); Put(item,0x18,ySlot);
-    Put(x,2*0xF0+0xC0,0xFFFFFFFFu); Put(y,2*0xFC,A(context.record));
-    Put(context.record,0x2C,2); Put(context.record,0x10,A(context.normal));
-    const float up=1.0f; memcpy(context.normal+0x34,&up,4);
-    Put(map,8,A(item));
-    // ctx (0x298): item map, X/Y bases and native-constructed 61A700 members; every other
-    // owned container/array is its legitimate empty state, so native ownership alone frees.
-    Put(ctx,0x18,3); Put(ctx,0x1C,A(map)); Put(ctx,0x28C,A(x)); Put(ctx,0x290,A(y));
-    Put(ctx,0x1A4,sentinel); Put(ctx,0x1B4,sentinel); // empty wide-string sentinels read by 4F0930
-    using Construct=void* (__thiscall*)(void*);
-    const auto construct=reinterpret_cast<Construct>(At(0x61A700));
-    uint8_t* const members[]={ctx+0x80,ctx+0xCC,ctx+0x118,reinterpret_cast<uint8_t*>(context.holder)+0x20};
-    for(uint8_t* member:members) construct(member);
-    context.holder[0]=holderVtableVa+delta; Put(reinterpret_cast<uint8_t*>(context.holder),0xC,sentinel);
-    Put(reinterpret_cast<uint8_t*>(context.holder),0x70,A(ctx));
-    Put(reinterpret_cast<uint8_t*>(context.holder),0x14,A(root)); // system backlink read by the retirement gate
-    Put(reinterpret_cast<uint8_t*>(context.holder),0x1C,A(model)); Put(ctx,4,A(root));
-    uint8_t continuation[5]; memcpy(continuation,At(0x5F9545),sizeof(continuation));
-    syncNativeCallAddress=A(At(0x5F952D));
-    battleDisplayRetire=&context;
-    void* handler=AddVectoredExceptionHandler(1,&BattleDisplayRetireException);
-    DWORD protection=0,readerId=0;
-    HANDLE reader=CreateThread(nullptr,0,&BattleDisplayRetireReader,&context,0,&readerId);
-    InterlockedExchange(&context.readerId,static_cast<LONG>(readerId));
-    const bool continuationReady=handler && reader &&
-        RedirectImage(0x5F9545,reinterpret_cast<void*>(&SyncNativeResume));
-    const bool protectedItem=continuationReady && VirtualProtect(item,4096,PAGE_NOACCESS,&protection);
-    const bool armed=protectedItem;
-    Check(armed,"arm only the actual registered slot2 item read in the genuine initial native publication");
-    config={KNTWR_ABI,sizeof(config),KNTWR_LOCO,0,A(image),10,0,0,0};
-    config.main_thread_id=readerId; config.scheduling_flags=KNTWR_BATTLE_DOD;
-    const U admitted=armed ? start(&config) : 1;
-    Check(admitted==0,"select owned battle before its initial publication and before enabled is published");
-    // Observers are installed before WAITING_BATTLE is published; only after it are the
-    // authentic birth stores entered, with owned valid objects and no metadata seed.
-    static U managerVtable[2], manager[1];
-    managerVtable[1]=A(reinterpret_cast<void*>(&BirthManagerFunction)); manager[0]=A(managerVtable);
-    uint8_t emptyResumeStock[5]{}, displayResumeStock[5]{};
-    bool resumeAttempted=false, birthObservers=false, birthed=false;
-    bool waitingReached=false, emptyRedirected=false, displayRedirected=false;
-    bool emptyRestored=true, liveRestored=true;
-    U emptyIdentity=0, liveIdentity=0;
-    kntwr_status waiting{};
-    if(admitted==0 && (waitingReached=WaitFor(state,waiting,[](const kntwr_status& s){
-           return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED; })) &&
-       waiting.phase==KNTWR_WAITING_BATTLE && !waiting.error) {
-        birthObservers=*reinterpret_cast<uint8_t*>(At(0x593DBC))==0xE9 && *reinterpret_cast<uint8_t*>(At(0x549199))==0xE9;
-        memcpy(emptyResumeStock,At(0x593DC6),5); memcpy(displayResumeStock,At(0x5491A1),5);
-        resumeAttempted=true;
-        if((emptyRedirected=RedirectImage(0x593DC6,reinterpret_cast<void*>(&BirthEmptyResume))) &&
-           (displayRedirected=RedirectImage(0x5491A1,reinterpret_cast<void*>(&BirthDisplayResume)))) {
-            birthEmptyEntry=A(At(0x593DBC)); birthDisplayEntry=A(At(0x549199));
-            BirthEmptyCall(root);
-            emptyIdentity=*reinterpret_cast<U*>(root+0x28200);
-            BirthDisplayCall(root,context.holder,manager);
-            liveIdentity=*reinterpret_cast<U*>(root+0x28200);
-            birthed=liveIdentity==A(context.holder);
-        }
-    }
-    bool resumesRestored=true;
-    if(resumeAttempted) {
-        emptyRestored=CavalryPatchBytes(0x593DC6,emptyResumeStock,5);
-        liveRestored=CavalryPatchBytes(0x5491A1,displayResumeStock,5);
-        resumesRestored=emptyRestored && liveRestored;
-        resumeAttempted=!resumesRestored;
-        Check(resumesRestored,"restore private birth-store continuations before publishing world identity");
-    }
-    Check(birthObservers,"startup observers cover native stores 593DBC/549199 before WAITING_BATTLE");
-    Check(birthed,"native empty store then live-birth store publish the owned holder through the installed entries");
-    if(birthed && resumesRestored) Put(model,0,A(root)); else InterlockedExchange(&context.quit,1);
-    const BOOL readerSignaled=SetEvent(context.startReader);
-    const DWORD parkWait=admitted==0 ? WaitForSingleObject(context.readerParked,5000) : WAIT_FAILED;
-    const bool parked=admitted==0 && parkWait==WAIT_OBJECT_0;
-    kntwr_status snapshot{};
-    Check(parked && ReadState(state,snapshot) && snapshot.phase==KNTWR_ACTIVATING &&
-          !snapshot.active_mask && !snapshot.error && context.faultIp && InRuntime(context.faultIp),
-          "genuine initial Publish holds map[2] item+14 while configured DOD has no enabled publication");
-    if(!parked) {
-        kntwr_status diagnostic{}; const bool readable=ReadState(state,diagnostic);
-        fprintf(stderr,"INITIAL Publish PREREQUISITE: start=%u state_read=%u phase=%u error=%u detail=%08x active=%08x "
-                "world_root/model=%08x/%08x expected=%08x/%08x engine_root=%08x root_model=%08x model_root=%08x\n",
-                admitted,readable?1u:0u,diagnostic.phase,diagnostic.error,diagnostic.error_detail,diagnostic.active_mask,
-                diagnostic.root,diagnostic.model,A(root),A(model),*reinterpret_cast<U*>(engine+0xF8),
-                *reinterpret_cast<U*>(root+8),*reinterpret_cast<U*>(model));
-        fprintf(stderr,"INITIAL Publish PREREQUISITE: handler=%u reader=%u continuation=%u protect=%u waiting_helper=%u "
-                "waiting_phase/error/detail=%u/%u/%08x birth_hooks=%u redirects=%u/%u restores=%u/%u "
-                "empty/live/expected_identity=%08x/%08x/%08x birthed=%u signal=%lu park_wait=%08lx\n",
-                handler?1u:0u,reader?1u:0u,continuationReady?1u:0u,protectedItem?1u:0u,waitingReached?1u:0u,
-                waiting.phase,waiting.error,waiting.error_detail,birthObservers?1u:0u,emptyRedirected?1u:0u,
-                displayRedirected?1u:0u,emptyRestored?1u:0u,liveRestored?1u:0u,emptyIdentity,liveIdentity,
-                A(context.holder),birthed?1u:0u,static_cast<DWORD>(readerSignaled),parkWait);
-        fprintf(stderr,"INITIAL Publish PREREQUISITE: reader_tid=%ld configured_tid=%u stage=%ld(1=wait,2=poll,3=tick,4=returned,5=end) "
-                "reads/failures=%ld/%ld last_phase/error/detail=%u/%u/%08x last_root/model=%08x/%08x "
-                "ticks/returns=%ld/%ld result=%08x output=%06x trap_stage=%ld(1=held,2=step) trap_code/ip/address=%08x/%08x/%08x "
-                "expected_item_read=%08x faulted=%ld stepping=%ld completed=%ld errors=%ld quit=%ld\n",
-                context.readerId,config.main_thread_id,context.readerStage,context.readerReads,context.readerReadFailures,
-                context.readerPhase,context.readerError,context.readerDetail,context.readerRoot,context.readerModel,
-                context.readerTicks,context.readerReturns,context.readerResult,context.readerOutput,context.readerTrapStage,
-                context.readerTrapCode,context.readerTrapIp,context.readerTrapAddress,A(item)+0x14,
-                context.faulted,context.stepping,context.itemRead,context.errors,context.quit);
-        fflush(stderr);
-    }
-    HANDLE destroy=parked ? CreateThread(nullptr,0,&BattleDisplayRetireNative,&context,0,nullptr) : nullptr;
-    // Observe lifetime, not a guessed phase/latch: the actual display retirement may enter
-    // its installed entry, but while this actual publication read is held it must not
-    // request a free of X/Y/map/ctx (nor of the item). No OS result is replaced.
-    const DWORD boundary=destroy ? WaitForSingleObject(context.firstFree,1000) : WAIT_FAILED;
-    const bool entryInstalled=context.destroyEntry && InRuntime(context.destroyEntry);
-    LONG requestsWhileHeld[BattleDisplayRetire::kKinds];
-    for(U kind=0;kind<BattleDisplayRetire::kKinds;++kind) requestsWhileHeld[kind]=context.freeRequests[kind];
-    Check(boundary==WAIT_TIMEOUT && context.destroyEntry && context.destroyId &&
-          !context.orderCount && WaitForSingleObject(destroy,0)==WAIT_TIMEOUT,
-          "native display retirement requests no page free while the initial Publish item+14 read is held");
-    if(boundary==WAIT_OBJECT_0) {
-        fprintf(stderr,"INITIAL Publish OLD RED: registered item=%08x item+14=%08x ip=%08x runtime_rva=%08x "
-                "installed_entry=%u entry=%08x native free requests while held: X=%ld Y=%ld map=%ld ctx=%ld item=%ld "
-                "order_count=%ld item_read_completed=%ld errors=%ld\n",
-                A(item),A(item)+0x14u,context.faultIp,context.faultIp-A(runtimeModule),
-                entryInstalled?1u:0u,context.destroyEntry,requestsWhileHeld[BattleDisplayRetire::kX],
-                requestsWhileHeld[BattleDisplayRetire::kY],requestsWhileHeld[BattleDisplayRetire::kMap],
-                requestsWhileHeld[BattleDisplayRetire::kCtx],requestsWhileHeld[BattleDisplayRetire::kItem],
-                context.orderCount,context.itemRead,context.errors);
-        fflush(stderr);
-    }
-    SetEvent(context.releaseReader);
-    const bool destroyed=!destroy || WaitForSingleObject(destroy,10000)==WAIT_OBJECT_0;
-    if(!destroyed) ExitProcess(1); // never retire fixture state under a live native destructor
-    InterlockedExchange(&context.quit,1);
-    const bool readerDone=!reader || WaitForSingleObject(reader,5000)==WAIT_OBJECT_0;
-    if(!readerDone) ExitProcess(1);
-    if(context.staleReads) {
-        fprintf(stderr,"INITIAL Publish OLD RED: reader touched a page native display retirement already freed: "
-                "kind=%u(X=1,Y=2,map=3,ctx=4,item=0) address=%08x ip=%08x runtime_rva=%08x thread=%ld reader=%ld "
-                "touches=%ld item_read_completed=%ld\n",
-                context.staleKind,context.staleAddress,context.staleIp,context.staleIp-A(runtimeModule),
-                context.staleThread,context.readerId,context.staleReads,context.itemRead);
-        fflush(stderr);
-    }
-    Check(parked && destroy && context.itemRead==1 && !context.staleReads && !context.errors,
-          "held initial Publish completes its item+14 read and no later read touches a retired display page");
-    const LONG expected[]={BattleDisplayRetire::kX,BattleDisplayRetire::kY,BattleDisplayRetire::kMap,BattleDisplayRetire::kCtx};
-    bool ordered=context.orderCount==4;
-    for(U i=0;ordered && i<4;++i) ordered=context.order[i]==expected[i];
-    MEMORY_BASIC_INFORMATION pageInfo{};
-    bool released=true;
-    for(U kind=BattleDisplayRetire::kX;kind<BattleDisplayRetire::kKinds;++kind)
-        released=released && VirtualQuery(context.page[kind],&pageInfo,sizeof(pageInfo)) && pageInfo.State!=MEM_COMMIT &&
-            context.freeRequests[kind]==1;
-    Check(context.destroyReturned==1 && context.destroyResult==A(context.holder) && ordered && released &&
-          !context.freeRequests[BattleDisplayRetire::kItem] && !context.sizeMismatch,
-          "native retirement later frees X, Y, map then ctx(0x298) exactly once each; item is not claimed freed");
-    printf("display retirement entry=%08x installed_in_runtime=%u item_vt0_faults=%ld birth_observers=%u\n",
-           context.destroyEntry,entryInstalled?1u:0u,context.destroyerItemFaults,birthObservers?1u:0u);
-    stop(nullptr);
-    Check(CavalryPatchBytes(0x5F9545,continuation,sizeof(continuation)),
-          "restore private continuation only after reader/destructor/monitor drain");
-    if(resumeAttempted)
-        Check(CavalryPatchBytes(0x593DC6,emptyResumeStock,5) && CavalryPatchBytes(0x5491A1,displayResumeStock,5),
-              "restore private birth-store continuations after the registry retired");
-    if(handler) RemoveVectoredExceptionHandler(handler);
-    battleDisplayRetire=nullptr;
-    if(!destroy) for(uint8_t* member:members) DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(member+0x34));
-    if(reader) CloseHandle(reader);
-    if(destroy) CloseHandle(destroy);
-    cleanupPrepare();
-    printf("native host lifecycle (INITIAL publication/native display retirement): checks=%u failures=%u\n",checks,failures);
-    return failures?1:0;
-}
-
 
 // ABI QUALIFICATION ONLY of the SYSTEM destruction wrapper's CPU-state contract. The native body is NOT executed:
 // a test-owned observer replaces its first instruction (original route: the live 5A8A66; private route: the emitted
@@ -6483,6 +3335,33 @@ static U SystemCloneOffset(U clone) {
     }
     return 0xFFFFFFFFu;
 }
+// Enter the constructor's empty store with EBP=system; only the private
+// mapping's continuation at 593DC6 returns to the harness.
+static U birthSavedEsp, birthEmptyEntry;
+static __declspec(naked) void __stdcall BirthEmptyCall(void*) {
+    __asm {
+        pushfd
+        pushad
+        mov esi,esp
+        sub esp,210h
+        and esp,0FFFFFFF0h
+        fxsave [esp]
+        mov [esp+200h],esi
+        mov birthSavedEsp,esp
+        mov ebp,[esi+40]
+        jmp dword ptr [birthEmptyEntry]
+    }
+}
+static __declspec(naked) void BirthEmptyResume() {
+    __asm {
+        mov esp,birthSavedEsp
+        fxrstor [esp]
+        mov esp,[esp+200h]
+        popad
+        popfd
+        ret 4
+    }
+}
 // Runs one route and checks its CPU-state contract. entry: the call target; patch: the body's first instruction.
 static bool SystemRouteCase(const char* route,U entry,U patch,const uint8_t* patchStock) {
     char label[200];
@@ -6490,7 +3369,7 @@ static bool SystemRouteCase(const char* route,U entry,U patch,const uint8_t* pat
         snprintf(label,sizeof(label),"[%s route, observed-body ABI only] %s",route,what);
         Check(ok,label);
     };
-    // Register the system through the authentic empty store so native-view retirement runs for real.
+    // Execute the authentic empty store before dispatching the destructor.
     uint8_t emptyResumeStock[5]{};
     memcpy(emptyResumeStock,At(0x593DC6),5);
     birthEmptyEntry=A(At(0x593DBC));
@@ -6548,8 +3427,8 @@ static int SystemRouteAbiFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatil
     Put(armyManager,8,A(model)); Put(armyManager,0x14,8); Put(model,0x140,0);
     root[0x2829C]=1; Put(model,0,0); Put(root,0x28200,0);
     config={KNTWR_ABI,sizeof(config),KNTWR_LOCO,0,A(image),10,0,0,0};
-    config.main_thread_id=GetCurrentThreadId(); config.scheduling_flags=KNTWR_BATTLE_DOD;
-    Check(start(&config)==0,"start the owned battle runtime so its native observers and SYSTEM routes install");
+    config.main_thread_id=GetCurrentThreadId(); config.va_watch_flags=KNTWR_ARENA_RELEASE;
+    Check(start(&config)==0,"arena release installs the native SYSTEM destruction routes");
     kntwr_status waiting{};
     const bool ready=WaitFor(state,waiting,[](const kntwr_status& s){
         return s.phase==KNTWR_WAITING_BATTLE || s.phase==KNTWR_FAILED; }) && waiting.phase==KNTWR_WAITING_BATTLE && !waiting.error;
@@ -6713,7 +3592,7 @@ static void StartupQuiescenceCase(bool nested,kntwr_start_fn start,kntwr_stop_fn
           "the held invocation's stack carries the body's real return addresses (5A8A77, and 56CCE0 when nested)");
     kntwr_status snapshot{};
     config={KNTWR_ABI,sizeof(config),KNTWR_LOCO,0,A(image),10,0,0,0};
-    config.main_thread_id=GetCurrentThreadId(); config.scheduling_flags=KNTWR_BATTLE_DOD;
+    config.main_thread_id=GetCurrentThreadId(); config.va_watch_flags=KNTWR_ARENA_RELEASE;
     const U started=parked ? start(&config) : 1;
     named(started==0,"asynchronous Start is accepted while the pre-hook destructor is held");
     bool heldReady=false, heldHook=false, heldFailed=false;
@@ -6869,7 +3748,7 @@ static int EntryFreezeFixture() {
     return failures ? 1 : 0;
 }
 
-static bool RunChild(const char* imagePath,const char* dllPath,const char* mode,DWORD expectedCode=0,HANDLE fatalProof=nullptr) {
+static bool RunChild(const char* imagePath,const char* dllPath,const char* mode,DWORD expectedCode=0) {
     char self[MAX_PATH];
     if(!GetModuleFileNameA(nullptr,self,MAX_PATH)) return false;
     char command[3*MAX_PATH+64];
@@ -6885,9 +3764,7 @@ static bool RunChild(const char* imagePath,const char* dllPath,const char* mode,
     const bool finished=WaitForSingleObject(pi.hProcess,90000)==WAIT_OBJECT_0;
     if(!finished) TerminateProcess(pi.hProcess,3);
     const bool exited=finished && GetExitCodeProcess(pi.hProcess,&code);
-    const bool proof=fatalProof && WaitForSingleObject(fatalProof,0)==WAIT_OBJECT_0;
-    const bool ok=exited && (fatalProof ? proof && (code&0xC0000000u)==0xC0000000u : code==expectedCode);
-    if(fatalProof) printf("child %s genuine fatal exit=%08lX observed-proof=%u\n",mode,code,proof?1u:0u);
+    const bool ok=exited && code==expectedCode;
     if(!ok) fprintf(stderr,"child %s finished=%u exit=%08lX expected=%08lX\n",mode,finished,code,expectedCode);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return ok;
@@ -7251,7 +4128,6 @@ static U __fastcall PhasePrepare(void* self) {
     do { QueryPerformanceCounter(&now); } while(now.QuadPart==start.QuadPart);
     return PhaseReceiver(self);
 }
-static bool sampleProjectionOff;
 static void ExerciseUnit(UnitCall call,U expectedProgress=1) {
     U table[57]{}, list[6]{}, member=A(phaseObject), formation=A(phaseFormation);
     U formTable[4]={0,0,0,A(At(0x580A30))}, members[5]={0,0,1,1,A(&member)};
@@ -7286,7 +4162,7 @@ static void ExerciseUnit(UnitCall call,U expectedProgress=1) {
     Check(phaseEffects==5 && !*At(0x14A3EE0) && !phaseFormation[0x2790/4] && phaseFormation[0x514/4]==0x100,
           "preparation, geometry, command construction and recorder execute once with native arguments and effects");
     // The non-projected 5557E0 receiver is also invoked once in the opt-out case.
-    Check(phaseUnit[0xE30/4]==0x12345601 && phaseCalls==(expectedProgress || sampleProjectionOff ? 17u : 16u) && command[4]==expectedProgress,
+    Check(phaseUnit[0xE30/4]==0x12345601 && phaseCalls==(expectedProgress ? 17u : 16u) && command[4]==expectedProgress,
           "all direct and indirect calls forward once with intact arguments, AL and EAX");
 }
 static U __fastcall SampleUnit(void*) { return phaseSites[0](phaseUnit); }
@@ -7557,20 +4433,7 @@ static U __fastcall PhaseTick(void* current,void*,U out,U) {
     memset(reinterpret_cast<void*>(out),0,3);
     return out;
 }
-static void CheckPhaseRows(const volatile U* words,const volatile U* queue,U units) {
-    for(U i=0;i<KNTWR_UNIT_PHASE_COUNT;++i) {
-        kntwr_unit_phases::Row row;
-        const bool child=i>=KNTWR_FORM_PHASE_queue_r2;
-        const auto src=child ? queue+6*(i-KNTWR_FORM_PHASE_queue_r2) : words+6*i;
-        memcpy(&row,const_cast<const U*>(src),sizeof row);
-        const U expected=child ? (i==KNTWR_FORM_PHASE_queue_other || i==KNTWR_FORM_PHASE_aggregate_gather ? 1u : 0u) :
-            (i==KNTWR_UNIT_PHASE_other || i==KNTWR_PREP_PHASE_other ? 3u : 1u);
-        Check(row.calls==units*expected && row.total>=row.peak &&
-              (units ? i!=KNTWR_UNIT_PHASE_preparation || row.peak>0 : row.total==0),
-              "owner-only count and inclusive QPC maximum for each unit phase");
-    }
-}
-static int UnitPhaseFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config,bool stock,U largeWorkers) {
+static int UnitOrderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config,U largeWorkers) {
     const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
     const U original=A(At(0x581F30));
     uint8_t before[0x277],resident[0x277],candidates[5],controller[5];
@@ -7583,15 +4446,13 @@ static int UnitPhaseFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
     config.main_thread_id=GetCurrentThreadId();
     config.enabled_mask=KNTWR_PROFILE;
     const U engineAddress=*At(0x14A418C);
-    for(U pass=0;pass<(stock ? 3u : 4u);++pass) {
-        const bool samples=pass==3;
-        config.scheduling_flags=pass==1 ? KNTWR_UNIT_UPDATE_PHASES : samples ? KNTWR_ARMY_SAMPLES : 0;
+    for(U pass=0;pass<3;++pass) {
+        const bool samples=pass==2;
+        config.scheduling_flags=samples ? KNTWR_ARMY_SAMPLES : 0;
         if(samples) {
             config.enabled_mask|=KNTWR_COLLIDE;
             config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO;
             config.army_solver_flags=KNTWR_ARMY_QUEUE_SLOTS|KNTWR_ARMY_QUEUE_PACK;
-            if(sampleProjectionOff) config.army_solver_flags|=KNTWR_NO_ARMY_PROJECTION|KNTWR_NO_ARMY_SETTLED|KNTWR_NO_ARMY_ISSUE|KNTWR_NO_ARMY_DESTINATIONS|KNTWR_NO_ARMY_COMPACT|KNTWR_NO_ARMY_TERMINAL;
-            if(largeWorkers==3 && !sampleProjectionOff) config.army_solver_flags|=KNTWR_ARMY_GENERATOR_TRACE;
             sampleMove=largeWorkers!=0;
             config.workers=largeWorkers ? largeWorkers : 1;
             if(!SystemPatchRaw(At(0x5821B0),candidates,sizeof candidates) ||
@@ -7605,23 +4466,21 @@ static int UnitPhaseFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
         OrderTraceUnit trace;
         HANDLE owner=nullptr;
         OrderStream* events=nullptr;
-        if (!stock && (pass==2 || (samples && largeWorkers))) {
+        if(pass==1 || (samples && largeWorkers)) {
             events=order_stream_open(GetCurrentProcessId(),&owner);
             if (!events) return 1;
             config.army_solver_flags|=KNTWR_UNIT_ORDER_TRACE;
         }
-        if(!stock) {
-            if(!site || start(&config)) return 1;
-            if(samples && largeWorkers) {
-                kntwr_status snapshot{};
-                if(!WaitFor(state,snapshot,[](const kntwr_status& s){return s.phase==KNTWR_WAITING_BATTLE;})) {
-                    fprintf(stderr,"large sample admission phase=%u error=%u detail=%08x\n",snapshot.phase,snapshot.error,snapshot.error_detail);
-                    return 1;
-                }
-                *At(0x14A418C)=engineAddress;
+        if(!site || start(&config)) return 1;
+        if(samples && largeWorkers) {
+            kntwr_status snapshot{};
+            if(!WaitFor(state,snapshot,[](const kntwr_status& s){return s.phase==KNTWR_WAITING_BATTLE;})) {
+                fprintf(stderr,"large sample admission phase=%u error=%u detail=%08x\n",snapshot.phase,snapshot.error,snapshot.error_detail);
+                return 1;
             }
-            if(!WaitActive(state,config.enabled_mask)) return 1;
+            *At(0x14A418C)=engineAddress;
         }
+        if(!WaitActive(state,config.enabled_mask)) return 1;
         if(!pass) {
             *At(0x14A3EE8)=0x80000000; // initialized scratch, no static initialization
             *At(0x14A3EDC)=1; *At(0x14A3EE4)=A(phaseRecords);
@@ -7643,240 +4502,218 @@ static int UnitPhaseFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
                !RedirectImage(0x53C3D0,reinterpret_cast<void*>(&PhaseNavigation)) ||
                !RedirectImage(0xDACDC0,reinterpret_cast<void*>(&PhaseRecorder))) return 1;
         }
-        if(stock) {
-            // Stock cannot run the complete patched-image DLL. Use its relocated
-            // unit body as the source for the very same private-copy installation.
-            const U entry=pass==1 ? kntwr_unit_phases::Start(original,delta) : original;
-            if(!entry) return 1;
-            ExerciseUnit(reinterpret_cast<UnitCall>(entry));
-            if(pass==1) {
-                U row[KNTWR_UNIT_PHASE_WORDS],queue[KNTWR_QUEUE_PHASE_WORDS];
-                kntwr_unit_phases::Publish();
-                kntwr_unit_phases::Snapshot(row,queue);
-                CheckPhaseRows(row,queue,1);
-                kntwr_unit_phases::Stop();
-                Check(!kntwr_unit_phases::code,"stock phase copy released");
+        const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+        const auto unit=reinterpret_cast<void*>(base+SystemCloneOffset(KNTWR_CLONE_ARMY_UNIT));
+        if(!pass) {
+            memcpy(resident,unit,sizeof resident);
+            BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&PhaseTick)));
+        }
+        Check(!memcmp(resident,unit,sizeof resident),"resident unit body unchanged across activations");
+        for(U i=0;i<2;++i) {
+            phaseSites[i]=reinterpret_cast<UnitCall>(ResidentBinding(base,KNTWR_CLONE_ARMY_UPDATE,KNTWR_BIND_SITE_CALL_101+2*i));
+            Check(phaseSites[i] && (samples ? InRuntime(site(101+2*i)) : site(101+2*i)==original),
+                  "only simulation memo routes both unit sites");
+        }
+        if(samples) {
+            sampleStage=reinterpret_cast<UnitCall>(site(18));
+            U corridorScan=0;
+            if(largeWorkers) for(U va:{0x554E40,0x53CBD0,0x53B970,0x7CFA50})
+                Check(*reinterpret_cast<uint8_t*>(At(va))==0xE9,"large-battle neighborhood entry installed before stage");
+            if(largeWorkers) {
+                U path=0,scan=0;
+                if(!CloneBranch(A(At(0x7CFA50)),0,0xE9,path)) return 1;
+                Check(path!=base+SystemCloneOffset(KNTWR_CLONE_NEIGHBOR_7CFA50),
+                      "shipping projection selects the widened planner path");
+                const auto& spec=kntwr_specs[KNTWR_CLONE_NEIGHBOR_7CFA50];
+                for(U i=0;i<spec.operation_count;++i) {
+                    const auto& op=spec.operations[i];
+                    if(op.kind==KNTWR_RELATIVE && op.source==KNTWR_TARGET_CLONE &&
+                       op.offset==KNTWR_CLONE_NEIGHBOR_701140)
+                        CloneBranch(path,op.destination-1,0xE8,scan);
+                }
+                if(!scan) return 1;
+                corridorScan=scan;
+                U list[KNTWR_NEIGHBOR_CAPACITY+1]{},side[0x4C/4]{},other=A(phaseUnit);
+                side[0x44/4]=1; side[0x48/4]=A(&other);
+                phaseUnit[0xADC/4]=A(phaseFormation);
+                kntwr_unit_phases::corridor::Box box{0,0,0,4,8,1,0,0,1};
+                memcpy(phaseFormation+0x644/4,&box,sizeof box);
+                reinterpret_cast<U (__thiscall*)(U,U*,U,void*)>(scan)(0,list,A(side),&box);
+                Check(list[KNTWR_NEIGHBOR_CAPACITY]==1 && list[0]==other,"installed corridor includes intersecting unit");
+                memset(phaseFormation+0x644/4,0,sizeof box);
             }
-        } else {
-            const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
-            const auto unit=reinterpret_cast<void*>(base+SystemCloneOffset(KNTWR_CLONE_ARMY_UNIT));
-            if(!pass) {
-                memcpy(resident,unit,sizeof resident);
-                BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&PhaseTick)));
-            }
-            Check(!memcmp(resident,unit,sizeof resident),"resident unit body unchanged across activations");
-            for(U i=0;i<2;++i) {
-                phaseSites[i]=reinterpret_cast<UnitCall>(ResidentBinding(base,KNTWR_CLONE_ARMY_UPDATE,KNTWR_BIND_SITE_CALL_101+2*i));
-                Check(phaseSites[i] && (pass==1 || samples ? InRuntime(site(101+2*i)) : site(101+2*i)==original),
-                      "both diagnostic and simulation memo route both unit sites");
-            }
-            if(samples) {
-                sampleStage=reinterpret_cast<UnitCall>(site(18));
-                U corridorScan=0;
-                if(largeWorkers) for(U va:{0x554E40,0x53CBD0,0x53B970,0x7CFA50})
-                    Check(*reinterpret_cast<uint8_t*>(At(va))==0xE9,"large-battle neighborhood entry installed before stage");
-                if(largeWorkers) {
-                    U path=0,scan=0;
-                    if(!CloneBranch(A(At(0x7CFA50)),0,0xE9,path)) return 1;
-                    Check((path==base+SystemCloneOffset(KNTWR_CLONE_NEIGHBOR_7CFA50))==sampleProjectionOff,
-                          "opt-out restores the resident widened planner path");
-                    const auto& spec=kntwr_specs[KNTWR_CLONE_NEIGHBOR_7CFA50];
-                    for(U i=0;i<spec.operation_count;++i) {
-                        const auto& op=spec.operations[i];
-                        if(op.kind==KNTWR_RELATIVE && op.source==KNTWR_TARGET_CLONE &&
-                           op.offset==KNTWR_CLONE_NEIGHBOR_701140)
-                            CloneBranch(path,op.destination-1,0xE8,scan);
+            U planner[0x9C/4]{};
+            Check(site(38)!=A(At(0x7DB360)),"private bid resolver installed");
+            reinterpret_cast<UnitCall>(site(38))(planner);
+            Check(planner[0x94/4]==1,"site 38 advances the planner once before the periodic pass");
+            if(corridorScan) {
+                // Real site-38 regeneration: one objective, one disjoint unit.
+                struct Objective {
+                    U table,scan; U* manager;
+                    static void __fastcall Generate(Objective* self) {
+                        U list[KNTWR_NEIGHBOR_CAPACITY+1]{},side[0x4C/4]{},other=A(phaseUnit);
+                        side[0x44/4]=1; side[0x48/4]=A(&other);
+                        using Box=kntwr_unit_phases::corridor::Box;
+                        Box unitBox{40,0,0,4,8,.6f,-.8f,.8f,.6f}, query{0,0,0,4,8,1,0,0,1};
+                        memcpy(phaseFormation+0x644/4,&unitBox,sizeof unitBox);
+                        reinterpret_cast<U (__thiscall*)(U,U*,U,void*)>(self->scan)(0,list,A(side),&query);
+                        Check(!list[KNTWR_NEIGHBOR_CAPACITY],"regeneration excludes a separated box");
+                        memset(phaseFormation+0x644/4,0,sizeof unitBox);
+                        self->manager[0x58/4]=0;
                     }
-                    if(!scan) return 1;
-                    corridorScan=scan;
-                    U list[KNTWR_NEIGHBOR_CAPACITY+1]{},side[0x4C/4]{},other=A(phaseUnit);
-                    side[0x44/4]=1; side[0x48/4]=A(&other);
-                    phaseUnit[0xADC/4]=A(phaseFormation);
-                    kntwr_unit_phases::corridor::Box box{0,0,0,4,8,1,0,0,1};
-                    memcpy(phaseFormation+0x644/4,&box,sizeof box);
-                    reinterpret_cast<U (__thiscall*)(U,U*,U,void*)>(scan)(0,list,A(side),&box);
-                    Check(list[KNTWR_NEIGHBOR_CAPACITY]==1 && list[0]==other,"installed corridor includes intersecting unit");
-                    memset(phaseFormation+0x644/4,0,sizeof box);
-                }
-                U planner[0x9C/4]{};
-                Check(site(38)!=A(At(0x7DB360)),"private bid resolver installed");
+                };
+                U table[5]{},artillery[9]{},art=A(artillery);
+                table[4]=A(reinterpret_cast<void*>(&Objective::Generate));
+                Objective objective{A(table),corridorScan,planner};
+                U obj=A(&objective);
+                planner[0x58/4]=planner[0x80/4]=1;
+                planner[0x5c/4]=A(&art); planner[0x84/4]=A(&obj); planner[0x94/4]=29;
                 reinterpret_cast<UnitCall>(site(38))(planner);
-                Check(planner[0x94/4]==1,"site 38 advances the planner once before the periodic pass");
-                if(corridorScan && !sampleProjectionOff) {
-                    // Real site-38 regeneration: one objective, one disjoint unit.
-                    struct Objective {
-                        U table,scan; U* manager;
-                        static void __fastcall Generate(Objective* self) {
-                            U list[KNTWR_NEIGHBOR_CAPACITY+1]{},side[0x4C/4]{},other=A(phaseUnit);
-                            side[0x44/4]=1; side[0x48/4]=A(&other);
-                            using Box=kntwr_unit_phases::corridor::Box;
-                            Box unitBox{40,0,0,4,8,.6f,-.8f,.8f,.6f}, query{0,0,0,4,8,1,0,0,1};
-                            memcpy(phaseFormation+0x644/4,&unitBox,sizeof unitBox);
-                            reinterpret_cast<U (__thiscall*)(U,U*,U,void*)>(self->scan)(0,list,A(side),&query);
-                            Check(!list[KNTWR_NEIGHBOR_CAPACITY],"regeneration excludes a separated box");
-                            memset(phaseFormation+0x644/4,0,sizeof unitBox);
-                            self->manager[0x58/4]=0;
-                        }
-                    };
-                    U table[5]{},artillery[9]{},art=A(artillery);
-                    table[4]=A(reinterpret_cast<void*>(&Objective::Generate));
-                    Objective objective{A(table),corridorScan,planner};
-                    U obj=A(&objective);
-                    planner[0x58/4]=planner[0x80/4]=1;
-                    planner[0x5c/4]=A(&art); planner[0x84/4]=A(&obj); planner[0x94/4]=29;
-                    reinterpret_cast<UnitCall>(site(38))(planner);
-                    Check(planner[0x94/4]==30 && !planner[0x58/4],"periodic objective runs on native tick 30");
-                }
-                sampleAssign=ResidentBinding(base,KNTWR_CLONE_SOLVER_555CA0,KNTWR_BIND_SOLVER_ASSIGN);
-                if(!sampleAssign) return 1;
-                Put(model,0x58,77);
-                for(U va:{0x5821B0,0x585BE0,0x54E4C0,0x53BC70,0x53C720,0x53E450,0x53BB40})
-                    if(!RedirectImage(va,reinterpret_cast<void*>(&PhaseNested))) return 1;
-                if(!RedirectImage(0x582540,reinterpret_cast<void*>(&PhaseTwo)) ||
-                   !RedirectImage(0x5840B3,At(0x58486B)) ||
-                   !RedirectImage(0x564190,At(0x461180)) ||
-                   !RedirectImage(0x564420,reinterpret_cast<void*>(&NoNeighbors)) ||
-                   !RedirectImage(0x54E3C0,reinterpret_cast<void*>(&NoNeighbors)) ||
-                   !RedirectImage(0x6B05B0,reinterpret_cast<void*>(&EmptyPower)) ||
-                   !RedirectImage(0x6AFB70,reinterpret_cast<void*>(&EmptyPower)) ||
-                   !RedirectImage(0x55EB30,reinterpret_cast<void*>(&SampleCallback)) ||
-                   !RedirectImage(0x10FBBD0,reinterpret_cast<void*>(&SampleCallback))) return 1;
-                // Keep the installed native 5004CF call and its return IP.
-                // Forward four stack arguments and return before targeting side effects.
-                const uint8_t args[]={0xFF,0x74,0x24,16,0xFF,0x74,0x24,16,0xFF,0x74,0x24,16,0xFF,0x74,0x24,16};
-                const uint8_t ret[]={0xC2,16,0};
-                if(!SystemPatchRaw(At(0x5004BF),args,sizeof args) || !SystemPatchRaw(At(0x5004D8),ret,sizeof ret)) return 1;
-                // Keep the live call and return IP. 555EA0 has three stack args.
-                const uint8_t cursorArgs[]={0xFF,0x74,0x24,12,0xFF,0x74,0x24,12,0xFF,0x74,0x24,12};
-                const uint8_t cursorRet[]={0xC2,12,0};
-                if(!SystemPatchRaw(At(0x810C90),cursorArgs,sizeof cursorArgs) ||
-                   !SystemPatchRaw(At(0x810CA1),cursorRet,sizeof cursorRet)) return 1;
-                BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE),A(reinterpret_cast<void*>(&SampleUnit)));
-                BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_ARMY_PREP_REGROUP),A(At(0x56CBF0)));
+                Check(planner[0x94/4]==30 && !planner[0x58/4],"periodic objective runs on native tick 30");
             }
-            const auto installed=reinterpret_cast<UnitCall>(site(101));
-            if (events) { trace.Begin(); traceUnit=&trace; }
-            ExerciseUnit(installed); // Not in a tick: must not be counted.
-            uint8_t output[3]{};
-            Check(SyncTaskCall(model,output)==0,"owner tick runs once");
-            if (events) {
-                Put(root,0x84,0); Put(root,0x88,0); traceUnit=nullptr;
-                U kinds=0;
-                for (LONG k=0;k<events->written;++k) {
-                    const auto& e=events->events[k];
-                    if (e.unit!=trace.unit) continue;
-                    Check(e.ai && e.alliance==3,"trace retains AI alliance");
-                    if (e.kind==OrderPush) Check(e.x==120.f && e.z==240.f && e.type==0x1321CA4,"trace retains native move destination");
-                    kinds|=1u<<e.kind;
-                }
-                const U expected=(1u<<OrderInitial)|(1u<<OrderMove)|(1u<<OrderPush)|(samples ? 0 : (1u<<OrderTarget));
-                Check(kinds==expected && !events->dropped && !events->faults,"installed trace captures pushes, movement and native target changes");
-                UnmapViewOfFile(events); CloseHandle(owner);
+            sampleAssign=ResidentBinding(base,KNTWR_CLONE_SOLVER_555CA0,KNTWR_BIND_SOLVER_ASSIGN);
+            if(!sampleAssign) return 1;
+            Put(model,0x58,77);
+            for(U va:{0x5821B0,0x585BE0,0x54E4C0,0x53BC70,0x53C720,0x53E450,0x53BB40})
+                if(!RedirectImage(va,reinterpret_cast<void*>(&PhaseNested))) return 1;
+            if(!RedirectImage(0x582540,reinterpret_cast<void*>(&PhaseTwo)) ||
+               !RedirectImage(0x5840B3,At(0x58486B)) ||
+               !RedirectImage(0x564190,At(0x461180)) ||
+               !RedirectImage(0x564420,reinterpret_cast<void*>(&NoNeighbors)) ||
+               !RedirectImage(0x54E3C0,reinterpret_cast<void*>(&NoNeighbors)) ||
+               !RedirectImage(0x6B05B0,reinterpret_cast<void*>(&EmptyPower)) ||
+               !RedirectImage(0x6AFB70,reinterpret_cast<void*>(&EmptyPower)) ||
+               !RedirectImage(0x55EB30,reinterpret_cast<void*>(&SampleCallback)) ||
+               !RedirectImage(0x10FBBD0,reinterpret_cast<void*>(&SampleCallback))) return 1;
+            // Keep the installed native 5004CF call and its return IP.
+            // Forward four stack arguments and return before targeting side effects.
+            const uint8_t args[]={0xFF,0x74,0x24,16,0xFF,0x74,0x24,16,0xFF,0x74,0x24,16,0xFF,0x74,0x24,16};
+            const uint8_t ret[]={0xC2,16,0};
+            if(!SystemPatchRaw(At(0x5004BF),args,sizeof args) || !SystemPatchRaw(At(0x5004D8),ret,sizeof ret)) return 1;
+            // Keep the live call and return IP. 555EA0 has three stack args.
+            const uint8_t cursorArgs[]={0xFF,0x74,0x24,12,0xFF,0x74,0x24,12,0xFF,0x74,0x24,12};
+            const uint8_t cursorRet[]={0xC2,12,0};
+            if(!SystemPatchRaw(At(0x810C90),cursorArgs,sizeof cursorArgs) ||
+               !SystemPatchRaw(At(0x810CA1),cursorRet,sizeof cursorRet)) return 1;
+            BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE),A(reinterpret_cast<void*>(&SampleUnit)));
+            BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_ARMY_PREP_REGROUP),A(At(0x56CBF0)));
+        }
+        const auto installed=reinterpret_cast<UnitCall>(site(101));
+        if (events) { trace.Begin(); traceUnit=&trace; }
+        ExerciseUnit(installed); // Not in a tick: must not be counted.
+        uint8_t output[3]{};
+        Check(SyncTaskCall(model,output)==0,"owner tick runs once");
+        if (events) {
+            Put(root,0x84,0); Put(root,0x88,0); traceUnit=nullptr;
+            U kinds=0;
+            for (LONG k=0;k<events->written;++k) {
+                const auto& e=events->events[k];
+                if (e.unit!=trace.unit) continue;
+                Check(e.ai && e.alliance==3,"trace retains AI alliance");
+                if (e.kind==OrderPush) Check(e.x==120.f && e.z==240.f && e.type==0x1321CA4,"trace retains native move destination");
+                kinds|=1u<<e.kind;
             }
-            if(samples && largeWorkers) {
-                kntwr_status published{};
-                Check(WaitFor(state,published,[](const kntwr_status& current) {
-                    const auto* q=current.army_sample_words+kntwr_army_samples::Histogram;
-                    return q[0]+q[3]+q[6]+q[9]+q[12]==1 && current.army_corridor_words[0]==2*U(!sampleProjectionOff) &&
-                           current.army_corridor_words[1]==0;
-                }),"completed owner tick and planner collector visible before refused live detach");
-                Check(stop(nullptr)!=0 && state->error==KNTWR_ERROR_CAPACITY && site(101)!=original,
-                      "live large model keeps its required readers at refused detach");
-            } else {
-                Check(stop(nullptr)==0,"owner tick drains");
-                Check(site(101)==original && site(103)==original,"stop restores both unit routes");
-                ExerciseUnit(installed);
-            }
-            CheckPhaseRows(state->unit_update_phase_words,state->queue_phase_words,pass==1 ? 2u : 0u);
-            if(samples) {
-                namespace sm=kntwr_army_samples;
-                const auto* q=state->army_sample_words;
-                const auto* t=state->army_cost_words+KNTWR_ARMY_COST_BASE;
-                const auto* settled=state->army_settled_words;
-                const auto* compact=state->army_compact_words;
-                Check(compact[sm::CursorInstalled]==U(!sampleProjectionOff) && compact[sm::CursorUsed]==U(!sampleProjectionOff) &&
-                      !compact[sm::CursorMiss] && !compact[sm::CursorAuthMiss],"authenticated terminal cursor in clean stage");
-                Check(compact[sm::CompactUsed]==4*U(!sampleProjectionOff) && !compact[sm::CompactMiss] &&
-                      compact[sm::OfficerPrepared]==U(!sampleProjectionOff),"installed compact solves and tagged R2 preparation");
-                Check(settled[sm::Prepared]==4*U(!sampleProjectionOff) && settled[sm::Published]==U(!sampleProjectionOff) &&
-                      settled[sm::PathHit]==U(!sampleProjectionOff) && settled[sm::StageWords]==77 &&
-                      settled[sm::StageWords+1]==4*U(!sampleProjectionOff) &&
-                      settled[sm::StageWords+2]==U(!sampleProjectionOff) && settled[sm::StageWords+8]>=3,
-                      "installed FSM solve publishes once or opts out, retaining actual per-dispatch claims");
-                Check(state->army_ring_words[sm::RingSelected]==U(!sampleProjectionOff) &&
-                      state->army_ring_words[sm::RingCancelled]==U(!sampleProjectionOff) && !state->army_ring_words[sm::RingPublished],
-                      "installed stage discards the cancelled move before publication");
-                Check(state->army_far_words[sm::FarPrepared]==U(!sampleProjectionOff) &&
-                      state->army_far_words[sm::FarUnused]==U(!sampleProjectionOff) && !state->army_far_words[sm::FarPublished],
-                      "unissued reverse march prepares privately, without publishing or advancing a command");
-                const auto* burst=state->army_burst_words;
-                Check(burst[sm::Multi]==U(!sampleProjectionOff) && (burst[sm::PeakLanes]>1)==!sampleProjectionOff,
-                      "installed clean stage dispatches one solve per available lane");
-                const auto* lazy=state->army_lazy_words;
-
-                Check(lazy[sm::LazyReady]==U(!sampleProjectionOff) && lazy[sm::LazyPrepared]==U(!sampleProjectionOff) &&
-                      lazy[sm::LazyUnused]==U(!sampleProjectionOff) && lazy[sm::LazyWords]==77 &&
-                      lazy[sm::LazyWords+1]==1+U(sampleProjectionOff) && lazy[sm::LazyWords+4]==U(!sampleProjectionOff),
-                      "terminal approach prepares once; receipt separates ordinary owner and published assignments");
-                Check(state->army_destination_words[sm::ExistingPublished]==U(!sampleMove && !sampleProjectionOff),
-                      "installed stage consumes a ready destination without the forced-path bit");
-                Check(state->army_issue_words[sm::UnitPublished]==U(sampleMove && !sampleProjectionOff) &&
-                      state->army_issue_words[sm::SlotReady]==(1+U(sampleMove))*U(!sampleProjectionOff),
-                      "installed clean stage projects first slots and publishes the newly constructed formation order");
-                Check(state->army_cost_words[8]==1 && t[0]==77 && t[3]==1 && t[5]==0x564870 &&
-                      t[7]==2 && t[9]>0 && t[10]==1 && t[12]>0 && t[19]>=10000 && t[1]>=t[4],
-                      "clean owner recovers skew seed and attributes both solves plus residual command time");
-                Check(state->army_tail_words[sm::SteepMiss]==2,"ordinary solves finish before steep scan");
-                printf("installed projections: flank %u legacy %u controller %u\n",state->army_tail_words[sm::Flanks],
-                    state->army_projection_words[sm::FlankLegacy],state->army_projection_words[sm::Decay]);
-                Check(state->army_tail_words[sm::Flanks]==U(!sampleProjectionOff) &&
-                      state->army_tail_words[sm::FlankMiss]==U(sampleProjectionOff) &&
-                      state->army_projection_words[sm::FlankLegacy]==U(sampleProjectionOff) &&
-                      state->army_projection_words[sm::Decay]==(sampleProjectionOff ? 0u : 4u) &&
-                      !state->army_projection_words[sm::DecayMiss],
-                      "installed projection switches between widened queries and legacy refusal");
-                if(largeWorkers==3 && !sampleProjectionOff)
-                    Check(state->army_generator_trace[1]==511 && state->army_generator_trace[4+2*kntwr_unit_phases::generation::Native]==1,
-                          "large-mode generator pins and native unknown objective fallback");
-                else Check(!state->army_generator_trace[0],"candidate clocks off by default");
-                Check(state->army_objective_words[kntwr_unit_phases::generation::EnemyScan]==U(largeWorkers && !sampleProjectionOff),
-                      "installed planner scans generation-local geometry with trace on or off");
-                Check(state->army_policy_words[sm::GeneratorFallback]==U(largeWorkers && !sampleProjectionOff) &&
-                      state->army_policy_words[5]==kntwr_unit_phases::corridor::objectiveStorage &&
-                      (!(largeWorkers && !sampleProjectionOff) || state->army_policy_words[6]==0x3F0+kntwr_unit_phases::generation::bytes),
-                      "installed generator records native fallback and fixed storage");
-                Check(state->army_generation_words[sm::Culled]==U(largeWorkers && !sampleProjectionOff),
-                      "installed large-mode collector records the separated unit inside generation");
-                Check(state->army_projection_words[sm::PlannerCalls]==1+U(largeWorkers && !sampleProjectionOff) && state->army_projection_words[sm::LocalSearch]==U(!sampleProjectionOff),
-                      "clean installed planner measured and ranged candidates dispatched");
-                Check(q[sm::Bounds]==1 && q[sm::Fatigue]==1 && q[sm::AggregateFallback]==1,
-                    "samples consume bounds/fatigue and fall back for singleton geometry with diagnostics off");
-                Check(q[sm::OtherTable] && q[sm::OtherSlot]==8 && q[sm::FsmTable] && q[sm::RelayoutTable]==0x13239F0 &&
-                    q[sm::OtherMen]==1 && q[sm::FsmMen]==1 && q[sm::RelayoutMen]==1,"three installed callback peaks");
-                Check(q[sm::Index]==2 && q[sm::Target]==1 && !q[sm::IndexFallback] && !q[sm::TargetFallback],
-                    "both clean search routes are installed");
-                Check(q[sm::Batch]==1 && q[sm::ParallelRows]==2+U(sampleProjectionOff) && !q[sm::SerialRows] &&
-                      q[sm::WideTargets]==1 && q[sm::LargestTarget]==2361,"clean stage joins both packed-row dispatches");
-                Check(q[sm::BatchUnit]==1 && !q[sm::BatchUnitFallback] && q[sm::Seed]==2 &&
-                      q[sm::TargetSeed]+q[sm::TargetSeedFallback]==1,"one covered unit and both starting-assignment routes");
-                const U d=sm::Dominant+KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE;
-                Check(q[d]==0x564870 && q[d+1]==1 && q[d+2]>=10000 && q[d+4]==q[sm::OtherSolveUs] && q[d+6]==1 &&
-                      q[sm::OtherChild]==0x10FBBD0 && q[sm::OtherChildUs]>=10000 && q[sm::RelayoutChild]==0x55EB30,
-                      "slow unit bucket and child peaks include the issuing callback and both solves");
-                Check(q[sm::Search]==2 && q[sm::OtherSolveUs] && q[sm::OtherIterations]>64 &&
-                      !q[sm::FsmIterations] && !q[sm::RelayoutIterations],"only the issuing callback owns the nested solve");
-                for(U i : {sm::OtherTick,sm::FsmTick,sm::RelayoutTick})
-                    Check(q[i]==77 && q[i+1] && q[i+2] && q[i+2]==q[i+3]+(i==sm::OtherTick ? q[sm::OtherSolveUs] : 0),
-                          "clean tick, command identity and exclusive time");
-                U calls=0;
-                for(U i=0;i<5;++i) calls+=q[sm::Histogram+3*i];
-                Check(calls==1,"histogram excludes calls outside the owner epoch");
-            }
+            const U expected=(1u<<OrderInitial)|(1u<<OrderMove)|(1u<<OrderPush)|(samples ? 0 : (1u<<OrderTarget));
+            Check(kinds==expected && !events->dropped && !events->faults,"installed trace captures pushes, movement and native target changes");
+            UnmapViewOfFile(events); CloseHandle(owner);
+        }
+        if(samples && largeWorkers) {
+            kntwr_status published{};
+            Check(WaitFor(state,published,[](const kntwr_status& current) {
+                const auto* q=current.army_sample_words+kntwr_army_samples::Histogram;
+                return q[0]+q[3]+q[6]+q[9]+q[12]==1 && current.army_corridor_words[0]==2 &&
+                       current.army_corridor_words[1]==0;
+            }),"completed owner tick and planner collector visible before refused live detach");
+            Check(stop(nullptr)!=0 && state->error==KNTWR_ERROR_CAPACITY && site(101)!=original,
+                  "live large model keeps its required readers at refused detach");
+        } else {
+            Check(stop(nullptr)==0,"owner tick drains");
+            Check(site(101)==original && site(103)==original,"stop restores both unit routes");
+            ExerciseUnit(installed);
+        }
+        if(samples) {
+            namespace sm=kntwr_army_samples;
+            const auto* q=state->army_sample_words;
+            const auto* t=state->army_cost_words+KNTWR_ARMY_COST_BASE;
+            const auto* settled=state->army_settled_words;
+            const auto* compact=state->army_compact_words;
+            Check(compact[sm::CursorInstalled]==1 && compact[sm::CursorUsed]==1 &&
+                  !compact[sm::CursorMiss] && !compact[sm::CursorAuthMiss],"authenticated terminal cursor in clean stage");
+            Check(compact[sm::CompactUsed]==4 && !compact[sm::CompactMiss] &&
+                  compact[sm::OfficerPrepared]==1,"installed compact solves and tagged R2 preparation");
+            Check(settled[sm::Prepared]==4 && settled[sm::Published]==1 &&
+                  settled[sm::PathHit]==1 && settled[sm::StageWords]==77 &&
+                  settled[sm::StageWords+1]==4 &&
+                  settled[sm::StageWords+2]==1 && settled[sm::StageWords+8]>=3,
+                  "installed FSM solve publishes once, retaining actual per-dispatch claims");
+            Check(state->army_ring_words[sm::RingSelected]==1 &&
+                  state->army_ring_words[sm::RingCancelled]==1 && !state->army_ring_words[sm::RingPublished],
+                  "installed stage discards the cancelled move before publication");
+            Check(state->army_far_words[sm::FarPrepared]==1 &&
+                  state->army_far_words[sm::FarUnused]==1 && !state->army_far_words[sm::FarPublished],
+                  "unissued reverse march prepares privately, without publishing or advancing a command");
+            const auto* burst=state->army_burst_words;
+            Check(burst[sm::Multi]==1 && (burst[sm::PeakLanes]>1),
+                  "installed clean stage dispatches one solve per available lane");
+            const auto* lazy=state->army_lazy_words;
+            Check(lazy[sm::LazyReady]==1 && lazy[sm::LazyPrepared]==1 &&
+                  lazy[sm::LazyUnused]==1 && lazy[sm::LazyWords]==77 &&
+                  lazy[sm::LazyWords+1]==1 && lazy[sm::LazyWords+4]==1,
+                  "terminal approach prepares once; receipt separates ordinary owner and published assignments");
+            Check(state->army_destination_words[sm::ExistingPublished]==U(!sampleMove),
+                  "installed stage consumes a ready destination without the forced-path bit");
+            Check(state->army_issue_words[sm::UnitPublished]==U(sampleMove) &&
+                  state->army_issue_words[sm::SlotReady]==(1+U(sampleMove)),
+                  "installed clean stage projects first slots and publishes the newly constructed formation order");
+            Check(state->army_cost_words[8]==1 && t[0]==77 && t[3]==1 && t[5]==0x564870 &&
+                  t[7]==2 && t[9]>0 && t[10]==1 && t[12]>0 && t[19]>=10000 && t[1]>=t[4],
+                  "clean owner recovers skew seed and attributes both solves plus residual command time");
+            Check(state->army_tail_words[sm::SteepMiss]==2,"ordinary solves finish before steep scan");
+            printf("installed projections: flank %u legacy %u controller %u\n",state->army_tail_words[sm::Flanks],
+                state->army_projection_words[sm::FlankLegacy],state->army_projection_words[sm::Decay]);
+            Check(state->army_tail_words[sm::Flanks]==1 &&
+                  state->army_tail_words[sm::FlankMiss]==0 &&
+                  state->army_projection_words[sm::FlankLegacy]==0 &&
+                  state->army_projection_words[sm::Decay]==4 &&
+                  !state->army_projection_words[sm::DecayMiss],
+                  "installed projection uses widened queries");
+            Check(state->army_objective_words[kntwr_unit_phases::generation::EnemyScan]==U(largeWorkers!=0),
+                  "installed planner scans generation-local geometry without diagnostic clocks");
+            Check(state->army_policy_words[sm::GeneratorFallback]==U(largeWorkers!=0) &&
+                  state->army_policy_words[5]==kntwr_unit_phases::corridor::objectiveStorage &&
+                  (!largeWorkers || state->army_policy_words[6]==0x3F0+kntwr_unit_phases::generation::bytes),
+                  "installed generator records native fallback and fixed storage");
+            Check(state->army_generation_words[sm::Culled]==U(largeWorkers!=0),
+                  "installed large-mode collector records the separated unit inside generation");
+            Check(state->army_projection_words[sm::PlannerCalls]==1+U(largeWorkers!=0) && state->army_projection_words[sm::LocalSearch]==1,
+                  "clean installed planner measured and ranged candidates dispatched");
+            Check(q[sm::Bounds]==1 && q[sm::Fatigue]==1 && q[sm::AggregateFallback]==1,
+                "samples consume bounds/fatigue and fall back for singleton geometry with diagnostics off");
+            Check(q[sm::OtherTable] && q[sm::OtherSlot]==8 && q[sm::FsmTable] && q[sm::RelayoutTable]==0x13239F0 &&
+                q[sm::OtherMen]==1 && q[sm::FsmMen]==1 && q[sm::RelayoutMen]==1,"three installed callback peaks");
+            Check(q[sm::Index]==2 && q[sm::Target]==1 && !q[sm::IndexFallback] && !q[sm::TargetFallback],
+                "both clean search routes are installed");
+            Check(q[sm::Batch]==1 && q[sm::ParallelRows]==2 && !q[sm::SerialRows] &&
+                  q[sm::WideTargets]==1 && q[sm::LargestTarget]==2361,"clean stage joins both packed-row dispatches");
+            Check(q[sm::BatchUnit]==1 && !q[sm::BatchUnitFallback] && q[sm::Seed]==2 &&
+                  q[sm::TargetSeed]+q[sm::TargetSeedFallback]==1,"one covered unit and both starting-assignment routes");
+            const U d=sm::Dominant+KNTWR_ARMY_DOMINANT_ROWS*KNTWR_ARMY_DOMINANT_STRIDE;
+            Check(q[d]==0x564870 && q[d+1]==1 && q[d+2]>=10000 && q[d+4]==q[sm::OtherSolveUs] && q[d+6]==1 &&
+                  q[sm::OtherChild]==0x10FBBD0 && q[sm::OtherChildUs]>=10000 && q[sm::RelayoutChild]==0x55EB30,
+                  "slow unit bucket and child peaks include the issuing callback and both solves");
+            Check(q[sm::Search]==2 && q[sm::OtherSolveUs] && q[sm::OtherIterations]>64 &&
+                  !q[sm::FsmIterations] && !q[sm::RelayoutIterations],"only the issuing callback owns the nested solve");
+            for(U i : {sm::OtherTick,sm::FsmTick,sm::RelayoutTick})
+                Check(q[i]==77 && q[i+1] && q[i+2] && q[i+2]==q[i+3]+(i==sm::OtherTick ? q[sm::OtherSolveUs] : 0),
+                      "clean tick, command identity and exclusive time");
+            U calls=0;
+            for(U i=0;i<5;++i) calls+=q[sm::Histogram+3*i];
+            Check(calls==1,"histogram excludes calls outside the owner epoch");
         }
         Check(!memcmp(before,At(0x581F30),sizeof before),"original unit body and all direct calls unchanged");
         if(failures) return 1;
     }
-    printf("unit update phases: checks=%u failures=%u\n",checks,failures);
+    printf("unit order trace and army samples: checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
 // Keep TASK, the owner epoch, both timed calls, the prep gate and the actual prefix. Shorten
@@ -7943,14 +4780,14 @@ static int ArmyBoundsFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kn
     boundsUnit[0x2C8/4]=boundsUnit[0x2CC/4]=1;
     boundsUnit[0x2D0/4]=A(&member);
     const U stock=A(At(0x581F30));
-    for(U pass:{0u,1u,2u,3u,4u}) {
+    for(U pass:{0u,1u,3u,4u}) {
         // Shipping combination: queue copies exist but no timed preparation body was emitted.
         const bool slots=pass==4;
         const bool selected=pass==1 || slots;
         config.workers=slots ? 1u : 0u;
         config.army_solver_flags=slots ? KNTWR_ARMY_QUEUE_SLOTS : 0u;
         config.enabled_mask=KNTWR_PROFILE|(pass ? KNTWR_COLLIDE : 0);
-        config.va_watch_flags=pass==2 ? KNTWR_ARMY_SOLVER_SHADOW : pass==3 ? 0 : KNTWR_ARMY_SOLVER_MEMO;
+        config.va_watch_flags=pass==3 ? 0 : KNTWR_ARMY_SOLVER_MEMO;
         Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"army bounds lifecycle activation");
         if(failures) return 1;
         const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
@@ -8055,10 +4892,9 @@ static int ArmySiteSamplingFixture(kntwr_start_fn start,kntwr_stop_fn stop,volat
     kntwr_status snapshot{};
     for(U selection:{7u,19u}) {
         config.profile_site=selection;
-        config.va_watch_flags=KNTWR_ARMY_STORM_SAMPLE_MASK; // 255 ms
         Put(model,0,0);
         Check(start(&config)==0 && WaitFor(state,snapshot,[](const kntwr_status& s){ return s.phase==KNTWR_WAITING_BATTLE; }),
-              "profile waits for a battle with census off");
+              "profile waits for a battle");
         if(failures) return 1;
         const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
         if(!base || (base&0xFFFu) || site(18)!=base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE)) return 1;
@@ -8076,7 +4912,7 @@ static int ArmySiteSamplingFixture(kntwr_start_fn start,kntwr_stop_fn stop,volat
         if(selection==19) Check(armySampleSite(armyManager)==1 && !profile->rounds && !profile->samples,
                                 "inactive battle pauses the sampler even inside site 18");
         Put(model,0,A(root));
-        Check(WaitActive(state,config.enabled_mask),"census-free profile activates");
+        Check(WaitActive(state,config.enabled_mask),"profile activates");
         // ACTIVE can precede the sampler's first timer wake after its initial
         // thread/module enumeration. Require a fresh round inside the test tick.
         Check(WaitFor(state,snapshot,[&](const kntwr_status&){return profile->rounds!=0;}),
@@ -8084,33 +4920,28 @@ static int ArmySiteSamplingFixture(kntwr_start_fn start,kntwr_stop_fn stop,volat
         if(failures) return 1;
         const U readyRounds=profile->rounds;
         uint8_t output[3]{};
-        LARGE_INTEGER before{},frequency{};
-        QueryPerformanceFrequency(&frequency);
-        QueryPerformanceCounter(&before);
         Check(SyncTaskCall(model,output)==0,"installed task completes the site 18 tick");
         Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.sim_words[15]!=0; }) &&
-              snapshot.sim_words[13]==GetCurrentThreadId() && !snapshot.army_storm_words[1],
-              "real tick owner ran without the storm census");
-        if(selection==19) {
-            const U count=stream[KNTWR_NTS1_H_WRITE_SEQ];
-            bool early=false,late=false;
-            const U owner=GetCurrentThreadId();
-            const U required=KNTWR_NTS1_CONTEXT_OK|KNTWR_NTS1_RESUME_OK|KNTWR_NTS1_OWNER;
-            for(U i=0;i<count && i<KNTWR_NTS1_CAPACITY;++i) {
-                const volatile U* row=stream+KNTWR_NTS1_RECORDS_OFFSET/4+i*KNTWR_NTS1_RECORD_WORDS;
-                const U flags=row[KNTWR_NTS1_R_FLAGS];
-                if((flags&required)!=required || !row[KNTWR_NTS1_R_EIP] || row[KNTWR_NTS1_R_TID]!=owner ||
-                   row[KNTWR_NTS1_R_ACTUAL_GATE]!=owner || row[KNTWR_NTS1_R_SELECTED_GATE]!=owner) continue;
-                const uint64_t qpc=(uint64_t(row[KNTWR_NTS1_R_QPC_HI])<<32)|row[KNTWR_NTS1_R_QPC_LO];
-                if(qpc<uint64_t(before.QuadPart+frequency.QuadPart*255/1000)) {
-                    Check(!(flags&KNTWR_NTS1_SELECTED),"no owner IP is selected before 255 ms");
-                    early=true;
-                } else if(flags&KNTWR_NTS1_SELECTED) late=true;
-            }
-            Check(early && late && profile->tick_samples && profile->tick_thread_id==owner,
-                  "site 18 rejects early observations and admits owner IPs past the threshold");
-        } else Check(profile->rounds>readyRounds && !profile->samples && !stream[KNTWR_NTS1_H_WRITE_SEQ],
-                     "site 6 selection ignores the entire site 18 call");
+              snapshot.sim_words[13]==GetCurrentThreadId(),"real tick owner ran");
+        // NTS1 captures owner IPs independently of the selected-site histogram.
+        const U count=stream[KNTWR_NTS1_H_WRITE_SEQ];
+        const U owner=GetCurrentThreadId();
+        const U required=KNTWR_NTS1_CONTEXT_OK|KNTWR_NTS1_RESUME_OK|KNTWR_NTS1_OWNER;
+        bool captured=false, selected=false, gateSeen=false;
+        for(U i=0;i<count && i<KNTWR_NTS1_CAPACITY;++i) {
+            const volatile U* row=stream+KNTWR_NTS1_RECORDS_OFFSET/4+i*KNTWR_NTS1_RECORD_WORDS;
+            const U flags=row[KNTWR_NTS1_R_FLAGS];
+            if(row[KNTWR_NTS1_R_SELECTED_GATE] || (flags&KNTWR_NTS1_SELECTED)) gateSeen=true;
+            if((flags&required)!=required || !row[KNTWR_NTS1_R_EIP] || row[KNTWR_NTS1_R_TID]!=owner ||
+               row[KNTWR_NTS1_R_ACTUAL_GATE]!=owner) continue;
+            captured=true;
+            if(row[KNTWR_NTS1_R_SELECTED_GATE]==owner && (flags&KNTWR_NTS1_SELECTED)) selected=true;
+        }
+        Check(profile->rounds>readyRounds && captured,"sample stream captures owner IPs during the site 18 tick");
+        if(selection==19) Check(selected && profile->tick_samples && profile->tick_thread_id==owner,
+                                "site 18 selects owner IPs inside the controlled call");
+        else Check(!gateSeen && !profile->samples && !profile->tick_samples,
+                   "site 6 selection ignores the entire site 18 call");
         const U rounds=profile->rounds, observed=profile->samples;
         Sleep(120);
         Check(profile->rounds>rounds && profile->samples==observed,"leaving site 18 closes the gate");
@@ -8529,19 +5360,6 @@ static int WeightedRenderFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     return failures ? 1 : 0;
 }
 
-static int BattleCleanupFatalChild(const char* imagePath,const char* dllPath) {
-    SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,TRUE};
-    HANDLE proof=CreateEventW(&attributes,TRUE,FALSE,nullptr);
-    Check(proof!=nullptr,"allocate inherited observation of actual pre-fatal state");
-    if(!proof) return 1;
-    char mode[80]{};
-    snprintf(mode,sizeof(mode),"--battle-owned-cleanup-fatal=%08X",A(proof));
-    const bool passed=RunChild(imagePath,dllPath,mode,0,proof);
-    CloseHandle(proof);
-    Check(passed,"actual post-pair cleanup refusal publishes live FAILED state and genuinely terminates");
-    return failures?1:0;
-}
-
 static U (__fastcall* locoTickStage)(void*);
 static U __fastcall LocoTick(void* current,void*,U out,U) {
     if(current!=model) ExitProcess(1);
@@ -8588,8 +5406,7 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     config.main_thread_id=GetCurrentThreadId(); config.workers=2;
     config.enabled_mask=KNTWR_LOCO;
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET|
-                      KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL|KNTWR_LOCO_CW_WORKERS|KNTWR_LOCO_GRID_FUSION|KNTWR_LOCO_REPEAT;
-    config.gameplay_flags|=KNTWR_POOL_STALL_PROBE;
+                      KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL|KNTWR_LOCO_CW_WORKERS;
     U* visual=PrepareVisualArena();
     config.enabled_mask|=KNTWR_VISUAL;
     if(!site || start(&config) || !WaitActive(state,config.enabled_mask)) return 1;
@@ -8599,7 +5416,7 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&LocoTick)));
     uint8_t output[3]{};
     // Hold the actual shared team in the visual entry while the installed
-    // tick runs on another thread. No optional pool census is enabled.
+    // tick runs on another thread.
     arenaTickDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     DWORD caller=0, result=1;
     HANDLE tick=CreateThread(nullptr,0,LocoDuringVisual,nullptr,0,&caller);
@@ -8628,27 +5445,14 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
         const volatile U* d=tail+1+i*KNTWR_POOL_TAIL_STRIDE;
         if(!memcmp(const_cast<const U*>(d+2),"visual",6)) observedVisual=true;
         Check(d[8]<=d[9] && d[9]<=d[0] && d[17]<=d[18] && d[18]<=d[0] && d[9]<=d[18] && !d[22],
-              "uncensused pool retains the last finishing lane and no stale chunk");
+              "pool retains the last finishing lane and no stale chunk");
     }
     Check(observedVisual && tail[0]<=KNTWR_POOL_TAIL_ROWS,"retained dispatches include the occupied visual holder");
-    const volatile U* probe=state->pool_stall_words;
-    bool stalledVisual=false,waitingVisual=false;
-    for(U i=0;i<probe[0];++i) {
-        const volatile U* d=probe+2+i*KNTWR_POOL_STALL_STRIDE;
-        if(memcmp(const_cast<const U*>(d+2),"visual",6)) continue;
-        const volatile U* j=state->pool_join_words+21*i;
-        stalledVisual|=d[4]==GetCurrentThreadId() && d[5]!=d[4] && d[8]>=2 && d[9]>=d[7]+5000 &&
-                       d[10]==5 && d[24] && d[25] && !d[33] && !d[34] && j[0]==d[6]+1;
-        waitingVisual|=d[4]==GetCurrentThreadId() && d[5]!=d[4] && d[8]>=2 && d[10]==5 &&
-                       j[0]==static_cast<U>(-2) && j[1]==1 && d[6]==~0u && !j[3];
-    }
-    Check(stalledVisual && !probe[1],"monitor samples the blocked visual owner and its instruction");
-    Check(waitingVisual,"monitor distinguishes a barrier wait with a still outstanding helper");
     const volatile U* busy=state->pool_busy_words;
     Check(busy[0] && busy[4]==busy[0] && !busy[6] && busy[7] && busy[14]==GetCurrentThreadId() &&
           busy[15]==caller && busy[16]==1 && busy[18]==1 &&
           !memcmp(const_cast<const U*>(busy+9),"locoown",7) && !memcmp(const_cast<const U*>(busy+12),"visual",6),
-          "uncensused shared dispatcher identifies the visual holder and refused tick kernel");
+          "shared dispatcher identifies the visual holder and refused tick kernel");
     Check(state->loco_worst_words[0]==state->loco_stall_words[9] && state->loco_worst_words[8]==1 &&
           state->loco_worst_words[19] && state->loco_worst_words[3*72] && !state->loco_worst_words[4*72],
           "ranked installed movement retains owner kernel cycles and exactly four stages");
@@ -8666,20 +5470,13 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
           "installed quiet mover samples every owner stage and actual kernel and CSR dispatches");
     Check(state->loco_store_words[0]==4 && state->loco_tick_pass_words[12]==1 && state->loco_tick_pass_words[18]==4 &&
           state->loco_tick_pass_words[6]==0,"parked MOVE stored and relinked without a stock fallback");
-    Check(state->loco_repeat_words[0] && state->loco_repeat_words[0]+state->loco_repeat_words[1]==4,
-          "quiet installed mover reuses the stationary result after a cold run");
-    Check(state->loco_repeat_words[8] && state->loco_repeat_words[10] && state->loco_repeat_words[12],
-          "quiet installed moving kernel stores its result and contributes to incremental publication");
+    Check(state->loco_repeat_words[8] && state->loco_grid_build_words[3],
+          "quiet installed moving kernel uses narrow stores and publishes an incremental grid");
     const auto& steady=state->loco_steady_words;
     Check(steady[0] && steady[0]==steady[1] && steady[2] && !steady[3] && steady[4]==3 && steady[5]==1,
           "installed quiet mover keeps the live policy and reuses three exact unique worklists");
-    Check(state->loco_grid_reason_words[0]==3 && !state->loco_repeat_words[13],
-          "ordinary World records are not treated as child relocations");
-    Check(state->loco_fusion_words[0]==4 && !state->loco_fusion_words[1] && !state->loco_store_words[4],
-          "quiet installed kernel stores its mover without a second dispatch");
 
     // A second installed run uses shipping defaults and two different orders.
-    config.gameplay_flags&=~KNTWR_POOL_STALL_PROBE;
     uint8_t second[sizeof record];
     U otherNodes[4][7]={};
     memcpy(second,record,sizeof record);
@@ -8692,7 +5489,6 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     Put(armyManager,0x24C,2); Put(armyManager,0x250,A(registry));
     Put(armyManager,0x25C,2); Put(armyManager,0x260,2); Put(armyManager,0x264,A(movement));
     config.enabled_mask=KNTWR_LOCO;
-    config.loco_flags&=~(KNTWR_LOCO_GRID_FUSION|KNTWR_LOCO_REPEAT);
     if(start(&config) || !WaitActive(state,config.enabled_mask)) return 1;
     const U mapBase=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
     locoTickStage=reinterpret_cast<decltype(locoTickStage)>(ResidentBinding(mapBase,KNTWR_CLONE_ACTIVE,KNTWR_BIND_SITE_CALL_0+13));
@@ -8712,219 +5508,15 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     for(U word:state->pool_busy_words) Check(!word,"pool refusal history resets on restart");
     Check(state->pool_tail_words[0] && state->loco_motion_words[0]==3 && state->loco_motion_words[1]==1,
           "installed default mover packs the three warm stages after the cold publication");
-    Check(!state->pool_stall_words[0] && state->loco_stream_words[0]==3 && state->loco_stream_words[1]==1,
-          "the default stream runs without the diagnostic and the previous probe is cleared");
+    Check(state->loco_stream_words[0]==3 && state->loco_stream_words[1]==1,
+          "default movement stream handles three warm stages and one cold stage");
     for(U i=0;i<state->pool_tail_words[0];++i)
         Check(memcmp(const_cast<const U*>(state->pool_tail_words+3+i*KNTWR_POOL_TAIL_STRIDE),"visual",6)!=0,
               "dispatch tail retains only the new team's work after restart");
-    Check(state->loco_grid_map_words[0]==3 && state->loco_tail_words[0]==1 && state->loco_grid_map_words[1]==1 && !state->loco_repeat_words[0],
+    Check(state->loco_grid_map_words[0]==3 && state->loco_tail_words[0]==1 && state->loco_grid_map_words[1]==1,
           "quiet installed grid hashes once then reuses reverse and direct ordinals");
     Check(state->loco_stall_words[0] && !state->loco_stall_words[2] && cells[725] && cells[726] && nodes[0][6]==A(cells+726),
           "installed count-changing tile batch relinks both cells without crossing tiles");
-    return failures ? 1 : 0;
-}
-
-// Configuration-only selector stays before the owned-image import fixture and never activates a native scene.
-static int LocoSpatialConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
-                                    volatile kntwr_status* state,kntwr_config config) {
-    const U owned=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES;
-    const U census=KNTWR_LOCO_SPATIAL_CENSUS;
-    config.enabled_mask=KNTWR_LOCO; config.workers=2; config.main_thread_id=GetCurrentThreadId();
-    config.loco_flags=census;
-    Check(start(&config)==1,"spatial census without owned services is refused");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|census;
-    Check(start(&config)==1,"spatial census does not bypass owned-service requirement");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_OWNED_SERVICES|census;
-    Check(start(&config)==1,"spatial census does not bypass parallel requirement");
-    config.loco_flags=KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|census;
-    Check(start(&config)==1,"spatial census does not bypass clone requirement");
-    config.enabled_mask=KNTWR_BATCH64; config.loco_flags=owned|census;
-    Check(start(&config)==1,"spatial census without loco is refused");
-    config.enabled_mask=KNTWR_LOCO;
-    for(U flag:{KNTWR_LOCO_NO_TILE_RELINKS,KNTWR_LOCO_NO_PARKED_WORKERS,KNTWR_LOCO_NO_FUSED_STORES,KNTWR_LOCO_REPEAT,
-                KNTWR_LOCO_NO_NARROW_STORES,KNTWR_LOCO_GRID_FUSION,KNTWR_LOCO_NO_ORDINAL_MAP,KNTWR_LOCO_NO_BATCH_HEADS,
-                KNTWR_LOCO_NO_BATCH_TILES,KNTWR_LOCO_NO_STALL_SAMPLING,
-                KNTWR_LOCO_NO_EMPTY_GEOMETRY,KNTWR_LOCO_NO_COMPACT_WALK,KNTWR_LOCO_NO_GROUND_STEP,KNTWR_LOCO_NO_STEADY_MOVE,KNTWR_LOCO_NO_STREAM_MOVE}) {
-        config.loco_flags=flag;
-        Check(start(&config)==1,"tile and parked controls require owned services");
-    }
-    config.loco_flags=KNTWR_LOCO_NO_WORKER_STORES;
-    Check(start(&config)==1,"tick-thread stores require owned services");
-    config.loco_flags=KNTWR_LOCO_SINGLE_PASS;
-    Check(start(&config)==1,"single-pass replay requires owned services");
-    config.loco_flags=KNTWR_LOCO_REPLAY_PHASES;
-    Check(start(&config)==1,"replay timings require owned services");
-    config.loco_flags=owned|KNTWR_LOCO_REPLAY_PHASES; config.scheduling_flags=KNTWR_BATTLE_DOD;
-    Check(start(&config)==1,"battle-dod has no owned replay to time");
-    config.loco_flags=owned|census; config.scheduling_flags=KNTWR_BATTLE_DOD;
-    Check(start(&config)==1,"spatial census with battle-dod is refused without an owned replay seam");
-    config.loco_flags=owned;
-    Check(start(&config)==2,"owned battle-dod without spatial census reaches the existing foreign-image identity refusal");
-    config.scheduling_flags=0;
-    const U shipping=owned|KNTWR_LOCO_QUIET|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL|KNTWR_LOCO_CW_WORKERS;
-    Check(shipping==0x113Bu && (shipping|census)==0x313Bu,"explicit census adds only bit 0x2000 to the shipping loco bundle");
-    const U accepted[]={owned,owned|census,owned|KNTWR_LOCO_QUIET|census,shipping,shipping|census,
-                        shipping|KNTWR_LOCO_REPLAY_PHASES,shipping|census|KNTWR_LOCO_REPLAY_PHASES,
-                        shipping|KNTWR_LOCO_NO_TILE_RELINKS,shipping|KNTWR_LOCO_NO_PARKED_WORKERS,
-                        shipping|KNTWR_LOCO_NO_FUSED_STORES,shipping|KNTWR_LOCO_REPEAT,
-                        shipping|KNTWR_LOCO_NO_NARROW_STORES,shipping|KNTWR_LOCO_GRID_FUSION,shipping|KNTWR_LOCO_NO_ORDINAL_MAP,shipping|KNTWR_LOCO_NO_BATCH_HEADS,
-                        shipping|KNTWR_LOCO_NO_BATCH_TILES,shipping|KNTWR_LOCO_NO_STALL_SAMPLING,
-                        shipping|KNTWR_LOCO_NO_EMPTY_GEOMETRY,shipping|KNTWR_LOCO_NO_COMPACT_WALK,shipping|KNTWR_LOCO_NO_GROUND_STEP,
-                        shipping|KNTWR_LOCO_SINGLE_PASS|KNTWR_LOCO_REPLAY_PHASES,shipping|KNTWR_LOCO_NO_WORKER_STORES};
-    for(U flags:accepted) {
-        config.loco_flags=flags;
-        const kntwr_config original=config;
-        Check(start(&config)==2,"valid spatial census/off configuration reaches unchanged foreign-image identity refusal");
-        Check(!memcmp(&config,&original,sizeof(config)),"runtime validation leaves configuration bytes unchanged");
-    }
-    kntwr_status snapshot={};
-    bool cleared=ReadState(state,snapshot);
-    for(U word:snapshot.loco_spatial_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_replay_phase_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_store_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_tick_pass_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_fusion_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_repeat_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_grid_reason_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_grid_map_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_tail_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_stall_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_clock_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_worst_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_steady_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_ground_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_motion_words) cleared=cleared && word==0;
-    for(U word:snapshot.loco_stream_words) cleared=cleared && word==0;
-    Check(cleared && snapshot.abi==KNTWR_ABI && snapshot.size==sizeof(snapshot),
-          "configuration refusal leaves the exact-sized spatial status tail disabled and zero");
-    Check(stop(nullptr)==0,"spatial configuration-only fixture stops without activation");
-    printf("native host lifecycle (spatial configuration): checks=%u failures=%u\n",checks,failures);
-    return failures ? 1 : 0;
-}
-
-// Config/schema only: return before native-image fixtures, constructors or scene activation.
-static int FormationRankConfigFixture(kntwr_start_fn start,kntwr_stop_fn stop,
-                                      volatile kntwr_status* state,kntwr_config config) {
-    const U rankFlags[]={KNTWR_EXPERIMENTAL_FORMATION_RANK,KNTWR_EXPERIMENTAL_FORMATION_RANK_LIMITED};
-    Check(stop(nullptr)==0,"rank config stop before start");
-    for(U rank:rankFlags) for(U census:{0u,KNTWR_FORMATION_RANK_ADMISSION_CENSUS}) {
-        config.army_solver_flags=rank|census; config.enabled_mask=KNTWR_PROFILE;
-        config.main_thread_id=GetCurrentThreadId();
-        const kntwr_config valid=config;
-        Check(start(&config)==2,"standalone rank config reaches existing foreign-main-image refusal, not BadConfig");
-        Check(!memcmp(&config,&valid,sizeof(config)),"rank validation does not mutate caller config");
-        config.enabled_mask=KNTWR_BATCH64;
-        Check(start(&config)==1,"rank requires manager-routed tick");
-        config=valid; config.main_thread_id=0;
-        Check(start(&config)==1,"rank requires main thread identity");
-        for(U flags:{KNTWR_ARMY_SOLVER_MEMO,KNTWR_ARMY_SOLVER_SHADOW}) {
-            config=valid; config.va_watch_flags=flags;
-            Check(start(&config)==1,"rank excludes memo and shadow");
-        }
-        config=valid; config.workers=1; config.army_solver_flags|=KNTWR_ARMY_SOLVER_WORKERS;
-        Check(start(&config)==1,"rank excludes solver workers even with pool");
-        for(U flags:{KNTWR_BATTLE_DOD,KNTWR_BATTLE_DOD|KNTWR_ARMY_PARALLEL}) {
-            config=valid; config.scheduling_flags=flags;
-            Check(start(&config)==1,"rank excludes battle-dod and army-parallel");
-        }
-        config=valid; config.enabled_mask|=KNTWR_FORMATION;
-        Check(start(&config)==1,"rank excludes FORMATION authority");
-        config=valid; config.army_solver_flags=KNTWR_FORMATION_RANK_FLAGS|census;
-        Check(start(&config)==1,"rank policies are mutually exclusive with census off or on");
-        config=valid; config.army_solver_flags|=0x10u;
-        Check(start(&config)==1,"rank does not admit unknown solver flag");
-        config=valid; config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS;
-        Check(start(&config)==2,"rank beside read-only storm census reaches image refusal");
-        Check(stop(nullptr)==0,"rank config stop after refusal");
-        config=valid;
-        Check(start(&config)==2,"rank config retry after stop preserves image checks");
-        Check(stop(nullptr)==0,"rank config repeated stop");
-    }
-    for(U mode:{0u,KNTWR_ARMY_SOLVER_WORKERS}) {
-        config.army_solver_flags=mode|KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
-        config.workers=1;
-        Check(start(&config)==1,"census without rank is refused even with solver workers");
-    }
-    config.army_solver_flags=KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
-    for(U flags:{KNTWR_ARMY_SOLVER_MEMO,KNTWR_ARMY_SOLVER_SHADOW}) {
-        config.va_watch_flags=flags;
-        Check(start(&config)==1,"memo/shadow do not qualify as a rank policy for census");
-    }
-    config.va_watch_flags=0;
-    config.army_solver_flags=0;
-    Check(start(&config)==2,"control without either rank option retains image checks");
-    Check(stop(nullptr)==0,"control config stop after refusal");
-    U words[KNTWR_ARMY_SOLVER_WORDS]={};
-    Check(kntwr_formation_rank_active_matches(words,0),"native control has no effective rank");
-    Check(!kntwr_formation_rank_active_matches(words,KNTWR_FORMATION_RANK_ADMISSION_CENSUS),
-          "census request without a policy is never ACTIVE evidence");
-    words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE]=1;
-    Check(!kntwr_formation_rank_active_matches(words,0),"unrequested census cannot be effective in native control");
-    words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE]=0;
-    for(U mode:{1u,2u,3u}) {
-        words[1]=mode;
-        Check(kntwr_formation_rank_active_matches(words,0),"non-rank solver control modes remain accepted");
-    }
-    memset(words,0,sizeof(words));
-    for(U policy=1;policy<=2;++policy) {
-        const U rank=rankFlags[policy-1],otherRank=rankFlags[2-policy];
-        Check(!kntwr_formation_rank_active_matches(words,rank),"pre-Start row is not effective rank activation");
-        words[0]=3; words[1]=policy==1 ? 4u : 5u; words[2]=1;
-        U* row=words+KNTWR_FORMATION_RANK_BASE;
-        row[KNTWR_RANK_VERSION]=1; row[KNTWR_RANK_POLICY_VERSION]=policy; row[KNTWR_RANK_EFFECTIVE]=1;
-        Check(kntwr_formation_rank_active_matches(words,rank),"schema1 selected mode and independent policy match request");
-        U* census=words+KNTWR_RANK_CENSUS_BASE;
-        const U observed=rank|KNTWR_FORMATION_RANK_ADMISSION_CENSUS;
-        Check(!kntwr_formation_rank_active_matches(words,observed),"requested census rejects a missing schema/effective row");
-        census[KNTWR_RANK_CENSUS_SCHEMA]=KNTWR_RANK_CENSUS_VERSION;
-        Check(kntwr_formation_rank_active_matches(words,rank),"versioned but disabled census preserves ordinary rank activation");
-        Check(!kntwr_formation_rank_active_matches(words,observed),"requested census must be effective");
-        census[KNTWR_RANK_CENSUS_EFFECTIVE]=1;
-        Check(kntwr_formation_rank_active_matches(words,observed),"census schema/effective match both requested rank policies");
-        Check(!kntwr_formation_rank_active_matches(words,rank),"unrequested effective census is rejected");
-        Check(!kntwr_formation_rank_active_matches(words,0),"unrequested census and rank cannot become native control");
-        for(U stale:{0u,2u}) {
-            census[KNTWR_RANK_CENSUS_SCHEMA]=stale;
-            Check(!kntwr_formation_rank_active_matches(words,observed),"missing or stale census schema is rejected");
-            census[KNTWR_RANK_CENSUS_EFFECTIVE]=0;
-            Check(kntwr_formation_rank_active_matches(words,rank)==(stale==0u),"OFF allows absent census schema but rejects a stale nonzero schema");
-            census[KNTWR_RANK_CENSUS_EFFECTIVE]=1;
-        }
-        census[KNTWR_RANK_CENSUS_SCHEMA]=KNTWR_RANK_CENSUS_VERSION;
-        census[KNTWR_RANK_CENSUS_EFFECTIVE]=2;
-        Check(!kntwr_formation_rank_active_matches(words,observed),"nonboolean census effective word is rejected");
-        census[KNTWR_RANK_CENSUS_EFFECTIVE]=0;
-        Check(!kntwr_formation_rank_active_matches(words,otherRank),"other rank policy request is refused");
-        Check(!kntwr_formation_rank_active_matches(words,KNTWR_FORMATION_RANK_FLAGS),"both requested rank policies are refused");
-        Check(!kntwr_formation_rank_active_matches(words,0),"unrequested effective rank is refused");
-        row[KNTWR_RANK_POLICY_VERSION]=3-policy;
-        Check(!kntwr_formation_rank_active_matches(words,rank),"valid schema does not mask wrong policy version");
-        row[KNTWR_RANK_POLICY_VERSION]=policy;
-        row[KNTWR_RANK_VERSION]=2;
-        Check(!kntwr_formation_rank_active_matches(words,rank),"policy2 still requires schema1, not schema2");
-        row[KNTWR_RANK_VERSION]=1;
-        words[1]=policy==1 ? 5u : 4u;
-        Check(!kntwr_formation_rank_active_matches(words,rank),"valid schema and policy do not mask wrong selected mode");
-        words[1]=policy==1 ? 4u : 5u;
-        const U changed[]={0,1,2,KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_VERSION,
-            KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_POLICY_VERSION,KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_EFFECTIVE};
-        for(U index:changed) {
-            const U saved=words[index]; words[index]=0;
-            Check(!kntwr_formation_rank_active_matches(words,rank),"version/mode/started/schema/policy/effective mismatch is refused");
-            words[index]=saved;
-        }
-        row[KNTWR_RANK_EFFECTIVE]=0; words[2]=0;
-        Check(!kntwr_formation_rank_active_matches(words,rank),"stopped policy snapshot is not active evidence");
-        Check(!kntwr_formation_rank_active_matches(words,0),"control refuses either rank mode even after Stop");
-        memset(words,0,sizeof(words));
-    }
-    kntwr_status snapshot={};
-    Check(ReadState(state,snapshot) && snapshot.abi==KNTWR_ABI && snapshot.size==sizeof(snapshot) &&
-          !snapshot.army_solver_words[KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_EFFECTIVE] &&
-          !snapshot.army_solver_words[KNTWR_FORMATION_RANK_BASE+KNTWR_RANK_PENDING] &&
-          !snapshot.army_solver_words[KNTWR_RANK_CENSUS_BASE+KNTWR_RANK_CENSUS_EFFECTIVE],
-          "configuration-only refusal never claims effective policy, census or pending work");
-    printf("native host lifecycle (formation rank configuration): checks=%u failures=%u\n",checks,failures);
     return failures ? 1 : 0;
 }
 
@@ -8934,8 +5526,8 @@ static int AiCtrlStatusFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile 
     root[0x2829c]=1;
     config.enabled_mask=KNTWR_AI_ASYNC;
     config.main_thread_id=GetCurrentThreadId();
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY|KNTWR_AI_CTRL_VERIFY|KNTWR_AI_TARGET_CULL;
-    Check(site && start(&config)==0 && WaitActive(state,config.enabled_mask),"verified controller reuse activates with live cull");
+    config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY|KNTWR_AI_TARGET_CULL;
+    Check(site && start(&config)==0 && WaitActive(state,config.enabled_mask),"controller reuse activates with live cull");
     if(failures) return 1;
     const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
     Check(base && !(base&0xFFFu) && site(18)==base+SystemCloneOffset(KNTWR_CLONE_ARMY_UPDATE),"controller clone layout");
@@ -8996,11 +5588,8 @@ static int AiCtrlStatusFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile 
         const bool written=fwrite(&snapshot,sizeof(snapshot),1,file)==1;
         Check(!fclose(file) && written,"export real stopped status to the receipt fixture");
     }
-    config.scheduling_flags=KNTWR_SOLDIER_WORK_TRACE;
-    config.ai_ctrl_flags=0;
-    Check(start(&config)==1,"soldier work trace refuses an uninstrumented native search");
     config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask) && ReadState(state,snapshot),"cull-only restart with soldier work trace");
+    Check(start(&config)==0 && WaitActive(state,config.enabled_mask) && ReadState(state,snapshot),"cull-only restart");
     bool clear=!snapshot.ai_ctrl_reuse_words[16];
     for(U word:snapshot.ai_ctrl_geometry_words) clear=clear && !word;
     Check(clear && stop(nullptr)==0,"restart clears both independent rows");
@@ -9035,114 +5624,40 @@ static int AiCtrlStatusFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile 
     return failures ? 1 : 0;
 }
 
-alignas(4) static uint8_t stageActors[4][0x34];
-static U stageCallbackOrder,stageEntryMxcsr;
+static U (__fastcall* collisionSite)(void*,void*);
+static void (__thiscall* digestVisit)(U,U,U);
+static U digestTracker,digestActor,digestEnemy;
+static void (__fastcall* digestStep)(void*);
+static U digestOwner;
 static void __fastcall StageCombat(uint8_t* actor,void*) {
     reinterpret_cast<void(__thiscall*)(void*)>(*At(0x1333e44))(actor+0x22c);
 }
-static void __fastcall StageMutate(uint8_t* actor,void*) {
-    if(actor[4]==1) {
-        stageEntryMxcsr=_mm_getcsr();
-        stageActors[1][0x30]=0;
-        stageActors[2][0x30]=1;
-        Put(armyManager,0x260,6);
-    }
-    if(actor[4]==4) Put(model,0x58,770);
-    stageCallbackOrder=10*stageCallbackOrder+actor[4];
+static U __fastcall SoldierTick(void* current,void*,U out,U) {
+    if(current!=model) ExitProcess(1);
+    digestStep(armyManager);
+    memset(reinterpret_cast<void*>(out),0,3);
+    return out;
 }
-static int BrainStageFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,
-                             kntwr_config config,const char* output) {
-    auto probe=reinterpret_cast<kntwr_timer_installed_gate_routes_probe_fn>(
-        GetProcAddress(runtimeModule,"kntwr_timer_installed_gate_routes_probe_v9"));
-    auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
-    if(!probe || !site) return 1;
-    config.scheduling_flags=KNTWR_BRAIN_STAGE_CENSUS;
+static int SoldierTailFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    if(!site) return 1;
+    root[0x2829C]=1; Put(armyManager,8,A(model)); Put(model,0x58,770);
     config.main_thread_id=GetCurrentThreadId();
-    Check(start(&config)==1,"stock census requires a manager route");
-    for(U feature:{KNTWR_BRAIN,KNTWR_BRAIN2}) {
-        config.enabled_mask=KNTWR_PROFILE|feature;
-        Check(start(&config)==1,"stock census refuses alternate brain routing");
-    }
-    config.enabled_mask=KNTWR_PROFILE;
-    config.brain_flags=KNTWR_BRAIN_HOT_DISPATCH;
-    Check(start(&config)==1,"stock census refuses native hot replacement");
-    config.brain_flags=0;
-    config.scheduling_flags|=KNTWR_BATTLE_DOD;
-    Check(start(&config)==1,"stock census refuses the owned battle route");
-    config.scheduling_flags=KNTWR_BRAIN_STAGE_CENSUS;
-    root[0x2829C]=1;
-    Put(model,0x58,769);
     kntwr_status snapshot{};
-    const U* w=snapshot.brain_stage_words;
-    const auto begin=[&] {
-        return start(&config)==0 && WaitActive(state,config.enabled_mask) && ReadState(state,snapshot) &&
-               site(6) && (site(6)!=A(At(0x585D10)))==!!config.scheduling_flags &&
-               *At(0x1333714+0xC)==A(At(0x66CE00));
-    };
-    const auto call=[&] { probe(model,TimerGateBrainStage); };
-    const auto published=[&](U calls) {
-        return WaitFor(state,snapshot,[&](const kntwr_status& s) { return s.brain_stage_words[KNTWR_STAGE_calls]==calls; });
-    };
-    Check(begin() && w[KNTWR_STAGE_version]==2 && w[KNTWR_STAGE_generation]==snapshot.generation &&
-          !w[KNTWR_STAGE_calls],"serial census starts armed on its own route");
-    if(failures) return 1;
-    U callbacks[4]={0,0,0,A(reinterpret_cast<const void*>(&StageMutate))};
-    auto& a=stageActors;
-    for(U i=0;i<4;++i) {
-        Put(a[i],0,A(callbacks));
-        a[i][4]=static_cast<uint8_t>(i+1);
-        a[i][0x30]=i==2 ? 2 : 1;
-    }
-    U list[]={A(a[0]),A(a[1]),A(a[1]),A(a[2]),A(a[2]),A(a[1])};
-    Put(armyManager,0x260,2); Put(armyManager,0x264,A(list));
-    const U mxcsr=_mm_getcsr();
-    _mm_setcsr(0x5F80);
-    call();
-    _mm_setcsr(mxcsr);
-    Check(published(1) && stageCallbackOrder==133 && (stageEntryMxcsr&~0x3Eu)==0x5F80 &&
-          w[KNTWR_STAGE_last_complete_tick]==769 && w[KNTWR_STAGE_last_complete_model]==A(model) &&
-          w[KNTWR_STAGE_completed]==1 && w[KNTWR_STAGE_occurrences]==6 && w[KNTWR_STAGE_skipped]==3 &&
-          w[KNTWR_STAGE_list_changes]==1 && w[KNTWR_STAGE_reason_foreign_entry]==3 && !w[KNTWR_STAGE_direct_entry],
-          "actual list growth, deactivation, activation and repeated foreign callbacks are observed in order");
-    Put(armyManager,0x260,0);
-    for(U i=1;i<64;++i) call();
-    Check(published(64) && w[KNTWR_STAGE_attempts]==1 && w[KNTWR_STAGE_occurrences]==6,"no resample through call 64");
-    list[0]=A(a[3]);
-    Put(armyManager,0x260,1);
-    call();
-    Check(published(65) && stageCallbackOrder==1334 && w[KNTWR_STAGE_attempts]==2 && w[KNTWR_STAGE_completed]==1 &&
-          w[KNTWR_STAGE_partial]==1 && w[KNTWR_STAGE_stale]==1 && w[KNTWR_STAGE_last_complete_tick]==769 &&
-          w[KNTWR_STAGE_occurrences]==6,"a callback changing model tick invalidates only its own sweep");
-    Put(armyManager,0x260,0); Put(armyManager,0x264,0);
-    for(U i=0;i<64;++i) call();
-    Check(published(129) && w[KNTWR_STAGE_attempts]==3 && w[KNTWR_STAGE_completed]==2 &&
-          w[KNTWR_STAGE_last_complete_tick]==770 && w[KNTWR_STAGE_occurrences]==6 &&
-          stop(nullptr)==0 && site(6)==A(At(0x585D10)) && ReadState(state,snapshot) &&
-          w[KNTWR_STAGE_completed]==2 && w[KNTWR_STAGE_partial]==1,"empty sweep, cumulative totals and restored stock on stop");
-    if(output && !failures) {
-        FILE* file=nullptr;
-        if(fopen_s(&file,output,"wb")) return 1;
-        const bool written=fwrite(&snapshot,sizeof(snapshot),1,file)==1;
-        Check(!fclose(file) && written,"export stopped serial census to the launcher receipt fixture");
-    }
-    Check(begin() && !w[KNTWR_STAGE_calls] && !w[KNTWR_STAGE_completed] && !w[KNTWR_STAGE_partial],
-          "new activation clears old successes and failures");
-    if(failures) return 1;
-    call();
-    Check(published(1) && w[KNTWR_STAGE_completed]==1 && !w[KNTWR_STAGE_occurrences] && stop(nullptr)==0,
-          "a measured empty list is distinct from no sample");
-    config.scheduling_flags=0;
-    Check(begin(),"stock route also activates without observation");
-    if(failures) return 1;
-    call();
-    Check(stop(nullptr)==0 && ReadState(state,snapshot) && !w[KNTWR_STAGE_version] && !w[KNTWR_STAGE_calls],
-          "opt-out clears the prior row and never samples");
     // Exercise the installed site, real node slot and clone continuation,
     // not just a direct call into an oracle with diagnostics enabled.
     config.enabled_mask=KNTWR_PROFILE|KNTWR_SOLDIER_TAIL;
     config.workers=1;
     Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"soldier tail activates with node diagnostics off");
     if(failures) return 1;
+    const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
+    digestStep=reinterpret_cast<decltype(digestStep)>(ResidentBinding(base,KNTWR_CLONE_ACTIVE,KNTWR_BIND_SITE_CALL_0+6));
+    if(!digestStep) return 1;
+    BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&SoldierTick)));
+    const auto call=[] {
+        uint8_t out[3]{};
+        Check(!SyncTaskCall(model,out),"installed soldier tick drains");
+    };
     uint8_t actor[0x700]={},speed[0x24]={},fatigue[0xb00]={},surface[0x40]={},rest[0x700]={},clip[0x60]={};
     U action[]={1,A(clip),0};
     Put(clip,0x50,20);
@@ -9411,36 +5926,8 @@ static int BrainStageFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kn
           request[2]==2 && paths[0x700/4]==1 && moving[0x35c] && moving[0x234] &&
           *reinterpret_cast<U*>(moving+0x238)==1 && *reinterpret_cast<U*>(moving+0x390)==7,
           "linked begin commits one rejection and finishes the installed step without diagnostics");
-    Put(model,0x9c,0); Put(model,0xa0,0); Put(model,0xb4,0); Put(model,0xb8,0);
-    callbacks[3]=A(reinterpret_cast<const void*>(&StageCombat));
-    Put(actor,0,A(callbacks)); actor[0x30]=1;
-    list[0]=A(actor);
-    Put(armyManager,0x198,0); Put(model,0x64,0); Put(model,0xa4,0); Put(actor,0x34,0);
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL;
-    config.scheduling_flags=KNTWR_SOLDIER_NODE_PHASES;
-    Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"combat diagnostic activates with live target cull");
-    if(failures) return 1;
-    uint8_t unit[0xb00]={},dead[0x600]={};
-    U getter=A(At(0x57e910)),contact[4]={A(unit),1},man=A(dead),scratch=0;
-    Put(unit,0x10,A(&getter)); Put(unit,0xa8c,1); Put(unit,0xa90,A(contact));
-    Put(unit,0x2cc,1); Put(unit,0x2d0,A(&man)); Put(dead,0,A(At(0x1333714)));
-    Put(actor,0x1f0,A(unit)); Put(actor,0x240,A(root)); Put(actor,0x248,1);
-    Put(actor,0x24c,A(unit)); Put(actor,0x274,A(unit)); actor[0xb4]=1;
-    *At(0x14a3e74)=0x80000000u; *At(0x1450ce8)=1; *At(0x1450cf0)=A(&scratch);
-    Put(armyManager,0x260,1); Put(armyManager,0x264,A(list));
-    call();
-    Put(armyManager,0x260,0); Put(armyManager,0x264,0);
-    const U* roster=snapshot.soldier_node_words+4+6*KNTWR_NODE_roster;
-    Check(stop(nullptr)==0 && ReadState(state,snapshot) && roster[0]==1 && roster[4]==1 &&
-          snapshot.ai_ctrl_reuse_words[17]==1 && scratch==man && *reinterpret_cast<U*>(actor+0x288)==40,
-          "sampled roster search runs cull once and starts the native no-target cooldown");
     return failures ? 1 : 0;
 }
-static U (__fastcall* collisionSite)(void*,void*);
-static void (__thiscall* digestVisit)(U,U,U);
-static U digestTracker,digestActor,digestEnemy;
-static void (__fastcall* digestStep)(void*);
-static U digestOwner;
 static void DigestStaticGuards() {
     // 66E050 with an empty radial query never touches 676FD0's vectors.
     // Their guards select worker vs native; native must remain callable
@@ -9677,13 +6164,134 @@ static U __fastcall CollisionTick(void* current,void*,U out,U) {
     memset(reinterpret_cast<void*>(out),0,3);
     return out;
 }
+alignas(8) static volatile LONG64 budgetClock;
+static volatile LONG failMovementBytes, gridAllocationBytes, gridReleased;
+static void* volatile trackedGrid;
+static ULONGLONG WINAPI BudgetTime() { return InterlockedCompareExchange64(&budgetClock,0,0); }
+static LPVOID WINAPI BudgetAllocate(LPVOID address,SIZE_T size,DWORD type,DWORD protect) {
+    if(protect==PAGE_READWRITE && InterlockedCompareExchange(&failMovementBytes,0,LONG(size))==LONG(size)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+    }
+    void* block=VirtualAlloc(address,size,type,protect);
+    if(block && protect==PAGE_READWRITE && size==U(gridAllocationBytes))
+        InterlockedExchangePointer(&trackedGrid,block);
+    return block;
+}
+static BOOL WINAPI BudgetFree(LPVOID address,SIZE_T size,DWORD type) {
+    const BOOL freed=VirtualFree(address,size,type);
+    if(freed && type==MEM_RELEASE && InterlockedCompareExchangePointer(&trackedGrid,nullptr,address)==address)
+        InterlockedIncrement(&gridReleased);
+    return freed;
+}
+// This child owns both the image and scheduler. Advance one monitor sample at a
+// time and service exactly the same owner boundary as the installed tick gate.
+static bool ExerciseRecovery(kntwr_stop_fn stop,volatile kntwr_status* state,const kntwr_config& config,bool cancel) {
+    U* imports[]={ModuleImport(runtimeModule,"GetTickCount64"),ModuleImport(runtimeModule,"GlobalMemoryStatusEx"),
+        ModuleImport(runtimeModule,"VirtualQuery"),ModuleImport(runtimeModule,"VirtualAlloc"),ModuleImport(runtimeModule,"VirtualFree")};
+    U saved[_countof(imports)]{};
+    const U hooks[]={A(reinterpret_cast<void*>(&BudgetTime)),A(reinterpret_cast<void*>(&TestMemoryStatus)),
+        A(reinterpret_cast<void*>(&TestVirtualQuery)),A(reinterpret_cast<void*>(&BudgetAllocate)),A(reinterpret_cast<void*>(&BudgetFree))};
+    static kntwr_status s{};
+    if(!ReadState(state,s)) return false;
+    const U generation=s.generation, locoGeneration=s.loco_words[43];
+    U auditBytes=s.memory_words[KNTWR_MEM_COLLIDE_BYTES];
+    const U movementBytes=s.memory_words[KNTWR_MEM_LOCO_MOVEMENT_BYTES];
+    const U released=s.memory_words[KNTWR_MEM_LOCO_BYTES];
+    const U batch=*At(0x1345374);
+    const ULONGLONG ample=2ull<<30;
+    InterlockedExchange64(&budgetClock,GetTickCount64());
+    InterlockedExchange64(&virtualAvailOverride,ample);
+    for(U i=0;i<_countof(imports);++i) {
+        if(!imports[i]) return false;
+        saved[i]=*imports[i];
+        if(!Replace(imports[i],hooks[i])) return false;
+    }
+    auto sample=[&](ULONGLONG available,U hole=0,U elapsed=1001,bool prepareOnly=false) {
+        const U before=s.memory_words[KNTWR_MEM_SAMPLES];
+        InterlockedExchange64(&virtualAvailOverride,available);
+        InterlockedExchange(&virtualHoleCapBytes,LONG(hole));
+        InterlockedExchangeAdd64(&budgetClock,elapsed);
+        return WaitFor(state,s,[&](const kntwr_status& row) {
+            if(row.memory_words[KNTWR_MEM_SAMPLES]>before) return !prepareOnly;
+            if(activationBoundary(model+4)) { Check(false,"foreign model consumed recovery"); return true; }
+            return activationBoundary(model) && prepareOnly;
+        });
+    };
+    auto retired=[&](U count) {
+        return WaitFor(state,s,[&](const kntwr_status& row) {
+            return row.memory_words[KNTWR_MEM_BUDGET_RELEASES]==count && row.active_mask==KNTWR_BATCH64 &&
+                row.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK]==(KNTWR_LOCO|KNTWR_COLLIDE) &&
+                !row.memory_words[KNTWR_MEM_BUDGET_RELEASE_PENDING] && !row.memory_words[KNTWR_MEM_LOCO_BYTES] &&
+                row.memory_words[KNTWR_MEM_COLLIDE_BYTES]==auditBytes;
+        });
+    };
+    Check(movementBytes && auditBytes && released && sample(127ull<<20) && sample(127ull<<20) && retired(1) &&
+          s.memory_words[KNTWR_MEM_LATCH_REASON]==KNTWR_LATCH_REASON_TOTAL,"low total VA retires only owned stages");
+    if(cancel) {
+        Check(sample(ample) && sample(ample) && sample(ample,0,1001,true),"recovery reaches private LOCO preparation");
+        Put(model,0,0);
+        Check(WaitFor(state,s,[](const kntwr_status& row){ return row.phase==KNTWR_WAITING_BATTLE; }) &&
+              !s.active_mask && !activationBoundary(model),"world loss cancels pending scene capture before publication");
+        Put(model,0,A(root));
+        Check(WaitActive(state,KNTWR_BATCH64) && ReadState(state,s) && s.generation!=generation &&
+              !s.memory_words[KNTWR_MEM_COLLIDE_BYTES],"the old audit arena cannot enter the next generation");
+        // The new world's registry grows *after* fallback activation (180 + 77 slots).
+        U secondary[77]{};
+        Put(armyManager,0x278,_countof(secondary)); Put(armyManager,0x27c,A(secondary));
+        Check(sample(ample) && sample(ample) && sample(ample) && s.active_mask==config.enabled_mask &&
+              s.memory_words[KNTWR_MEM_RECORD_CAPACITY]==512 && s.memory_words[KNTWR_MEM_COLLIDE_BYTES] &&
+              s.memory_words[KNTWR_MEM_LOCO_BYTES],"recovery sizes both modules from the current registry, not activation's old count");
+        auditBytes=s.memory_words[KNTWR_MEM_COLLIDE_BYTES];
+        Check(sample(ample,64u<<20,5001) && sample(ample,64u<<20,5001) && s.active_mask==config.enabled_mask,
+              "a contiguous block exactly at the floor keeps both stages active");
+        Check(sample(ample,63u<<20,5001) && sample(ample,63u<<20,5001) && retired(2) &&
+              s.memory_words[KNTWR_MEM_LATCH_REASON]==KNTWR_LATCH_REASON_HOLE,"repeated pressure retires the new generation");
+        Check(sample(ample) && sample(ample) && sample(ample,0,1001,true),"second recovery starts before Stop");
+        Check(!stop(nullptr) && !activationBoundary(model) && ReadState(state,s) && !s.active_mask &&
+              !s.memory_words[KNTWR_MEM_LOCO_BYTES],"Stop cancels pending recovery and drains private LOCO");
+    } else {
+        for(U i=0;i<4;++i) Check(sample((144ull<<20)+released) && s.active_mask==KNTWR_BATCH64,
+            "the fallback's own released bytes plus 16 MiB cannot finance recovery");
+        for(U i=0;i<4;++i) Check(sample(ample,(80u<<20)+released) && s.active_mask==KNTWR_BATCH64,
+            "ample total with insufficient post-reacquisition contiguous space remains native");
+        Check(sample(ample) && sample(ample) && !s.memory_words[KNTWR_MEM_LOCO_BYTES] &&
+              s.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==1,"two good samples cannot trigger a restart");
+        InterlockedExchange(&gridAllocationBytes,s.memory_words[KNTWR_MEM_LOCO_GRID_BYTES]);
+        InterlockedExchange(&failMovementBytes,movementBytes);
+        Check(sample(ample) && !failMovementBytes && gridReleased==1 && retired(1) &&
+              s.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==2 && s.memory_words[KNTWR_MEM_ERROR] && !s.error,
+              "failed movement allocation frees the new grid and preserves native/audit coverage");
+        for(U i=0;i<4;++i) Check(sample(ample) && s.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==2 &&
+              s.active_mask==KNTWR_BATCH64,"failed activation cannot retry each monitor sample");
+        Check(sample(ample,0,10001) && sample(ample) && sample(ample,0,1001,true) &&
+              WaitFor(state,s,[](const kntwr_status&){ return activationBoundary(model)!=0; }),
+              "retry captures a fresh scene before publishing either stage");
+        InterlockedExchange64(&virtualAvailOverride,159ll<<20);
+        Check(WaitFor(state,s,[](const kntwr_status& row) {
+                  activationBoundary(model);
+                  return row.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==3;
+              }) && retired(1) && gridReleased==2 && s.memory_words[KNTWR_MEM_ERROR]==KNTWR_ERROR_VA_BUDGET,
+              "post-allocation headroom loss rolls back without dropping the audit arena");
+        Check(sample(ample,0,10001) && sample(ample) && sample(ample) &&
+              s.active_mask==config.enabled_mask && !s.memory_words[KNTWR_MEM_BUDGET_DISABLED_MASK] &&
+              s.memory_words[KNTWR_MEM_LOCO_BYTES] && s.memory_words[KNTWR_MEM_COLLIDE_BYTES]==auditBytes &&
+              s.memory_words[KNTWR_MEM_BUDGET_RELEASES]==1 && s.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==3 &&
+              s.memory_words[KNTWR_MEM_ERROR]==KNTWR_ERROR_VA_BUDGET && s.loco_words[43]!=locoGeneration &&
+              s.generation==generation && !s.error && *At(0x1345374)==batch,
+              "sustained headroom restores both modules without restarting the battle or unrelated hooks");
+    }
+    for(U i=0;i<_countof(imports);++i) Check(Replace(imports[i],saved[i]),"restore owned-process VA fixture import");
+    return !failures;
+}
 static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config,const char* mode) {
-    const bool slot=!strcmp(mode,"--collision-order"), fused=slot || !strcmp(mode,"--collision-fused");
+    const bool recover=!strcmp(mode,"--va-recovery"), cancel=!strcmp(mode,"--va-recovery-cancel");
+    const bool slot=!strcmp(mode,"--collision-order"), fused=slot || !strcmp(mode,"--collision-fused") || recover || cancel;
     const bool digest=!strncmp(mode,"--tick-digest-",14);
     const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
     root[0x2829C]=1; Put(armyManager,8,A(model)); Put(model,0x58,1);
     config.enabled_mask=KNTWR_COLLIDE; config.workers=!strcmp(mode,"--tick-digest-1") ? 1 : 3; config.main_thread_id=GetCurrentThreadId();
     if(digest) config.enabled_mask|=KNTWR_SOLDIER_TAIL;
+    if(recover || cancel) config.enabled_mask|=KNTWR_BATCH64;
     config.collide_flags=KNTWR_COLLIDE_CONTACT_WORKERS;
     uint8_t soft[sizeof locoGrid],terrain[sizeof locoGrid];
     U cells[1024]={},heights[1024][2]={};
@@ -9782,6 +6390,10 @@ static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
         Put(model,0x50,17);
     }
     if(!slot && (start(&config) || !WaitActive(state,config.enabled_mask))) return 1;
+    if((recover || cancel) && !ExerciseRecovery(stop,state,config,cancel)) {
+        fprintf(stderr,"VA recovery lifecycle failed before stage execution\n"); return 1;
+    }
+    if(cancel) return 0;
     const U base=site(2)-SystemCloneOffset(KNTWR_CLONE_ARMIES);
     if(digest) {
         digestVisit=reinterpret_cast<decltype(digestVisit)>(base+SystemCloneOffset(KNTWR_CLONE_QUERY_52EDB0));
@@ -9948,8 +6560,7 @@ static U __fastcall RemainderCurve(void* self,void*,U out,U timeBits) {
 }
 // Keep pointers identical between runs: compare the entire live arena including
 // free-list links, sorted queues, ordered tracker entries and every soldier byte.
-static int AvoidanceOracle(kntwr_stop_fn stop,volatile kntwr_status* state,U flags,bool large) {
-    const bool off=(flags&KNTWR_NO_AVOIDANCE)!=0;
+static int AvoidanceOracle(kntwr_stop_fn stop,volatile kntwr_status* state,bool large) {
     constexpr U count=192, members=2*count+2;
     struct World {
         uint8_t manager[0x100],soldier[members][0x680],host[0x74C+0x2034],second[0x74C+0x2034],groups[count+2][0x50];
@@ -10100,36 +6711,31 @@ static int AvoidanceOracle(kntwr_stop_fn stop,volatile kntwr_status* state,U fla
     kntwr_status snapshot{};
     Check(!stop(nullptr) && ReadState(state,snapshot),"avoidance counters retained at shutdown");
     const U* stats=snapshot.avoidance_words;
-    if(off) Check(!stats[0] && !stats[4] && !stats[8],"opt-out routes to the original virtual call");
-    else {
-        Check(stats[0]==4 && stats[2]==1 && stats[4]==3 && stats[6]==1,
-              "installed avoidance runs both worker passes and preserves both native fallback boundaries");
-        const U* trackers=snapshot.avoidance_tracker_words;
-        const U* groups=snapshot.group_words;
-        if(!large && !(flags&KNTWR_NO_COMBAT_VISITS))
-            Check(snapshot.contact_batch_words[9]==5 && snapshot.contact_batch_words[11] &&
-                  snapshot.contact_batch_words[12] && snapshot.contact_batch_words[13],
-                  "active combat folds repeated visits after each host's first ordered effect");
-        Check(groups[0]==1 && groups[2]==3 && groups[4]==count &&
-              (large ? groups[8]==5 : groups[6]==5 && groups[10]>=4 && !groups[12]),
-              "installed group births and indexed joins preserve sorted native combat probes and release");
-        Check(trackers[6]+trackers[8]==stats[14],"every tracker visit is accounted for once");
-        if(flags&KNTWR_NO_AVOIDANCE_TRACKERS)
-            Check(!trackers[0] && !trackers[6] && trackers[8]==stats[14],"tracker opt-out keeps the owner loop");
-        else Check(trackers[0]==3 && !trackers[2] && trackers[4]==6 && trackers[6]>2*count && trackers[8] && trackers[12]==2,
-                   "two host chains execute in the move dispatch; only the full tracker stops");
-        const U* reasons=snapshot.avoidance_refusal_words;
-        Check(!reasons[0] && reasons[2]==1 && reasons[18]==1 && reasons[22]==reasons[24],
-              "foreign manager and opaque member each charge only their own fallback boundary");
-        Check(stats[8]==count && stats[10]==count*(count-1) && !stats[12] && stats[14] && stats[16]>count/3,
-              "full pending groups bypass the quadratic scan without suppressing trackers or retirements");
-        const U* rows=stats+2*KNTWR_AVOIDANCE_COUNTER_COUNT;
-        Check(rows[0]==4 && rows[6]==2*count && rows[12+6]==2*count && rows[12*2+6]==count &&
-              rows[12*3+6]==1 && rows[12*6+6]>=count && rows[12*7]==3 && rows[12*8]==1,
-              "avoidance phase items distinguish input, creation, secondary and surviving moves");
-        if(failures) fprintf(stderr,"avoidance uses=%u fallback=%u active=%u serial=%u scans=%u probes=%u trackers=%u retired=%u moves=%u\n",
-            stats[0],stats[2],stats[4],stats[6],stats[8],stats[10],stats[14],stats[16],rows[12*6+6]);
-    }
+    Check(stats[0]==4 && stats[2]==1 && stats[4]==3 && stats[6]==1,
+          "installed avoidance runs both worker passes and preserves both native fallback boundaries");
+    const U* trackers=snapshot.avoidance_tracker_words;
+    const U* groups=snapshot.group_words;
+    if(!large)
+        Check(snapshot.contact_batch_words[9]==5 && snapshot.contact_batch_words[11] &&
+              snapshot.contact_batch_words[12] && snapshot.contact_batch_words[13],
+              "active combat folds repeated visits after each host's first ordered effect");
+    Check(groups[0]==1 && groups[2]==3 && groups[4]==count &&
+          (large ? groups[8]==5 : groups[6]==5 && groups[10]>=4 && !groups[12]),
+          "installed group births and indexed joins preserve sorted native combat probes and release");
+    Check(trackers[6]+trackers[8]==stats[14],"every tracker visit is accounted for once");
+    Check(trackers[0]==3 && !trackers[2] && trackers[4]==6 && trackers[6]>2*count && trackers[8] && trackers[12]==2,
+               "two host chains execute in the move dispatch; only the full tracker stops");
+    const U* reasons=snapshot.avoidance_refusal_words;
+    Check(!reasons[0] && reasons[2]==1 && reasons[18]==1 && reasons[22]==reasons[24],
+          "foreign manager and opaque member each charge only their own fallback boundary");
+    Check(stats[8]==count && stats[10]==count*(count-1) && !stats[12] && stats[14] && stats[16]>count/3,
+          "full pending groups bypass the quadratic scan without suppressing trackers or retirements");
+    const U* rows=stats+2*KNTWR_AVOIDANCE_COUNTER_COUNT;
+    Check(rows[0]==4 && rows[6]==2*count && rows[12+6]==2*count && rows[12*2+6]==count &&
+          rows[12*3+6]==1 && rows[12*6+6]>=count && rows[12*7]==3 && rows[12*8]==1,
+          "avoidance phase items distinguish input, creation, secondary and surviving moves");
+    if(failures) fprintf(stderr,"avoidance uses=%u fallback=%u active=%u serial=%u scans=%u probes=%u trackers=%u retired=%u moves=%u\n",
+        stats[0],stats[2],stats[4],stats[6],stats[8],stats[10],stats[14],stats[16],rows[12*6+6]);
     return failures ? 1 : 0;
 }
 // Run the installed orbit scan, movement gate and combat installer. Only the
@@ -10268,7 +6874,7 @@ static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
     Put(model,0xD8,A(model+0x408)); Put(model,0xD0,A(model+0x40C));
     Put(model,0xE8,A(model+0x410)); Put(model,0xEC,A(model+0x414));
     Put(model,0x100,A(model+0x500)); Put(model,0x58C,0x1111); Put(model,0x590,0x2222);
-    if(config.workers) return AvoidanceOracle(stop,state,config.gameplay_flags,large);
+    if(config.workers) return AvoidanceOracle(stop,state,large);
     const U expected[]={A(model+0x408),A(model+0x400),A(model+0x404),A(model+0x40C),A(armyManager),
                         *reinterpret_cast<U*>(model+0xC0),*reinterpret_cast<U*>(model+0xB4),
                         *reinterpret_cast<U*>(model+0xE4),A(model+0x410),A(model+0x414)};
@@ -10287,9 +6893,7 @@ static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
         Check((row.flags&3)==3 && row.manager_us>=900,"manager has an independently measurable duration");
         const auto& storage=*reinterpret_cast<volatile kntwr_trace_storage*>(trace);
         const auto& c=storage.clocks[head];
-        if(config.gameplay_flags&KNTWR_NO_TICK_CLOCKS)
-            Check(!c.valid && !storage.clock_thread.id,"disabled tick clocks publish no observations");
-        else Check(c.valid==(KNTWR_CLOCK_CYCLES|KNTWR_CLOCK_FAULTS) && c.cycles && !c.stage_failed &&
+        Check(c.valid==(KNTWR_CLOCK_CYCLES|KNTWR_CLOCK_FAULTS) && c.cycles && !c.stage_failed &&
                    c.faults && c.avoidance_us>=900 && c.stage_cycles[KNTWR_CLOCK_AVOIDANCE] &&
                    c.stage_cycles[KNTWR_CLOCK_AVOIDANCE]<=c.cycles && storage.clock_thread.id==row.thread_id &&
                    storage.clock_thread.process_class==GetPriorityClass(GetCurrentProcess()),
@@ -10302,7 +6906,8 @@ static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
     for(U i=0;i<KNTWR_REMAINDER_COUNT;++i) {
         uint64_t row[3];
         memcpy(row,snapshot.tick_remainder_words+6*i,sizeof row);
-        const U calls=i==KNTWR_REMAINDER_reclaim || i==KNTWR_REMAINDER_battle_begin || i==KNTWR_REMAINDER_battle_finish ? 0 :
+        const U calls=i==KNTWR_REMAINDER_reclaim || i==KNTWR_REMAINDER_ai_publish ||
+                      i==KNTWR_REMAINDER_battle_begin || i==KNTWR_REMAINDER_battle_finish ? 0 :
                       i==KNTWR_REMAINDER_curve_57e052 || i==KNTWR_REMAINDER_curve_57e0a4 ? 1 : 2;
         Check(row[0]==calls && row[1]>=row[2] && (calls!=1 || row[1]==row[2]),
               "only executed tick parts publish counts, totals and maxima");
@@ -10321,8 +6926,7 @@ int main(int argc,char** argv) {
     if((argc==2 && !strcmp(argv[1],"--entry-freeze")) ||
        (argc==4 && !strcmp(argv[3],"--entry-freeze"))) return EntryFreezeFixture();
     const bool aiStatus=(argc==4 || argc==5) && !strcmp(argv[3],"--ai-ctrl-status");
-    const bool brainStatus=(argc==4 || argc==5) && !strcmp(argv[3],"--brain-stage-census");
-    const bool child=aiStatus || brainStatus || (argc==4 && !strncmp(argv[3],"--",2));
+    const bool child=aiStatus || (argc==4 && !strncmp(argv[3],"--",2));
     if(argc!=3 && !child) { fprintf(stderr,"usage: native_runtime_lifecycle Napoleon.exe kntwr_runtime.dll\n"); return 2; }
     if(child && !strcmp(argv[3],"--tick-digest")) {
         wchar_t dir[MAX_PATH],path[MAX_PATH];
@@ -10382,9 +6986,9 @@ int main(int argc,char** argv) {
     }
     if(child && !strcmp(argv[3],"--capacity-tick-shutdown")) {
         Check(RunChild(argv[1],argv[2],"--planner-inline"),"mapped native planner, claim and prepass scheduling");
-        for(const char* mode:{"--tick-remainder","--tick-clocks-off","--tick-remainder-mismatch"}) Check(RunChild(argv[1],argv[2],mode),mode);
-        for(const char* mode:{"--avoidance-1","--avoidance-3","--avoidance-off","--avoidance-large-1",
-                              "--avoidance-large-3","--avoidance-large-off","--avoidance-large-owner"}) Check(RunChild(argv[1],argv[2],mode),mode);
+        for(const char* mode:{"--tick-remainder","--tick-remainder-mismatch"}) Check(RunChild(argv[1],argv[2],mode),mode);
+        for(const char* mode:{"--avoidance-1","--avoidance-3","--avoidance-large-1","--avoidance-large-3"})
+            Check(RunChild(argv[1],argv[2],mode),mode);
         for(const char* mode:{"--collision-owner","--collision-fused","--collision-order","--capacity-join-warm","--capacity-join-cold"}) Check(RunChild(argv[1],argv[2],mode),mode);
         for(const char* mode:{"--capacity-join-owner","--capacity-join-manager","--capacity-join-model",
                               "--capacity-join-serial","--capacity-join-retired"})
@@ -10411,14 +7015,29 @@ int main(int argc,char** argv) {
     activationBoundary=reinterpret_cast<kntwr_activation_boundary_fn>(GetProcAddress(dll,"kntwr_activation_boundary"));
     if(!start || !stop || !state || !activationBoundary) return 2;
     kntwr_config config={KNTWR_ABI,sizeof(config),KNTWR_BATCH64,0,A(image),10,0,0,0};
-    if(child && !strcmp(argv[3],"--loco-spatial-config")) return LocoSpatialConfigFixture(start,stop,state,config);
-    if(child && !strcmp(argv[3],"--formation-rank-config")) return FormationRankConfigFixture(start,stop,state,config);
     U* import=ModuleImport(dll,"GetModuleHandleW");
     if(!import) { fprintf(stderr,"main-module identity import not found\n"); return 2; }
     const U originalImport=*import;
-    if(child && !strncmp(argv[3],"--visual-busy-",14)) {
+    if(child && !strcmp(argv[3],"--effect-stop")) {
         BindOwnedImage(import);
-        return VisualBusyFixture(argv[3]+14,start,stop,state,config);
+        return failures ? 1 : EffectStopFixture(start,stop,state,config);
+    }
+    if(child && (!strcmp(argv[3],"--frame-candidates") || !strncmp(argv[3],"--frame-refuse-",15))) {
+        U conflict=0;
+        if(!strcmp(argv[3],"--frame-candidates")) {
+            Check(RunChild(argv[1],argv[2],"--effect-stop"),"effect stop drains or times out with ownership intact");
+            for(U i=1;i<=10;++i) {
+                char mode[32];
+                sprintf_s(mode,"--frame-refuse-%u",i);
+                Check(RunChild(argv[1],argv[2],mode),mode);
+            }
+        } else {
+            if(!strcmp(argv[3]+15,"10")) conflict=10;
+            else if(argv[3][15]>='1' && argv[3][15]<='9' && !argv[3][16]) conflict=argv[3][15]-'0';
+            else return 2;
+        }
+        BindOwnedImage(import);
+        return failures ? 1 : FrameCandidatesFixture(conflict,start,stop,state,config);
     }
     if(child && (!strcmp(argv[3],"--cloth-stream-reuse") || !strcmp(argv[3],"--cloth-stream-rollback") ||
                  !strcmp(argv[3],"--impostor-stream-reuse") || !strcmp(argv[3],"--impostor-stream-rollback") ||
@@ -10436,18 +7055,16 @@ int main(int argc,char** argv) {
         BindOwnedImage(import);
         const char* mode=argv[3]+12;
         if(!strncmp(mode,"large-",6)) { config.gameplay_flags=KNTWR_LARGE_BATTLE; mode+=6; }
-        if(strcmp(mode,"1") && strcmp(mode,"3") && strcmp(mode,"off") && strcmp(mode,"owner")) return 2;
+        if(strcmp(mode,"1") && strcmp(mode,"3")) return 2;
         config.workers=!strcmp(mode,"1") ? 1 : 3;
-        if(!strcmp(mode,"off")) config.gameplay_flags|=KNTWR_NO_AVOIDANCE;
-        if(!strcmp(mode,"owner")) config.gameplay_flags|=KNTWR_NO_AVOIDANCE_TRACKERS|KNTWR_NO_COMBAT_VISITS;
         return failures ? 1 : TickRemainderFixture(start,stop,state,config,false);
     }
-    if(child && (!strcmp(argv[3],"--tick-remainder") || !strcmp(argv[3],"--tick-clocks-off") || !strcmp(argv[3],"--tick-remainder-mismatch"))) {
+    if(child && (!strcmp(argv[3],"--tick-remainder") || !strcmp(argv[3],"--tick-remainder-mismatch"))) {
         BindOwnedImage(import);
-        if(!strcmp(argv[3],"--tick-clocks-off")) config.gameplay_flags|=KNTWR_NO_TICK_CLOCKS;
         return failures ? 1 : TickRemainderFixture(start,stop,state,config,!strcmp(argv[3],"--tick-remainder-mismatch"));
     }
     if(child && (!strcmp(argv[3],"--collision-owner") || !strcmp(argv[3],"--collision-fused") || !strcmp(argv[3],"--collision-order") ||
+                 !strcmp(argv[3],"--va-recovery") || !strcmp(argv[3],"--va-recovery-cancel") ||
                  !strcmp(argv[3],"--tick-digest-1") || !strcmp(argv[3],"--tick-digest-3") || !strcmp(argv[3],"--tick-digest-migrate"))) {
         BindOwnedImage(import);
         return failures ? 1 : CollisionFixture(start,stop,state,config,argv[3]);
@@ -10456,15 +7073,12 @@ int main(int argc,char** argv) {
         BindOwnedImage(import);
         return failures ? 1 : LocoTickFixture(start,stop,state,config);
     }
-    if(child && (!strcmp(argv[3],"--unit-update-phases") || !strcmp(argv[3],"--unit-update-phases-stock") ||
-                 !strcmp(argv[3],"--unit-large-1") || !strcmp(argv[3],"--unit-large-3") || !strcmp(argv[3],"--unit-large-off"))) {
-        const bool stock=!strcmp(argv[3],"--unit-update-phases-stock");
-        sampleProjectionOff=!strcmp(argv[3],"--unit-large-off");
-        const U workers=!strcmp(argv[3],"--unit-large-1") ? 1 : (sampleProjectionOff || !strcmp(argv[3],"--unit-large-3")) ? 3 : 0;
-        if(!stock && !workers) for(const char* mode:{"--unit-large-off","--unit-large-1","--unit-large-3"})
+    if(child && (!strcmp(argv[3],"--unit-order-trace") || !strcmp(argv[3],"--unit-large-1") || !strcmp(argv[3],"--unit-large-3"))) {
+        const U workers=!strcmp(argv[3],"--unit-large-1") ? 1 : !strcmp(argv[3],"--unit-large-3") ? 3 : 0;
+        if(!workers) for(const char* mode:{"--unit-large-1","--unit-large-3"})
             Check(RunChild(argv[1],argv[2],mode),mode);
-        if(!stock) BindOwnedImage(import);
-        return failures ? 1 : UnitPhaseFixture(start,stop,state,config,stock,workers);
+        BindOwnedImage(import);
+        return failures ? 1 : UnitOrderFixture(start,stop,state,config,workers);
     }
     if(child && !strcmp(argv[3],"--army-bounds")) {
         BindOwnedImage(import);
@@ -10472,31 +7086,21 @@ int main(int argc,char** argv) {
     }
     if(child && !strcmp(argv[3],"--army-site-sampling")) {
         config.main_thread_id=GetCurrentThreadId();
-        config.va_watch_flags=1u<<KNTWR_ARMY_STORM_SAMPLE_SHIFT;
-        config.profile_site=19;
-        Check(start(&config)==1,"site threshold requires PROFILE");
         config.enabled_mask=KNTWR_PROFILE;
-        for(U selection:{0u,18u,20u}) {
-            config.profile_site=selection;
-            Check(start(&config)==1,"threshold refuses absent and unsupported sites");
-        }
         for(U selection:{7u,19u,35u}) {
             config.profile_site=selection;
-            Check(start(&config)==2,"supported site without census reaches image validation");
+            Check(start(&config)==2,"supported profile site reaches image validation");
         }
-        config.enabled_mask|=KNTWR_AI_ASYNC;
-        config.workers=2;
-        Check(start(&config)==1,"planner threshold refuses async AI");
         BindOwnedImage(import);
         return failures ? 1 : ArmySiteSamplingFixture(start,stop,state,config);
-    }
-    if(brainStatus) {
-        BindOwnedImage(import);
-        return failures ? 1 : BrainStageFixture(start,stop,state,config,argc==5 ? argv[4] : nullptr);
     }
     if(child && !strcmp(argv[3],"--planner-inline")) {
         BindOwnedImage(import);
         return failures ? 1 : PlannerInlineFixture(start,stop,state,config);
+    }
+    if(child && !strcmp(argv[3],"--soldier-tail")) {
+        BindOwnedImage(import);
+        return failures ? 1 : SoldierTailFixture(start,stop,state,config);
     }
     if(aiStatus) {
         BindOwnedImage(import);
@@ -10524,211 +7128,80 @@ int main(int argc,char** argv) {
         kntwr_config cavalry=config;
         cavalry.enabled_mask=KNTWR_CAVALRY_ORBIT;
         Check(start(&cavalry)==2,"cavalry self-routes without another simulation feature");
-        cavalry.workers=2; cavalry.main_thread_id=GetCurrentThreadId();
-        cavalry.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2;
-        Check(start(&cavalry)==2,"inter-tick AI configuration is otherwise admissible");
-        cavalry.enabled_mask|=KNTWR_CAVALRY_ORBIT;
-        Check(start(&cavalry)==1,"cavalry refuses inter-tick AI ownership");
-        cavalry.enabled_mask=KNTWR_BRAIN2;
-        cavalry.brain_flags=KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET;
-        Check(start(&cavalry)==2,"speculative brain configuration is otherwise admissible");
-        cavalry.enabled_mask|=KNTWR_CAVALRY_ORBIT;
-        Check(start(&cavalry)==1,"cavalry refuses speculative brain receivers");
-        cavalry.brain_flags=KNTWR_BRAIN_CENSUS;
-        cavalry.enabled_mask=KNTWR_BRAIN2;
-        Check(start(&cavalry)==2,"serial brain census is otherwise admissible");
-        cavalry.enabled_mask|=KNTWR_CAVALRY_ORBIT;
-        Check(start(&cavalry)==1,"cavalry refuses serial cloned driver callsites");
     }
     config.poll_ms=9; Check(start(&config)==1,"poll below supported boundary refused"); config.poll_ms=10;
     config.abi=1u; Check(start(&config)==1,"previous configuration ABI 1 refused"); config.abi=KNTWR_ABI;
     config.size=72u; Check(start(&config)==1,"previous 72-byte configuration refused"); config.size=sizeof(config);
-    config.scheduling_flags=KNTWR_TICK_SPIN_ASSIST;
-    Check(start(&config)==2,"tick spin assistance passes validation without a routed tick or pool");
-    config.scheduling_flags=KNTWR_POOL_CENSUS;
-    Check(start(&config)==2,"pool census passes validation without a routed tick or pool");
-    config.scheduling_flags=KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS;
-    Check(start(&config)==2,"pool census combines with tick spin assistance");
-    config.scheduling_flags=KNTWR_SNAPSHOT_WORKERS;
-    Check(start(&config)==2,"snapshot workers passes validation without a routed tick or pool");
-    config.scheduling_flags=KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS|KNTWR_SNAPSHOT_WORKERS;
-    Check(start(&config)==2,"snapshot workers combines with other scheduling flags");
+    // A foreign image distinguishes configuration rejection (1) from a valid request (2).
     {
-        kntwr_config owned=config;
-        owned.scheduling_flags=KNTWR_SOLDIER_TAIL_PROBE;
-        owned.enabled_mask=KNTWR_LOCO;
-        owned.main_thread_id=GetCurrentThreadId();
-        Check(start(&owned)==1,"soldier tail probe requires the soldier tail route");
-        owned.enabled_mask|=KNTWR_SOLDIER_TAIL;
-        Check(start(&owned)==2,"soldier tail probe admits the soldier tail route before image validation");
-        owned.enabled_mask=KNTWR_LOCO;
-        owned.scheduling_flags=KNTWR_BATTLE_DOD;
-        Check(start(&owned)==2,"owned battle admits serial manager configuration before image validation");
-        owned.main_thread_id=0;
-        Check(start(&owned)==1,"owned battle requires an identified native simulation owner");
-        owned.main_thread_id=GetCurrentThreadId();
-        owned.enabled_mask=KNTWR_BATCH64;
-        Check(start(&owned)==1,"owned battle cannot become inert on an unrouted manager");
-        owned.enabled_mask=KNTWR_FORMATION|KNTWR_LOCO;
-        Check(start(&owned)==1,"owned battle refuses conflicting legacy formation ownership");
+        kntwr_config request=config;
+        request.enabled_mask=KNTWR_AI_ASYNC|KNTWR_PROFILE|KNTWR_COLLIDE|KNTWR_LOCO|KNTWR_SOLDIER_TAIL;
+        request.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID;
+        request.main_thread_id=GetCurrentThreadId(); request.workers=2;
+        Check(start(&request)==2,"reserved-bit control reaches image validation");
+        const auto reserved=[&](U kntwr_config::*field,U valid) {
+            const U base=request.*field;
+            for(U bit=1;bit;bit<<=1) if(!(valid&bit)) {
+                request.*field=base|bit;
+                Check(start(&request)==1,"reserved configuration bit refused before image validation");
+            }
+            request.*field=base;
+        };
+        reserved(&kntwr_config::enabled_mask,KNTWR_VALID_MASK);
+        reserved(&kntwr_config::scheduling_flags,KNTWR_SCHEDULING_FLAGS_VALID);
+        reserved(&kntwr_config::va_watch_flags,KNTWR_VA_WATCH_FLAGS_VALID);
+        reserved(&kntwr_config::gameplay_flags,KNTWR_GAMEPLAY_FLAGS_VALID);
+        reserved(&kntwr_config::army_solver_flags,KNTWR_ARMY_SOLVER_FLAGS_VALID);
+        reserved(&kntwr_config::ai_ctrl_flags,KNTWR_AI_CTRL_FLAGS_VALID);
+        reserved(&kntwr_config::ai_prepass_flags,KNTWR_AI_PREPASS_FLAGS_VALID);
+        reserved(&kntwr_config::loco_flags,KNTWR_LOCO_FLAGS_VALID);
+        reserved(&kntwr_config::collide_flags,KNTWR_COLLIDE_FLAGS_VALID);
+        reserved(&kntwr_config::collide_lod_m,0);
+        reserved(&kntwr_config::brain_flags,0);
+        reserved(&kntwr_config::ai_deferred,0);
     }
-    for(unsigned bit=0;bit<32;++bit) {
-        if((1u<<bit)&KNTWR_SCHEDULING_FLAGS_VALID) continue; // arena shift bits 16..27 and arena bit are valid
-        config.scheduling_flags=1u<<bit;
-        Check(start(&config)==1,"unknown scheduling flag bit refused");
-        config.scheduling_flags|=KNTWR_TICK_SPIN_ASSIST|KNTWR_POOL_CENSUS|KNTWR_SNAPSHOT_WORKERS|KNTWR_BATTLE_DOD;
-        Check(start(&config)==1,"unknown scheduling flag beside all valid flags refused");
-    }
-    config.scheduling_flags=1u<<KNTWR_RECORD_ARENA_SHIFT;
-    Check(start(&config)==1,"record arena shift without --arena refused");
-    config.scheduling_flags=0;
     config.workers=17; Check(start(&config)==1,"unsupported worker count refused"); config.workers=0;
-    config.profile_site=KNTWR_TIMED_SITES+1; Check(start(&config)==1,"profile site beyond the timed sites refused"); config.profile_site=0;
+    {
+        kntwr_config profile=config;
+        profile.enabled_mask=KNTWR_PROFILE;
+        profile.main_thread_id=GetCurrentThreadId();
+        profile.profile_site=KNTWR_PROFILE_SITE_COUNT;
+        Check(start(&profile)==2,"last active profile site reaches image validation");
+        for(++profile.profile_site;profile.profile_site<=KNTWR_TIMED_SITES+1;++profile.profile_site)
+            Check(start(&profile)==1,"reserved and out-of-range profile sites refused");
+    }
     config.enabled_mask=0; Check(start(&config)==1,"empty feature set refused");
-    config.enabled_mask=0x10000u; Check(start(&config)==1,"undefined feature bit refused");
-    config.enabled_mask=KNTWR_GRID_CENSUS; config.main_thread_id=GetCurrentThreadId();
-    Check(start(&config)==1,"grid census without LOCO refused");
-    config.enabled_mask=KNTWR_LOCO|KNTWR_GRID_CENSUS; config.main_thread_id=0;
-    Check(start(&config)==1,"grid census sampler without main thread refused");
-    config.enabled_mask=KNTWR_COLLIDE_LOD|KNTWR_COLLIDE; Check(start(&config)==1,"LOD and replacement solver cannot silently override each other");
-    config.enabled_mask=KNTWR_COLLIDE_LOD|KNTWR_FORMATION; Check(start(&config)==1,"LOD rejects the original-manager formation route");
-    config.enabled_mask=KNTWR_COLLIDE_LOD; config.collide_lod_m=100001;
-    Check(start(&config)==1,"invalid collision LOD distance refused"); config.collide_lod_m=0;
-    config.collide_lod_m=KNTWR_COLLIDE_CENSUS;
-    Check(start(&config)==1,"explicit collision census without PROFILE refused"); config.collide_lod_m=0;
-    config.enabled_mask=KNTWR_BATCH64; config.collide_flags=KNTWR_COLLIDE_CONTACT_SHADOW;
-    Check(start(&config)==1,"contact shadow requires the collision solver");
+    config.enabled_mask=KNTWR_BATCH64;
     config.collide_flags=KNTWR_COLLIDE_CONTACT_WORKERS;
     Check(start(&config)==1,"contact workers require the collision solver");
     config.enabled_mask=KNTWR_COLLIDE; config.workers=2;
-    config.collide_flags=KNTWR_COLLIDE_CONTACT_SHADOW|KNTWR_COLLIDE_CONTACT_WORKERS;
-    Check(start(&config)==1,"contact shadow and contact workers are exclusive");
-    config.collide_flags=KNTWR_COLLIDE_NO_VALIDATION_WORKERS;
-    Check(start(&config)==1,"validation opt-out requires contact workers");
-    config.collide_flags=KNTWR_COLLIDE_NO_EFFECT_LOG;
-    Check(start(&config)==1,"effect log opt-out requires contact workers");
     config.collide_flags=~KNTWR_COLLIDE_FLAGS_VALID;
     Check(start(&config)==1,"unknown collide flags refused");
     config.collide_flags=0; config.workers=0;
-    config.enabled_mask=KNTWR_ARMY_UNIT_SHADOW; Check(start(&config)==1,"army unit shadow alone refused (no routed tick reaches site 18)");
-    config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL|KNTWR_ARMY_UNIT_SHADOW;
-    Check(start(&config)==1,"army unit shadow refused without profile or a simulation feature");
-    // Retired puppet probe: its mask bit and the config word at offset 48 are refused.
-    config.enabled_mask=0x80000u; Check(start(&config)==1,"retired puppet mask bit refused");
-    config.enabled_mask=KNTWR_BATCH64; config.va_watch_flags=0x4u; Check(start(&config)==1,"unknown va_watch_flags bit 2 refused");
-    config.va_watch_flags=KNTWR_FORMATION_CENSUS; Check(start(&config)==1,"formation census refused without a routed tick");
-    config.va_watch_flags=KNTWR_ENGAGE_CENSUS; Check(start(&config)==1,"engage census refused without a routed tick");
+    config.enabled_mask=KNTWR_BATCH64;
     config.va_watch_flags=KNTWR_VA_WATCH; Check(start(&config)==2,"--va-watch passes validation and refuses a foreign main image");
-    config.va_watch_flags=KNTWR_VA_WATCH|KNTWR_ARMY_STORM_CENSUS; Check(start(&config)==1,"census beside --va-watch still needs a routed tick");
-    // The storm census and selected-site threshold have independent prerequisites.
-    config.main_thread_id=GetCurrentThreadId();
-    config.enabled_mask=KNTWR_PATH; config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS;
-    Check(start(&config)==1,"storm census refused on a mask without the manager-routed tick (PATH only)");
-    config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS;
-    Check(start(&config)==1,"storm census refused without a routed tick");
-    config.enabled_mask=KNTWR_AI_ASYNC; config.main_thread_id=0;
-    Check(start(&config)==1,"storm census refused without a main thread id");
-    config.main_thread_id=GetCurrentThreadId();
-    config.enabled_mask=KNTWR_PROFILE|KNTWR_ARMY_UNIT_SHADOW;
-    Check(start(&config)==1,"storm census and the army unit shadow are exclusive");
-    config.enabled_mask=KNTWR_PROFILE; Check(start(&config)==2,"storm census with PROFILE passes validation and refuses a foreign main image");
-    config.enabled_mask=KNTWR_AI_ASYNC; Check(start(&config)==2,"storm census with a simulation feature passes validation");
-    config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS|KNTWR_FORMATION_CENSUS; config.enabled_mask=KNTWR_PROFILE;
-    Check(start(&config)==2,"formation census beside the storm census passes validation and refuses a foreign main image");
-    config.va_watch_flags=5u<<KNTWR_ARMY_STORM_SAMPLE_SHIFT; config.profile_site=19;
-    Check(start(&config)==2,"site 18 threshold without census passes validation and refuses a foreign main image");
-    config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS|(5u<<KNTWR_ARMY_STORM_SAMPLE_SHIFT); config.enabled_mask=KNTWR_AI_ASYNC;
-    Check(start(&config)==1,"storm sample threshold without PROFILE refused");
-    config.enabled_mask=KNTWR_PROFILE; config.profile_site=0;
-    Check(start(&config)==1,"storm sample threshold without a selected site refused");
-    config.profile_site=18; Check(start(&config)==1,"storm sample threshold with the wrong profile site (index 17) refused");
-    config.profile_site=20; Check(start(&config)==1,"storm sample threshold with the wrong profile site (index 19) refused");
-    config.profile_site=19; Check(start(&config)==2,"storm sample threshold with census, PROFILE and site 18 passes validation");
-    config.va_watch_flags=KNTWR_ARMY_STORM_CENSUS|KNTWR_ARMY_STORM_SAMPLE_MASK; Check(start(&config)==2,"storm sample threshold 255 ms passes validation");
-    // --tick-pcore / --tick-core-ab validation: routed tick only, one placement mode at a time.
-    config.profile_site=0; config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.va_watch_flags=KNTWR_TICK_PCORE;
-    Check(start(&config)==1,"tick placement refused without a routed tick");
-    config.enabled_mask=KNTWR_AI_ASYNC; Check(start(&config)==2,"tick placement with a simulation feature passes validation");
-    config.enabled_mask=KNTWR_PROFILE; config.va_watch_flags=KNTWR_TICK_CORE_AB;
-    Check(start(&config)==2,"tick core A/B with PROFILE passes validation");
-    config.va_watch_flags=KNTWR_TICK_PCORE|KNTWR_TICK_CORE_AB; Check(start(&config)==1,"tick placement modes are exclusive");
-    // --army-solver-memo / --army-solver-shadow validation: manager-routed tick and main thread id, one mode at a time, compatible with the storm census.
     config.main_thread_id=GetCurrentThreadId(); config.profile_site=0; config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO;
     Check(start(&config)==1,"solver memo refused without a routed tick");
     config.enabled_mask=KNTWR_PROFILE; Check(start(&config)==2,"solver memo with PROFILE passes validation and refuses a foreign main image");
-    config.va_watch_flags=KNTWR_ARMY_SOLVER_SHADOW; Check(start(&config)==2,"solver shadow with PROFILE passes validation");
-    config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_SOLVER_SHADOW; Check(start(&config)==1,"solver memo and shadow are exclusive");
-    config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO|KNTWR_ARMY_STORM_CENSUS; Check(start(&config)==2,"solver memo is compatible with the storm census");
-    config.va_watch_flags=KNTWR_ARMY_SOLVER_SHADOW|KNTWR_ARMY_STORM_CENSUS; Check(start(&config)==2,"solver shadow is compatible with the storm census");
     config.enabled_mask=KNTWR_AI_ASYNC; config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO; Check(start(&config)==2,"solver memo with a simulation feature passes validation");
     config.main_thread_id=0; Check(start(&config)==1,"solver refused without a main thread id");
-    config.main_thread_id=GetCurrentThreadId(); config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO|KNTWR_FORMATION_CENSUS; Check(start(&config)==2,"formation census beside the solver passes validation");
-    // --army-solver-workers is independent of memo/shadow but requires the existing pool and routed tick.
-    config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.va_watch_flags=0; config.army_solver_flags=KNTWR_ARMY_SOLVER_WORKERS; config.workers=0;
-    Check(start(&config)==1,"solver workers refused without a pool");
-    config.workers=1; Check(start(&config)==1,"solver workers refused without a routed tick");
-    config.enabled_mask=KNTWR_PROFILE; Check(start(&config)==2,"solver workers with PROFILE passes validation and refuses a foreign main image");
-    config.va_watch_flags=KNTWR_ARMY_SOLVER_MEMO; Check(start(&config)==2,"solver workers composes with solver memo");
-    static_assert(KNTWR_ARMY_SOLVER_FLAGS_VALID==UINT32_MAX,"all army solver flag bits are assigned");
-    config.army_solver_flags=0; config.workers=0;
-    config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.main_thread_id=0; config.va_watch_flags=KNTWR_ALLOC_CENSUS|KNTWR_ARENA_RELEASE|KNTWR_HEAP_OPTIMIZE;
-    Check(start(&config)==2,"alloc census, arena release and heap optimize flags pass validation without a routed tick");
+    config.enabled_mask=KNTWR_BATCH64|KNTWR_VISUAL; config.va_watch_flags=KNTWR_ARENA_RELEASE|KNTWR_ALLOC_FIX;
+    Check(start(&config)==2,"arena release and allocation fix pass validation without a routed tick");
     config.va_watch_flags=0; config.profile_site=0; config.main_thread_id=0;
-    // --ai-ctrl-* validation: routed tick, census shadow-only, verify needs a live feature, no ai_ctrl/ai_async2, known bits only.
     config.enabled_mask=KNTWR_AI_ASYNC; config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM;
     Check(start(&config)==2,"ai-ctrl histogram passes validation and refuses a foreign main image");
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY|KNTWR_AI_CTRL_VERIFY;
-    Check(start(&config)==2,"ai-ctrl histogram+geometry+verify passes validation");
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_CENSUS; Check(start(&config)==2,"ai-ctrl census passes validation");
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_CENSUS|KNTWR_AI_CTRL_HISTOGRAM; Check(start(&config)==1,"ai-ctrl census is shadow-only");
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_VERIFY; Check(start(&config)==1,"ai-ctrl verify alone refused");
-    config.ai_ctrl_flags=KNTWR_AI_CTRL_FLAGS_VALID+1; Check(start(&config)==1,"ai-ctrl unknown flag bit refused");
+    config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM|KNTWR_AI_CTRL_GEOMETRY;
+    Check(start(&config)==2,"ai-ctrl histogram and geometry pass validation");
     config.ai_ctrl_flags=KNTWR_AI_CTRL_HISTOGRAM; config.enabled_mask=KNTWR_BATCH64;
     Check(start(&config)==1,"ai-ctrl without a routed tick refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2; Check(start(&config)==1,"ai-ctrl excludes ai_async2");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_CTRL; Check(start(&config)==1,"ai-ctrl excludes the controller offload");
-    config.ai_ctrl_flags=0;
-    // --ai-claim-once (ai_ctrl_flags bit 8): same routed-tick / exclusion rules as the --ai-ctrl modes, composes with them.
     config.enabled_mask=KNTWR_AI_ASYNC; config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE;
     Check(start(&config)==2,"ai-claim-once passes validation and refuses a foreign main image");
     config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|KNTWR_AI_CTRL_HISTOGRAM; Check(start(&config)==2,"ai-claim-once combines with an --ai-ctrl mode");
-    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|KNTWR_AI_CTRL_VERIFY; Check(start(&config)==1,"ai-claim-once does not relax the --ai-ctrl-verify rule");
-    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|(KNTWR_AI_CTRL_FLAGS_VALID+1); Check(start(&config)==1,"ai-claim-once beside an unknown ai_ctrl bit refused");
-    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE_CENSUS; Check(start(&config)==2,"ai-claim-once-census passes validation");
-    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|KNTWR_AI_CLAIM_ONCE_CENSUS; Check(start(&config)==1,"ai-claim-once and its census are exclusive");
-    config.ai_ctrl_flags=0x20000u; Check(start(&config)==1,"bits 17..31 are reserved");
     config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE; config.enabled_mask=KNTWR_BATCH64;
     Check(start(&config)==1,"ai-claim-once without a routed tick refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2; Check(start(&config)==2,"ai-claim-once coexists with ai_async2 (non-deferred)");
-    config.ai_deferred=2u|(2u<<8); Check(start(&config)==1,"ai-claim-once excludes ai_deferred"); config.ai_deferred=0;
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_CTRL; Check(start(&config)==1,"ai-claim-once excludes the controller offload");
-    config.ai_ctrl_flags=0;
-    // Retired AI group lever bits 13..17 (group, hold slots (+all), march slots) are no longer defined: every one is refused alone and beside a valid routed-tick brain-step setup.
     config.enabled_mask=KNTWR_AI_ASYNC;
-    for(unsigned bit=13;bit<=17;++bit){
-        config.ai_ctrl_flags=1u<<bit; Check(start(&config)==1,"retired ai_ctrl bit 13..17 refused");
-        config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|KNTWR_AI_TARGET_CULL|(1u<<bit); Check(start(&config)==1,"retired ai_ctrl bit 13..17 refused beside valid claim and brain-step bits");
-    }
-    config.ai_ctrl_flags=0x3E000u; Check(start(&config)==1,"all retired ai_ctrl bits refused together");
-    config.ai_ctrl_flags=KNTWR_AI_CLAIM_ONCE|KNTWR_AI_TARGET_CULL|KNTWR_AI_RETARGET_JITTER; Check(start(&config)==2,"the valid claim and brain-step bits still pass validation");
-    config.ai_ctrl_flags=0;
-    // --brain-target-cull-shadow / --brain-target-cull / --brain-retarget-jitter (bits 10..12): same routed-tick / exclusion rules, compose with the claim bits.
-    config.enabled_mask=KNTWR_AI_ASYNC; config.ai_ctrl_flags=KNTWR_AI_RETARGET_JITTER;
-    Check(start(&config)==2,"brain-retarget-jitter passes validation and refuses a foreign main image");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL; Check(start(&config)==2,"brain-target-cull passes validation");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL_SHADOW; Check(start(&config)==2,"brain-target-cull-shadow passes validation");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL|KNTWR_AI_RETARGET_JITTER|KNTWR_AI_CLAIM_ONCE; Check(start(&config)==2,"the brain-step levers compose with each other and the claim bit");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL|KNTWR_AI_TARGET_CULL_SHADOW; Check(start(&config)==1,"brain-target-cull and its shadow are exclusive");
-    config.ai_ctrl_flags=KNTWR_AI_RETARGET_JITTER|KNTWR_AI_CTRL_GEOMETRY|KNTWR_AI_TARGET_CULL_SHADOW;
-    Check(start(&config)==2,"brain-step counters coexist with geometry in separate rows");
-    config.ai_ctrl_flags=KNTWR_AI_RETARGET_JITTER|KNTWR_AI_CTRL_HISTOGRAM; Check(start(&config)==2,"brain-retarget-jitter combines with the histogram mode");
-    config.ai_ctrl_flags=KNTWR_AI_RETARGET_JITTER; config.enabled_mask=KNTWR_BATCH64;
-    Check(start(&config)==1,"brain-retarget-jitter without a routed tick refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2; Check(start(&config)==2,"brain-retarget-jitter coexists with ai_async2");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL; Check(start(&config)==2,"brain-target-cull coexists with ai_async2");
-    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL_SHADOW; Check(start(&config)==2,"brain-target-cull-shadow coexists with ai_async2");
-    config.ai_ctrl_flags=KNTWR_AI_RETARGET_JITTER;
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_CTRL; Check(start(&config)==1,"brain-retarget-jitter excludes the controller offload");
+    config.ai_ctrl_flags=KNTWR_AI_TARGET_CULL|KNTWR_AI_CLAIM_ONCE|KNTWR_AI_CTRL_GEOMETRY;
+    Check(start(&config)==2,"target cull combines with claim-once and geometry");
     config.ai_ctrl_flags=0;
     // --drag-ladder: a standalone gameplay bit (no routed tick needed), known bits only.
     config.enabled_mask=KNTWR_AI_ASYNC; config.gameplay_flags=KNTWR_DRAG_LADDER;
@@ -10756,144 +7229,30 @@ int main(int argc,char** argv) {
     config.gameplay_flags=KNTWR_WOUNDED|(101u<<KNTWR_WOUNDED_PCT_SHIFT); Check(start(&config)==1,"wounded percent above 100 refused");
     config.gameplay_flags=(33u<<KNTWR_WOUNDED_PCT_SHIFT); Check(start(&config)==1,"wounded percent without the flag refused");
     config.gameplay_flags=0;
-    // --ai-prepass-*: routed tick, no ai_async2, census combines only with presize, known bits only.
-    config.enabled_mask=KNTWR_AI_ASYNC; config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS;
-    Check(start(&config)==2,"ai-prepass census passes validation and refuses a foreign main image");
-    config.ai_prepass_flags=KNTWR_AI_PRESIZE; Check(start(&config)==2,"ai-presize passes validation");
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_PRESIZE; Check(start(&config)==2,"ai-prepass census+presize passes validation");
-    config.ai_prepass_flags=KNTWR_AI_POLY_SHADOW; Check(start(&config)==2,"ai-poly-shadow passes validation");
     config.ai_prepass_flags=KNTWR_AI_POLY; Check(start(&config)==2,"ai-poly passes validation");
-    config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_PRESIZE; Check(start(&config)==2,"ai-poly combines with presize");
-    config.ai_prepass_flags=KNTWR_AI_POLY_SHADOW|KNTWR_AI_POLY; Check(start(&config)==1,"ai-poly-shadow and ai-poly exclude each other");
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_POLY; Check(start(&config)==1,"ai-poly excludes the census");
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_POLY_SHADOW; Check(start(&config)==1,"ai-poly-shadow excludes the census");
     config.ai_prepass_flags=KNTWR_AI_PREPASS_FLAGS_VALID+1; Check(start(&config)==1,"ai-prepass unknown flag bit refused");
     config.ai_prepass_flags=0x80; Check(start(&config)==1,"ai-prepass bit 0x80 refused");
     config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST; Check(start(&config)==2,"ai-record-test passes validation with ai-poly");
-    config.ai_prepass_flags=KNTWR_AI_POLY_SHADOW|KNTWR_AI_RECORD_TEST_SHADOW; Check(start(&config)==2,"ai-record-test-shadow passes validation with ai-poly-shadow");
-    config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST|KNTWR_AI_PRESIZE|(200u<<KNTWR_AI_SPIRAL_CAP_SHIFT); Check(start(&config)==2,"ai-record-test combines with presize and the spiral cap");
     config.ai_prepass_flags=KNTWR_AI_RECORD_TEST; Check(start(&config)==1,"ai-record-test without a poly bit refused");
-    config.ai_prepass_flags=KNTWR_AI_RECORD_TEST_SHADOW; Check(start(&config)==1,"ai-record-test-shadow without a poly bit refused");
-    config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST|KNTWR_AI_RECORD_TEST_SHADOW; Check(start(&config)==1,"ai-record-test-shadow and ai-record-test exclude each other");
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_POLY|KNTWR_AI_RECORD_TEST; Check(start(&config)==1,"ai-record-test excludes the census");
-    config.ai_prepass_flags=KNTWR_AI_SPIRAL_CENSUS; Check(start(&config)==2,"ai-spiral-census passes validation");
-    config.ai_prepass_flags=200u<<KNTWR_AI_SPIRAL_CAP_SHIFT; Check(start(&config)==2,"ai-spiral-cap-m 200 passes validation");
-    config.ai_prepass_flags=0xFFFFu<<KNTWR_AI_SPIRAL_CAP_SHIFT; Check(start(&config)==2,"ai-spiral-cap-m 65535 passes validation");
-    config.ai_prepass_flags=KNTWR_AI_SPIRAL_CAP_MIN_M<<KNTWR_AI_SPIRAL_CAP_SHIFT; Check(start(&config)==2,"ai-spiral-cap-m 20 passes validation");
-    config.ai_prepass_flags=19u<<KNTWR_AI_SPIRAL_CAP_SHIFT; Check(start(&config)==1,"ai-spiral-cap-m below the first ring refused");
-    config.ai_prepass_flags=1u<<KNTWR_AI_SPIRAL_CAP_SHIFT; Check(start(&config)==1,"ai-spiral-cap-m 1 refused");
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS|KNTWR_AI_SPIRAL_CENSUS|(200u<<KNTWR_AI_SPIRAL_CAP_SHIFT); Check(start(&config)==2,"ai-spiral combines with the prepass census");
-    config.ai_prepass_flags=KNTWR_AI_POLY|KNTWR_AI_PRESIZE|(200u<<KNTWR_AI_SPIRAL_CAP_SHIFT); Check(start(&config)==2,"ai-spiral combines with ai-poly and presize");
-    config.ai_prepass_flags=200u<<KNTWR_AI_SPIRAL_CAP_SHIFT; config.enabled_mask=KNTWR_BATCH64;
-    Check(start(&config)==1,"ai-spiral without a routed tick refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2; Check(start(&config)==1,"ai-spiral excludes ai_async2");
-    config.enabled_mask=KNTWR_AI_ASYNC;
-    config.ai_prepass_flags=KNTWR_AI_PREPASS_CENSUS; config.enabled_mask=KNTWR_BATCH64;
+    config.ai_prepass_flags=KNTWR_AI_POLY; config.enabled_mask=KNTWR_BATCH64;
     Check(start(&config)==1,"ai-prepass without a routed tick refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_ASYNC2; Check(start(&config)==1,"ai-prepass excludes ai_async2");
     config.ai_prepass_flags=0;
     config.enabled_mask=KNTWR_BRAIN; config.main_thread_id=1; Check(start(&config)==1,"brain profiling without profile refused"); config.main_thread_id=0;
-    config.enabled_mask=KNTWR_AI_CTRL; Check(start(&config)==1,"controller offload without ai refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_BUDGET_EMA; Check(start(&config)==1,"retired EMA budget refused with ai");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_SAFE_PARK; Check(start(&config)==1,"retired unsafe parking refused with ai");
-    config.enabled_mask=KNTWR_BATCH64; config.brain_flags=KNTWR_BRAIN_CENSUS;
-    Check(start(&config)==1,"brain census requires brain2");
-    config.brain_flags=KNTWR_BRAIN_TIMING;
-    Check(start(&config)==1,"brain timing requires brain2");
-    config.brain_flags=KNTWR_BRAIN_NODE_SHADOW;
-    Check(start(&config)==1,"node shadow requires brain2");
-    config.brain_flags=KNTWR_BRAIN_FIRE_SHADOW;
-    Check(start(&config)==1,"sequence shadow requires brain2");
-    config.enabled_mask=KNTWR_BRAIN2; config.brain_flags=16u;
-    Check(start(&config)==1,"brain parallel without census or quiet refused");
-    config.brain_flags=0x08000000u;
-    Check(start(&config)==1,"unknown brain flags refused");
-    config.enabled_mask=KNTWR_BRAIN2; config.brain_flags=KNTWR_BRAIN_HOT_FINALIZER;
-    Check(start(&config)==1,"brain hot finalizer conflicts with BRAIN2 routing");
-    config.enabled_mask=KNTWR_BRAIN|KNTWR_PROFILE; config.main_thread_id=GetCurrentThreadId(); config.brain_flags=KNTWR_BRAIN_HOT_STEP;
-    Check(start(&config)==1,"brain hot step conflicts with BRAIN vtable routing");
-    config.enabled_mask=KNTWR_BATCH64; config.main_thread_id=0; config.brain_flags=KNTWR_BRAIN_HOT_TERRAIN|KNTWR_BRAIN_CENSUS;
-    Check(start(&config)==1,"brain hot excludes every legacy BRAIN2 body flag");
-    config.enabled_mask=KNTWR_BRAIN2; config.brain_flags=0;
-    {
-        // Per-unit brain slices: every refusal is a pure validation result (no activation).
-        const U unit=KNTWR_BRAIN_UNIT_FATIGUE;
-        const U bad[]={unit|KNTWR_BRAIN_CENSUS,unit|KNTWR_BRAIN_TIMING,unit|KNTWR_BRAIN_NODE_SHADOW,unit|KNTWR_BRAIN_FIRE_SHADOW,
-                       unit|KNTWR_BRAIN_FINALIZER_SHADOW,unit|KNTWR_BRAIN_UNIT_SHADOW,unit|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_CENSUS,
-                       unit|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET,KNTWR_BRAIN_UNIT_FATIGUE_SHADOW,KNTWR_BRAIN_UNIT_POSTURE_SHADOW,
-                       KNTWR_BRAIN_UNIT_ENGAGE_SHADOW};
-        config.workers=2;
-        for (unsigned k=0;k<sizeof(bad)/sizeof(bad[0]);++k) { config.brain_flags=bad[k]; Check(start(&config)==1,"unit brain flag combination refused"); }
-        config.workers=0;
-        const U saved=config.enabled_mask;
-        config.enabled_mask=KNTWR_BATCH64; config.brain_flags=unit; Check(start(&config)==1,"unit brain flag requires brain2");
-        config.enabled_mask=saved;
-    }
-    config.brain_flags=KNTWR_BRAIN_UNIT_SHADOW|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_CENSUS; config.workers=2;
-    Check(start(&config)==1,"unit shadow with brain parallel refused");
-    config.brain_flags=KNTWR_BRAIN_UNIT_SHADOW|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET;
-    Check(start(&config)==1,"unit shadow with brain quiet refused");
-    {
-        const U others[]={KNTWR_BRAIN_CENSUS,KNTWR_BRAIN_TIMING,KNTWR_BRAIN_NODE_SHADOW,KNTWR_BRAIN_FIRE_SHADOW,
-                          KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET,KNTWR_BRAIN_FINALIZER_SHADOW,KNTWR_BRAIN_UNIT_SHADOW};
-        for (unsigned k=0;k<sizeof(others)/sizeof(others[0]);++k) {
-            config.brain_flags=KNTWR_BRAIN_S0|others[k];
-            Check(start(&config)==1,"brain S0 excludes every other brain flag");
-        }
-    }
-    config.enabled_mask=KNTWR_BATCH64; config.brain_flags=KNTWR_BRAIN_S0;
-    Check(start(&config)==1,"brain S0 requires brain2");
-    {
-        // --brain-locality owns the occurrence call and the S0 row; the ETW option requires the base bit.
-        const U L=KNTWR_BRAIN_LOCALITY;
-        const U bad[]={L|KNTWR_BRAIN_CENSUS,L|KNTWR_BRAIN_TIMING,L|KNTWR_BRAIN_NODE_SHADOW,L|KNTWR_BRAIN_FIRE_SHADOW,
-                       L|KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET,L|KNTWR_BRAIN_FINALIZER_SHADOW,L|KNTWR_BRAIN_UNIT_SHADOW,L|KNTWR_BRAIN_S0,
-                       L|KNTWR_BRAIN_UNIT_FATIGUE,L|KNTWR_BRAIN_UNIT_POSTURE,L|KNTWR_BRAIN_UNIT_ENGAGE,
-                       L|KNTWR_BRAIN_KERNEL_SHADOW,KNTWR_BRAIN_LOCALITY_MARK,
-                       L|KNTWR_BRAIN_LOCALITY_MARK|KNTWR_BRAIN_S0,L|KNTWR_BRAIN_LOCALITY_MARK|KNTWR_BRAIN_CENSUS};
-        config.enabled_mask=KNTWR_BRAIN2; config.workers=2;
-        for (unsigned k=0;k<sizeof(bad)/sizeof(bad[0]);++k) { config.brain_flags=bad[k]; Check(start(&config)==1,"locality flag combination refused"); }
-        config.workers=0;
-        config.enabled_mask=KNTWR_BATCH64; config.brain_flags=L; Check(start(&config)==1,"locality requires brain2");
-    }
-    config.enabled_mask=KNTWR_BATCH64; config.brain_flags=KNTWR_BRAIN_UNIT_SHADOW;
-    Check(start(&config)==1,"unit shadow requires brain2");
-    config.enabled_mask=KNTWR_BRAIN2;
-    config.workers=2;
-    config.brain_flags=KNTWR_BRAIN_QUIET;
-    Check(start(&config)==1,"brain quiet without parallel refused");
-    config.brain_flags=KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET|KNTWR_BRAIN_CENSUS;
-    Check(start(&config)==1,"brain quiet with census refused");
-    config.brain_flags=KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET|KNTWR_BRAIN_TIMING;
-    Check(start(&config)==1,"brain quiet with timing refused");
-    config.brain_flags=KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET|KNTWR_BRAIN_FINALIZER_SHADOW;
-    Check(start(&config)==1,"brain quiet with a shadow refused");
-    config.workers=0; config.brain_flags=KNTWR_BRAIN_PARALLEL|KNTWR_BRAIN_QUIET;
-    Check(start(&config)==1,"brain quiet parallel without workers refused");
-    config.brain_flags=0;
     config.enabled_mask=KNTWR_LOCO|KNTWR_COLLIDE; Check(start(&config)==1,"combined loco and collision require explicit owned grid and movement flags");
-    config.enabled_mask=KNTWR_LOCO|KNTWR_COLLIDE_LOD; Check(start(&config)==1,"loco and collision LOD are refused");
     config.enabled_mask=KNTWR_LOCO|KNTWR_PROFILE|KNTWR_BRAIN; config.main_thread_id=1;
     Check(start(&config)==1,"loco and brain profiling slots are refused"); config.main_thread_id=0;
     config.enabled_mask=KNTWR_BATCH64; config.loco_flags=KNTWR_LOCO_CLONE; Check(start(&config)==1,"loco clone flag without the loco feature refused");
     config.loco_flags=KNTWR_LOCO_PARALLEL; Check(start(&config)==1,"loco parallel flag without the loco feature refused");
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL; Check(start(&config)==1,"loco parallel and clone flags without the loco feature refused");
     config.loco_flags=KNTWR_LOCO_GRID; Check(start(&config)==1,"loco grid without the loco feature refused");
-    config.loco_flags=KNTWR_LOCO_GRID_VERIFY; Check(start(&config)==1,"grid verification without the loco feature refused");
     config.enabled_mask=KNTWR_LOCO; config.loco_flags=KNTWR_LOCO_PARALLEL; Check(start(&config)==1,"loco parallel without clone refused");
-    config.loco_flags=KNTWR_LOCO_SHADOW; Check(start(&config)==1,"loco shadow without clone refused");
     config.loco_flags=KNTWR_LOCO_GRID|KNTWR_LOCO_PARALLEL; Check(start(&config)==1,"grid does not relax parallel's clone dependency");
     config.loco_flags=KNTWR_LOCO_GRID|KNTWR_LOCO_QUIET; Check(start(&config)==1,"grid does not relax quiet's owned-service dependency");
-    config.loco_flags=KNTWR_LOCO_RELINK_SHADOW; Check(start(&config)==1,"relink shadow without owned services and grid refused");
     config.loco_flags=KNTWR_LOCO_GRID_INCREMENTAL; Check(start(&config)==1,"incremental grid without the grid refused");
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID_INCREMENTAL; Check(start(&config)==1,"incremental grid with owned services but without the grid refused");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_RELINK_WORKERS; Check(start(&config)==1,"relink workers without the grid refused");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_GRID|KNTWR_LOCO_RELINK_WORKERS; Check(start(&config)==1,"relink workers without owned services refused");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID|KNTWR_LOCO_RELINK_SHADOW|KNTWR_LOCO_RELINK_WORKERS; Check(start(&config)==1,"relink shadow and workers are exclusive");
     config.loco_flags=KNTWR_LOCO_OWNED_SERVICES; Check(start(&config)==1,"loco owned services without clone and parallel refused");
     config.loco_flags=KNTWR_LOCO_QUIET; Check(start(&config)==1,"loco quiet without clone, parallel and owned services refused");
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_QUIET; Check(start(&config)==1,"loco quiet without owned services refused");
-    config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_SHADOW|KNTWR_LOCO_QUIET; Check(start(&config)==1,"loco quiet with shadow but without owned services refused");
     config.loco_flags=KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET; Check(start(&config)==1,"loco quiet with owned services but without clone and parallel refused");
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET; Check(start(&config)==1,"loco quiet with owned services and clone but without parallel refused");
     config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_OWNED_SERVICES; Check(start(&config)==1,"loco owned services without parallel refused");
@@ -10908,109 +7267,53 @@ int main(int argc,char** argv) {
         config.loco_flags=combinedFlags&~missing;
         Check(start(&config)==1,"combined mode rejects each missing requirement");
     }
-    config.loco_flags=combinedFlags|KNTWR_LOCO_GRID_VERIFY;
-    config.enabled_mask=KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_COLLIDE_LOD;
-    Check(start(&config)==1,"complete combined flags do not relax collision LOD exclusion");
-    config.enabled_mask=KNTWR_LOCO; config.loco_flags=KNTWR_LOCO_NO_STREAM_MOVE; Check(start(&config)==1,"movement stream control requires owned services");
     config.loco_flags=0;
-    config.enabled_mask=KNTWR_AI_CENSUS; config.main_thread_id=GetCurrentThreadId(); Check(start(&config)==1,"ai census without ai refused");
-    config.enabled_mask=KNTWR_AI_ASYNC|KNTWR_AI_CENSUS; config.main_thread_id=0; Check(start(&config)==1,"ai census without a main thread id refused");
     config.main_thread_id=0;
     config.enabled_mask=KNTWR_BATCH64;
-    kntwr_status snapshot={};
+    // main stays on the stack while child fixtures run. A fourth full status
+    // snapshot overflows the 1 MiB x86 stack during synchronous reactivation.
+    static kntwr_status snapshot{};
     Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_IDLE && !snapshot.retained_bytes,"rejected starts publish no runtime resources");
     BindOwnedImage(import);
     if(child) {
         if(!strncmp(argv[3],"--bitmap-",9)) return BitmapFixture(argv[3],start,stop,state,config);
         if(!strncmp(argv[3],"--capacity-",11)) return CapacityLifecycleFixture(argv[3],start,stop,state,config);
         if(!strcmp(argv[3],"--profile-selection")) return ProfileSelectionFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--grid-census")) return GridCensusFixture(false,start,stop,state,config);
-        if(!strcmp(argv[3],"--grid-census-late-enable")) return GridCensusFixture(true,start,stop,state,config);
         if(!strcmp(argv[3],"--allocator-pool-fault")) return AllocatorFailureFixture(false,1,start,stop,state,config);
         if(!strcmp(argv[3],"--allocator-ai-fault")) return AllocatorFailureFixture(true,1,start,stop,state,config);
         if(!strcmp(argv[3],"--allocator-free-fault")) return AllocatorFailureFixture(false,2,start,stop,state,config);
         if(!strcmp(argv[3],"--visual-native-arenas")) return VisualArenaFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--sync-native")) return SyncNativeFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--ai-completion")) return AiCompletionFixture(false,start,stop,state,config);
-        if(!strcmp(argv[3],"--ai-completion-controller")) return AiCompletionFixture(true,start,stop,state,config);
+        if(!strcmp(argv[3],"--ai-completion")) return AiCompletionFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-timer-stream")) return AiTimerStreamFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--timer-installed-route-matrix"))
             return InstalledTimerRouteMatrixFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--ai-census")) return AiCensusFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--ai-prepass")) return AiPrepassFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--ai-async2")) return AiAsync2Fixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--ai-deferred")) return AiDeferredFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--loco-owned-activation-refusal")) return LocoOwnedActivationRefusalFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-lifecycle")) return BattleOwnedLifecycleFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-activation")) return BattleOwnedTransitionFixture(0,start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-stop-transition")) return BattleOwnedTransitionFixture(1,start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-stop-conflict")) return BattleOwnedTransitionFixture(2,start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-cleanup-fatal")) return BattleCleanupFatalChild(argv[1],argv[2]);
-        const char fatalPrefix[]="--battle-owned-cleanup-fatal=";
-        if(!strncmp(argv[3],fatalPrefix,sizeof(fatalPrefix)-1)) {
-            U proof=0; char extra=0;
-            if(sscanf_s(argv[3]+sizeof(fatalPrefix)-1,"%x%c",&proof,&extra,1u)!=1 || !proof) return 2;
-            return BattleOwnedTerminalFixture(true,reinterpret_cast<HANDLE>(static_cast<uintptr_t>(proof)),start,stop,state,config);
-        }
-        if(!strcmp(argv[3],"--battle-owned-native-only-refusal"))
-            return BattleOwnedTerminalFixture(false,nullptr,start,stop,state,config);
-        if(!strcmp(argv[3],"--battle-owned-initial-publish-destroy"))
-            return BattleInitialDisplayRetireFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--system-route-abi")) return SystemRouteAbiFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--system-startup-quiescence")) return SystemStartupQuiescenceFixture(start,stop,state,config);
         if(!strcmp(argv[3],"--va-budget")) return VirtualBudgetFixture(false,start,stop,state,config);
         if(!strcmp(argv[3],"--va-budget-post")) return VirtualBudgetFixture(true,start,stop,state,config);
         if(!strcmp(argv[3],"--va-budget-periodic")) return PeriodicBudgetFixture(start,stop,state,config);
-        if(!strcmp(argv[3],"--grid-probation")) return GridProbationFixture(start,stop,state,config);
         if(!strncmp(argv[3],"--cavalry-entry-",16)) {
             const int result=CavalryEntryFixture(argv[3],start,stop,state,config);
             if(result || strcmp(argv[3],"--cavalry-entry-lifecycle")) return result;
             return CavalryRelocation(start,stop,state,config);
         }
-        if(!strncmp(argv[3],"--brain-hot-",12)) return BrainHotFixture(argv[3],start,stop,state,config);
         return !strcmp(argv[3],"--install-conflict") ? InstallConflict(start,stop,state,config) : VisualFixture(argv[3],start,stop,state,config);
     }
     if(!failures) Check(RunChild(argv[1],argv[2],"--profile-selection"),"default-off and explicit-on profiling lifecycle child passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--loco-spatial-config"),"spatial census explicit configuration child passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--grid-census"),"census-first lifecycle child passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--grid-census-late-enable"),"late census admission refusal child passed");
     U* slot=At(0x1345374);
     const U original=0x78bac0+delta;
     Check(*slot==original && ReadOnly(slot),"pristine read-only batch worker slot");
-    // Calibration belongs to the runtime epoch, even before any pool work exists.
-    const U censusFlags[]={KNTWR_POOL_CENSUS,KNTWR_POOL_CENSUS|KNTWR_TICK_SPIN_ASSIST};
-    for(U flags:censusFlags) {
-        if(failures) break;
-        config.scheduling_flags=flags;
-        Check(start(&config)==0 && WaitActive(state),"census-enabled batch lifecycle starts without a pool");
-        Check(ReadState(state,snapshot),"census-enabled active status is sequence-consistent");
-        const U* c=snapshot.pool_census;
-        const auto pair=[&](unsigned word) { return static_cast<uint64_t>(c[word])|(static_cast<uint64_t>(c[word+1])<<32); };
-        LARGE_INTEGER frequency={};
-        Check(c[0]==KNTWR_POOL_CENSUS_VERSION && c[1]==0,
-              "pool census publishes version and no used rows before any dispatch");
-        Check(pair(2)!=0 && pair(4)!=0,"pool census captures nonzero start QPC and TSC pairs");
-        Check(pair(6)!=0 && pair(8)!=0 && pair(6)>=pair(2) && pair(8)>=pair(4),
-              "pool census publishes ordered nonzero QPC and TSC calibration pairs");
-        Check(QueryPerformanceFrequency(&frequency) && pair(10)!=0 && pair(10)==static_cast<uint64_t>(frequency.QuadPart),
-              "pool census publishes the process QPC frequency pair");
-        Check(stop(nullptr)==0,"census-enabled lifecycle stops");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask,
-              "census-enabled lifecycle publishes stopped status");
-        Check(*slot==original && ReadOnly(slot),"census-enabled stop restores batch slot and protection");
-    }
-    config.scheduling_flags=0;
     U retained=0;
     for(unsigned i=0;i<80 && !failures;++i) {
         Check(start(&config)==0,"start/restart accepted");
         Check(WaitActive(state),"batch hook became active");
-        Check(ReadState(state,snapshot) && AllPoolCensusWordsZero(snapshot),
-              "census-off restart clears every pool census word from the prior epoch");
         Check(*slot!=original && ReadOnly(slot),"published hook retains read-only protection");
         Check(start(&config)==1,"duplicate start refused");
         Check(stop(nullptr)==0,"stop joins the monitor");
         Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask && !snapshot.root,"stopped snapshot published");
-        Check(AllPoolCensusWordsZero(snapshot),"census-off stopped status keeps all pool census words zero");
         Check(*slot==original && ReadOnly(slot),"original slot and protection restored");
         if(!i) retained=snapshot.retained_bytes;
         else Check(snapshot.retained_bytes==retained,"restart reuses the clone allocation");
@@ -11096,9 +7399,7 @@ int main(int argc,char** argv) {
         // No think runs in these idle cycles: counters stay zero and the worker sleeps without OS suspension.
         U* taskSlot=At(0x132e954);
         const U taskOriginal=0x5cc390+delta;
-        const U aiMasks[]={
-            KNTWR_AI_ASYNC|KNTWR_BATCH64, KNTWR_AI_ASYNC,
-            KNTWR_AI_ASYNC|KNTWR_AI_CTRL};
+        const U aiMasks[]={KNTWR_AI_ASYNC|KNTWR_BATCH64,KNTWR_AI_ASYNC};
         Check(*taskSlot==taskOriginal && ReadOnly(taskSlot),"pristine read-only tick task slot");
         config.enabled_mask=aiMasks[0];
         Put(model,0xB0,A(armyManager));
@@ -11141,161 +7442,6 @@ int main(int argc,char** argv) {
         config.enabled_mask=KNTWR_BATCH64;
     }
     if(!failures) {
-        // BRAIN2 v2 owns site 6 only while active. It needs no worker pool,
-        // preserves world-identity lifecycle across scheduling modes, and keeps profiling entry
-        // slots original in both observation and serial-census modes.
-        auto siteCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(dll,"kntwr_site_callee"));
-        Check(siteCallee!=nullptr,"site callee diagnostic export present");
-        U* taskSlot=At(0x132e954); U* cells[KNTWR_BRAIN_SLOTS];
-        const U taskOriginal=0x5cc390+delta, loopOriginal=0x585d10+delta;
-        for(unsigned i=0;i<KNTWR_BRAIN_SLOTS;++i) cells[i]=At(kBrain[i].table+0x0c);
-        Check(*taskSlot==taskOriginal && ReadOnly(taskSlot),"pristine read-only tick task slot");
-        config.enabled_mask=KNTWR_BRAIN2|KNTWR_BATCH64; config.workers=2;
-        root[0x2829c]=0; Put(model,0,0);
-        Check(start(&config)==0,"start with the brain2 feature and no world");
-        Sleep(80); // several 10 ms monitor polls
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_WAITING_BATTLE && !snapshot.active_mask &&
-              *taskSlot==taskOriginal && *slot==original && AllBrain2WordsZero(snapshot),"brain2 waits for a world and counters stay zero");
-        Check(siteCallee && siteCallee(6)==loopOriginal,"entity loop site stays the original until the world is present");
-        Put(model,0,A(root));
-        Check(WaitActive(state,config.enabled_mask),"synchronous brain2 became active with the exact mask");
-        Check(*taskSlot!=taskOriginal && ReadOnly(taskSlot),"tick task hook published for the brain2 feature");
-        Check(ReadState(state,snapshot) && AllBrain2WordsZero(snapshot),"brain2 counters are zero without a dispatch");
-        Check(siteCallee && siteCallee(6)!=loopOriginal && InRuntime(siteCallee(6)),"entity loop site bound to the host dispatcher while brain2 is active");
-        const U brain2Generation=snapshot.generation, brain2Task=*taskSlot;
-        U brain2Before[KNTWR_BRAIN2_WORDS];
-        memcpy(brain2Before,snapshot.brain2_words,sizeof(brain2Before));
-        root[0x2829c]=1;
-        Sleep(80);
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_ACTIVE && snapshot.generation==brain2Generation &&
-              snapshot.probe==0x100 && *taskSlot==brain2Task,"initial synchronous brain2 switches to async without reactivation");
-        root[0x2829c]=0;
-        Sleep(80);
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_ACTIVE && snapshot.generation==brain2Generation &&
-              snapshot.active_mask==config.enabled_mask && snapshot.probe==0 && *taskSlot==brain2Task && ReadOnly(taskSlot),
-              "same-world synchronous interval keeps brain2 hooks owned and generation active");
-        Check(!memcmp(brain2Before,snapshot.brain2_words,sizeof(brain2Before)),"idle synchronous brain2 interval retains counters");
-        root[0x2829c]=1;
-        Sleep(80);
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_ACTIVE && snapshot.generation==brain2Generation &&
-              snapshot.probe==0x100 && *taskSlot==brain2Task,"asynchronous route resumes without reactivation");
-        Check(stop(nullptr)==0,"brain2 stop joins the monitor and drains owner dispatch");
-        Check(*taskSlot==taskOriginal && ReadOnly(taskSlot) && *slot==original,"brain2 stop restores the task slot and protection");
-        Check(ReadState(state,snapshot) && AllBrain2WordsZero(snapshot) && siteCallee && siteCallee(6)==loopOriginal,"brain2 stopped status retains zero counters and restores the original site6 callee");
-        // Restart observe/census/timing modes, alone and alongside other pool features.
-        struct Cycle { U mask; U workers; bool brain2; };
-        const Cycle cycles[]={{KNTWR_BRAIN2|KNTWR_BATCH64,2,true},{KNTWR_BRAIN2,0,true},{KNTWR_AI_ASYNC,0,false},{KNTWR_BRAIN2|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,3,true},
-                              {KNTWR_BATCH64,0,false},{KNTWR_BRAIN2|KNTWR_PROFILE|KNTWR_BRAIN,1,true},
-                              {KNTWR_BRAIN2|KNTWR_LOCO,0,true},{KNTWR_AI_ASYNC|KNTWR_AI_CTRL,4,false}};
-        for(unsigned i=0;i<2*(sizeof(cycles)/sizeof(cycles[0])) && !failures;++i) {
-            const Cycle& c=cycles[i%(sizeof(cycles)/sizeof(cycles[0]))];
-            config.enabled_mask=c.mask; config.workers=c.workers;
-            // The second pass adds the per-unit Stage A shadow (it needs no census and runs inline without workers).
-            config.brain_flags=c.brain2 ? (i&KNTWR_BRAIN_LEGACY_FLAGS_VALID)|(i>=sizeof(cycles)/sizeof(cycles[0]) ? KNTWR_BRAIN_UNIT_SHADOW : 0u) : 0u;
-            config.main_thread_id=(c.mask&KNTWR_PROFILE) ? GetCurrentThreadId() : 0;
-            Check(start(&config)==0 && WaitActive(state,c.mask),"brain2 cycle became active with the exact mask");
-            Check(ReadState(state,snapshot) && snapshot.requested_mask==c.mask && snapshot.active_mask==c.mask && snapshot.workers==EffectiveWorkers(c.workers),"brain2 request and activation published");
-            Check(siteCallee && ((siteCallee(6)==loopOriginal)==!c.brain2) && (!c.brain2 || InRuntime(siteCallee(6))),
-                  c.brain2 ? "entity loop site bound to the host dispatcher" : "entity loop site stays the original without the feature");
-            Check(siteCallee && ((siteCallee(13)==0x531AF0+delta)==!(c.mask&KNTWR_LOCO)),
-                  "brain and movement loop bindings coexist independently");
-            Check(siteCallee && ((siteCallee(33)==0x7C8BD0+delta)==!(c.mask&KNTWR_AI_CTRL)) &&
-                  (!(c.mask&KNTWR_AI_CTRL) || InRuntime(siteCallee(33))),
-                  "controller site binds the host gate only with explicit ai_ctrl; ai alone stays original");
-            Check(AllBrain2WordsZero(snapshot),"no brain2 counter without work");
-            Check(AllTickSpinWordsZero(snapshot),"assist-off activation leaves shim and native pool spin words zero");
-            if (c.brain2) {
-                const U gated = (config.brain_flags & (KNTWR_BRAIN_CENSUS | KNTWR_BRAIN_NODE_SHADOW | KNTWR_BRAIN_FIRE_SHADOW |
-                                                       KNTWR_BRAIN_FINALIZER_SHADOW)) ? 1u : 0u;
-                Check(snapshot.brain2_route_words[0]==1 && snapshot.brain2_route_words[1]==gated &&
-                      snapshot.brain2_route_words[2]==0 && snapshot.brain2_route_words[3]==0,
-                      "site6 selects BRAIN_W driver for shadow without census; LOCO does not change its variant");
-            }
-            if(c.mask&KNTWR_BRAIN) {
-                bool untouched=true;
-                for(unsigned s=0;s<KNTWR_BRAIN_SLOTS;++s) untouched=untouched && *cells[s]==kBrain[s].original+delta && ReadOnly(cells[s]);
-                Check(untouched,"brain profiling slots are not published while brain2 runs the clones");
-            }
-            bool zero=true;
-            for(unsigned w=0;w<32;++w) zero=zero && !(w<16 && snapshot.ai_words[w]) && !snapshot.ai_extra_words[w] && !snapshot.crash_words[w];
-            for(unsigned w=0;w<6;++w) zero=zero && !snapshot.ai_slice_words[w];
-            for(unsigned w=0;w<2;++w) zero=zero && !snapshot.ai_slice_site_words[w];
-            for(unsigned w=0;w<KNTWR_AI_SLICE_BUDGET_WORDS;++w) zero=zero && !snapshot.ai_slice_budget_words[w];
-            for(unsigned w=0;w<16;++w) zero=zero && !snapshot.ai_ctrl_words[w];
-            for(unsigned w=0;w<8;++w) zero=zero && !snapshot.ai_park_words[w];
-            Check(zero,"no think ran and the crash capture stayed silent");
-            Check(stop(nullptr)==0,"brain2 cycle stop drains the owner and any other feature workers");
-            Check(*taskSlot==taskOriginal && ReadOnly(taskSlot) && *slot==original,"brain2 cycle stop restores every slot");
-            Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask && AllBrain2WordsZero(snapshot),"brain2 cycle stop published with zero counters");
-            Check(AllTickSpinWordsZero(snapshot),"assist-off stop leaves all tick spin words zero after pool teardown");
-            Check(siteCallee && siteCallee(6)==loopOriginal,"brain2 cycle stop unbinds the dispatcher");
-            Check(siteCallee && siteCallee(33)==0x7C8BD0+delta,"stop restores the original controller site");
-        }
-        // --brain-s0: activation starts the timer (CPU check, BRAIN_S0 family routed, calibration) without any dispatch.
-        config.enabled_mask=KNTWR_BRAIN2; config.workers=0; config.main_thread_id=0; config.brain_flags=KNTWR_BRAIN_S0;
-        Check(start(&config)==0 && WaitActive(state,KNTWR_BRAIN2),"brain S0 generation became active");
-        Check(ReadState(state,snapshot) && snapshot.brain_s0_words[0]==1 && snapshot.brain_s0_words[1]==1 &&
-              snapshot.brain_s0_words[2]==1 && snapshot.brain_s0_words[3]==6 && snapshot.brain_s0_words[4]==0 &&
-              snapshot.brain_s0_words[17]!=0 && snapshot.brain_s0_words[31]==2048,
-              "brain S0 published version/configured/running, 1/64 sampling, calibration and no stage");
-        Check(siteCallee && siteCallee(6)!=loopOriginal && InRuntime(siteCallee(6)),"brain S0 binds the site-6 dispatcher");
-        Check(stop(nullptr)==0,"brain S0 stop drains the owner");
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && snapshot.brain_s0_words[2]==1 &&
-              siteCallee(6)==loopOriginal,"brain S0 stop retains its row and restores site 6");
-        config.ai_ctrl_flags=0; config.enabled_mask=KNTWR_BRAIN2; config.workers=0; config.main_thread_id=0; config.brain_flags=KNTWR_BRAIN_S0;
-        // --brain-locality: activation starts the census (CPU check, storage, static line tables, bracket calibration) without any
-        // dispatch; it reuses the S0 status row (1 census, 17 ETW markers).
-        {
-            const U locCycles[]={KNTWR_BRAIN_LOCALITY,KNTWR_BRAIN_LOCALITY|KNTWR_BRAIN_LOCALITY_MARK};
-            const U configured[]={1u,17u};
-            for (unsigned i=0;i<sizeof(locCycles)/sizeof(locCycles[0]) && !failures;++i) {
-                config.enabled_mask=KNTWR_BRAIN2; config.workers=0; config.main_thread_id=0; config.brain_flags=locCycles[i];
-                Check(start(&config)==0 && WaitActive(state,KNTWR_BRAIN2),"brain locality generation became active");
-                const bool mark=(locCycles[i]&KNTWR_BRAIN_LOCALITY_MARK)!=0;   // pass-through: no calibration, no storage
-                Check(ReadState(state,snapshot) && snapshot.brain_s0_words[0]==1 && snapshot.brain_s0_words[1]==configured[i] &&
-                      snapshot.brain_s0_words[2]==1 && snapshot.brain_s0_words[4]==0 &&
-                      (mark || (snapshot.brain_s0_words[3]==4 && snapshot.brain_s0_words[11]!=0 && snapshot.brain_s0_words[12]!=0 &&
-                                snapshot.brain_s0_words[31]==2048)),
-                      "brain locality published version/configured/running, 1/16 sampling, calibration and no stage");
-                Check(siteCallee && siteCallee(6)!=loopOriginal && InRuntime(siteCallee(6)),"brain locality binds the site-6 dispatcher");
-                Check(stop(nullptr)==0,"brain locality stop drains the owner");
-                Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && snapshot.brain_s0_words[2]==1 &&
-                      siteCallee(6)==loopOriginal,"brain locality stop retains its row and restores site 6");
-            }
-        }
-        // Per-unit fatigue slices: shadow, live, live with S0 and a second shadow cycle. Activation pins the image tables and
-        // publishes the unit policy / fatigue rows (modes 1 = shadow, 2 = live; the posture/engage half stays zero); stop restores
-        // site 6. A later activation without any unit flag leaves the whole unit row zero.
-        {
-            const U unitCycles[]={KNTWR_BRAIN_UNIT_FATIGUE|KNTWR_BRAIN_UNIT_FATIGUE_SHADOW,KNTWR_BRAIN_UNIT_FATIGUE,
-                                  KNTWR_BRAIN_S0|KNTWR_BRAIN_UNIT_FATIGUE,KNTWR_BRAIN_UNIT_FATIGUE|KNTWR_BRAIN_UNIT_FATIGUE_SHADOW};
-            for (unsigned i=0;i<sizeof(unitCycles)/sizeof(unitCycles[0]) && !failures;++i) {
-                config.enabled_mask=KNTWR_BRAIN2; config.workers=0; config.main_thread_id=0; config.brain_flags=unitCycles[i];
-                Check(start(&config)==0 && WaitActive(state,KNTWR_BRAIN2),"unit fatigue generation became active");
-                const U mode=(unitCycles[i]&KNTWR_BRAIN_UNIT_FATIGUE_SHADOW) ? 1u : 2u;
-                bool halfZero=true;
-                Check(ReadState(state,snapshot) && snapshot.brain_unit_policy_words[0]==1 && snapshot.brain_unit_policy_words[1]==mode &&
-                      snapshot.brain_unit_policy_words[2]==0 && snapshot.brain_unit_policy_words[32]==1 &&
-                      snapshot.brain_unit_policy_words[33]==mode,"unit fatigue row published version/mode and no stage at activation");
-                for (unsigned w=128;w<KNTWR_BRAIN_UNIT_POLICY_WORDS;++w) halfZero=halfZero && !snapshot.brain_unit_policy_words[w];
-                Check(halfZero,"the posture/engage half of the unit policy row stays zero");
-                Check(siteCallee && siteCallee(6)!=loopOriginal && InRuntime(siteCallee(6)),"unit fatigue binds the site-6 dispatcher");
-                Check(stop(nullptr)==0,"unit fatigue stop drains the owner");
-                Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && siteCallee(6)==loopOriginal,"unit fatigue stop restores site 6");
-            }
-            config.brain_flags=KNTWR_BRAIN_S0;
-            Check(start(&config)==0 && WaitActive(state,KNTWR_BRAIN2),"S0 only generation after unit cycles became active");
-            bool zero=true;
-            Check(ReadState(state,snapshot),"read state");
-            for (unsigned w=0;w<KNTWR_BRAIN_UNIT_POLICY_WORDS;++w) zero=zero && !snapshot.brain_unit_policy_words[w];
-            Check(zero,"a later activation without unit flags leaves every unit policy word zero");
-            Check(stop(nullptr)==0,"S0-only stop after unit cycles");
-        }
-        root[0x2829c]=0;
-        config.enabled_mask=KNTWR_BATCH64; config.workers=0; config.main_thread_id=0;
-        config.brain_flags=0;
-    }
-    if(!failures) {
         // COLLIDE shares the simulation epoch and persistent pool; no stage is invoked by this lifecycle fixture.
         U* taskSlot=At(0x132e954);
         const U taskOriginal=0x5cc390+delta;
@@ -11326,7 +7472,7 @@ int main(int argc,char** argv) {
         Check(*taskSlot==taskOriginal && ReadOnly(taskSlot),"collide stop restores task slot and protection");
         struct CollideCycle { U mask; U workers; };
         const CollideCycle cycles[]={{KNTWR_COLLIDE,0},{KNTWR_COLLIDE|KNTWR_PROFILE,2},
-                                    {KNTWR_BATCH64,0},{KNTWR_COLLIDE|KNTWR_BRAIN2,3},
+                                    {KNTWR_BATCH64,0},{KNTWR_COLLIDE,3},
                                     {KNTWR_COLLIDE|KNTWR_BATCH64,1}};
         for(unsigned i=0;i<10 && !failures;++i) {
             const CollideCycle& c=cycles[i%(sizeof(cycles)/sizeof(cycles[0]))];
@@ -11342,52 +7488,6 @@ int main(int argc,char** argv) {
         }
         root[0x2829c]=0;
         config.enabled_mask=KNTWR_BATCH64; config.workers=0; config.main_thread_id=0;
-    }
-    if(!failures) {
-        auto siteCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(dll,"kntwr_site_callee"));
-        U* taskSlot=At(0x132e954);
-        const U taskOriginal=0x5cc390+delta, stageOriginal=0x57dc30+delta, queryOriginal=0x81a790+delta;
-        config.enabled_mask=KNTWR_COLLIDE_LOD; config.workers=0; config.main_thread_id=0;
-        root[0x2829c]=0; Put(model,0,0);
-        Check(start(&config)==0,"collision LOD start accepted without a world");
-        Sleep(80);
-        Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_WAITING_BATTLE && !snapshot.active_mask &&
-              *taskSlot==taskOriginal && ReadOnly(taskSlot) && AllCollideLodWordsZero(snapshot),
-              "collision LOD waits for world identity; counters zero");
-        Check(siteCallee && siteCallee(5)==stageOriginal,"site 5 stays original until LOD activation");
-        Check(siteCallee && siteCallee(106)==queryOriginal,"query site remains original before activation");
-        Put(model,0,A(root));
-        Check(WaitActive(state,KNTWR_COLLIDE_LOD),"synchronous collision LOD activates alone without PROFILE or workers");
-        Check(*taskSlot!=taskOriginal && ReadOnly(taskSlot),"collision LOD owns the tick task slot");
-        Check(siteCallee && siteCallee(5)!=stageOriginal && InRuntime(siteCallee(5)),"site 5 binds the host stage gate while LOD active");
-        Check(siteCallee && siteCallee(106)==queryOriginal,"LOD without census never binds the pair-timed query clone");
-        Check(ReadState(state,snapshot) && AllCollideLodWordsZero(snapshot),"collision LOD remains zero before a stage");
-        Check(stop(nullptr)==0 && siteCallee && siteCallee(5)==stageOriginal,"collision LOD stop unbinds site 5");
-        const U masks[]={KNTWR_COLLIDE_LOD,KNTWR_BATCH64,KNTWR_COLLIDE_LOD|KNTWR_PROFILE,
-                         KNTWR_COLLIDE_LOD|KNTWR_BATCH64,KNTWR_AI_ASYNC|KNTWR_COLLIDE_LOD,KNTWR_PROFILE};
-        for(unsigned i=0;i<12 && !failures;++i) {
-            const U mask=masks[i%(sizeof(masks)/sizeof(masks[0]))];
-            config.enabled_mask=mask; config.workers=i%3;
-            config.main_thread_id=(mask&KNTWR_PROFILE) ? GetCurrentThreadId() : 0;
-            config.collide_lod_m=i%2 ? 55 : 0; // explicit distance and default-zero contract
-            const bool census=(mask&KNTWR_PROFILE) && i>=6;
-            if (census) config.collide_lod_m|=KNTWR_COLLIDE_CENSUS;
-            Check(start(&config)==0 && WaitActive(state,mask),"collision LOD restart activates exact requested mask");
-            Check(siteCallee && siteCallee(5)!=stageOriginal && InRuntime(siteCallee(5)),
-                  "every active generation publishes the capacity-safe collision stage gate");
-            Check(siteCallee && ((siteCallee(106)!=queryOriginal)==census),
-                  "PROFILE alone keeps original queries; explicit census alone admits the timed query clone");
-            Check(siteCallee && ((siteCallee(33)==0x7C8BD0+delta)==!(mask&KNTWR_AI_CTRL)),
-                  "planner ai, PROFILE and collision features alone do not bind the controller gate");
-            Check(ReadState(state,snapshot) && AllCollideLodWordsZero(snapshot),"collision LOD restart and disabled generation reset every word");
-            Check(stop(nullptr)==0 && siteCallee && siteCallee(5)==stageOriginal,"collision LOD restart stop restores site 5");
-            Check(siteCallee && siteCallee(106)==queryOriginal,"stop restores the untimed original query after census generations");
-            Check(*taskSlot==taskOriginal && ReadOnly(taskSlot) && *slot==original,"collision LOD restart restores all slots");
-            Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask &&
-                  AllCollideLodWordsZero(snapshot),"stopped collision LOD status retains zero counters without work");
-        }
-        root[0x2829c]=0;
-        config.enabled_mask=KNTWR_BATCH64; config.workers=0; config.main_thread_id=0; config.collide_lod_m=0;
     }
     if(!failures) {
         // KNTWR_LOCO Stages A/B/C: shares the simulation epoch; sites 13 and 5 bind independently in combined mode.
@@ -11418,7 +7518,7 @@ int main(int argc,char** argv) {
         // Stop while the handoff is still pending: no owner callback may retain
         // this generation's context or run after its arenas have been destroyed.
         config.enabled_mask=KNTWR_LOCO|KNTWR_COLLIDE;
-        config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID_VERIFY;
+        config.loco_flags=KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID;
         config.workers=2; config.main_thread_id=0;
         Check(start(&config)==0,"pending combined activation starts");
         bool pending=false;
@@ -11434,41 +7534,35 @@ int main(int argc,char** argv) {
         struct LocoCycle { U mask; U flags; U workers; };
         const LocoCycle cycles[]={{KNTWR_LOCO,KNTWR_LOCO_CLONE,0},{KNTWR_LOCO|KNTWR_BATCH64,0,2},{KNTWR_BATCH64,0,0},
                                   {KNTWR_LOCO,KNTWR_LOCO_GRID,0}, {KNTWR_LOCO,KNTWR_LOCO_GRID,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_GRID_VERIFY,0}, {KNTWR_LOCO,KNTWR_LOCO_GRID_VERIFY,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL,0}, {KNTWR_LOCO,KNTWR_LOCO_GRID_VERIFY|KNTWR_LOCO_GRID_INCREMENTAL,2},
-                                  {KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_BRAIN2,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID,0},
-                                  {KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_BRAIN2,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID_VERIFY,2},
-                                  {KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_PROFILE,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY|KNTWR_LOCO_QUIET,2},
+                                  {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL,0}, {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_INCREMENTAL,2},
+                                  {KNTWR_LOCO|KNTWR_COLLIDE,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID,0},
+                                  {KNTWR_LOCO|KNTWR_COLLIDE,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID,2},
+                                  {KNTWR_LOCO|KNTWR_COLLIDE|KNTWR_PROFILE,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID|KNTWR_LOCO_QUIET,2},
                                   {KNTWR_COLLIDE,0,2}, {KNTWR_BATCH64,0,0},
                                   {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_CLONE,2},
                                   {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL,2},
                                   {KNTWR_LOCO,KNTWR_LOCO_GRID|KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET,2},
                                   {KNTWR_LOCO|KNTWR_AI_ASYNC,KNTWR_LOCO_CLONE,1},{KNTWR_LOCO|KNTWR_PROFILE,0,0},
-                                  {KNTWR_LOCO|KNTWR_PROFILE,KNTWR_LOCO_CLONE,3},{KNTWR_LOCO|KNTWR_AI_ASYNC|KNTWR_AI_CTRL,0,4},
+                                  {KNTWR_LOCO|KNTWR_PROFILE,KNTWR_LOCO_CLONE,3},{KNTWR_LOCO|KNTWR_AI_ASYNC,0,4},
                                   {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL,0},
                                   {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_SHADOW,0},
                                   {KNTWR_LOCO|KNTWR_PROFILE,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL,3},
                                   {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES,0},
                                   {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_SHADOW|KNTWR_LOCO_OWNED_SERVICES,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET,2},
-                                  {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_SHADOW|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET,2}};
+                                  {KNTWR_LOCO,KNTWR_LOCO_CLONE|KNTWR_LOCO_PARALLEL|KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_QUIET,2}};
         for(unsigned i=0;i<2*(sizeof(cycles)/sizeof(cycles[0])) && !failures;++i) {
             const LocoCycle& c=cycles[i%(sizeof(cycles)/sizeof(cycles[0]))];
             config.enabled_mask=c.mask; config.loco_flags=c.flags; config.workers=c.workers;
-            config.brain_flags=(c.mask&KNTWR_BRAIN2) ? KNTWR_BRAIN_CENSUS : 0u;
-            config.main_thread_id=(c.mask&(KNTWR_PROFILE|KNTWR_GRID_CENSUS)) ? GetCurrentThreadId() : 0;
+            config.main_thread_id=(c.mask&KNTWR_PROFILE) ? GetCurrentThreadId() : 0;
             const bool loco=(c.mask&KNTWR_LOCO)!=0;
             const U boundariesBefore=activationBoundaries;
             Check(start(&config)==0 && WaitActive(state,c.mask),"loco cycle became active with the exact mask");
             const U expectedBoundaries=((c.mask&KNTWR_COLLIDE) ||
-                (c.flags&(KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY)) ? 1u : 0u)+
+                (c.flags&(KNTWR_LOCO_OWNED_SERVICES|KNTWR_LOCO_GRID)) ? 1u : 0u)+
                 ((c.flags&KNTWR_LOCO_OWNED_SERVICES) ? 1u : 0u);
             Check(activationBoundaries==boundariesBefore+expectedBoundaries,
                   "each generation captures workload once and owned scene once at quiescent boundaries");
             Check(ReadState(state,snapshot) && snapshot.requested_mask==c.mask && snapshot.active_mask==c.mask && snapshot.workers==EffectiveWorkers(c.workers),"loco request and activation published");
-            Check(GridCensusWithoutCalls(snapshot,false),"ordinary LOCO starts keep census disabled");
             U storage=0;
             for(U m=KNTWR_MEM_LOCO_BYTES;m<=KNTWR_MEM_OTHER_BYTES;++m) storage+=snapshot.memory_words[m];
             Check(snapshot.memory_words[KNTWR_MEM_VERSION]==4 && snapshot.memory_words[KNTWR_MEM_TOTAL_BYTES]==storage &&
@@ -11483,26 +7577,23 @@ int main(int argc,char** argv) {
             Check(siteCallee && siteCallee(5)!=stageOriginal && InRuntime(siteCallee(5)),
                   "collision safety gate remains independent of movement and collision feature opt-outs");
             Check(AllCollideWordsZero(snapshot),"combined and standalone restarts reset collision work and source tails before any stage");
-            Check(siteCallee && ((siteCallee(6)==0x585D10+delta)==!(c.mask&KNTWR_BRAIN2)) && AllBrain2WordsZero(snapshot),
-                  "combined owned mover and brain census bind separately without executing work");
-            Check(AllLocoWorkWordsZero(snapshot) && LocoPortMetadata(snapshot,(c.flags&(KNTWR_LOCO_SHADOW|KNTWR_LOCO_OWNED_SERVICES))!=0) &&
+            Check(AllLocoWorkWordsZero(snapshot) && LocoPortMetadata(snapshot,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0) &&
                   (loco ? snapshot.loco_words[44]==((c.flags&KNTWR_LOCO_CLONE) ? 1u : 0u) &&
                           snapshot.loco_gate_words[0]==1 && snapshot.loco_gate_words[4]==0x233 &&
                           LocoServiceMetadata(snapshot,(c.flags&KNTWR_LOCO_CLONE)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0) &&
-                          LocoGridV2Metadata(snapshot,(c.flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY))!=0,(c.flags&KNTWR_LOCO_GRID_VERIFY)!=0) &&
-                          LocoOwnedMetadata(snapshot,(c.flags&KNTWR_LOCO_PARALLEL)!=0,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0,(c.flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY))!=0) : AllLocoWordsZero(snapshot)),
+                          LocoGridV2Metadata(snapshot,(c.flags&KNTWR_LOCO_GRID)!=0) &&
+                          LocoOwnedMetadata(snapshot,(c.flags&KNTWR_LOCO_PARALLEL)!=0,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0,(c.flags&KNTWR_LOCO_GRID)!=0) : AllLocoWordsZero(snapshot)),
                   "loco cycle has zero work and exact clone/gate/service/grid-v2/parallel/owned-phase metadata; all arrays zero when disabled");
             Check(start(&config)==1,"duplicate loco start refused");
             Check(stop(nullptr)==0,"loco cycle stop joins the monitor and the pool");
             Check(*taskSlot==taskOriginal && ReadOnly(taskSlot) && *slot==original,"loco cycle stop restores every slot");
             Check(ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED && !snapshot.active_mask && AllLocoWorkWordsZero(snapshot) &&
-                  LocoPortMetadata(snapshot,(c.flags&(KNTWR_LOCO_SHADOW|KNTWR_LOCO_OWNED_SERVICES))!=0) &&
+                  LocoPortMetadata(snapshot,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0) &&
                   (loco ? snapshot.loco_gate_words[0]==1 && snapshot.loco_gate_words[4]==0x233 &&
                           LocoServiceMetadata(snapshot,(c.flags&KNTWR_LOCO_CLONE)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0) &&
-                          LocoGridV2Metadata(snapshot,(c.flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY))!=0,(c.flags&KNTWR_LOCO_GRID_VERIFY)!=0) &&
-                          LocoOwnedMetadata(snapshot,(c.flags&KNTWR_LOCO_PARALLEL)!=0,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0,(c.flags&(KNTWR_LOCO_GRID|KNTWR_LOCO_GRID_VERIFY))!=0) : AllLocoWordsZero(snapshot)),
+                          LocoGridV2Metadata(snapshot,(c.flags&KNTWR_LOCO_GRID)!=0) &&
+                          LocoOwnedMetadata(snapshot,(c.flags&KNTWR_LOCO_PARALLEL)!=0,(c.flags&KNTWR_LOCO_OWNED_SERVICES)!=0,(c.flags&KNTWR_LOCO_QUIET)!=0,(c.flags&KNTWR_LOCO_GRID)!=0) : AllLocoWordsZero(snapshot)),
                   "loco stop retains grid-v2/parallel/owned-phase metadata and zero work; disabled arrays stay entirely zero");
-            Check(GridCensusWithoutCalls(snapshot,false),"ordinary LOCO stops retain an all-zero census tail");
             Check(siteCallee && siteCallee(13)==moveOriginal,"loco cycle stop restores the original movement loop");
             Check(siteCallee && siteCallee(5)==stageOriginal && AllCollideWordsZero(snapshot),
                   "combined stop restores collision site and retains zero source/work tails");
@@ -11571,20 +7662,13 @@ int main(int argc,char** argv) {
         const U allocOriginal=0x00ff8350+delta, freeOriginal=0x00ff7fb0+delta;
         Check(ReadOnly(allocSlot) && *allocSlot==allocOriginal && ReadOnly(freeSlot) && *freeSlot==freeOriginal,
               "provider vtable alloc/free slots start read-only with relocated originals");
-        const U oldHeapAlloc=*At(0x13071a4), oldHeapFree=*At(0x13071a8);
-        Check(Replace(At(0x13071a4),A(reinterpret_cast<void*>(&HeapAlloc))) &&
-              Replace(At(0x13071a8),A(reinterpret_cast<void*>(&HeapFree))),"bind HeapAlloc/HeapFree IAT slots for alloc census test");
-        // 1) mode=2 (--alloc-fix via KNTWR_ALLOC_FIX in va_watch_flags): zero VirtualAlloc storage, zero vtable slots swapped, ReclaimTick active.
         config.enabled_mask=KNTWR_BATCH64; config.workers=0; config.main_thread_id=0; config.va_watch_flags=KNTWR_ALLOC_FIX;
-        state->alloc_census_words[KNTWR_ALLOC_CENSUS_MODE]=0u;
-        Check(start(&config)==0 && WaitActive(state,KNTWR_BATCH64),"alloc-fix alone (KNTWR_ALLOC_FIX, mode=2) activates");
+        Check(start(&config)==0 && WaitActive(state,KNTWR_BATCH64),"pathfinder allocation fix activates");
         Check(ReadOnly(allocSlot) && *allocSlot==allocOriginal && ReadOnly(freeSlot) && *freeSlot==freeOriginal,
-              "alloc-fix alone (mode=2) leaves provider vtable slots untouched");
-        Check(ReadState(state,snapshot) && snapshot.alloc_census_words[0]==1u && snapshot.alloc_census_words[1]==1u &&
-              snapshot.alloc_census_words[KNTWR_ALLOC_CENSUS_MODE]==2u && snapshot.alloc_census_words[22]==0u &&
-              snapshot.alloc_census_words[23]==0u,
-              "alloc-fix alone (mode=2) reserves 0 bytes of census storage");
-        const U otherBytesMode2=snapshot.memory_words[KNTWR_MEM_OTHER_BYTES];
+              "pathfinder allocation fix leaves provider vtable slots untouched");
+        Check(ReadState(state,snapshot) && snapshot.alloc_census_words[19]==0u &&
+              snapshot.alloc_census_words[20]==0u && snapshot.alloc_census_words[21]==0u,
+              "pathfinder reclamation counters start empty");
         alignas(4) uint8_t fakePf[0x200]={};
         U sub1=0, sub2=0, oldFree=0x12345678u;
         sub1=A(&sub2); sub2=0;
@@ -11593,48 +7677,12 @@ int main(int argc,char** argv) {
         *reinterpret_cast<U*>(fakePf+0x17c)=A(&sub1);
         *reinterpret_cast<U*>(fakePf+0x184)=0x3E8u;
         Put(model,0xB4,A(fakePf));
-        Check(stop(nullptr)==0,"alloc-fix alone (mode=2) stop succeeds");
+        Check(stop(nullptr)==0,"pathfinder allocation fix stop succeeds");
         Put(model,0xB4,0);
         Check(*reinterpret_cast<U*>(fakePf+0x17c)==0u && *reinterpret_cast<U*>(fakePf+0x170)==A(&sub1) && sub2==oldFree &&
               ReadState(state,snapshot) && snapshot.alloc_census_words[19]==2u && snapshot.alloc_census_words[20]==2u*0x70u &&
               snapshot.alloc_census_words[21]==1u,
-              "alloc-fix alone (mode=2) splices orphaned pathfinder +0x17C subnodes onto +0x170 with 0 census storage");
-        // 2) mode=3 (KNTWR_ALLOC_CENSUS | KNTWR_ALLOC_FIX): swaps provider slots, tracks Provider[3] only, ignores Provider[0].
-        config.va_watch_flags=KNTWR_ALLOC_CENSUS|KNTWR_ALLOC_FIX;
-        Check(start(&config)==0 && WaitActive(state,KNTWR_BATCH64),"alloc census+fix (mode=3) activates");
-        Check(ReadOnly(allocSlot) && *allocSlot!=allocOriginal && InRuntime(*allocSlot) &&
-              ReadOnly(freeSlot) && *freeSlot!=freeOriginal && InRuntime(*freeSlot),
-              "alloc census+fix (mode=3) swaps both provider vtable slots to read-only runtime gates");
-        Check(ReadState(state,snapshot) && snapshot.alloc_census_words[0]==1u && snapshot.alloc_census_words[1]==1u &&
-              snapshot.alloc_census_words[KNTWR_ALLOC_CENSUS_MODE]==3u && snapshot.alloc_census_words[3]==(1u<<22) &&
-              snapshot.alloc_census_words[5]==8192u && snapshot.alloc_census_words[22]>0u && snapshot.alloc_census_words[23]==2u &&
-              snapshot.memory_words[KNTWR_MEM_OTHER_BYTES]==otherBytesMode2+snapshot.alloc_census_words[22],
-              "alloc census+fix (mode=3) publishes header metadata and storage at activation");
-        struct FakeOut { U ptr, owner; } outs[2]={}, luaOut={};
-        U fakeProvider3[3]={A(At(0x13ede38)),3u,A(GetProcessHeap())};
-        U fakeProvider0[3]={A(At(0x13ede38)),0u,A(GetProcessHeap())};
-        using ProvAlloc = FakeOut* (__fastcall *)(void*,void*,FakeOut*,U);
-        using ProvFree = U (__fastcall *)(void*,void*,U);
-        const auto pAlloc=reinterpret_cast<ProvAlloc>(static_cast<uintptr_t>(*allocSlot));
-        const auto pFree=reinterpret_cast<ProvFree>(static_cast<uintptr_t>(*freeSlot));
-        for(unsigned k=0;k<2;++k) pAlloc(fakeProvider3,nullptr,&outs[k],256u);
-        pAlloc(fakeProvider0,nullptr,&luaOut,128u);
-        Check(outs[0].ptr!=0 && outs[1].ptr!=0 && luaOut.ptr!=0,"hooked provider alloc returns heap blocks for Provider[3] and Provider[0]");
-        pFree(fakeProvider3,nullptr,outs[0].ptr);
-        pFree(fakeProvider0,nullptr,luaOut.ptr);
-        Check(stop(nullptr)==0,"alloc census+fix (mode=3) stop succeeds");
-        Check(ReadOnly(allocSlot) && *allocSlot==allocOriginal && ReadOnly(freeSlot) && *freeSlot==freeOriginal,
-              "alloc census+fix (mode=3) stop restores provider vtable slots");
-        Check(ReadState(state,snapshot) && snapshot.alloc_census_words[8]==0u && snapshot.alloc_census_words[9]==256u &&
-              snapshot.alloc_census_words[10]==1u && snapshot.alloc_census_words[13]==512u &&
-              snapshot.alloc_census_words[14]==2u && snapshot.alloc_census_words[15]==1u &&
-              snapshot.alloc_census_words[22]==0u && snapshot.alloc_census_words[23]==0u &&
-              snapshot.alloc_census_words[32+2]==256u && snapshot.alloc_census_words[32+3]==1u &&
-              snapshot.alloc_census_words[32+4]==2u && snapshot.alloc_census_words[32+5]==1u &&
-              snapshot.alloc_census_words[32+6]==512u,
-              "alloc census+fix (mode=3) tracks only Provider[3] and releases storage on stop");
-        HeapFree(GetProcessHeap(),0,reinterpret_cast<void*>(static_cast<uintptr_t>(outs[1].ptr)));
-        Replace(At(0x13071a4),oldHeapAlloc); Replace(At(0x13071a8),oldHeapFree);
+              "allocation fix splices orphaned pathfinder +0x17C subnodes onto +0x170 and reports the reclaimed bytes");
         config.va_watch_flags=0;
     }
     if(!failures) Check(RunChild(argv[1],argv[2],"--visual-scan-zero"),"visual zero-hit scan refusal scenario (child process) passed");
@@ -11646,20 +7694,9 @@ int main(int argc,char** argv) {
     if(!failures) Check(RunChild(argv[1],argv[2],"--visual-native-arenas"),"native per-worker arena scenario (child process) passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--sync-native"),"initial synchronous activation and native CALL routing scenario passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--ai-completion"),"AI subordinate destruction completion barrier scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-completion-controller"),"AI controller configuration preserves subordinate completion boundary scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-census"),"AI mutation census gates, clone-call retarget, restore and refusals scenario passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--ai-ctrl-status"),"controller geometry and target cull publish independently");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-prepass"),"AI prepass census/presize slot gates, restore, row and refusals scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-async2"),"ai_async2 boundary schedule, writer joins, worker marshalling, watchdog and private walk scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-deferred"),"ai_deferred sliced thinks: node order, consumption seams, busy refusals, revalidation and perturbation determinism scenario passed");
+    if(!failures) Check(RunChild(argv[1],argv[2],"--ai-prepass"),"AI planner observer and alternate delegate lifecycle scenario passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--loco-owned-activation-refusal"),"owned activation without a scene fails closed scenario (child process) passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-lifecycle"),"owned battle serial/worker/serial lifecycle, rollback and resource retirement scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-activation"),"first owned activation native invocation retains assignment authority scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-stop-transition"),"owned native assignment survives draining Stop transition scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-stop-conflict"),"one owned assignment restoration conflict retains terminal dependencies and refuses restart scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-cleanup-fatal"),"post-pair cleanup refusal truthfully fails fast in an independently observed child");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-native-only-refusal"),"ordinary final-entry refusal carries closed admission through terminal cleanup and native-only forwarding");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--battle-owned-initial-publish-destroy"),"initial native display retirement defers every X/Y/map/ctx free until the held owned Publish read completes");
     if(!failures) Check(RunChild(argv[1],argv[2],"--system-startup-quiescence"),"startup defers READY/observation while an actual pre-hook SYSTEM destructor is in its body or callee, then admits the quiescent late start");
     if(!failures) Check(RunChild(argv[1],argv[2],"--system-route-abi"),"actual original SYSTEM destruction route preserves the native body's incoming and outgoing CPU state");
     if(!failures) Check(RunChild(argv[1],argv[2],"--va-budget"),"activation VA floor and periodic minimum scenario passed");
@@ -11676,16 +7713,11 @@ int main(int argc,char** argv) {
     if(!failures) Check(RunChild(argv[1],argv[2],"--capacity-large-live-attach"),"explicit large mode rejects an already published legacy world without mutation");
     if(!failures) Check(RunChild(argv[1],argv[2],"--capacity-fatal",KNTWR_CAPACITY_FATAL_EXCEPTION),"out-of-contract capacity fails with the typed fatal exception in the owned child");
     if(!failures) Check(RunChild(argv[1],argv[2],"--capacity-query-stop"),"whole native query lifetime holds Stop across an external geometry callback");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--grid-probation"),"grid probation trap/log/resume on a synthetic page scenario passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--cavalry-entry-lifecycle"),"cavalry flush entry hook activation, exact stop restoration, dormancy and reactivation scenario passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--cavalry-entry-foreign"),"foreign flush entry bytes refusal and rollback scenario (child process) passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--cavalry-entry-slot-conflict"),"foreign attack row slot refusal leaves no dangling flush entry hook scenario (child process) passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--cavalry-entry-go-slot-conflict"),"foreign Go slot (mount +0x118) refusal leaves no dangling flush entry hook scenario (child process) passed");
     if(!failures) Check(RunChild(argv[1],argv[2],"--cavalry-entry-stop-conflict"),"foreign patch over live flush entry hook stop refusal scenario (child process) passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--brain-hot-lifecycle"),"six brain-hot entries install, restore and rebind across reuse scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--brain-hot-foreign"),"brain-hot foreign stock entry refuses publication scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--brain-hot-late-conflict"),"late startup conflict restores every installed brain-hot entry scenario passed");
-    if(!failures) Check(RunChild(argv[1],argv[2],"--brain-hot-stop-conflict"),"brain-hot foreign live patch refuses unsafe stop restoration scenario passed");
     if(!failures) {
         Check(start(&config)==0 && WaitActive(state),"start for external-hook conflict");
         const U foreign=A(reinterpret_cast<void*>(&ForeignWorker));

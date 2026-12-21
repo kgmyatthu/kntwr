@@ -101,7 +101,6 @@ function(kntwr_runtime_sources)
 endfunction()
 
 add_subdirectory(src/worker)
-add_subdirectory(src/battle)
 add_subdirectory(src/ballistics)
 add_subdirectory(src/formation)
 add_subdirectory(src/path)
@@ -116,7 +115,6 @@ add_subdirectory(src/brain2)
 add_subdirectory(src/army)
 add_subdirectory(src/collision)
 add_subdirectory(src/loco)
-add_subdirectory(src/qualification)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Linker export sets.  Undecorated public names for the decorated MSVC x86 symbols (the same maps the analysis scripts
@@ -179,9 +177,6 @@ set(KNTWR_EXPORTS_RUNTIME_ABI
   /EXPORT:kntwr_site_callee=_kntwr_site_callee@4
   /EXPORT:kntwr_activation_boundary=_kntwr_activation_boundary@4
   /EXPORT:kntwr_ai_boundary=_kntwr_ai_boundary@12
-  /EXPORT:kntwr_ai_async2_boundary=_kntwr_ai_async2_boundary@24
-  /EXPORT:kntwr_ai_async2_private_entry=_kntwr_ai_async2_private_entry@4
-  /EXPORT:kntwr_grid_probation_probe=_kntwr_grid_probation_probe@8
   /EXPORT:kntwr_state,DATA
   /EXPORT:kntwr_profile,DATA
   /EXPORT:kntwr_samples_v1,DATA
@@ -218,41 +213,30 @@ if(KNTWR_BUILD_RUNTIME)
   # (COMDATs are placed in input order), so it is pinned here instead of following the per-domain registration order.
   # Every source registered by a domain must appear exactly once.
   set(KNTWR_RUNTIME_LINK_ORDER
-    core/kntwr_runtime.cpp core/kntwr_deferred_join.cpp core/kntwr_tick_spin.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp profile/timer_stream.cpp ai/kntwr_ai_census.cpp ai/kntwr_ai_async2.cpp
-    ai/kntwr_ai_deferred.cpp ai/kntwr_walk_memo.cpp
-    battle/native_battle.cpp battle/native_battle_state.cpp battle/native_battle_identity.cpp
-    battle/native_battle_units.cpp battle/native_battle_brain.cpp battle/native_battle_intent.cpp
-    battle/native_battle_spatial.cpp battle/native_battle_collision.cpp battle/native_battle_movement.cpp
-    battle/native_battle_roles.cpp battle/native_battle_adapter.cpp battle/native_battle_schedule.cpp
-    battle/native_battle_storage.cpp battle/native_battle_presentation.cpp battle/native_battle_formation.cpp
+    core/kntwr_runtime.cpp clones/kntwr_clones.cpp profile/kntwr_profile.cpp profile/timer_stream.cpp
+    ai/kntwr_walk_memo.cpp
     collision/native_collision_solver.cpp collision/native_contact.cpp
-    collision/native_query_identity.cpp collision/native_exclusion_identity.cpp brain2/native_brain2.cpp loco/native_loco.cpp
-    loco/native_move_delta.cpp loco/native_relink.cpp loco/native_grid_probation.cpp
-    brain2/native_node.cpp brain2/native_node_projection.cpp brain2/native_fire.cpp brain2/native_finalizer.cpp
-    brain2/native_brain_hot.cpp brain2/native_brain_hot_dispatch.cpp brain2/native_brain_hot_step.cpp brain2/native_brain_hot_helpers.cpp
-    brain2/native_move_census.cpp brain2/native_move_guard.cpp brain2/native_soldier_tail.cpp
-    brain2/native_move_node.cpp brain2/native_brain_workers.cpp brain2/native_unit_brain.cpp
-    brain2/native_idle_node.cpp brain2/native_action_node.cpp army/native_army_unit.cpp army/native_army_storm.cpp
-    army/native_army_private.cpp army/native_army_parallel.cpp army/native_unit_neighbors.cpp
-    army/native_army_regroup.cpp
-    army/native_formation_residual.cpp army/native_formation_queue.cpp army/native_army_solver.cpp army/native_army_solver_workers.cpp
-    formation/native_formation_solver.cpp formation/experimental_formation_rank.cpp
-    brain2/native_brain_s0.cpp brain2/native_brain_locality.cpp brain2/native_unit_posture_engage.cpp
-    ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp ai/kntwr_ai_ctrl_phases.cpp ai/kntwr_planner_prepass.cpp
+    collision/native_query_identity.cpp collision/native_exclusion_identity.cpp loco/native_loco.cpp
+    loco/native_move_delta.cpp
+    brain2/native_brain_hot_helpers.cpp brain2/native_move_guard.cpp brain2/native_soldier_tail.cpp
+    army/native_army_private.cpp army/native_unit_neighbors.cpp army/native_army_regroup.cpp
+    army/native_formation_queue.cpp army/native_army_solver.cpp
+    formation/native_formation_solver.cpp
+    ai/kntwr_ai_ctrl_batch.cpp ai/kntwr_ai_ctrl_geometry.cpp
     loco/native_sweep.cpp loco/native_resolve.cpp loco/native_env.cpp
-    brain2/native_unit_select.cpp brain2/native_unit_policy.cpp brain2/native_unit_fatigue.cpp ai/kntwr_planner_search.cpp
-    ai/kntwr_spiral.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp
+    ai/kntwr_planner_search.cpp ai/kntwr_claim_once.cpp brain/kntwr_retarget_jitter.cpp brain/kntwr_target_cull.cpp
     render/native_variant_identity.cpp
     render/native_weighted_render_list.cpp
     render/native_render_diagnostics.cpp
     render/native_frame_phases.cpp
+    render/native_impostor_draw.cpp
     render/native_cloth_stream.cpp
     render/native_effect_erase.cpp
-    render/native_view_lifetime.cpp
-    render/native_snapshot_workers.cpp
-    core/kntwr_record_arena.cpp
-    ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp ai/kntwr_engage_census.cpp
-    animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_formation_census.cpp formation/kntwr_drag_ladder_hook.cpp)
+    render/native_actor_frame.cpp
+    render/native_far_cull.cpp
+    ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp
+    army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp
+    animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_drag_ladder_hook.cpp)
   get_property(_kntwr_registered GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)
   set(KNTWR_RUNTIME_SOURCES "")
   foreach(_s IN LISTS KNTWR_RUNTIME_LINK_ORDER)
@@ -282,8 +266,7 @@ if(KNTWR_BUILD_RUNTIME)
   target_link_libraries(kntwr_runtime PRIVATE
     kntwr_worker_dispatch kntwr_ballistics_helpers kntwr_ballistics_collision kntwr_ballistics_query_cache
     kntwr_formation_slot kntwr_formation_layout kntwr_formation_batch kntwr_formation_runtime
-    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch
-    kntwr_veh_census)
+    kntwr_path kntwr_path_runtime kntwr_animation_pose kntwr_animation_render_batch kntwr_render_batch)
   # Offline profiler needs private runtime functions and lines, not just exports.
   # Keep optimized Release code; retain its matching full PDB beside the DLL.
   get_target_property(_kntwr_runtime_objects kntwr_runtime LINK_LIBRARIES)

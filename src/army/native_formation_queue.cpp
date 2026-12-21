@@ -2,7 +2,6 @@
 // width and count of the original; the loop state lives in locals exactly like the original's registers (EDI = index, EBX = saved
 // command, EBP = entry cursor), so nothing Q-resident is cached across a callback.
 #include "native_formation_queue.h"
-#include <intrin.h>
 #include <windows.h>
 
 static_assert(sizeof(void*) == 4, "native formation queue port requires x86");
@@ -26,23 +25,15 @@ inline void Dispatch(U command, U vtable, U slot, const Probe* probe) {
         callback(self, table);
         return;
     }
-    // The frame identity is taken in the frame that owns both hooks, so begin and end of one callback always agree even when
-    // this function is inlined into Run (the address then simply belongs to Run's frame; nested walks are deeper).
-    const U frame = static_cast<U>(reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()));
     Callback target = callback;
-    bool routed = false;
-    if (probe->routePrivate && static_cast<U>(reinterpret_cast<uintptr_t>(callback)) == probe->routeNative &&
-        probe->begin(vtable, slot, frame)) {
-        target = reinterpret_cast<Callback>(static_cast<uintptr_t>(probe->routePrivate));
-        routed = true;
-    } else if (probe->timedEntry) {
+    if (probe->timedEntry) {
         target = reinterpret_cast<Callback>(probe->timedEntry(reinterpret_cast<U>(callback)));
     }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     target(self, table);
     QueryPerformanceCounter(&t1);
-    probe->end(vtable, slot, static_cast<unsigned long long>(t1.QuadPart - t0.QuadPart), routed, frame);
+    probe->end(vtable, slot, static_cast<unsigned long long>(t1.QuadPart - t0.QuadPart));
 }
 } // namespace
 

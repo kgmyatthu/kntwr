@@ -109,8 +109,7 @@ typedef struct kntwr_timer_snapshot_v9 {
     uint32_t thread_id;
     uint32_t enabled_mask;
     uint32_t scheduling_flags;
-    uint32_t brain_flags;
-    uint32_t collision_census;
+    uint32_t reserved[2];
     uint32_t frame_flags;
     uint32_t tick_body_completed;
     uint64_t site_hits[110];

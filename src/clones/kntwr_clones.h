@@ -48,14 +48,9 @@ enum kntwr_binding {
     KNTWR_BIND_SITE_CALL_95, KNTWR_BIND_SITE_CALL_96, KNTWR_BIND_SITE_CALL_97, KNTWR_BIND_SITE_CALL_98,
     KNTWR_BIND_SITE_CALL_99, KNTWR_BIND_SITE_CALL_100, KNTWR_BIND_SITE_CALL_101, KNTWR_BIND_SITE_CALL_102,
     KNTWR_BIND_SITE_CALL_103, KNTWR_BIND_SITE_CALL_104, KNTWR_BIND_SITE_CALL_105,
-    /* PROFILE collision query, u16 append, oriented radius and type-8 callback. */
-    KNTWR_BIND_SITE_CALL_106, KNTWR_BIND_SITE_CALL_107, KNTWR_BIND_SITE_CALL_108, KNTWR_BIND_SITE_CALL_109,
     /* unsigned __fastcall VisualLoop(void *self): ECX=this, EDX ignored, no stack args; preserves nonvolatiles.
        Returns the last first-loop item's original status byte (zero-extended) for the entry's 0x708870 tail. */
     KNTWR_BIND_VISUAL_LOOP,
-    KNTWR_BIND_COLLISION_REUSE, KNTWR_BIND_COLLISION_REBUILD, KNTWR_BIND_COLLISION_ACCEPT,
-    KNTWR_BIND_COLLISION_LABEL, KNTWR_BIND_COLLISION_NUMERIC_BEGIN, KNTWR_BIND_COLLISION_NUMERIC_END,
-    KNTWR_BIND_COLLIDE_QUERY, /* ECX=record, EDX ignored, scratch on stack, ret 4 */
     /* LOCO is one owner participant. Bind scratch before emission; Start explicitly constructs headers/backing.
        14543B4: 20 bytes [vptr,0,capacity,count,data]; 15A1888/15A189C: 16 bytes [0,capacity,count,data].
        Every interior operand is rebased. Guard bindings are private too, although warm clones remove all TLS/init.
@@ -74,58 +69,7 @@ enum kntwr_binding {
     KNTWR_BIND_LOCO_SERVICE_81AE40, KNTWR_BIND_LOCO_SERVICE_814AA0,
     KNTWR_BIND_LOCO_STAGE_GATHER, /* selector call 62A2F8 -> owner 7FC120; starts staging interval */
     KNTWR_BIND_LOCO_STAGE_RESET,  /* selector tail jump 62A30D -> owner 7F7140; ends interval after return */
-    KNTWR_BIND_AI_CENSUS_REBUILD, /* AI_CONTROLLER calls 7C8C5A/7C8C83 of planner rebuild 7492F0 (thiscall, ret 4): census gate forwards to the original */
-    /* BRAIN2 v2 private forwarding gates. Metadata is pushed by generated
-       source-pinned thunks; native registers, EFLAGS, x87/SSE and RET n survive. */
-    KNTWR_BIND_B2_SERVICE_GATE, KNTWR_BIND_B2_OBSERVE,
-    /* Participant-private reference-node projection (7FD070/81C080/81C050/67A790), KNTWR_NODE_PROJ_PARTICIPANTS copies.
-       VISIT_p: address of the private image of 15ADB74..15AFBA3 (ring header @+0, ring guard @+0x14, bitset @+0x1C,
-       id-vector header @+0x201C, id guard @+0x202C), congruent mod 16 with the original. LOOKUP_p: private image of
-       14D0A6C..14D0A7F (16-byte candidate vector [tag,capacity,count,data] then its guard). Host Initialize constructs
-       both zeroed (the originals are BSS); warm clones never read the guards, TLS or atexit registration. */
-    KNTWR_BIND_NODE_PROJ_VISIT_0, KNTWR_BIND_NODE_PROJ_VISIT_1, KNTWR_BIND_NODE_PROJ_VISIT_2,
-    KNTWR_BIND_NODE_PROJ_VISIT_3, KNTWR_BIND_NODE_PROJ_VISIT_4, KNTWR_BIND_NODE_PROJ_VISIT_5,
-    KNTWR_BIND_NODE_PROJ_VISIT_6, KNTWR_BIND_NODE_PROJ_VISIT_7, KNTWR_BIND_NODE_PROJ_VISIT_8,
-    KNTWR_BIND_NODE_PROJ_LOOKUP_0, KNTWR_BIND_NODE_PROJ_LOOKUP_1, KNTWR_BIND_NODE_PROJ_LOOKUP_2,
-    KNTWR_BIND_NODE_PROJ_LOOKUP_3, KNTWR_BIND_NODE_PROJ_LOOKUP_4, KNTWR_BIND_NODE_PROJ_LOOKUP_5,
-    KNTWR_BIND_NODE_PROJ_LOOKUP_6, KNTWR_BIND_NODE_PROJ_LOOKUP_7, KNTWR_BIND_NODE_PROJ_LOOKUP_8,
-    KNTWR_BIND_NODE_PROJ_CELL, KNTWR_BIND_NODE_PROJ_EDGE, KNTWR_BIND_NODE_PROJ_DESCRIPTOR,
-    /* KNTWR_AI_ASYNC2 (appended). AI2_SPATIAL_JOIN: TICK's call 57DFDF of the dynamic quadtree update 817D20 (thiscall
-       ECX = model+C0, plain ret): transparent naked gate that joins an in-flight async think, then tail-jumps to 817D20.
-       AI2_WALK_IMAGE: worker-private image of 15AFBA8..15AFDBB (search object 15AFBA8 + guard 15AFCA4, search object
-       15AFCA8 + guard 15AFDA4, walk output vector 15AFDA8 + guard 15AFDB8), congruent mod 16 with the original.
-       AI2_GATHER_IMAGE: private image of 15BBF4C..15BBF5F (interest-gather output vector + guard 15BBF5C).
-       AI2_LOOKUP_IMAGE: private image of 14D0A6C..14D0A7F (projection lookup vector + guard).
-       AI2_ROOT_INTEREST: replaces `mov esi,[eax+0BC]` at 7F1D73 (AI2_WALK): EAX = model in, ESI = interest tree
-       object out; every other register and EFLAGS preserved. Default resolves the live root; a retained read
-       generation substitutes its own root here. */
-    KNTWR_BIND_AI2_SPATIAL_JOIN, KNTWR_BIND_AI2_WALK_IMAGE, KNTWR_BIND_AI2_GATHER_IMAGE, KNTWR_BIND_AI2_LOOKUP_IMAGE,
-    KNTWR_BIND_AI2_ROOT_INTEREST,
-    /* KNTWR_AI_ASYNC2 observer route (appended). AI2_SPOT_IMAGE: private image of 150B5F8..150B6F7 (6C71D0's search object +
-       guard 150B6F4), congruent mod 16. AI2_ROUTE_COUNTS: address of the runtime's per-private-function entry counters (one
-       dword per generator AI2_ROUTE_ORDER index, incremented at each clone entry; AI worker is the only writer).
-       AI2_UNROUTED_83FD00: gate for AI2_POSITION_UPDATE's call 7A6D1D of 83FD00 (thiscall, ret 18): marshals the whole call
-       to the tick owner while an async think runs, else tail-jumps the original. */
-    KNTWR_BIND_AI2_SPOT_IMAGE, KNTWR_BIND_AI2_ROUTE_COUNTS, KNTWR_BIND_AI2_UNROUTED_83FD00,
-    /* KNTWR_ARMY_UNIT_SHADOW B0 (appended): ARMY_UNIT's call 58202E of the unit FSM update 582530 (ECX = S = U+D68, plain
-       return, AL result). Observer gate: reads [S+4] before/after and forwards the original exactly once. */
-    KNTWR_BIND_ARMY_FSM_UPDATE,
-    /* --brain-s0 (appended; src/brain2/native_brain_s0.h): diagnostic timing gates of the BRAIN_S0 clone family. Each
-       counts the call, then forwards ONE original (or its BRAIN_S0 clone) with the native registers, EFLAGS, x87/SSE
-       state, stack arguments and RET n; a sampled occurrence also brackets the call with serialized RDTSCP. Direct-call
-       gates: TARGET 66D3B1->6718F0, DRIVER 66D3F9->658C50, DRIVER_ALT 66D402->64DE80, TIMER 66D4FD->602E00,
-       ORDER_FINAL 6543ED->6631A0, ORDER_NODE ->662E70, ORDER_ADJUST ->66AE10, ORDER_PREDICATE ->64F8F0,
-       UNIT_ARRIVAL ->57E1F0, UNIT_MODIFIER 6544DB->649520, STANCE ->662E50, PATH 654513->819770, POSTURE
-       819A01->10FC370. Virtual-call gates (the replaced run's movs are performed by the gate): SELECTOR 66D43D
-       [vt+108], NODE_BEGIN 658F70 [vt+4] (`mov ecx,edi` too), NODE_STEP 658F81 [vt+8] (`mov ecx,edi`), FINALIZE
-       658F9B [vt+1A4], POSTURE_NEXT 10FBBDA (`mov ecx,[esi+4]; mov eax,[ecx]; call [eax]`), TIMER_PROVIDER0 602E3D
-       (`mov eax,[esi]; mov eax,[eax]; call eax`), TIMER_PROVIDER1 602E68 (`mov eax,[eax+4]; call eax`). */
-    KNTWR_BIND_S0_TARGET, KNTWR_BIND_S0_DRIVER, KNTWR_BIND_S0_DRIVER_ALT, KNTWR_BIND_S0_SELECTOR, KNTWR_BIND_S0_TIMER,
-    KNTWR_BIND_S0_NODE_BEGIN, KNTWR_BIND_S0_NODE_STEP, KNTWR_BIND_S0_FINALIZE, KNTWR_BIND_S0_ORDER_FINAL,
-    KNTWR_BIND_S0_ORDER_NODE, KNTWR_BIND_S0_ORDER_ADJUST, KNTWR_BIND_S0_ORDER_PREDICATE, KNTWR_BIND_S0_UNIT_ARRIVAL,
-    KNTWR_BIND_S0_UNIT_MODIFIER, KNTWR_BIND_S0_STANCE, KNTWR_BIND_S0_PATH, KNTWR_BIND_S0_POSTURE, KNTWR_BIND_S0_POSTURE_NEXT,
-    KNTWR_BIND_S0_TIMER_PROVIDER0, KNTWR_BIND_S0_TIMER_PROVIDER1,
-    /* --ai-ctrl-* (appended; src/ai/kntwr_ai_ctrl_batch.h): the controller's reuse family (clones AI_CTRL_REBUILD/ASSIGN/SCORER).
+    /* Controller reuse family (src/ai/kntwr_ai_ctrl_batch.h, clones AI_CTRL_REBUILD/ASSIGN/SCORER).
        REFRESH 749135 (`mov eax,[ecx]; call [eax+30]`, ECX=N, plain return): ends an open batch, performs the native refresh, begins
        a batch (P=EBX, N, C=P+68). SCORER 7491A6 (`mov edx,[eax+18]; lea eax,[ebx+68]; push eax; push esi; call edx`; the rewrite
        keeps lea/pushes, the gate loads the slot itself): exact 7B1270 slot -> scorer clone, any other slot ends the batch and runs
@@ -134,40 +78,8 @@ enum kntwr_binding {
        geometry gates (src/ai/kntwr_ai_ctrl_geometry.h). */
     KNTWR_BIND_AI_CTRL_REFRESH, KNTWR_BIND_AI_CTRL_SCORER, KNTWR_BIND_AI_CTRL_BATCH_ASSIGN, KNTWR_BIND_AI_CTRL_BATCH_EXIT,
     KNTWR_BIND_AI_CTRL_HISTOGRAM, KNTWR_BIND_AI_CTRL_IDENTITY, KNTWR_BIND_AI_CTRL_POINT_DISTANCE,
-    /* Per-unit brain slices (appended; src/brain2/native_unit_policy.h, native_unit_fatigue.h). U_FATIGUE replaces the virtual
-       call `call [eax+108]` of 66D43D in the BRAIN_U core (the `mov ecx,edi` before it stays): ECX = A, no stack argument,
-       plain RET, every register except EAX/ECX/EDX, EFLAGS-independent, x87 empty before and after: applies the unit's
-       fatigue pair to A+370/+374 when kntwr_unit_policy::g_occ admits A, else runs [[A]+108] natively. U_OCC is the DATA
-       binding &kntwr_unit_policy::g_occ read by the BRAIN_U clones' inline asm (fixed field offsets). */
-    KNTWR_BIND_U_FATIGUE, KNTWR_BIND_U_OCC,
-    /* Per-unit posture / engage (src/brain2/native_unit_posture_engage.h). U_POSTURE replaces `call 10FC370` at 819A01
-       (ECX = A+F4, plain RET, AL). U_EVP / U_ENGAGE_CNT are DATA bindings: the pointer to the occurrence's engage-values block
-       and the gate counters read/written by the BRAIN_U_DRIVER inline gates. U_DRIVER_ALT 66D402 -> 64DE80 (ECX = A, plain RET).
-       U_UNIT_MODIFIER 6544DB -> 649520 (ECX = A, EAX, plain RET), U_ORDER_PREDICATE -> 64F8F0 (ECX = A, AL), U_UNIT_ARRIVAL
-       -> 57E1F0 (ECX = U, x87 ST0 float): each serves the unit's frozen value for an admitted Engage occurrence, else forwards
-       the original. U_NODE_BEGIN / U_NODE_STEP replace the driver's `mov ecx,edi; call [eax+4]` / `[eax+8]` runs (EAX = node
-       vtable, EDI = node): known node classes enter their BRAIN_U_* clone, any other target runs the original. */
-    KNTWR_BIND_U_POSTURE, KNTWR_BIND_U_EVP, KNTWR_BIND_U_ENGAGE_CNT, KNTWR_BIND_U_DRIVER_ALT, KNTWR_BIND_U_UNIT_MODIFIER,
-    KNTWR_BIND_U_ORDER_PREDICATE, KNTWR_BIND_U_UNIT_ARRIVAL, KNTWR_BIND_U_NODE_BEGIN, KNTWR_BIND_U_NODE_STEP,
-    KNTWR_BIND_U_PHASE6, KNTWR_BIND_U_PHASE7, /* 658FDE / 6590FC own-phase stores (+ the next kept instruction): EDX only, plain RET */
-    /* --ai-prepass-census / --ai-presize (appended; src/ai/kntwr_planner_prepass.h). PP_CHILD_THINK replaces the AI_THINK clone's
-       `mov eax,[ecx]; call [eax+28]` at 7D7C1E (ECX = child, EDI = node, ESI = index, plain return, the gate makes the original call
-       exactly once). PP_RESERVE is inserted into PRESIZE_559090 at 55930E before `mov esi,[esp+194]`, PP_EXIT at 559BFE before the
-       epilogue: both preserve every register, EFLAGS and x87/SSE and read the clone frame at the insertion point. */
-    KNTWR_BIND_PP_CHILD_THINK, KNTWR_BIND_PP_RESERVE, KNTWR_BIND_PP_EXIT,
-    /* --ai-poly-shadow / --ai-poly (appended): PS_WALK_CALL is the 0x808492 call of the PS_808040 clone (census-only runs: the timed
-       SITE_CALL_40 thunk; poly runs: the bare PS_WALK clone). PS_POLY is the bare host gate bound to PS_WALK's 0x7F1E5A call of 0x80DCF0
-       (fastcall ECX=shape, stack polygon, ret 4; no site thunk, no fxsave). */
-    KNTWR_BIND_PS_WALK_CALL, KNTWR_BIND_PS_POLY,
-    /* --ai-spiral-cap-m / --ai-spiral-census (appended; src/ai/kntwr_spiral.h): host thiscall forwarders (ECX + stack, callee cleanup, no FP)
-       inside the PS_* chain. PS_LADDER = PS_6A95A0's 0x6A994F call of 0x6C71D0 (ret 0x14), PS_LADDER_PROBE = PS_6C71D0's three 0x6CC730
-       calls 0x6C7316/0x6C7410/0x6C77E2 (ret 4), PS_SPIRAL = PS_6C71D0's 0x6C79A8 call of 0x7FCA40 (ret 0xC; the cap goes into a private
-       copy of the spec), PS_SPIRAL_PROBE = PS_7FCA90's 0x7FCC59/0x7FCD47 calls of 0x808040 (ret 0x14). */
-    KNTWR_BIND_PS_LADDER, KNTWR_BIND_PS_LADDER_PROBE, KNTWR_BIND_PS_SPIRAL, KNTWR_BIND_PS_SPIRAL_PROBE,
-    /* --army-storm-census (appended; src/army/native_army_storm.h): ARMY_UNIT's preparation call 581FFB -> 57F070 (ARMY_PREP) and
-       formation update call 5820DE -> 585D50 (ARMY_FORMATION): ECX = U, no stack argument, plain return. Inclusive timing gates; each
-       forwards the original exactly once (like ARMY_FSM_UPDATE, the original directly unless the census epoch is open). */
-    KNTWR_BIND_ARMY_PREP, KNTWR_BIND_ARMY_FORMATION,
+    KNTWR_BIND_PS_POLY, /* PS_WALK 7F1E5A -> 80DCF0: fastcall ECX=shape, stack polygon, ret 4 */
+    KNTWR_BIND_ARMY_PREP, /* ARMY_UNIT 581FFB -> 57F070: choose bounds-aware or native preparation */
     /* --army-solver-* (appended; src/army/native_army_solver.h): SOLVER_ASSIGN replaces 555CEB's call of 18F0A00 in CLONE_SOLVER_555CA0
        (thiscall ECX = F, four stack arguments, ret 0x10: records F and [F+18], forwards to CLONE_SOLVER_18F0A00). SOLVER_SOLVE replaces
        18F12AA's call of the slot solver 502770 in CLONE_SOLVER_18F1200 (thiscall ECX = ctx, four stack arguments, ret 0x10, AL/EAX result).
@@ -180,20 +92,10 @@ enum kntwr_binding {
     /* --mounted-officer (appended; src/army/kntwr_mounted_officer.h): MO_GATE is inserted into CLONE_UNIT_CTOR before the mount-loop test 0x51C22E (`test ecx,ecx; jle 0x51C462`).
        __stdcall (unit, ctor argument 1, &entity-serial slot) -> void: runs the one-mount body for the unit's officer when the unit has no mounts and resolved mount references. */
     KNTWR_BIND_MO_GATE,
-    /* --army-storm-census formation residual (appended; src/army/native_formation_residual.h): CLONE_FORM_UPDATE's nine timed direct calls. Each gate forwards exactly one original with
-       its register/stack/RET contract. DIRTY_A 576EA0 / DIRTY_B 57C9F0 / TAIL 551A40 / QUEUE 581E80 / FSM 580990: ECX = argument object, plain ret. AGG 53C180 and CMD_PRED 586440: ECX +
-       one stack argument, ret 4 (CMD_PRED returns AL). CMD_CTOR 51A3A0: ECX + three stack arguments, ret 0xC. REC DACDC0: cdecl, five stack arguments. */
-    KNTWR_BIND_FORM_DIRTY_A, KNTWR_BIND_FORM_DIRTY_B, KNTWR_BIND_FORM_AGG, KNTWR_BIND_FORM_FSM, KNTWR_BIND_FORM_CMD_PRED,
-    KNTWR_BIND_FORM_CMD_CTOR, KNTWR_BIND_FORM_QUEUE, KNTWR_BIND_FORM_TAIL, KNTWR_BIND_FORM_REC,
     /* --army-solver-* cache assignment route (appended): replaces 57AC3B's call of 539C90 in SOLVER_57AC10.
        thiscall ECX = cache, three stack arguments in order (slotvec, flag, outvec), callee ret 0xC.
        The host preserves the cache wrapper and chooses the verified stock 5373F0 or overlay 18F0A00 assignment clone. */
     KNTWR_BIND_SOLVER_CACHE_ASSIGN,
-    /* --army-storm-census command split route (appended; src/army/native_formation_residual.h): the private 581CA0 -> 10FC370 -> 10FBBD0 -> 4F84C0 -> 5736B0 chain's three timed seams.
-       CMD_ENTER replaces 10FBBF3's `call [eax+4]` (ECX = state, one stack argument W, callee ret 4; the gate loads the vtable and slot itself). CMD_ASSIGN replaces 5736E0's call of 57B000
-       (thiscall ECX = command, four stack arguments, callee ret 0x10). CMD_PERMAN replaces 573727's call of 55F160 (thiscall ECX = command, five stack arguments, callee ret 0x14).
-       Each gate forwards exactly one original with its register/stack/RET contract. */
-    KNTWR_BIND_CMD_ENTER, KNTWR_BIND_CMD_ASSIGN, KNTWR_BIND_CMD_PERMAN,
     KNTWR_BIND_AVOID_ALLOC, KNTWR_BIND_AVOID_FREE,
     KNTWR_BIND_QUERY_MANAGER, KNTWR_BIND_QUERY_SEEN,
     KNTWR_BIND_QUERY_CREATION_GUARD, KNTWR_BIND_QUERY_WRITE_GUARD, KNTWR_BIND_QUERY_SCHEMA_GUARD,
@@ -248,114 +150,17 @@ enum kntwr_clone_id {
                               original one-shot/prelude and entire serial tail, first loop replaced by VISUAL_LOOP */
     KNTWR_CLONE_VISUAL_ITEM,  /* 0x779EA4..0x77A025: unsigned __fastcall(void *self, uint32_t index), plain ret;
                               original body with stack locals/nonvolatiles, returns original [esp+13] status byte */
-    KNTWR_CLONE_SOFT_ACTIVE, /* PROFILE/COLLIDE_LOD 0x57DC30 stage; three queries routed through the host gate */
-    KNTWR_CLONE_COLLIDE_Q,   /* PROFILE-only 0x81A790; original ordered arithmetic/callbacks intact */
     KNTWR_CLONE_LOCO_WRAP,       /* 7F0260..7F05F0: ECX=agent, RET; integrates once through LOCO_MOVE */
     KNTWR_CLONE_LOCO_MOVE,       /* 7F08F0..7F14BE: private scratch, explicit host construction, owner services */
     KNTWR_CLONE_LOCO_SELECT,     /* 62A290..62A34D: exact latches/branch; host-timed original staging and 7F7140 reset */
     KNTWR_CLONE_LOCO_CLASS_WRAP, /* 5B2CA0..5B2E48: 132BA04:+10, full wrapper calling LOCO_SELECT */
-    KNTWR_CLONE_AI_CONTROLLER,   /* 7C8BD0..7C8C8C + 9-entry switch table: AI controller job body; only its two 7492F0 calls are retargeted (AI_CENSUS) */
-    KNTWR_CLONE_BRAIN_W, KNTWR_CLONE_BRAIN_W_602EB0, KNTWR_CLONE_BRAIN_W_5FCEB0,
-    KNTWR_CLONE_BRAIN_W_TRIGGER, KNTWR_CLONE_BRAIN_W_MOVEORDER, KNTWR_CLONE_BRAIN_W_DRIVER,
-    KNTWR_CLONE_BRAIN_W_WATCHER, KNTWR_CLONE_BRAIN_W_FINALIZE, KNTWR_CLONE_BRAIN_W_FIRE,
-    KNTWR_CLONE_BRAIN_W_REFERENCE, KNTWR_CLONE_BRAIN_W_BEGIN, KNTWR_CLONE_BRAIN_W_STEP,
-    KNTWR_CLONE_BRAIN_W_REQUEST, KNTWR_CLONE_BRAIN_W_CANDIDATES,
-    KNTWR_CLONE_BRAIN_W_CANDIDATE_BODY, KNTWR_CLONE_BRAIN_W_GATHER,
-    KNTWR_CLONE_BRAIN_W_TARGET, KNTWR_CLONE_BRAIN_W_WRAPPER_SERVICE,
-    KNTWR_CLONE_BRAIN_W_FINISH, KNTWR_CLONE_BRAIN_W_RECYCLE,
-    KNTWR_CLONE_BRAIN_W_BACKLINK, KNTWR_CLONE_BRAIN_W_BACKUNLINK,
-    KNTWR_CLONE_BRAIN_W_TIMER, KNTWR_CLONE_BRAIN_W_ANIMATION,
-    KNTWR_CLONE_BRAIN_W_SLOT, KNTWR_CLONE_BRAIN_W_RESET_REQUEST,
-    KNTWR_CLONE_BRAIN_W_PARKED, KNTWR_CLONE_BRAIN_W_ORDER, KNTWR_CLONE_BRAIN_W_NODE_ORDER,
-    KNTWR_CLONE_BRAIN_W_ARRIVAL, KNTWR_CLONE_BRAIN_W_UNLINK,
-    /* Per participant p (0..8) four contiguous clones, in this order: 7FD070 (entry), 81C080, 81C050, 67A790. */
-    KNTWR_CLONE_NODE_PROJ_7FD070_0, KNTWR_CLONE_NODE_PROJ_81C080_0, KNTWR_CLONE_NODE_PROJ_81C050_0, KNTWR_CLONE_NODE_PROJ_67A790_0,
-    KNTWR_CLONE_NODE_PROJ_7FD070_1, KNTWR_CLONE_NODE_PROJ_81C080_1, KNTWR_CLONE_NODE_PROJ_81C050_1, KNTWR_CLONE_NODE_PROJ_67A790_1,
-    KNTWR_CLONE_NODE_PROJ_7FD070_2, KNTWR_CLONE_NODE_PROJ_81C080_2, KNTWR_CLONE_NODE_PROJ_81C050_2, KNTWR_CLONE_NODE_PROJ_67A790_2,
-    KNTWR_CLONE_NODE_PROJ_7FD070_3, KNTWR_CLONE_NODE_PROJ_81C080_3, KNTWR_CLONE_NODE_PROJ_81C050_3, KNTWR_CLONE_NODE_PROJ_67A790_3,
-    KNTWR_CLONE_NODE_PROJ_7FD070_4, KNTWR_CLONE_NODE_PROJ_81C080_4, KNTWR_CLONE_NODE_PROJ_81C050_4, KNTWR_CLONE_NODE_PROJ_67A790_4,
-    KNTWR_CLONE_NODE_PROJ_7FD070_5, KNTWR_CLONE_NODE_PROJ_81C080_5, KNTWR_CLONE_NODE_PROJ_81C050_5, KNTWR_CLONE_NODE_PROJ_67A790_5,
-    KNTWR_CLONE_NODE_PROJ_7FD070_6, KNTWR_CLONE_NODE_PROJ_81C080_6, KNTWR_CLONE_NODE_PROJ_81C050_6, KNTWR_CLONE_NODE_PROJ_67A790_6,
-    KNTWR_CLONE_NODE_PROJ_7FD070_7, KNTWR_CLONE_NODE_PROJ_81C080_7, KNTWR_CLONE_NODE_PROJ_81C050_7, KNTWR_CLONE_NODE_PROJ_67A790_7,
-    KNTWR_CLONE_NODE_PROJ_7FD070_8, KNTWR_CLONE_NODE_PROJ_81C080_8, KNTWR_CLONE_NODE_PROJ_81C050_8, KNTWR_CLONE_NODE_PROJ_67A790_8,
-    /* Appended forwarding routes preserve every existing clone ID, including the projection family. */
-    KNTWR_CLONE_BRAIN_W_COMMON_STEP, /* 670EB0..670F37: common node begin/step and tail to 66EE30 */
-    KNTWR_CLONE_BRAIN_W_HOLDER_STEP, /* 66C160..66C196: holder node begin/step */
-    /* Hot movement-node class 1348B44; source spans include every terminal RET. */
-    KNTWR_CLONE_BRAIN_W_HOT_BEGIN, KNTWR_CLONE_BRAIN_W_HOT_STEP,
-    KNTWR_CLONE_BRAIN_W_HOT_CTOR, KNTWR_CLONE_BRAIN_W_HOT_DTOR,
-    KNTWR_CLONE_BRAIN_W_HOT_INSTALL, /* 650DC0..650E03: holder replacement reaches hot ctor/dtor */
-    KNTWR_CLONE_BRAIN_W_IDLE_CTOR, KNTWR_CLONE_BRAIN_W_IDLE_BEGIN, KNTWR_CLONE_BRAIN_W_IDLE_STEP,
-    KNTWR_CLONE_BRAIN_W_IDLE_DTOR, KNTWR_CLONE_BRAIN_W_IDLE_INSTALL,
-    KNTWR_CLONE_BRAIN_W_WAIT_CTOR, KNTWR_CLONE_BRAIN_W_WAIT_BEGIN, KNTWR_CLONE_BRAIN_W_WAIT_STEP,
-    KNTWR_CLONE_BRAIN_W_WAIT_DTOR, KNTWR_CLONE_BRAIN_W_WAIT_INSTALL, KNTWR_CLONE_BRAIN_W_STOP,
-    KNTWR_CLONE_BRAIN_ACTION_BEGIN, KNTWR_CLONE_BRAIN_ACTION_STEP,
-    KNTWR_CLONE_BRAIN_ACTION_RELATED_STEP, KNTWR_CLONE_BRAIN_ACTION_RELATED_BEGIN, KNTWR_CLONE_BRAIN_ACTION_EMPTY,
-    /* KNTWR_AI_ASYNC2 worker-private walk family (appended; only the dedicated AI worker enters it, through the
-       0x133E2DC slot of 702BB0). Warm entries: each static-init guard branch is NOPped and the private images are
-       explicitly host-constructed; scratch operands are rebased to the AI2_*_IMAGE bindings; no site thunks. */
-    KNTWR_CLONE_AI2_STATE_UPDATE,    /* 702BB0 -> AI2_POSITION_UPDATE */
-    KNTWR_CLONE_AI2_POSITION_UPDATE, /* 7A6960: 7C7DC0 -> AI2_SHAPE_SEARCH, 7FCA40 -> AI2_7FCA40 */
-    KNTWR_CLONE_AI2_SHAPE_SEARCH,    /* 7C7DC0: both 7F1D40 calls -> AI2_WALK */
-    KNTWR_CLONE_AI2_WALK,            /* 7F1D40: 15AFDA8 vector private, 804DD0 -> AI2_GATHER, root load via AI2_ROOT_INTEREST */
-    KNTWR_CLONE_AI2_GATHER,          /* 804DD0: 15BBF4C vector private */
-    KNTWR_CLONE_AI2_7FCA40,          /* -> AI2_7FCA90 */
-    KNTWR_CLONE_AI2_7FCA90,          /* 15AFCA8 search object private; both 808040 calls -> AI2_808040 */
-    KNTWR_CLONE_AI2_808040,          /* 15AFBA8 search object private; 7F1D40/81C050/7F6F20 -> AI2 clones */
-    KNTWR_CLONE_AI2_7F6F20,          /* -> AI2_7F1CC0 */
-    KNTWR_CLONE_AI2_7F1CC0,          /* -> AI2_81C080 */
-    KNTWR_CLONE_AI2_81C080,          /* -> AI2_81C050 */
-    KNTWR_CLONE_AI2_81C050,          /* -> AI2_67A790 */
-    KNTWR_CLONE_AI2_67A790,          /* 14D0A6C lookup vector private (projection warm entry) */
-    /* Watcher-node begins (appended BRAIN_W members): 7FF9E0 -> 80A190 -> X.vt+188 (HOT_INSTALL) and
-       7FF5C0 -> 809D80 -> X.vt+134 (WAIT_INSTALL); the dispatchers' indirect tails reach the service gate. */
-    KNTWR_CLONE_BRAIN_W_NODE_BEGIN_7FF9E0, KNTWR_CLONE_BRAIN_W_NODE_DISPATCH_80A190,
-    KNTWR_CLONE_BRAIN_W_NODE_BEGIN_7FF5C0, KNTWR_CLONE_BRAIN_W_NODE_DISPATCH_809D80,
-    /* KNTWR_AI_ASYNC2 observer route (appended): vtable 13376FC slot 16 (6A95A0) is routed by thread to AI2_6A95A0. Every member
-       rebases its absolute scratch into the AI2_*_IMAGE bindings and counts its entries in AI2_ROUTE_COUNTS. */
-    KNTWR_CLONE_AI2_6A95A0,          /* 6C71D0/7FCA40 -> AI2 clones */
-    KNTWR_CLONE_AI2_6C71D0,          /* 150B5F8 search object private; 6CC730/7F6ED0/7FCA40 -> AI2 clones */
-    KNTWR_CLONE_AI2_6CC730,          /* -> AI2_808550 */
-    KNTWR_CLONE_AI2_808550,          /* -> AI2_808040 */
-    KNTWR_CLONE_AI2_7F6ED0,          /* both 7F1CC0 calls -> AI2_7F1CC0 */
-    KNTWR_CLONE_AI2_7F1CF0,          /* AI2_7F6F20's slow path; 7F1CC0 -> AI2_7F1CC0 */
-    KNTWR_CLONE_AI2_809110,          /* gather node traversal (no absolutes); recursion stays private */
-    KNTWR_CLONE_AI2_80DCF0,          /* AI2_WALK polygon predicate (no absolutes) */
-    KNTWR_CLONE_ARMY_UNIT,           /* 0x581F30..0x5821A7 (B0 shadow only): FSM update call 58202E -> ARMY_FSM_UPDATE */
-    /* --brain-s0 timing family (appended). Instruction-identical to the originals except the S0_* gate call sites listed
-       with the bindings; every other call/jump stays the original. Entered only by the S0 occurrence runner. */
-    KNTWR_CLONE_BRAIN_S0,             /* 66CE00..66D6BC + rebased two-entry switch table */
-    KNTWR_CLONE_BRAIN_S0_602EB0,      /* 602EB0 wrapper: 6F50F0 -> BRAIN_S0 */
-    KNTWR_CLONE_BRAIN_S0_5FCEB0,      /* 5FCEB0 wrapper: 6F50F0 -> BRAIN_S0; tail jmp 5B9720 original */
-    KNTWR_CLONE_BRAIN_S0_MOVEORDER,   /* 658C50 driver: node begin/step and finalizer virtuals gated */
-    KNTWR_CLONE_BRAIN_S0_FINALIZE,    /* 6543D0 + four rebased tables: 6631A0, 649520, 819770 gated */
-    KNTWR_CLONE_BRAIN_S0_PATH,        /* 819770..81A0B5: 10FC370 gated */
-    KNTWR_CLONE_BRAIN_S0_POSTURE,     /* 10FC370..10FC3A6: 10FBBD0 -> BRAIN_S0_POSTURE_STEP */
-    KNTWR_CLONE_BRAIN_S0_POSTURE_STEP,/* 10FBBD0..10FBC0F: next-state virtual 10FBBDA gated */
-    KNTWR_CLONE_BRAIN_S0_TIMER,       /* 602E00..602EA7: providers 602E3D/602E68 gated */
-    KNTWR_CLONE_BRAIN_S0_HOT_BEGIN, KNTWR_CLONE_BRAIN_S0_HOT_STEP, KNTWR_CLONE_BRAIN_S0_IDLE_STEP,
-    KNTWR_CLONE_BRAIN_S0_ACTION_BEGIN, KNTWR_CLONE_BRAIN_S0_ACTION_STEP,
-    KNTWR_CLONE_BRAIN_S0_RELATED_BEGIN, KNTWR_CLONE_BRAIN_S0_RELATED_STEP, /* node classes: order/stance/lookups gated */
-    /* --ai-ctrl-* family (appended): rebuild 7492F0 (its four 749090 calls -> ASSIGN), assignment loop 749090 (batch hooks, scorer
-       gate) and the node scorer 7B1270 (histogram/identity/distance gates). Entered through the AI_CONTROLLER clone's rebuild gate. */
+    KNTWR_CLONE_AI_CONTROLLER,   /* 7C8BD0..7C8C8C + 9-entry switch table: both 7492F0 calls enter AI_CTRL_REBUILD */
+    KNTWR_CLONE_ARMY_UNIT,       /* 581F30..5821A7: 581FFB enters ARMY_PREP for the bounds route */
+    /* Rebuild 7492F0 (four 749090 calls -> ASSIGN), assignment loop 749090 (batch hooks, scorer gate)
+       and node scorer 7B1270 (histogram/identity/distance gates). */
     KNTWR_CLONE_AI_CTRL_REBUILD, KNTWR_CLONE_AI_CTRL_ASSIGN, KNTWR_CLONE_AI_CTRL_SCORER,
-    /* Per-unit brain slices (appended): the 66CE00 core whose 66D43B fatigue call runs KNTWR_BIND_U_FATIGUE and whose driver
-       call runs the unit driver family; entered by kntwr_unit_policy::RunOccurrence for occurrences with a live unit mask. */
-    KNTWR_CLONE_BRAIN_U,          /* 66CE00..66D6BC + rebased two-entry switch table */
-    /* Per-unit posture / engage clones (generator unit_policy_configs). BRAIN_U_DRIVER: 658C50 with the inline engage/fire
-       latch gates and node begin/step dispatch, finalizer virtual -> BRAIN_U_FINALIZE; BRAIN_U_FINALIZE: 6543D0 + four rebased
-       tables, 649520 -> U_UNIT_MODIFIER, 819770 -> BRAIN_U_PATH; BRAIN_U_PATH: 819770..81A0B5 with 10FC370 -> U_POSTURE;
-       BRAIN_US_DRIVER: the driver gates with the --brain-s0 node/finalize gates; node classes with 64F8F0/57E1F0 served by
-       the unit's frozen lookups. */
-    KNTWR_CLONE_BRAIN_U_DRIVER, KNTWR_CLONE_BRAIN_U_FINALIZE, KNTWR_CLONE_BRAIN_U_PATH, KNTWR_CLONE_BRAIN_US_DRIVER,
-    KNTWR_CLONE_BRAIN_U_HOT_BEGIN, KNTWR_CLONE_BRAIN_U_HOT_STEP, KNTWR_CLONE_BRAIN_U_IDLE_STEP,
-    KNTWR_CLONE_BRAIN_U_ACTION_BEGIN, KNTWR_CLONE_BRAIN_U_ACTION_STEP,
-    KNTWR_CLONE_BRAIN_U_RELATED_BEGIN, KNTWR_CLONE_BRAIN_U_RELATED_STEP,
-    /* --ai-prepass-census / --ai-presize (appended): AI_THINK = 7D7BF0..7D7C2C node think, child call routed to PP_CHILD_THINK;
-       PRESIZE_56A610 (-> PRESIZE_551FE0 at 56A66D) -> PRESIZE_559090 (at 55208A) with the two PP inserts. */
-    KNTWR_CLONE_AI_THINK, KNTWR_CLONE_PRESIZE_56A610, KNTWR_CLONE_PRESIZE_551FE0, KNTWR_CLONE_PRESIZE_559090,
-    /* --ai-poly* (appended): pure-retarget copies of the observer LOS route on the ORIGINAL scratch: slot 0x13376FC+0x40 -> PS_6A95A0 ->
-       {PS_6C71D0 | PS_7FCA40} ... -> PS_808040 -> (PS_WALK_CALL) -> 7F1D40; PS_WALK is the bare 7F1D40 copy whose 80DCF0 call is PS_POLY. */
+    /* Observer LOS route on original scratch: slot 0x13376FC+0x40 -> PS_6A95A0 -> {PS_6C71D0 | PS_7FCA40}
+       ... -> PS_808040 -> PS_WALK, the 7F1D40 copy whose 80DCF0 call enters PS_POLY. */
     KNTWR_CLONE_PS_6A95A0, KNTWR_CLONE_PS_6C71D0, KNTWR_CLONE_PS_6CC730, KNTWR_CLONE_PS_808550, KNTWR_CLONE_PS_7FCA40,
     KNTWR_CLONE_PS_7FCA90, KNTWR_CLONE_PS_808040, KNTWR_CLONE_PS_WALK,
     /* --ai-record-test* (appended): the ALTERNATE placement delegate 0x13376AC, slot 16 (0x13376EC) = 0x6A99E0 -> 0x6A94B0 (per-record ladder loop)
@@ -374,16 +179,9 @@ enum kntwr_clone_id {
     /* --mounted-officer (appended): the unit constructor 0x51B7D0..0x51CA1C with the mount gate inserted before its mount-loop test 0x51C22E (KNTWR_BIND_MO_GATE) and its
        six-entry equipment-kind switch table rebased behind the body. Entered only through the redirected call 0x531340 while --mounted-officer is installed. */
     KNTWR_CLONE_UNIT_CTOR,
-    /* --army-storm-census formation residual (appended): private copy of the infantry formation update 0x580A30..0x580C0E (ECX = formation, plain ret, void) whose nine timed calls are the
-       KNTWR_BIND_FORM_* gates. Entered only by the census's port of 0x585D50's two vtable loops (native_formation_residual.cpp). */
-    KNTWR_CLONE_FORM_UPDATE,
     /* --army-solver-* alternate R1/R2 route (appended): 51A530@51A8FD / 581AE0@581B81 -> 584E10@585269 ->
        57AC10@57AC3B -> SOLVER_CACHE_ASSIGN. All other calls and cache/vector lifetime operations remain original. */
     KNTWR_CLONE_SOLVER_584E10, KNTWR_CLONE_SOLVER_57AC10,
-    /* --army-storm-census command split route (appended): private copies of the formation command callback 0x581CA0 (class 1325428 slot +4; ECX = command, EDX = vtable, plain ret), its FSM
-       wrapper 0x10FC370 (ECX = command + 0x18, AL result) and step 0x10FBBD0 (ECX = wrapper, AL result; the state-enter virtual call is KNTWR_BIND_CMD_ENTER), the state-enter thunk 0x4F84C0 (one
-       stack argument, ret 4) and 0x5736B0 (ECX = command; 57B000 / 55F160 are KNTWR_BIND_CMD_ASSIGN / CMD_PERMAN). Entered only by the census queue port's routed dispatch. */
-    KNTWR_CLONE_CMD_581CA0, KNTWR_CLONE_CMD_10FC370, KNTWR_CLONE_CMD_10FBBD0, KNTWR_CLONE_CMD_4F84C0, KNTWR_CLONE_CMD_5736B0,
     KNTWR_CLONE_AVOID_506C00, KNTWR_CLONE_AVOID_51F150, KNTWR_CLONE_AVOID_593BD0,
     KNTWR_CLONE_AVOID_5472C0, KNTWR_CLONE_AVOID_5B9140, KNTWR_CLONE_AVOID_5B9200,
     KNTWR_CLONE_AVOID_5A8A60, KNTWR_CLONE_AVOID_5A8E60, KNTWR_CLONE_AVOID_5ACE90,
@@ -464,10 +262,6 @@ enum kntwr_clone_id {
 #define KNTWR_BAL_ITEM_TAIL_OFFSET 0x456u
 /* Sum of the four one-owner LOCO emitted body sizes, excluding arena alignment; generator asserted. */
 #define KNTWR_LOCO_CLONE_BYTES 0x1109u
-/* Reference-node projection: participants (caller + eight workers) and the sum of ONE participant's four emitted clone
-   bodies, excluding arena alignment; generator asserted. */
-#define KNTWR_NODE_PROJ_PARTICIPANTS 9u
-#define KNTWR_NODE_PROJ_CLONE_BYTES 0x744u
 /* --army-solver-*: offset inside CLONE_SOLVER_18F0A00 of the return address of its 5373F0 call (original 0x18F0A96); the clone has no
    insertions, so it is the source offset. KNTWR_BIND_SOLVER_SHIM compares the SOLVER_5373F0 clone's frame with clone base + this. The
    generator asserts the value against the planned layout and the trampoline constant. */
@@ -547,13 +341,6 @@ uint32_t kntwr_build_clones(uint32_t image_base, const uint32_t bindings[KNTWR_B
    never reads or modifies executable image text. The unpublished set may be
    released once dispatch has joined (no external code pointer is published). */
 uint32_t kntwr_build_loco_participant(uint32_t wrap, uint32_t move, uint32_t class_wrap, uint32_t select,
-    const uint32_t bindings[KNTWR_BIND_COUNT], kntwr_clone_set* out);
-/* Duplicate the validated primary BRAIN_W closure (BRAIN_W..BRAIN_W_UNLINK, BRAIN_W_COMMON_STEP..BRAIN_ACTION_EMPTY,
-   BRAIN_W_NODE_BEGIN_7FF9E0..BRAIN_W_NODE_DISPATCH_809D80)
-   once, rewriting every fixup: bindings from the supplied table (worker service/observe gates), family-internal clone
-   targets to the duplicate, other clones to the primary, image targets from metadata. Only member entries are set in
-   *out. Never touches image text or the primary arena; the caller releases out->allocation after its last dispatch. */
-uint32_t kntwr_build_brain_worker_family(const kntwr_clone_set* primary, uint32_t image_base,
     const uint32_t bindings[KNTWR_BIND_COUNT], kntwr_clone_set* out);
 /* Owner-only widened neighborhood bodies. The four list writers replace
    6C9D50, 701260, 6C9E40 and 701310. Optional planner gates wrap the

@@ -1,8 +1,11 @@
 #include "native_frame_phases.h"
+#include "native_impostor_draw.h"
 #include "../core/kntwr_entry_patch.h"
 #include <windows.h>
+#include <bcrypt.h>
 #include <evntprov.h>
 #include <intrin.h>
+#include <initializer_list>
 #include <limits.h>
 #include <stddef.h>
 #include <string.h>
@@ -17,6 +20,7 @@ const EVENT_DESCRIPTOR BatchSummary = {2,1,0,4,0,0,1};
 const EVENT_DESCRIPTOR UploadSummary = {3,1,0,4,0,0,1};
 const EVENT_DESCRIPTOR ReuseSummary = {4,1,0,4,0,0,1};
 const EVENT_DESCRIPTOR WriterSummary = {5,1,0,4,0,0,1};
+const EVENT_DESCRIPTOR ConstantSummary = {6,1,0,4,0,0,1};
 struct Record {
     U version, phase, tid, sequence;
     LARGE_INTEGER begin, end;
@@ -30,11 +34,11 @@ volatile LONG admission = Closed;
 Observer observe;
 #endif
 
-bool Enabled() {
+bool Enabled(const EVENT_DESCRIPTOR& descriptor = Completion) {
 #ifdef KNTWR_FRAME_PHASE_ORACLE
     if (observe) return true;
 #endif
-    return EventEnabled(provider, &Completion) != FALSE;
+    return EventEnabled(provider, &descriptor) != FALSE;
 }
 template<class T> void Emit(const EVENT_DESCRIPTOR& descriptor, T& r) {
     r.sequence = ++sequence; // Only the selected thread emits; nested calls complete first.
@@ -107,8 +111,8 @@ struct Witness {
 Witness* witness;
 constexpr U Validation = 4, Outside = 8;
 
-// ID4 is passive. Production shares the native lifetime checks but never
-// samples, allocates diagnostic storage or emits rows.
+// ID4 is passive. Production shares its lifetime checks, not its sampling
+// storage or events. ID6 below is an independent opt-in CPU-shadow census.
 struct ReuseRecord {
     U version, tid, sequence, flags;
     LARGE_INTEGER begin, end;
@@ -140,6 +144,60 @@ static_assert(sizeof(WriterRecord) == 128 && offsetof(WriterRecord,key) == 44 &&
               offsetof(WriterRecord,totals) == 64 && offsetof(WriterCounts,bytes) == 48);
 constexpr U WriterLimit = 64, Unresolved = 1, OverflowKey = 2, BadInterval = 4, Mixed = 8;
 constexpr U Sample = 1, Period = 16, Scratch = 16*1024*1024;
+
+// ID6 is independent of the production reuse decision. Only the admitted
+// outer main-thread Renderer owns the row. Never retain a constant value.
+struct ConstantBin {
+    U observedCalls, observedVectors, comparedCalls, comparedVectors, wholeEqualCalls, wholeEqualVectors;
+};
+struct ConstantRecord {
+    U version, tid, sequence, flags;
+    LARGE_INTEGER begin, end;
+    U ordinal, period, seed, observedCalls, observedVectors, zeroCalls;
+    U foreignTid, foreignDevice, otherRoute, recording, invalid, fault, unlockedCalls;
+    U eligibleCalls, eligibleVectors, randomSkipCalls, randomSkipVectors, budgetSkipCalls, budgetSkipVectors;
+    U comparedCalls, comparedVectors, wholeEqualCalls, wholeEqualVectors;
+    U equalPrefix, equalSuffix, equalInterior, changedVectors, changedRuns, oneRunCalls;
+    U minStart, maxEnd, maxCount;
+    ConstantBin bins[8];
+};
+static_assert(sizeof(ConstantRecord) == 352 && offsetof(ConstantRecord,ordinal) == 32 &&
+              offsetof(ConstantRecord,bins) == 160);
+constexpr U VectorBudget = 262144;
+ConstantRecord constants;
+U d3d9, constantNext, constantDevice, randomState, constantEpoch;
+volatile LONG constantWindow; // high word: nonzero interval tag; low word: foreign arrivals
+
+void OpenConstants(U ordinal) {
+    if (!Enabled(ConstantSummary)) return;
+    auto& r = constants;
+    r = {};
+    r.version = 1;
+    r.tid = mainThread;
+    r.ordinal = ordinal;
+    r.period = Period;
+    r.minStart = Unknown;
+    QueryPerformanceCounter(&r.begin);
+    if (ordinal % Period) return;
+    r.flags = Sample;
+    r.seed = randomState = ordinal*0x9e3779b9u;
+    constantDevice = 0;
+    constantEpoch = constantEpoch%0xffff + 1;
+    InterlockedExchange(&constantWindow,LONG(constantEpoch<<16));
+}
+void CloseConstants() {
+    auto& r = constants;
+    if (!r.begin.QuadPart) return;
+    if (r.flags & Sample) {
+        r.foreignTid = U(InterlockedExchange(&constantWindow,0)) & 0xffff;
+        if (r.foreignTid) r.flags |= Ambiguous;
+        if (r.foreignTid == 0xffff) r.flags |= Capacity;
+    }
+    QueryPerformanceCounter(&r.end);
+    if (failedFlags & (Unfinished|Ambiguous)) r.flags |= Unfinished;
+    Emit(ConstantSummary,r);
+    r.begin.QuadPart = 0;
+}
 enum Rejection : U { Overlap=1, Discard=2, Lifetime=4, Binding=8, Writer=16, Failure=32, Full=64, ScopeLoss=128 };
 struct Identity {
     U mesh, group, source, count, capacity, length, maxQuads, descriptor, vb, ib, stream, ring;
@@ -163,7 +221,7 @@ struct Fill {
     Reference* ref;
     Identity key;
     Span span;
-    U rejected;
+    U rejected, completed, pending;
     bool repeat, intervened, exact, different, copied, uploaded, bound, indexed, drew;
 };
 struct Auxiliary {
@@ -241,6 +299,7 @@ void OpenReuse() {
     t.row.tid = mainThread;
     t.row.period = Period;
     t.row.ordinal = ++t.ordinal;
+    if (provider && Production()) OpenConstants(t.ordinal);
     if (samples) {
         t.row.scratchCapacity = Scratch;
         if (!(t.ordinal % Period)) t.row.flags = Sample;
@@ -339,7 +398,10 @@ void Complete(Record& r, bool abnormal) {
         if (!Production() && current && current->counter) current->nestedTicks += r.end.QuadPart-r.begin.QuadPart;
     }
     if (Production()) {
-        if (r.phase == Renderer && !current) FinishReuse(r,false);
+        if (r.phase == Renderer && !current) {
+            if (provider) CloseConstants();
+            FinishReuse(r,false);
+        }
         return;
     }
     if (!Enabled()) {
@@ -374,6 +436,141 @@ bool Range(U address, U bytes) {
     return address >= 0x10000 && !(address & 3) && bytes <= UINT32_MAX - address;
 }
 U At(U va) { return image+va-Base; }
+
+void ConstantRefusal(U& count) {
+    if (count == Unknown) constants.flags |= Capacity;
+    else ++count;
+}
+// Only normal +66860 BODY traffic. A private table can dispatch straight
+// here, so this is neither a count of public calls nor proof of FX origin.
+// Invalid ranges and recording dispatches bypassing this gate are unseen.
+void __cdecl ObserveConstants(const U* s) {
+    if (GetCurrentThreadId() != mainThread) {
+        // Do not touch the main-thread record or the production foreign epoch.
+        // A suspended arrival cannot increment a later open window.
+        LONG tag = LONG(s[9]);
+        while ((U(tag)&0xffff) != 0xffff) {
+            const LONG seen = InterlockedCompareExchange(&constantWindow,LONG(U(tag)+1),tag);
+            if (seen == tag || (U(seen^tag)>>16)) break;
+            tag = seen;
+        }
+        return;
+    }
+    if ((U(constantWindow)^s[9])>>16) return;
+    auto& r = constants;
+    if (r.flags & Capacity) return;
+    __try {
+        const auto* frame = reinterpret_cast<const U*>(s[2]); // saved EBP
+        const U device = s[6], start = s[4]; // ECX and EBX
+        if (frame[2] != device || frame[3] != start) {
+            ConstantRefusal(r.otherRoute);
+            return;
+        }
+        // +8C6B1 saves the original table, copies 175 entries into the
+        // device itself and switches its vptr. The +2034 template has a
+        // different backend slot 158; it is not covered by the HAL proof.
+        const U table = device+0x2f5c;
+        if ((constantDevice && device != constantDevice) || !Range(device,0x3218) ||
+            Word(device) != table || Word(device+0x2f58) != d3d9+0x1008 ||
+            Word(table+95*4) != d3d9+0x11c460 || Word(table+139*4) != d3d9+0x66860 ||
+            Word(table+158*4) != d3d9+0x76280) {
+            ConstantRefusal(r.foreignDevice);
+            r.flags |= Ambiguous;
+            return;
+        }
+        // Recording and error transitions restore the first 119 slots.
+        // Neither condition can be inferred from the direct body alone.
+        if (Word(device+0x30)&2) {
+            ConstantRefusal(r.otherRoute);
+            r.flags |= Ambiguous;
+            return;
+        }
+        if (Word(device+0x2bcc)&4) { ConstantRefusal(r.recording); return; }
+        const bool wrapped = (Word(device+0x48)&4) != 0; // effective mode, not public creation flags
+        const bool unlocked = !Word(device+0x1c); // conditional lock helper, not a concurrency proof
+        if (wrapped == unlocked || Word(table+94*4) != d3d9+(wrapped ? 0x11fcf0 : 0x66860) ||
+            (frame[1] == d3d9+0x11fdf2) != wrapped) {
+            ConstantRefusal(r.otherRoute);
+            return;
+        }
+        const U n = frame[5], source = frame[4];
+        if (start > 0xfffffff || n > 0xfffffff-start || start+n > Word(device+0x2ed0)) {
+            ++r.invalid;
+            r.flags |= Capacity;
+            return;
+        }
+        const U shadow = n ? Word(device+0x2ef4) : 0;
+        if (n && (source < 0x10000 || n*16 > Unknown-source || shadow < 0x10000 ||
+                  (start+n)*16 > Unknown-shadow)) {
+            ++r.invalid;
+            r.flags |= Capacity;
+            return;
+        }
+        constantDevice = device;
+        if (r.observedCalls == Unknown || n > Unknown-r.observedVectors) {
+            r.flags |= Capacity;
+            return;
+        }
+        if (!n) {
+            ++r.observedCalls;
+            ++r.zeroCalls;
+            r.unlockedCalls += unlocked;
+            return;
+        }
+        // All positive counters and bins are bounded by the checked observed
+        // totals. Commit nothing until a selected comparison succeeds.
+        unsigned long bin = 0;
+        if (_BitScanReverse(&bin,n-1)) bin = bin >= 6 ? 7 : bin+1;
+        else bin = 0;
+        auto& b = r.bins[bin];
+        randomState ^= randomState<<13;
+        randomState ^= randomState>>17;
+        randomState ^= randomState<<5;
+        if (randomState&3) {
+            ++r.randomSkipCalls;
+            r.randomSkipVectors += n;
+        } else if (n > VectorBudget-r.comparedVectors) {
+            ++r.budgetSkipCalls;
+            r.budgetSkipVectors += n;
+        } else {
+            U first = n, end = 0, changed = 0, runs = 0;
+            for (U i=0; i<n; ++i) {
+                const U a = source+i*16, b0 = shadow+(start+i)*16;
+                if (Word(a) == Word(b0) && Word(a+4) == Word(b0+4) &&
+                    Word(a+8) == Word(b0+8) && Word(a+12) == Word(b0+12)) continue;
+                if (!changed) first = i;
+                if (!changed || i != end) ++runs;
+                end = i+1;
+                ++changed;
+            }
+            ++r.comparedCalls; ++b.comparedCalls;
+            r.comparedVectors += n; b.comparedVectors += n;
+            if (!changed) {
+                ++r.wholeEqualCalls; ++b.wholeEqualCalls;
+                r.wholeEqualVectors += n; b.wholeEqualVectors += n;
+            } else {
+                r.equalPrefix += first;
+                r.equalSuffix += n-end;
+                r.equalInterior += end-first-changed;
+                r.changedVectors += changed;
+                r.changedRuns += runs;
+                r.oneRunCalls += runs == 1;
+            }
+        }
+        ++r.observedCalls; ++b.observedCalls;
+        r.observedVectors += n; b.observedVectors += n;
+        r.unlockedCalls += unlocked;
+        ++r.eligibleCalls;
+        r.eligibleVectors += n;
+        if (start < r.minStart) r.minStart = start;
+        if (start+n > r.maxEnd) r.maxEnd = start+n;
+        if (n > r.maxCount) r.maxCount = n;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        ++r.fault;
+        r.flags |= Capacity;
+    }
+}
 void Reject(U reasons) {
     auto& r = reuse->row;
     if (reasons & Overlap) ++r.overlap;
@@ -445,8 +642,8 @@ bool Bound(const Identity& k, const Span& p) {
 }
 // 115C06D requests D3DFMT_INDEX16. 12031A0 truncates each quad's
 // base to SI, not the vertex count: 11B0945 and 116346F retain 4*q.
-// Keep that wrap exactly as stock. Validate the whole materialized stream
-// and the original IB window, never infer a maximum q from an index value.
+// The draw guard rebases each cycle without changing the original IB.
+// Validate the whole materialized stream and the original IB window.
 bool IndexBinding(const Identity& k, IndexSpan& prior, bool first) {
     if (!Range(k.ib,16)) return false;
     const U wrapper = Word(k.ib);
@@ -978,8 +1175,10 @@ void ObserveReuse(const U* s) {
         const U op = s[10];
         if (LONG(s[7]) < 0 && (op == LockEnd || op == UnlockEnd || op == BindEnd || op == IndexResult || op == DrawEnd)) {
             if (Production() && (f.scope || a.ring)) ++nativeFailures;
-            if (s[7] == 0x88760868 || s[7] == 0x88760869 || s[7] == 0x88760870 || s[7] == 0x88760874)
+            if (s[7] == 0x88760868 || s[7] == 0x88760869 || s[7] == 0x88760870 || s[7] == 0x88760874) {
+                if (constantWindow) constants.flags |= Ambiguous;
                 Damage(0,0,Lifetime | Failure); // D3D9 device lost, not reset, removed or hung.
+            }
         }
         switch (op) {
         case PreFill: case DecideFill:
@@ -1035,15 +1234,32 @@ void ObserveReuse(const U* s) {
             }
             break;
         case DrawBegin:
-            if (f.scope && (!f.indexed || !Bound(k,f.span) || !Source(k) || !Published(k) ||
-                (Production() && f.ref && !IndexBinding(k,f.ref->indices,!f.repeat)) ||
-                sp[7] != At(0x1163485) || sp[1] != 4 || sp[2] || sp[3] || sp[4] != k.count*4 ||
-                sp[5] != Word(k.ib+4) || sp[6] != k.count*2 || Word(k.vb+36) != sp[4])) f.rejected |= Binding;
+            if (f.scope) {
+                if (f.drew) f.completed = 0; // A new material pass needs the entire span again.
+                f.drew = false;
+                if (f.pending || !f.indexed || !Bound(k,f.span) || !Source(k) || !Published(k) ||
+                    (Production() && f.ref && !IndexBinding(k,f.ref->indices,!f.repeat && !f.ref->indices.wrapper)) ||
+                    sp[1] != 4 || sp[3] || Word(k.vb+36) != k.count*4) {
+                    f.rejected |= Binding;
+                    break;
+                }
+                const U first = Word(k.ib+4);
+                const bool whole = sp[7] == At(0x1163485) && !f.completed && k.count <= 16384 &&
+                    !sp[2] && sp[4] == k.count*4 && sp[5] == first && sp[6] == k.count*2;
+                if (whole || kntwr_impostor_draw::Chunk(sp[7],sp[2],sp[4],sp[5],sp[6],k.count,first,f.completed))
+                    f.pending = sp[4]/4;
+                else f.rejected |= Binding;
+            }
             break;
         case DrawEnd:
             if (f.scope) {
                 if (LONG(s[7]) < 0) f.rejected |= Failure;
-                else f.drew = true;
+                else if (!f.pending) f.rejected |= Binding;
+                else {
+                    f.completed += f.pending;
+                    f.drew = f.completed == k.count;
+                }
+                f.pending = 0;
             }
             break;
         case Generate: {
@@ -1078,7 +1294,10 @@ void ObserveReuse(const U* s) {
             for (U i=0; i<t.row.meshes; ++i) if (t.refs[i].key.vb == sp[2]) t.refs[i].rejected |= Lifetime;
             if (f.scope && k.vb == sp[2]) f.rejected |= Lifetime;
             break;
-        case DeviceLife: Damage(0,0,Lifetime); break;
+        case DeviceLife:
+            if (constantWindow) constants.flags |= Ambiguous;
+            Damage(0,0,Lifetime);
+            break;
         }
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -1303,6 +1522,9 @@ void __cdecl ObserveBatch(const U* s) {
 }
 enum : U { LockedOffset = offsetof(Reuse,attempt)+offsetof(Attempt,locked),
            RecognizedOffset = offsetof(Reuse,attempt)+offsetof(Attempt,recognized),
+           RingOffset = offsetof(Reuse,attempt)+offsetof(Attempt,ring),
+           OutputOffset = offsetof(Reuse,attempt)+offsetof(Attempt,output),
+           MapOffset = offsetof(Reuse,attempt)+offsetof(Attempt,map),
            MeshCountOffset = offsetof(Reuse,row)+offsetof(ReuseRecord,meshes) };
 __declspec(naked) void CaptureBatch() {
     // Only arithmetic flags change in the filter. Save those in AH and
@@ -1346,6 +1568,8 @@ __declspec(naked) void CaptureBatch() {
         je capture
         cmp dword ptr [guard+MeshCountOffset], 0
         je done
+        cmp edx, LockEnd
+        je lockReturned
         jmp capture
     drawOrScope:
         cmp edx, DrawEnd
@@ -1411,6 +1635,35 @@ __declspec(naked) void CaptureBatch() {
         popad
         popfd
         ret 4
+    lockReturned:
+        // BeginLock already checked all aliases. Mirror only the successful
+        // unrecognized LockEnd; errors and supported writers stay in C++.
+        cmp dword ptr [esp+4], 0
+        jl capture
+        test esi, esi
+        jz capture
+        cmp esi, dword ptr [guard+RingOffset]
+        jne capture
+        cmp byte ptr [guard+RecognizedOffset], 0
+        jne capture
+        // 1183305 passes &nativeESP[10h]. COM popped all five arguments;
+        // saved EDX/EAX, helper return and marker add another 10h here.
+        lea edx, [esp+20h]
+        cmp edx, dword ptr [guard+OutputOffset]
+        jne capture
+        test edx, 3
+        jnz capture
+        cmp edx, 10000h
+        jb capture
+        cmp edx, 0FFFFFFFBh
+        ja capture
+        mov edx, [esp+20h]
+        test edx, edx
+        jz capture
+        mov byte ptr [guard+LockedOffset], 1
+        mov dword ptr [guard+MapOffset], edx
+        mov dword ptr [guard+OutputOffset], 0
+        jmp done
     }
 }
 U beginNext, endNext;
@@ -1635,6 +1888,44 @@ __declspec(naked) void DrawGate() {
     __asm jmp dword ptr [drawNext]
 }
 #undef PROBE
+
+// The idle path does not change flags. A selected gate saves its interval
+// tag above PUSHFD/PUSHAD, and always replays both displaced instructions.
+__declspec(naked) void ConstantGate() {
+    __asm {
+        push ecx
+        mov ecx, constantWindow
+        jecxz resumeCopy
+        push ecx
+        mov ecx, [esp+4]
+        pushfd
+        pushad
+        mov ebp, esp
+        push dword ptr fs:[34h]
+        and esp, -16
+        sub esp, 512
+        fxsave [esp]
+        cld
+        fninit
+        push 1F80h
+        ldmxcsr [esp]
+        push ebp
+        call ObserveConstants
+        add esp, 8
+        fxrstor [esp]
+        mov eax, [ebp-4]
+        mov fs:[34h], eax
+        mov esp, ebp
+        popad
+        popfd
+        lea esp, [esp+4]
+    resumeCopy:
+        pop ecx
+        mov edx, [ebp+14h]
+        mov eax, ebx
+        jmp dword ptr [constantNext]
+    }
+}
 
 // The saved frame belongs to this invocation, including when a native phase nests another.
 struct Cpu {
@@ -2287,12 +2578,112 @@ CodeSite traceSites[] = {
     {0x121eebe,5,{0xe8,0x1d,0x6f,0xf9,0xff},RootGate,&rootNext},
     {0x123b60a,6,{0xff,0x90,0xa0,1,0,0},ResultGate,&resultNext}
 };
+CodeSite constantSites[] = {
+    {0x66891,5,{0x8b,0x55,0x14,0x8b,0xc3},ConstantGate,&constantNext}
+};
+// The stock executable imports this module at load time. Authenticate the
+// already loaded DLL, never load a substitute or scan for a similar routine.
+bool ConstantImage() {
+    const auto module = GetModuleHandleW(L"d3d9.dll");
+    if (!module || (d3d9 && d3d9 != reinterpret_cast<U>(module))) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || U(dos->e_lfanew) > 4096-sizeof(IMAGE_NT_HEADERS32)) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(reinterpret_cast<U>(module)+dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        nt->FileHeader.TimeDateStamp != 0x0da5be64 || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+        nt->OptionalHeader.SizeOfImage != 0x179000) return false;
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(module,path,MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    HANDLE file = CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size;
+    HANDLE map = GetFileSizeEx(file,&size) && size.QuadPart == 1550976 ?
+        CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr) : nullptr;
+    CloseHandle(file);
+    if (!map) return false;
+    auto* bytes = static_cast<PUCHAR>(MapViewOfFile(map,FILE_MAP_READ,0,0,0));
+    CloseHandle(map);
+    if (!bytes) return false;
+    static const uint8_t expected[] = {
+        0xda,0x33,0x2f,0x72,0x1a,0x59,0xdc,0x73,0xf8,0xfd,0xb3,0x2a,0xcd,0x67,0x55,0xdd,
+        0x0d,0xda,0xe7,0x26,0xf7,0x83,0x42,0xd8,0xd7,0x3c,0x32,0xb1,0x4a,0xbb,0x21,0xe5
+    };
+    uint8_t digest[32];
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    bool matched = false;
+    if (!BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)) {
+        matched = !BCryptHash(alg,nullptr,0,bytes,size.LowPart,digest,sizeof(digest)) &&
+                  !memcmp(digest,expected,sizeof(expected));
+        BCryptCloseAlgorithmProvider(alg,0);
+    }
+    UnmapViewOfFile(bytes);
+    if (!matched) return false;
+    // A thread can have fetched the jump before Stop. Its continuation, like
+    // the pinned runtime gate, must stay valid after the transaction drains.
+    HMODULE pinned;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(module),&pinned) || pinned != module) return false;
+    d3d9 = reinterpret_cast<U>(module);
+    constantNext = d3d9+0x66896;
+    return true;
+}
+bool ConstantPins() {
+    for (U page : {0x1000u,0x48000u,0x56000u,0x66000u,0x7d000u,0x84000u,0x8c000u,
+                   0xe1000u,0x11c000u,0x11f000u,0x123000u,0x124000u})
+        if (!Page(d3d9,d3d9+page,Executable)) return false;
+    const U table = d3d9+0x1008;
+    if (Word(table+94*4) != d3d9+0x11fcf0 || Word(table+95*4) != d3d9+0x11c460 ||
+        Word(table+139*4) != d3d9+0x66860 || Word(table+158*4) != d3d9+0x76280) return false;
+    const auto pin = [](U offset,const auto& bytes) {
+        return !memcmp(reinterpret_cast<const void*>(d3d9+offset),bytes,sizeof(bytes)-1);
+    };
+    // Template assignment, shadow pointer and extent, private table copy,
+    // direct-mode slot promotion, Begin/EndStateBlock and error fallback.
+    if (!pin(0x56c0d,"\xc7\x06") || Word(d3d9+0x56c0f) != table ||
+        !pin(0x8c3b0,"\x89\x8b\xf4\x2e\x00\x00\x85\xc9\x0f\x84\x36\xc6\x00\x00\x8b\x83\xd0\x2e\x00\x00"
+                     "\x33\xff\xc1\xe0\x04\x50\x57\x51\xe8\x75\xfc\xff\xff") ||
+        !pin(0x8c6b1,"\x83\xbb\x58\x2f\x00\x00\x00\x75\x17\x8b\x33\x8d\xbb\x5c\x2f\x00\x00\xb9\xaf\x00"
+                     "\x00\x00\x89\xb3\x58\x2f\x00\x00\x89\x3b\xf3\xa5\x8b\xcb\xe8\xd9\x10\xff\xff") ||
+        !pin(0x7d7b1,"\xf6\x41\x48\x04\x0f\x85\xcc\x00\x00\x00") ||
+        !pin(0x7d7f7,"\x8b\x81\x88\x31\x00\x00\x89\x81\xd4\x30\x00\x00") ||
+        !pin(0x123df2,"\x83\x8e\xcc\x2b\x00\x00\x04\x8d\xbe\x5c\x2f\x00\x00\x8b\xb6\x58\x2f\x00\x00\x6a"
+                      "\x77\x59\xf3\xa5") ||
+        !pin(0x124229,"\x83\xe0\xfb\x89\x83\xcc\x2b\x00\x00\xe8\x62\x8d\x00\x00\x8b\xcb\xe8\x73\x95\xf5\xff") ||
+        !pin(0xe1239,"\x83\x4b\x30\x02\x8d\xbb\x5c\x2f\x00\x00\x8b\x43\x30\x8b\xb3\x58\x2f\x00\x00\x6a"
+                     "\x77\x59\xf3\xa5")) return false;
+    // Verify the live EBP frame helper, bounds and normal/recording split,
+    // internal call, conditional lock, copy loop and getter shadow address.
+    return pin(0x84a21,"\x50\x64\xff\x35\x00\x00\x00\x00\x8d\x44\x24\x0c\x2b\x64\x24\x0c\x53\x56\x57\x89\x28\x8b\xe8\xa1") &&
+        pin(0x489f4,"\x8b\xff\x55\x8b\xec\x83\x7d\x0c\x00\x8b\x45\x08\x57\x8b\xf9\x89\x07\x75\x14\x33"
+                    "\xc0\x89\x47\x04\x8b\x07\x83\x78\x18\x00\x75\x21") &&
+        pin(0x11fcf0,"\x6a\x10\xb8") && Word(d3d9+0x11fcf3) == d3d9+0x8fa7b &&
+        pin(0x11fcf7,"\xe8\x25\x4d\xf6\xff\x8b\x7d\x08\x33\xdb\x8b\xcf\xf7\xd9\x53\x1b\xc9\x8d\x47\x04"
+                     "\x23\xc8\x51\x8d\x4d\xe4\xe8\xde\x8c\xf2\xff\x89\x5d\xfc\xf7\x47\x30\x02\x00\x00"
+                     "\x00\x75\x33\x8b\x4d\x0c\x33\xc0\x03\x4d\x14\x13\xc3\x3b\xc3\x72\x5b\x77\x08\x3b"
+                     "\x8f\xd0\x2e\x00\x00\x76\x51") &&
+        pin(0x11fd8b,"\xff\x75\x14\xc6\x45\xfc\x01\xf6\x87\xcc\x2b\x00\x00\x04\xff\x75\x10\xff\x75\x0c"
+                     "\x74\x3e\x8b\x8f\xb8\x2c\x00\x00\xe8\xe0\xef\x00\x00") &&
+        pin(0x11fddf,"\x8b\x07\x57\x8b\xb0\x2c\x02\x00\x00\x8b\xce\xff\x15") &&
+        Word(d3d9+0x11fdec) == d3d9+0x164790 &&
+        pin(0x11fdf0,"\xff\xd6\x83\x4d\xfc\xff\x8b\xf8\x8b\x75\xe4\x39\x5e\x18\x74\x07\x56\xff\x15") &&
+        pin(0x66860,"\x6a\x14\xb8") && Word(d3d9+0x66863) == d3d9+0x8decf &&
+        pin(0x66867,"\xe8\xb5\xe1\x01\x00\x8b\x5d\x0c\x33\xc0\x8b\x4d\x08\x8b\xd3\x03\x55\x14\x13\xc0"
+                    "\x85\xc0\x72\x12\x0f\x87\xb4\x7e\x03\x00\x3b\x91\xd0\x2e\x00\x00\x0f\x87\xa8\x7e"
+                    "\x03\x00\x8b\x55\x14\x8b\xc3\x8b\x7d\x10\x8b\xf2\xc1\xe0\x04\x03\x81\xf4\x2e\x00"
+                    "\x00\x81\xe6\xff\xff\xff\x0f\x74\x26\x2b\xc7\x8b\xde\x8b\xd7\x66\x0f\x1f\x44\x00"
+                    "\x00\x8b\xf2\x8d\x3c\x10\x83\xc2\x10\xa5\xa5\xa5\xa5\x83\xeb\x01\x75\xe9\x8b\x5d"
+                    "\x0c\x8b\x7d\x10\x8b\x55\x14\x83\x65\xfc\x00") &&
+        pin(0x11c5c0,"\xc1\xe2\x04\xc1\xe1\x04\x03\x8e\xf4\x2e\x00\x00\x52\x51\xff\x75\x10\xe8\xc6\x84\xf6\xff");
+}
 bool GuardSite(const CodeSite& site) {
     return site.gate == BeginGate || site.gate == EndGate || site.gate == SubmissionGate;
 }
 // Frozen whole-instruction transaction. In particular 1194873 spans three
 // instructions, so a thread between them must refuse publication and rollback.
-template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount], bool scopeOnly = false) {
+template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount], bool scopeOnly = false,
+                                      U module = image, U origin = Base) {
+    const U bias = module-origin;
     uint8_t patch[SiteCount][7]{};
     bool selected[SiteCount]{};
     U any = 0;
@@ -2303,19 +2694,20 @@ template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount]
         if (!install && !site.owned && !site.protection && !site.flush) continue;
         any = site.va;
         patch[i][0] = site.next ? 0xe9 : 0xe8;
-        const U rel = reinterpret_cast<U>(site.gate)-(image+site.va-Base)-5;
+        const U rel = reinterpret_cast<U>(site.gate)-(bias+site.va)-5;
         memcpy(patch[i]+1,&rel,4);
         patch[i][5] = patch[i][6] = 0x90;
     }
     if (!any) return 0;
     kntwr_entry_patch::FrozenThreads peers;
     if (!peers.Freeze(0,0,{})) return any;
+    if (install && !origin && !ConstantPins()) return any;
     for (U i=0; i<peers.count; ++i) {
         CONTEXT context{};
         context.ContextFlags = CONTEXT_CONTROL;
         if (!GetThreadContext(peers.handles[i],&context)) return any;
         for (const auto& site : sites) {
-            const U address = image+site.va-Base;
+            const U address = bias+site.va;
             if (context.Eip > address && context.Eip < address+site.size) return site.va;
         }
     }
@@ -2323,8 +2715,8 @@ template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount]
     for (U i=0; i<SiteCount; ++i) {
         auto& site = sites[i];
         if (!patch[i][0] || (!install && !site.owned)) continue;
-        const U address = image+site.va-Base;
-        if (!Page(image,address,Executable)) return site.va;
+        const U address = bias+site.va;
+        if (!Page(module,address,Executable)) return site.va;
         auto* code = reinterpret_cast<void*>(address);
         if (!install && !memcmp(code,site.stock,site.size)) site.owned = false;
         else if (memcmp(code,install ? site.stock : patch[i],site.size)) {
@@ -2342,20 +2734,20 @@ template<size_t SiteCount> U SwapCode(bool install, CodeSite (&sites)[SiteCount]
         if (page == writablePage) continue;
         writablePage = page;
         DWORD old;
-        if (!VirtualProtect(reinterpret_cast<void*>(image+site.va-Base),site.size,PAGE_EXECUTE_READWRITE,&old)) {
+        if (!VirtualProtect(reinterpret_cast<void*>(bias+site.va),site.size,PAGE_EXECUTE_READWRITE,&old)) {
             refused = site.va; ready = false; break;
         }
         if (!site.protection) site.protection = old;
     }
     if (ready) for (U i=0; i<SiteCount; ++i) if (selected[i]) {
         auto& site = sites[i];
-        memcpy(reinterpret_cast<void*>(image+site.va-Base),install ? patch[i] : site.stock,site.size);
+        memcpy(reinterpret_cast<void*>(bias+site.va),install ? patch[i] : site.stock,site.size);
         site.owned = install;
         site.flush = true;
     }
     for (U i=SiteCount; i; --i) {
         auto& site = sites[i-1];
-        auto* code = reinterpret_cast<void*>(image+site.va-Base);
+        auto* code = reinterpret_cast<void*>(bias+site.va);
         DWORD old;
         if (site.flush && FlushInstructionCache(GetCurrentProcess(),code,site.size)) site.flush = false;
         if (site.protection && VirtualProtect(code,site.size,site.protection,&old)) site.protection = 0;
@@ -2440,24 +2832,31 @@ static U Install(U base, U size, U tid, bool produce) {
         (image && (image != base || imageSize != size))) return ERROR_INVALID_PARAMETER;
     if (provider || production || admission != Closed || (produce && Requested())) return ERROR_BUSY;
     if (const U refused = CheckSites(base,size,sites,pins,produce)) return refused;
-    wchar_t value[2];
-    const bool trace = produce || (Requested() && GetEnvironmentVariableW(L"KNTWR_IMPOSTOR_REUSE_TRACE",value,2) == 1 &&
-        value[0] == L'1');
+    const auto requested = [](const wchar_t* name) {
+        wchar_t value[2];
+        return GetEnvironmentVariableW(name,value,2) == 1 && value[0] == L'1';
+    };
+    const bool vs = requested(L"KNTWR_VS_CONSTANT_TRACE");
+    if (vs && (!produce || requested(L"KNTWR_IMPOSTOR_REUSE_TRACE") || requested(L"KNTWR_RENDER_DIAGNOSTICS")))
+        return ERROR_BUSY;
+    const bool trace = produce || (Requested() && requested(L"KNTWR_IMPOSTOR_REUSE_TRACE"));
     U ranges = 0, tasks = 0;
     if (trace) {
         deviceGlobal = base+0x182ef6c-Base;
         for (auto& site : traceSites)
             if (site.next == &deviceNext) memcpy(site.stock+2,&deviceGlobal,4);
         if (const U refused = CheckSites(base,size,traceSites,tracePins)) return refused;
-        // --large-battle doubles both arrays. Require matching operands at
-        // reservation, the consuming load and both exchanges, not stock offsets.
+        // Stock, canonical gameplay patch, or the expanded large-battle task array.
+        // Require matching operands at reservation, consumption and both exchanges.
         ranges = Word(base+0x121edfe-Base);
         tasks = Word(base+0x11f4bf6-Base);
-        if (!((ranges == 0x400e8 && tasks == 0x1a00ec) || (ranges == 0x800e8 && tasks == 0x3400ec)) ||
+        if (!((ranges == 0x400e8 && tasks == 0x1a00ec) ||
+              (ranges == 0x800e8 && (tasks == 0x3400ec || tasks == 0xb800ec))) ||
             Word(base+0x11f4c0f-Base) != ranges || Word(base+0x11fbaf4-Base) != ranges ||
             Word(base+0x11fbafe-Base) != tasks) return 0x121edfe;
     }
     if (produce) {
+        if (vs && !ConstantImage()) return ERROR_BAD_EXE_FORMAT;
         memset(&guard,0,sizeof(guard));
         guardTable = base+0x1425c14-Base;
         production = 1;
@@ -2465,11 +2864,14 @@ static U Install(U base, U size, U tid, bool produce) {
         witness = static_cast<Witness*>(VirtualAlloc(nullptr,sizeof(Witness)+(trace ? sizeof(Reuse)+sizeof(Samples) : 0),
                                                     MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
         if (!witness) return GetLastError();
+    }
+    if (!produce || vs) {
         const U error = EventRegister(&Provider,nullptr,nullptr,&provider);
         if (error) {
             provider = 0;
-            VirtualFree(witness,0,MEM_RELEASE);
+            if (witness) VirtualFree(witness,0,MEM_RELEASE);
             witness = nullptr;
+            production = 0;
             return error;
         }
     }
@@ -2479,6 +2881,12 @@ static U Install(U base, U size, U tid, bool produce) {
         for (const auto& site : sites) if (site.next) *site.next = image+site.va-Base+site.size;
     }
     mainThread = tid;
+    if (vs) {
+        if (const U site = SwapCode(true,constantSites,false,d3d9,0)) {
+            const U refused = Stop();
+            return refused ? refused : site;
+        }
+    }
     if (trace) {
         static_assert(sizeof(Witness)%alignof(Reuse) == 0);
         static_assert(sizeof(Reuse)%alignof(Samples) == 0);
@@ -2552,6 +2960,7 @@ U Stop() {
     }
     U refused = SwapCode(false,sites);
     if (const U site = SwapCode(false,traceSites)) refused = site;
+    if (const U site = SwapCode(false,constantSites,false,d3d9,0)) refused = site;
     for (U i=sizeof(tracePins)/sizeof(tracePins[0]); i; --i) {
         auto& pin = tracePins[i-1];
         if ((pin.owned || pin.dirty) && !Swap(pin,false)) refused = pin.slot;
