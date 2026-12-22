@@ -38,6 +38,7 @@ inline LONGLONG Now() {
     return q.QuadPart;
 }
 template<class F> inline void Measure(Part part,F call) {
+    if(!current->clock) { call(); return; }
     const LONGLONG start=Now();
     call();
     current->Add(part,Now()-start);
@@ -71,27 +72,29 @@ using Curve = U (__fastcall*)(void*,void*,U,U);
 static U targets[Count];
 template<Part part> void __fastcall Gate(void* self) {
     Frame* frame=current;
-    const LONGLONG begin=Now();
+    auto* clock=frame ? frame->clock : nullptr;
+    const LONGLONG begin=clock ? Now() : 0;
     // Original instructions at DFA8/DFB3 load the current receiver's vtable,
     // not a target learned at installation. All receiver return values are dead.
     if constexpr(part==model_cc) {
-        if(frame && frame->clock) kntwr_tick_clocks::Edge(*frame->clock,KNTWR_CLOCK_AVOIDANCE,true);
+        if(clock) kntwr_tick_clocks::Edge(*clock,KNTWR_CLOCK_AVOIDANCE,true);
         if(!frame || !kntwr_avoidance::Run(reinterpret_cast<U>(self),frame->tick)) (*static_cast<Receiver**>(self))[1](self);
     } else if constexpr(part==model_c8) {
         if(!frame || !kntwr_avoidance::Combat(reinterpret_cast<U>(self),frame->tick)) (*static_cast<Receiver**>(self))[1](self);
     }
     else reinterpret_cast<Receiver>(targets[part])(self);
+    if(!clock) return;
     const LONGLONG end=Now();
-    if(!frame) return;
     if constexpr(part==call_6063c0) frame->Add(entry,begin-frame->start-frame->covered);
-    if constexpr(part==model_cc) if(frame->clock) kntwr_tick_clocks::Edge(*frame->clock,KNTWR_CLOCK_AVOIDANCE,false);
+    if constexpr(part==model_cc) kntwr_tick_clocks::Edge(*clock,KNTWR_CLOCK_AVOIDANCE,false);
     frame->Add(part,end-begin);
 }
 template<Part part> U __fastcall CurveGate(void* self,void* edx,U output,U timeBits) {
-    const LONGLONG begin=Now();
+    Frame* frame=current;
+    const bool timed=frame && frame->clock;
+    const LONGLONG begin=timed ? Now() : 0;
     const U result=reinterpret_cast<Curve>(targets[part])(self,edx,output,timeBits);
-    const LONGLONG end=Now();
-    if(current) current->Add(part,end-begin);
+    if(timed) frame->Add(part,Now()-begin);
     return result; // EAX is consumed; callee pops the hidden result pointer and float.
 }
 

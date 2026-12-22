@@ -2,9 +2,8 @@
 #include <stdint.h>
 
 // Exact C++ port of the formation command queue walk 0x581E80 (thiscall, ECX = Q = F+0x20, plain ret) for the single call site
-// 0x580B7A of the infantry formation update 0x580A30 (the private CLONE_FORM_UPDATE under --army-storm-census). Diagnostic only:
-// the port exists so each per-command callback can be timed and attributed to its command class; it is NOT a performance change.
-// The separate tail entry 0x580970 keeps running the native function. All callbacks, 0x56D990 and every destructor stay native.
+// 0x580B7A of the infantry formation update 0x580A30. The private walk can route individual callbacks independently of timing.
+// The separate tail entry 0x580970, 0x56D990 and every destructor stay native.
 //
 // Native contract [proven by disasm, analysis/army-formation-closure.asm:12034-12084 and 9854-9886]. Q+0x400 is an inline array
 // of 8-byte entries {command, size}; dword Q+0x440 = count; byte Q+0x450 = iterating, byte Q+0x451 = dirty, dword Q+0x454 = index.
@@ -23,7 +22,7 @@
 // followed by `lea ecx,[esi+74C]; call 0x551A40` and 0x551A40 (tail 0x542AA0) writes EAX before any read. Run therefore returns
 // void. Volatile registers (ECX/EDX/EAX) are clobbered exactly as natively; EBX/ESI/EDI/EBP are preserved by the C++ ABI.
 //
-// Observation: a null probe reads no QPC and runs the walk with no extra work. With a probe each callback is bracketed by two
+// Observation: a null probe or null end hook reads no QPC. With an end hook each callback is bracketed by two
 // QueryPerformanceCounter reads (the callback call only: not the dirty check, the +0x10 increment or the erase) and `probe->end`
 // is called right after the callback returned, before any native state is touched again, on the calling thread, without
 // allocation or locking. `vtable` is the value read before the callback ([cmd] at that moment, the command class) and is
@@ -44,7 +43,7 @@ using EraseFn = U (__fastcall*)(void* queue, void* edx, U index);
 // One command callback returned normally; qpcTicks spans the callback only.
 struct Probe {
     void (*end)(U vtable, U slot, unsigned long long qpcTicks);
-    U (*timedEntry)(U callback) = nullptr; // Optional private timing copy.
+    U (*timedEntry)(U callback) = nullptr; // Optional callback substitution, even when end is null.
 };
 
 // Runs 0x581E80 on Q (= F+0x20). `erase` (non-null) is the relocated 0x56D990; `probe` may be null (no observation).

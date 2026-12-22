@@ -43,10 +43,23 @@ def main():
         if len(sys.argv) > 2:
             status = [Path(directory) / 'status.bin']
             subprocess.run([*sys.argv[2:], '--ai-ctrl-status', *status], check=True, timeout=15)
-        subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10)
+        output = subprocess.run([sys.argv[1], *paths, *status], check=True, timeout=10, stdout=subprocess.PIPE).stdout
+        assert b'ai_poly: mode=live calls=10 served=90.0%' in output and b'ai_record_test: mode=live calls=10 served=90.0%' in output
+        assert not any(field in output for field in (b'mean_vertices=', b'mean_records=', b'slot_routed=', b'max_planner_us='))
         probe = json.loads(Path(str(paths[0]) + '.probe').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         solo = json.loads(Path(str(paths[0]) + '.solo').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert solo['requested'] == ['effect-erase'] and solo['requested_mask'] == 0x800000
+        plain = json.loads(Path(str(paths[0]) + '.plain').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
+        assert plain['tick_clocks'] == {'enabled': False} and plain['tick_trace'] is None
+        for key in ('ai_poly', 'ai_record_test'):
+            row = plain[key]
+            assert (row['calls'], row['served'], row['fall_busy']) == (10, 9, 1)
+            assert not {'vertices_sum', 'vertices_max', 'true_results', 'slot_routed', 'served_fast_us', 'tsc_per_us'} & row.keys()
+        assert 'vertices_max' in probe['ai_poly'] and 'served_fast_us' in probe['ai_record_test']
+        assert plain['tick_remainder'] is None and 'tick_remainder_words' not in plain['last_status']
+        assert 'clocks' not in plain['loco']['owned']['stalls'] and plain['overlay'] is None
+        assert not Path(str(paths[0]) + '.plain.ticks.bin').exists()
+        assert probe['tick_clocks']['enabled'] is True and 'tick_log' not in probe
         assert solo['effect_erase'] == dict(requested=True, have_status=False, installed=None)
         assert solo['effect_compact'] == dict(requested=False, have_status=False, installed=None)
         assert solo['far_cull'] == dict(requested=False, have_status=False, installed=None)
@@ -103,7 +116,8 @@ def main():
         for path, flags in zip(paths, (0, 1)):
             receipt = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
             assert receipt['army_solver_flags'] == (0x200030 if flags else 0x30)
-            assert receipt['scheduling_flags'] == (0x40000100 if flags else 0x40000000)
+            assert receipt['scheduling_flags'] == (0x40000300 if flags else 0x40000200)
+            assert receipt['tick_clocks']['enabled'] is True and not receipt['requested_mask'] & 0x20
             assert receipt['crash_dumps'] is bool(flags)
             assert bool(receipt['gameplay_flags'] & 0x40000) == bool(flags)
             if flags:

@@ -2,6 +2,7 @@
 #include "brain2/native_soldier_tail.h"
 #include "brain2/native_move_guard.h"
 #include "collision/native_query_identity.h"
+#include "core/kntwr_attribution.h"
 #include "worker/native_worker_dispatch.h"
 #include "kntwr_runtime.h"
 #include <unordered_map>
@@ -83,7 +84,7 @@ void StartPool(U workers) {
     ResetFp();
 }
 
-void Run(U count) {
+void Run(U count, bool timed) {
     std::vector<Actor> actors(count);
     auto fatigue = world->warmStats;
     Put(fatigue.data(), 0x10 + 0x5c, -7);
@@ -152,13 +153,19 @@ void Run(U count) {
         kntwr_soldier_tail::Run(A(manager), delta, A(&pool));
         Stats words{};
         words.Read();
-        assert(!words[0] && words[Two] == 1 && words[Two+4] == quiet && words[Two+2]);
+        assert(!words[0] && words[Two] == 1 && words[Two+4] == quiet && (words[Two+2] != 0) == timed);
         assert(words[Two+2] == words[Two+6] + words[Two+8] + words[Two+10] + words[Two+12]);
         assert(words.heavy[KNTWR_SOLDIER_LIGHT_SERIAL_BASE + 4*KNTWR_TAIL_order] +
-               words.heavy[KNTWR_SOLDIER_HEAVY_SERIAL_BASE + 4*KNTWR_TAIL_order] == originals / 64);
+               words.heavy[KNTWR_SOLDIER_HEAVY_SERIAL_BASE + 4*KNTWR_TAIL_order] == (timed ? originals / 64 : 0));
+        if (count > 256) {
+            U samples = 0;
+            for (U i = KNTWR_COMPACT_b_quiet; i <= KNTWR_COMPACT_b_other; i += 2)
+                samples += words.compact[2*i];
+            assert((samples != 0) == timed);
+        }
         CheckRejections(words, originals);
         const U* batch = words.batch + (words.heavy[0] ? 2*KNTWR_BATCH_COUNT : 0);
-        assert(batch[2*KNTWR_BATCH_cpu_stages] == 1 && batch[2*KNTWR_BATCH_serial] == originals &&
+        assert(batch[2*KNTWR_BATCH_cpu_stages] == U(timed) && batch[2*KNTWR_BATCH_serial] == originals &&
                batch[2*KNTWR_BATCH_publish_us] + batch[2*KNTWR_BATCH_walk_us] +
                batch[2*KNTWR_BATCH_callback_us] + batch[2*KNTWR_BATCH_cleanup_us] == words[Two+12]);
         for (U p : {KNTWR_BATCH_a_wall_us, KNTWR_BATCH_b_wall_us})
@@ -2636,8 +2643,10 @@ int main(int argc, char** argv) {
     AddVectoredExceptionHandler(1, Fault); Seal(argv[2]);
     owner = GetCurrentThreadId();
     assert(AddVectoredExceptionHandler(1, SeedWrite));
+    if (!combat) Run(3079, false);
+    kntwr_attribution::enabled = true;
     if (combat) { LinkedBegins(4097); Combat(); FireVolley(); std::puts("PASS linked route burst, combat node and fire volley"); return 0; }
-    Run(17); Run(3079); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); Secondary(); SpanChanges(); FormationMembers(); LinkedBegins(513);
+    Run(17, true); Run(3079, true); LiveChanges(); ClosedArms(); WatcherReleases(); HeavySamples(); SplitRejections(); Draws(); Secondary(); SpanChanges(); FormationMembers(); LinkedBegins(513);
     std::puts("PASS native, 1 and 3 workers: two-phase bytes, exact overlaps, owner-only fallback and live append");
     return 0;
 }

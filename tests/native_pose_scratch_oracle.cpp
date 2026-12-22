@@ -5,12 +5,17 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #include "native_image_relocation.h"
 #include "render/kntwr_arena_release.h"
+
+namespace kntwr_arena_release {
+uint32_t ReleaseForOracle(uint32_t arena, uint32_t keep);
+}
 
 namespace {
 namespace hooks = kntwr_arena_release;
@@ -19,7 +24,7 @@ using B = uint8_t;
 constexpr U Payload = 1000000, NodeBytes = Payload + 8, Serial = 0x79AF00, Threaded = 0x10E9DC0;
 constexpr U Entries[] = {Serial, Threaded, 0x10CD420, 0x770CBB, 0x770E57, 0x770FE4, 0x77148E, 0x771630, 0x7717E5};
 constexpr U Joins[] = {0x770E3B, 0x770FD3, 0x771174, 0x771616, 0x7717D2, 0x77198C};
-U base, delta, groupCall, resetTail;
+U base, delta, groupCall, resetTail, detachTail;
 HANDLE heap;
 void Require(bool ok, const char* message) {
     if (!ok) { std::fprintf(stderr, "pose scratch: %s\n", message); std::exit(1); }
@@ -63,9 +68,18 @@ U __fastcall Slot(void*, void*) { return worker; }
 U __fastcall Count(void*, void*) { return 2; }
 U methods[] = {Addr(Count), Addr(Slot)}, provider = Addr(methods);
 void Attach(Arena& arena) {
-    arena.threaded = 1;
-    arena.provider = &provider;
+    arena.vector[1] = 2;
     arena.slots = arena.workers;
+    reinterpret_cast<void (__thiscall*)(Arena*, U*)>(At(0x7C9350))(&arena, &provider);
+    Require(arena.provider == &provider && arena.vector[2] == 2 && !arena.workers[0] && !arena.workers[1],
+            "native provider initializes fresh slots in retained vector storage");
+}
+// Run the scene provider detach from 770450, returning before its context-specific siblings.
+__declspec(naked) void __fastcall Detach(Arena*) {
+    __asm {
+        mov eax, ecx
+        jmp dword ptr [detachTail]
+    }
 }
 // Execute the actual rewind/clear-head tail of 1157140 without the scene callbacks.
 __declspec(naked) void __fastcall Reset(Arena*) {
@@ -94,6 +108,9 @@ B* __cdecl Backing(U size) {
     // Use the mapped FF8950 page-owner resolver and the real Windows HeapSize.
     *At(0x165F508 + (Addr(p) >> 12)) = 0;
     return p;
+}
+void __cdecl Release(B* node) {
+    Require(HeapFree(heap, 0, node) != 0, "release arena node base exactly once");
 }
 void Map(const char* path) {
     FILE* f = std::fopen(path, "rb");
@@ -131,6 +148,9 @@ void Map(const char* path) {
     *reinterpret_cast<U*>(At(0x13071B4)) = Addr(EnterCriticalSection);
     *reinterpret_cast<U*>(At(0x13071B8)) = Addr(LeaveCriticalSection);
     Redirect(0x10D3140, Addr(Backing));
+    Redirect(0xFF7EF0, Addr(Release));
+    detachTail = Addr(At(0x770ACF));
+    *At(0x770AE1) = 0xC3;
     resetTail = Addr(At(0x115717D));
     groupCall = Addr(At(0x771460));
     Flush();
@@ -167,8 +187,9 @@ std::vector<State> Normal() {
         take(37, 2, 1);
         take(20833 * 36, 2, 1);
         take(20833 * 48, 4, 0);
+        if (mode == 3) Detach(&arena);
         Reset(&arena);
-        arena.workers[0] = arena.workers[1] = nullptr;
+        if (mode == 3) Attach(arena);
         take(77, 3, 0);
         take(20833 * 48, 4, 1);
     }
@@ -230,18 +251,28 @@ void Groups() {
     std::memcpy(At(0x771465), saved, 3);
     Flush();
 }
-void Exhaustion() {
+void Exhaustion(bool packed) {
     Arena arena;
+    if (packed) Attach(arena);
     const U bytes = 20834 * 48;
     B* first = arena.Get(bytes, 4);
     B* second = arena.Get(bytes, 4);
     Require(first != second && arena.count == 2, "each jumbo tail is used once per epoch");
+    if (packed) Detach(&arena);
     Reset(&arena);
+    if (packed) Attach(arena);
     B* prefix = arena.Get(100, 2);
+    std::memset(prefix, 0x39, 100);
+    if (packed) worker = 1;
     Require(prefix == arena.head && arena.Get(bytes, 4) == first && arena.count == 2, "current tail survives prefix use");
+    std::memset(first, 0xAC, bytes);
+    Require(prefix[0] == 0x39 && prefix[99] == 0x39 && End(arena.head).used == Payload,
+            "jumbo sealing does not overwrite live prefix");
     B* larger = arena.Get(120000 * 48, 4);
     Require(arena.count == 3 && larger != first && larger != second && End(arena.current).next &&
             arena.Get(bytes, 4) == second && arena.count == 3, "too-small successor retained behind new jumbo");
+    if (packed) Detach(&arena);
+    worker = 0;
     arena.Free();
 }
 
@@ -297,48 +328,158 @@ void InlineSites() {
     }
 }
 
-struct Work { Arena* arena; U index; HANDLE ready, other; B* first; B* jumbo; B* last; };
+constexpr U PerSlot = Payload / (2 * (64 + 16));
+struct Work {
+    Arena* arena;
+    U index;
+    std::barrier<>* sync;
+    B* small[PerSlot + 1];
+    B* jumbo;
+    B* last;
+};
 DWORD WINAPI RunSlot(void* arg) {
     auto& w = *static_cast<Work*>(arg);
     worker = w.index;
-    w.first = w.arena->Get(64, 4);
-    std::memset(w.first, U(0x50 + worker), 64);
-    SetEvent(w.ready);
-    Require(WaitForSingleObject(w.other, 3000) == WAIT_OBJECT_0, "worker rendezvous");
+    for (U i = 0; i <= PerSlot; ++i) {
+        // Race both first publication and rollover from an exactly-full node.
+        if (i == 0 || i == PerSlot) w.sync->arrive_and_wait();
+        w.small[i] = w.arena->Get(64, 4);
+        std::memset(w.small[i], 0x50 + worker, 64);
+    }
+    w.sync->arrive_and_wait();
     w.jumbo = w.arena->Get(20834 * 48, 4);
-    std::memset(w.jumbo, U(0x60 + worker), 20834 * 48);
+    std::memset(w.jumbo, 0x60 + worker, 20834 * 48);
+    w.sync->arrive_and_wait();
     w.last = w.arena->Get(64, 4);
-    std::memset(w.last, U(0x70 + worker), 64);
+    std::memset(w.last, 0x70 + worker, 64);
     return 0;
 }
 void Concurrent() {
     Arena arena; Attach(arena);
-    HANDLE events[2] = {CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    Work work[2] = {{&arena, 0, events[0], events[1]}, {&arena, 1, events[1], events[0]}};
+    std::barrier<> sync(2);
+    Work work[2] = {{&arena, 0, &sync}, {&arena, 1, &sync}};
     HANDLE threads[2] = {CreateThread(nullptr, 0, RunSlot, work, 0, nullptr), CreateThread(nullptr, 0, RunSlot, work + 1, 0, nullptr)};
     Require(WaitForMultipleObjects(2, threads, TRUE, 5000) == WAIT_OBJECT_0, "parallel workers finish");
-    Require(arena.count == 6, "one standard, jumbo and successor per slot");
+    B* second = End(arena.head).next;
+    Require(arena.count == 5 && End(arena.head).used == Payload && second && End(second).used == 160 &&
+            End(arena.current).used == 160 && arena.workers[0] != arena.workers[1],
+            "packed first block, shared rollover, two jumbo tails, shared successor, exclusive native slots");
+    bool occupied[2 * PerSlot]{};
     for (const auto& w : work) {
         const U i = w.index;
-        Require(!((Addr(w.first) | Addr(w.jumbo) | Addr(w.last)) & 15) &&
-                ((Addr(arena.workers[i]) + 15) & ~15u) == Addr(w.last) &&
-                w.first[63] == 0x50 + i && w.jumbo[0] == 0x60 + i && w.jumbo[20834*48-1] == 0x60 + i &&
-                w.last[63] == 0x70 + i, "slot alignment, current node and retained contents");
-        CloseHandle(events[i]); CloseHandle(threads[i]);
+        for (U j = 0; j <= PerSlot; ++j) {
+            B* p = w.small[j];
+            B* block = j == PerSlot ? second : arena.head;
+            const U offset = Addr(p) - ((Addr(block) + 15) & ~15u);
+            Require(offset % 80 == 0 && offset < (j == PerSlot ? 160 : Payload) &&
+                    p[0] == 0x50 + i && p[63] == 0x50 + i, "aligned shared range with intact contents");
+            if (j != PerSlot) {
+                Require(!occupied[offset / 80], "every small reservation is disjoint");
+                occupied[offset / 80] = true;
+            }
+        }
+        Require(!((Addr(w.jumbo) | Addr(w.last)) & 15) &&
+                Addr(w.last) - ((Addr(arena.current) + 15) & ~15u) < 160 &&
+                w.jumbo[0] == 0x60 + i && w.jumbo[20834*48-1] == 0x60 + i &&
+                w.last[63] == 0x70 + i, "aligned jumbo and packed successor retain both workers' writes");
+        CloseHandle(threads[i]);
     }
     Require(Addr(work[0].jumbo) + 20834*48 <= Addr(work[1].jumbo) || Addr(work[1].jumbo) + 20834*48 <= Addr(work[0].jumbo),
             "distinct worker tail intervals");
+    Require(!hooks::ReleaseForOracle(Addr(&arena), 0) && !hooks::ReleaseForOracle(Addr(&arena), 2),
+            "attached workers exclude trim and teardown");
+    Detach(&arena);
+    Require(!arena.provider && !arena.vector[2] && End(arena.current).used == 160 &&
+            !hooks::ReleaseForOracle(Addr(&arena), 2), "detach preserves live prefix and refuses early trim");
+    Reset(&arena);
+    Attach(arena);
+    worker = 1;
+    B* reused = arena.Get(Payload - 16, 4);
+    worker = 0;
+    B* after = arena.Get(64, 4);
+    Require(Addr(reused) == ((Addr(arena.head) + 15) & ~15u) && arena.current == second &&
+            Addr(after) == ((Addr(second) + 15) & ~15u) && End(second).used == 80 && arena.count == 5,
+            "rewind and slot reuse ignore stale cursors beyond head");
+    Detach(&arena);
+    Require(hooks::ReleaseForOracle(Addr(&arena), 2) == 3 && arena.count == 2 && !End(second).next &&
+            End(arena.head).used == Payload && End(second).used == 80, "trim frees only the unused suffix");
+    Require(hooks::ReleaseForOracle(Addr(&arena), 0) == 2 && !arena.head && !arena.current && !arena.count &&
+            !hooks::ReleaseForOracle(Addr(&arena), 0), "teardown releases the packed chain exactly once");
+}
+
+// Diagnostic only: same private-image call sites, provider, barriers and writes.
+struct Trial {
+    Arena arena;
+    std::barrier<> sync{2};
+};
+constexpr U Rounds = 32, Items = 1024;
+void BenchRound(Trial& t) {
+    constexpr U sizes[] = {64, 144, 256, 576};
+    t.sync.arrive_and_wait();
+    for (U i = 0; i < Items; ++i) t.arena.Get(sizes[i % 4], 4)[0] = static_cast<B>(worker);
+    t.sync.arrive_and_wait();
+}
+DWORD WINAPI BenchWorker(void* arg) {
+    worker = 1;
+    for (U round = 0; round <= Rounds; ++round) BenchRound(*static_cast<Trial*>(arg));
+    return 0;
+}
+U Benchmark(const char* name) {
+    Trial t;
+    worker = 0;
+    HANDLE other = CreateThread(nullptr, 0, BenchWorker, &t, 0, nullptr);
+    Require(other != nullptr, "start benchmark worker");
+    LARGE_INTEGER freq{}, begin{}, end{};
+    QueryPerformanceFrequency(&freq);
+    for (U round = 0; round <= Rounds; ++round) {
+        if (round == 1) QueryPerformanceCounter(&begin);
+        Reset(&t.arena);
+        Attach(t.arena);
+        BenchRound(t);
+        Detach(&t.arena);
+    }
+    QueryPerformanceCounter(&end);
+    Require(WaitForSingleObject(other, 3000) == WAIT_OBJECT_0, "join benchmark worker");
+    CloseHandle(other);
+    const U blocks = t.arena.count;
+    std::printf("pose %s: %u small claims, 2 workers, %.1f ns/claim incl. barriers, %u retained blocks\n",
+                name, 2 * Items * Rounds, 1e9 * (end.QuadPart - begin.QuadPart) / freq.QuadPart / (2 * Items * Rounds), blocks);
+    t.arena.Free();
+    return blocks;
+}
+
+void RestoreWithLiveSlots() {
+    Arena arena; Attach(arena);
+    worker = 0;
+    B* first = arena.Get(64, 4);
+    worker = 1;
+    B* second = arena.Get(64, 4);
+    Require(arena.count == 1 && arena.workers[0] == arena.head && !arena.workers[1], "one native owner of packed block");
+    std::memset(first, 1, 64);
+    std::memset(second, 2, 64);
+    Require(hooks::StopObservers() && !hooks::ObserversInstalled(), "restore all owned sites");
+    B* third = arena.Get(64, 4);
+    worker = 0;
+    B* fourth = arena.Get(64, 4);
+    std::memset(third, 3, 64);
+    std::memset(fourth, 4, 64);
+    Require(first[63] == 1 && second[63] == 2 && third[63] == 3 && fourth[63] == 4 &&
+            arena.workers[0] != arena.workers[1] && End(arena.head).used == 240,
+            "stock can safely resume using exclusive slots after packed claims");
+    Detach(&arena);
     arena.Free();
 }
 
 Arena* failingArena;
 B* originalNode;
+B* retained;
 U expectedFailure;
 void Fatal(U detail) {
     const Arena* a = failingArena;
     const bool intact = a && detail == expectedFailure && a->head == originalNode && a->current == originalNode &&
-                        a->count == 1 && a->workers[0] == originalNode && !a->workers[1] &&
-                        End(originalNode).used == 80 && !End(originalNode).next;
+                        a->count == (retained ? 2u : 1u) && a->workers[0] == (retained ? nullptr : originalNode) &&
+                        !a->workers[1] && End(originalNode).used == 80 && End(originalNode).next == retained &&
+                        (!retained || (End(retained).used == Payload && !End(retained).next)) && !a->lock.RecursionCount;
     ExitProcess(intact ? 42 : 43);
 }
 void __fastcall UnexpectedSystem(void*, void*) { ExitProcess(44); }
@@ -346,11 +487,24 @@ bool Install() { return hooks::StartObservers(base, Fatal, UnexpectedSystem); }
 void FailureCase(const char* mode) {
     Arena arena; Attach(arena);
     failingArena = &arena;
-    originalNode = arena.Get(64, 4);
+    arena.Get(64, 4);
+    originalNode = arena.head;
     if (!std::strcmp(mode, "oom")) {
+        arena.Get(Payload - 16, 4);
+        retained = arena.current;
+        Detach(&arena); Reset(&arena); Attach(arena);
+        arena.Get(64, 4);
         expectedFailure = 0x10D3140;
         failAllocation = true;
         arena.Get(20834 * 48, 4);
+    } else if (!std::strcmp(mode, "rollover")) {
+        expectedFailure = 0x10D3140;
+        failAllocation = true;
+        worker = 1;
+        arena.Get(Payload - 16, 4);
+    } else if (!std::strcmp(mode, "exponent")) {
+        expectedFailure = 0x79AF00;
+        arena.Get(1, 32);
     } else if (!std::strcmp(mode, "overflow")) {
         expectedFailure = 0x79AF00;
         arena.Get(UINT32_MAX, 4);
@@ -379,6 +533,7 @@ int main(int argc, char** argv) {
     if (argc == 3) { Require(Install(), "install child gates"); FailureCase(argv[2]); return 1; }
     for (auto& p : pool) p = Backing(NodeBytes);
     const auto before = Normal();
+    const U stockBlocks = Benchmark("stock native");
     B original[9][8];
     for (U i = 0; i < 9; ++i) std::memcpy(original[i], At(Entries[i]), 8);
     const auto pristine = [&] {
@@ -397,18 +552,27 @@ int main(int argc, char** argv) {
     Require(Install(), "install production observer transaction");
     for (U site : Entries) Require(*At(site) == 0xE9, "all gates installed before jumbo cases");
     const auto after = Normal();
-    Require(before.size() == after.size() && !std::memcmp(before.data(), after.data(), before.size() * sizeof(State)),
-            "stock versus repaired normal pointers, cursors, links, counts and usage");
+    const size_t perMode = before.size() / 4;
+    Require(before.size() == after.size() && !std::memcmp(before.data(), after.data(), 3 * perMode * sizeof(State)),
+            "stock serial, unthreaded and critical-section pointers, cursors, links, counts and usage");
+    for (size_t i = 0; i < perMode; ++i) {
+        const State& packed = after[3 * perMode + i];
+        const State& serial = before[i];
+        Require(packed.result == serial.result && packed.head == serial.head && packed.cursor == serial.cursor &&
+                packed.count == serial.count && !std::memcmp(packed.nodes, serial.nodes, sizeof(serial.nodes)) &&
+                (!packed.slots[0] || packed.slots[0] != packed.slots[1]), "worker sequence packs like stock serial");
+    }
     for (auto* p : pool) HeapFree(heap, 0, p);
     Guarded(20834); Guarded(120000);
-    Groups(); Exhaustion(); InlineSites(); Concurrent();
+    Groups(); Exhaustion(false); Exhaustion(true); InlineSites(); Concurrent();
+    Require(Benchmark("packed") == 1 && stockBlocks > 1, "same small worker load retains one packed block");
     U visual[32]{};
     hooks::SamplePose(visual);
     Require(visual[KNTWR_POSE_GROUP_PEAK] == 120000 && visual[KNTWR_POSE_REQUEST_PEAK] == 120000 * 48 &&
-            visual[KNTWR_POSE_JUMBO_ALLOCS] == 2 + 3 + 3 + 6 + 2, "group peak, request peak and fresh jumbo count");
-    Require(hooks::StopObservers() && !hooks::ObserversInstalled(), "restore all owned sites");
+            visual[KNTWR_POSE_JUMBO_ALLOCS] == 2 + 3 + 2 * 3 + 6 + 2, "group peak, request peak and fresh jumbo count");
+    RestoreWithLiveSlots();
     pristine();
-    for (const char* mode : {"oom", "overflow", "count"}) Child(argv[0], argv[1], mode);
+    for (const char* mode : {"oom", "rollover", "exponent", "overflow", "count"}) Child(argv[0], argv[1], mode);
     HeapDestroy(heap);
     VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
     std::puts("PASS pose scratch: native normal parity, guarded 20834/120000, six joins, reuse, slots, failure atomicity and pins");

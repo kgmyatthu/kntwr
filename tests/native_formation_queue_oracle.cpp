@@ -365,6 +365,20 @@ void Case(const char* name, const std::vector<U>& seq, const std::vector<U>& era
 }
 
 void HandCases() {
+    for (bool timed : {false, true}) {
+        Reset(); Queue({0});
+        fx.cmd[0].erase = 1;
+        Script(0, kSlotOther, 0, ADirty);
+        obsCount = 0;
+        RunPortProbe(Probe{timed ? &End : nullptr, [](U callback) {
+            return callback == kLast[0] ? kOther[0] : callback;
+        }});
+        // Dirty clears iterating during erase, but 581F16 restores it to one on exit.
+        Require(By(kDirtyOff) == 1 && By(kIterOff) == 1 && Dw(kCountOff) == 1 && !fx.cmd[0].deleted &&
+                fx.cmd[0].progress == 1 && fx.cmd[0].calls[1] == 1 && !fx.cmd[0].calls[0],
+                "substituted callback dirties the queue, blocks erase and retains last-slot progress with or without timing");
+        Require(obsCount == U(timed) && (!timed || obs[0].slot == kSlotLast), "only a timed callback reports the original slot");
+    }
     Reset(); Queue({});
     Case("empty queue, stale entries and garbage flags", {});
     Reset(); Queue({0});

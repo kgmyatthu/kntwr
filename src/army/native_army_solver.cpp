@@ -8,6 +8,7 @@
 #include "formation/native_formation_solver.h"
 #include "clones/kntwr_clones.h"
 #include "core/kntwr_entry_patch.h"
+#include "../core/kntwr_capacity_probe.h"
 #include <windows.h>
 #include <intrin.h>
 #include <float.h>
@@ -87,7 +88,7 @@ SolveRec g_curSolves[kTop];  U g_curCount;   // top solves of the open tick (tic
 SolveRec g_topSolves[kTop];  U g_topSolveCount;
 TickRec g_topTicks[kTop];    U g_topTickCount;
 
-LONGLONG Now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+LONGLONG Now() { return kntwr_attribution::enabled ? kntwr_army_samples::Clock() : 0; }
 U Sat(u64 v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<U>(v); }
 U Us(u64 q) { return g_frequency.QuadPart ? Sat(q * 1000000ull / static_cast<u64>(g_frequency.QuadPart)) : 0; }
 // rdtsc ticks -> us with the rate QPC-calibrated at Start (the kernel reports raw TSC ticks).
@@ -114,11 +115,7 @@ void NoteFormation(U formation) { NoteDistinct(g_tick.formations, g_tick.formati
 // Folds one flag=1 solve into the totals, the tick accumulator and the open tick's top-solve list.
 void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flags, U eax, bool published=false) {
     namespace sm=kntwr_army_samples;
-    if (sm::insideUnit) {
-        ++sm::cost.byOrigin[U(g_origin)];
-        if (published) ++sm::cost.publishedByOrigin[U(g_origin)];
-        else if (g_origin==Origin::Cache && sm::lazyMoves) sm::LazyCount(sm::LazyMiss);
-    }
+    if (sm::insideUnit && !published && g_origin==Origin::Cache && sm::lazyMoves) sm::LazyCount(sm::LazyMiss);
     if (g_origin == Origin::Cache) {
         flags |= 0x200u;
         if (flags & 2u) ++g_total.cacheSolvedKernel;
@@ -126,10 +123,6 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
         flags |= 0x400u;
         if (flags & 2u) ++g_total.cmdSolvedKernel;
     }
-    g_total.nativeQ += nativeQ; g_total.kernelQ += kernelQ;
-    kntwr_unit_phases::solves.q += nativeQ + kernelQ;
-    kntwr_army_samples::SolveElapsed(kntwr_army_samples::FormationSolve,nativeQ+kernelQ,c.iterations);
-    kntwr_unit_phases::solves.iterations += c.iterations;
     if (g_pruneSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
         kntwr_army_samples::Search : kntwr_army_samples::SearchFallback);
     if (g_indexSearch) kntwr_army_samples::Add((flags & 2u) && !c.telemetry ?
@@ -138,8 +131,19 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
     g_total.swaps += c.swaps; g_total.removals += c.removals;
     if (m) ++g_total.hist[Bucket(m)];
     if (m > g_total.maxM) g_total.maxM = m;
+    if (flags & 2u) g_total.scans += c.scans;
+    ++g_tick.solves;
+    if (!kntwr_attribution::enabled) return;
+    if (sm::insideUnit) {
+        ++sm::cost.byOrigin[U(g_origin)];
+        if (published) ++sm::cost.publishedByOrigin[U(g_origin)];
+    }
+    g_total.nativeQ += nativeQ; g_total.kernelQ += kernelQ;
+    kntwr_unit_phases::solves.q += nativeQ + kernelQ;
+    sm::SolveElapsed(sm::FormationSolve,nativeQ+kernelQ,c.iterations);
+    kntwr_unit_phases::solves.iterations += c.iterations;
     NoteDistinct(g_tick.solveFormations, g_tick.solveFormationCount, g_curFormation);
-    ++g_tick.solves; g_tick.nativeQ += nativeQ; g_tick.kernelQ += kernelQ;
+    g_tick.nativeQ += nativeQ; g_tick.kernelQ += kernelQ;
     g_tick.evals += c.evals; g_tick.distinct += c.distinct; g_tick.iterations += c.iterations; g_tick.swaps += c.swaps;
     if (flags & 2u) ++g_tick.solvedKernel;
     if (flags & 8u) ++g_tick.fallbacks;
@@ -147,7 +151,7 @@ void Record(U m, const ntw_solver::Counters& c, u64 nativeQ, u64 kernelQ, U flag
     // Kernel phases (default kSimd policy; the table fill is INCLUDED in loopTicks): cost phase = gather + table fill, loop phase = the rest of the loop.
     const u64 costQ = c.gatherTicks + c.fillTicks, loopQ = c.loopTicks > c.fillTicks ? c.loopTicks - c.fillTicks : 0;
     if (flags & 2u) {
-        g_total.scans += c.scans; g_total.gatherQ += c.gatherTicks;
+        g_total.gatherQ += c.gatherTicks;
         ++g_total.profN; g_total.profCostQ += costQ; g_total.profLoopQ += loopQ; g_total.profTotalQ += c.totalTicks;
     }
     SolveRec r = {};
@@ -163,7 +167,7 @@ void CountFallback(U reason) {
 }
 // Time the native limited solve only for callback peaks.
 U NativeLimited(NativeSolve native, const float* ctx, void* edx, Entry12* begin, Entry12* end, U limit, float thr) {
-    if (!kntwr_army_samples::storage)
+    if (!kntwr_attribution::enabled || !kntwr_army_samples::storage)
         return native(ctx, edx, begin, end, limit, thr);
     const LONGLONG t0 = Now();
     const U eax = native(ctx, edx, begin, end, limit, thr);
@@ -213,8 +217,10 @@ U __fastcall SolveGate(const float* ctx, void* edx, Entry12* begin, Entry12* end
     const LONGLONG t1 = Now();
     if (c.seedResult==ntw_solver::SeedHigher) {
         sm::Accumulate(sm::FormationHigher);
-        sm::Accumulate(sm::FormationHigherUs,U(sm::Micros(t1-t0)));
-        if (sm::insideUnit) { ++sm::cost.high; sm::cost.highQ+=t1-t0; }
+        if (kntwr_attribution::enabled) {
+            sm::Accumulate(sm::FormationHigherUs,U(sm::Micros(t1-t0)));
+            if (sm::insideUnit) { ++sm::cost.high; sm::cost.highQ+=t1-t0; }
+        }
     }
     if (g_env.searchGroups && m>=384) kntwr_army_samples::Note(c.grouped ?
         kntwr_army_samples::LocalSearch : kntwr_army_samples::LocalMiss);
@@ -266,6 +272,7 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
             *reinterpret_cast<U*>(entries+8)=n;
             sm::Add(sm::Packed);
             sm::Add(sm::Limited);
+            if (!kntwr_attribution::enabled) return true;
             const auto elapsed=Now()-begin;
             kntwr_unit_phases::solves.q+=elapsed;
             sm::SolveElapsed(sm::ProjectedStep,elapsed,1);
@@ -310,7 +317,7 @@ static bool PackAssignment(U f, U n, U slots, U entries, U selected) {
         predicted = ntw_solver::ListInitialized(g_env) && !g_env.listGlobal[1] &&
             g_env.listGlobal[0] >= count-prefix && qs::CommitLimited(f, slots, rows, prefix, count);
         kntwr_army_samples::Add(predicted ? kntwr_army_samples::Limited : kntwr_army_samples::LimitedFallback);
-        if (predicted) {
+        if (predicted && kntwr_attribution::enabled) {
             const auto elapsed=Now()-begin;
             kntwr_unit_phases::solves.q+=elapsed;
             sm::SolveElapsed(sm::ProjectedStep,elapsed,1);
@@ -338,7 +345,7 @@ U RunAssign(void* formation, void* edx, U a1, U a2, U a3, U a4, U target, Origin
     if (origin == Origin::Cache) ++g_total.cacheAssignCalls;
     else if (origin == Origin::Command) ++g_total.cmdAssignCalls;
     if (members > g_total.maxMembers) g_total.maxMembers = members;
-    NoteFormation(f);
+    if (kntwr_attribution::enabled) NoteFormation(f);
     const U savedFormation = g_curFormation, savedMembers = g_curMembers;
     const Origin savedOrigin = g_origin;
     g_origin = origin;
@@ -434,15 +441,17 @@ U __fastcall TargetSolve(const float* ctx, void* edx, Entry12* begin, Entry12* e
         sm::SeedOutcome(true,c.seedResult);
     }
     if (env.rows && n>=128) sm::Add(solved ? sm::ParallelRows : sm::SerialRows);
-    const auto elapsed=Now()-start;
-    if (c.seedResult==ntw_solver::SeedTooFew) {
-        sm::Accumulate(sm::RangedFew);
-        sm::Accumulate(sm::RangedFewUs,U(sm::Micros(elapsed)));
-        if (sm::insideUnit) { ++sm::cost.few; sm::cost.fewQ+=elapsed; }
+    if (c.seedResult==ntw_solver::SeedTooFew) sm::Accumulate(sm::RangedFew);
+    if (kntwr_attribution::enabled) {
+        const auto elapsed=Now()-start;
+        if (c.seedResult==ntw_solver::SeedTooFew) {
+            sm::Accumulate(sm::RangedFewUs,U(sm::Micros(elapsed)));
+            if (sm::insideUnit) { ++sm::cost.few; sm::cost.fewQ+=elapsed; }
+        }
+        kntwr_unit_phases::solves.q+=elapsed;
+        sm::SolveElapsed(sm::RangedSolve,elapsed,c.iterations);
+        kntwr_unit_phases::solves.iterations += c.iterations;
     }
-    kntwr_unit_phases::solves.q+=elapsed;
-    sm::SolveElapsed(sm::RangedSolve,elapsed,c.iterations);
-    kntwr_unit_phases::solves.iterations += c.iterations;
     sm::Add(solved ? sm::Target : sm::TargetFallback);
     return eax;
 }
@@ -816,10 +825,13 @@ bool Start(const Binding& binding) {
     }
     g_ws = g_wide ? ntw_solver::CreateTargetWorkspace() : ntw_solver::CreateWorkspace();
     if (!g_ws) return false;
+    if (kntwr_capacity::active)
+        kntwr_capacity::Bind(0,g_ws,static_cast<U>(g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes()),
+                             g_wide ? ntw_solver::kMaxTargets : ntw_solver::kMaxM);
     g_cloneAssign = binding.cloneAssign;
     g_shimExpected = binding.cloneAssign + KNTWR_SOLVER_ASSIGN_RET_OFFSET;
-    QueryPerformanceFrequency(&g_frequency);
-    { // Calibrate TSC for kernel timings.
+    if (kntwr_attribution::enabled) { // Calibrate TSC for kernel timings.
+        QueryPerformanceFrequency(&g_frequency);
         LARGE_INTEGER a, b;
         QueryPerformanceCounter(&a);
         const unsigned long long t0 = __rdtsc();
@@ -857,6 +869,7 @@ unsigned long long SettledBytes(U workers) {
 static void ReleaseSettled() {
     auto* b=staged::batch;
     if (!b) return;
+    if (kntwr_capacity::active) for (U i=1;i<b->lanes;++i) kntwr_capacity::workspaces[i]=nullptr;
     for (U i=1;i<b->lanes;++i) if (b->workspace[i]) ntw_solver::DestroyWorkspace(b->workspace[i]);
     VirtualFree(b,0,MEM_RELEASE);
     staged::batch=nullptr;
@@ -872,6 +885,8 @@ bool StartSettled(U workers) {
     for (U i=1;i<b->lanes;++i) if (!(b->workspace[i]=ntw_solver::CreateWorkspace())) {
         ReleaseSettled(); return false;
     }
+    if (kntwr_capacity::active) for (U i=1;i<b->lanes;++i)
+        kntwr_capacity::Bind(i,b->workspace[i],static_cast<U>(ntw_solver::WorkspaceBytes()),ntw_solver::kMaxM);
     b->policy=SearchPolicy(); b->env=g_env;
     b->env.rows=nullptr; b->env.rowContext=nullptr;
     b->env.compactPairs=kntwr_army_samples::compact;
@@ -890,7 +905,7 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
             const U move=owner && sm::D(owner+0xADC)==f ? kntwr_army_queue_slots::UnitCommand(owner) : 0;
             if (move && sm::D(move)==V(0x1323BB0))
                 b->moves[b->moveCount++]={move,sm::D(move+0x50)};
-            if (sm::farMoves && owner && sm::D(owner+0xADC)==f) {
+            if ((kntwr_attribution::enabled || kntwr_capacity::active) && sm::farMoves && owner && sm::D(owner+0xADC)==f) {
                 const U head=staged::Head(owner);
                 const bool pending=head && sm::D(head)==V(0x1321CA4) && staged::Pending(head);
                 b->entry[b->entryCount++]={owner,pending ? head : 0,pending ? sm::D(head+4) : 0,
@@ -950,7 +965,7 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
     sm::CountBurst(sm::bursts && b->active>1 ? sm::Multi : sm::Single);
     if (b->active>sm::burstWords[sm::PeakLanes]) sm::burstWords[sm::PeakLanes]=b->active;
     sm::DispatchMeasured(dispatch,pool,&staged::Execute,b->active,b,sm::SettledTeam);
-    sm::cost.solveBatch+=Now()-start;
+    if (kntwr_attribution::enabled) sm::cost.solveBatch+=Now()-start;
     for (U k=0;k<b->count;++k) {
         const auto& j=b->jobs[k];
         if (j.issuer) sm::NoteIssue(sm::UnitPaths);
@@ -960,7 +975,8 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
         if (j.queued) sm::Destination(sm::QueueReady);
         if (j.ready) {
             if (sm::compact) sm::Compact(j.counters.compactPairs ? sm::CompactUsed : sm::CompactMiss);
-            sm::Accumulate(sm::Prepared); ++sm::cost.prepared;
+            sm::Accumulate(sm::Prepared);
+            if (kntwr_attribution::enabled) ++sm::cost.prepared;
             if (j.oriented && !j.lazy) sm::Destination(sm::DestPrepared);
             if (j.farForced) sm::Far(sm::FarPrepared);
             if (j.implicit) sm::CountBurst(sm::ImplicitPrepared);
@@ -976,6 +992,18 @@ void PrepareSettled(void (__stdcall* dispatch)(U,U,U,void*),U pool) {
 void EndSettled() {
     auto* b=staged::batch;
     if (!b) return;
+    if (kntwr_capacity::active && !kntwr_army_samples::pending) {
+        namespace qs=kntwr_army_queue_slots;
+        const U used=qs::count+b->destinationCount+b->approachCount;
+        if (qs::jobs) kntwr_capacity::Record(kntwr_capacity::Queue,qs::jobs,qs::bytes,
+            qs::maxJobs,sizeof(qs::Job),qs::count,b->destinationCount,b->approachCount,used,used*sizeof(qs::Job));
+        const U indexed=b->count*(sizeof(staged::Job)+sizeof(U))+b->moveCount*sizeof(staged::Batch::Move)+
+            b->entryCount*sizeof(staged::Batch::Entry)+b->destinationCount*sizeof(qs::Job*)+
+            b->approachCount*sizeof(staged::Approach)+b->lanes*sizeof(ntw_solver::Workspace*);
+        kntwr_capacity::Record(kntwr_capacity::Settled,b,sizeof(staged::Batch),staged::maxBatch,
+            qs::maxJobs,sizeof(staged::Job),b->lanes,b->count,b->count ? b->active : 0,
+            b->moveCount,b->entryCount,b->destinationCount,b->approachCount,indexed);
+    }
     for (U i=0;i<b->approachCount;++i) {
         auto* next=b->approaches[i].follow;
         if (next && next->ready) kntwr_army_samples::RecordRegen(kntwr_army_samples::R2Unused);
@@ -999,6 +1027,7 @@ bool Stop() {
     const bool restored = RemoveCommandRoute();   // first: the native bytes return before the clone chain's gates are retired
     g_started = false;
     ReleaseSettled();
+    if (kntwr_capacity::active) kntwr_capacity::workspaces[0]=nullptr;
     if (g_ws) ntw_solver::DestroyWorkspace(g_ws);
     g_ws = nullptr;
     g_assignDepth = 0;
@@ -1027,23 +1056,27 @@ void Reset() {
 bool Started() { return g_started; }
 unsigned long long SolvedCount() { return g_total.kernel; }
 unsigned long long StorageBytes() {
-    const auto extra=staged::batch ? SettledBytes(staged::batch->lanes-1) : 0ull;
-    return !g_ws ? 0ull : extra+(g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes());
+    if (!g_ws) return 0;
+    auto bytes = g_wide ? ntw_solver::TargetWorkspaceBytes() : ntw_solver::WorkspaceBytes();
+    if (const auto* b = staged::batch) bytes += sizeof(*b) + (b->lanes-1)*ntw_solver::WorkspaceBytes();
+    return bytes;
 }
 void NoteRoute(Route route) {
     if (!g_started) return;
     if (route == RouteR1) ++g_total.r1; else if (route == RouteR1b) ++g_total.r1b; else ++g_total.r2;
 }
 void TickEnd(U tick) {
-    if (!g_started || !g_tick.solves) { if (g_started) { g_curCount = 0; memset(&g_tick, 0, sizeof(g_tick)); } return; }
-    ++g_total.ticks;
-    for (U i = 0; i < g_curCount; ++i) { g_curSolves[i].tick = tick; InsertTop(g_topSolves, g_topSolveCount, g_curSolves[i]); }
-    TickRec r = {};
-    r.tick = tick; r.solves = Sat(g_tick.solves); r.formations = g_tick.solveFormationCount; r.assignFormations = g_tick.formationCount; r.evals = Sat(g_tick.evals); r.distinct = Sat(g_tick.distinct);
-    r.iterations = Sat(g_tick.iterations); r.maxM = g_tick.maxM; r.solvedKernel = Sat(g_tick.solvedKernel); r.fallbacks = Sat(g_tick.fallbacks);
-    r.swaps = Sat(g_tick.swaps); r.nativeQ = g_tick.nativeQ; r.kernelQ = g_tick.kernelQ;
-    r.key = g_tick.nativeQ ? g_tick.nativeQ : g_tick.kernelQ;
-    InsertTop(g_topTicks, g_topTickCount, r);
+    if (!g_started) return;
+    if (g_tick.solves) ++g_total.ticks;
+    if (kntwr_attribution::enabled && g_tick.solves) {
+        for (U i = 0; i < g_curCount; ++i) { g_curSolves[i].tick = tick; InsertTop(g_topSolves, g_topSolveCount, g_curSolves[i]); }
+        TickRec r = {};
+        r.tick = tick; r.solves = Sat(g_tick.solves); r.formations = g_tick.solveFormationCount; r.assignFormations = g_tick.formationCount; r.evals = Sat(g_tick.evals); r.distinct = Sat(g_tick.distinct);
+        r.iterations = Sat(g_tick.iterations); r.maxM = g_tick.maxM; r.solvedKernel = Sat(g_tick.solvedKernel); r.fallbacks = Sat(g_tick.fallbacks);
+        r.swaps = Sat(g_tick.swaps); r.nativeQ = g_tick.nativeQ; r.kernelQ = g_tick.kernelQ;
+        r.key = g_tick.nativeQ ? g_tick.nativeQ : g_tick.kernelQ;
+        InsertTop(g_topTicks, g_topTickCount, r);
+    }
     g_curCount = 0;
     memset(&g_tick, 0, sizeof(g_tick));
 }

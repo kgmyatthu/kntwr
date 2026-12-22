@@ -46,6 +46,7 @@
 #include <functional>
 #include <memory>
 #include <utility>
+#include "core/kntwr_attribution.h"
 #include "loco/native_owned_grid.h"
 #include "native_image_relocation.h"
 #include "native_collision_solver.h"
@@ -3058,7 +3059,7 @@ static void LargeCandidateCases(U workers) {
     }
 }
 
-static void RegistryMapReuseCase(bool secondary) {
+static void RegistryMapReuseCase(bool secondary, bool timed) {
     currentCase = secondary ? "exact secondary registry-map reuse" : "exact registry-map reuse";
     StartPool(1);
     Require(kntwr_collide::Start(Binding(1)), "registry-map test starts");
@@ -3080,6 +3081,19 @@ static void RegistryMapReuseCase(bool secondary) {
     U builds, hits;
     kntwr_collide::RegistryMapOperations(builds, hits);
     Require(builds == 1 && hits == 1, "unchanged second stage reuses map instead of rebuilding");
+    namespace S = kntwr_collide;
+    U metrics[S::WordCount], pipeline[S::PipelineWordCount];
+    S::Sample(metrics); S::SamplePipeline(pipeline);
+    Require(metrics[S::SolverTicks] == 2 && pipeline[S::Dispatches] &&
+        metrics[S::WorkerChunks] + metrics[S::InlineChunks] > 0, "untimed stages still account for dispatched work");
+    Require((metrics[S::StageUs] != 0) == timed && metrics[S::StageUs] == pipeline[S::DispatchUs] + pipeline[S::BetweenUs],
+        "stage and dispatch timing require attribution");
+    if (!timed) {
+        U stalls[S::StallWordCount]; S::SampleStalls(stalls);
+        for (U value : stalls) Require(!value, "untimed stages have no stall attribution");
+        Require(!metrics[S::GatherThreadUs] && !metrics[S::ApplyThreadUs] && !metrics[S::ThreadClockFailures],
+            "untimed stages have no thread attribution");
+    }
     kntwr_collide::Stop();
     Require(ntw_pool_shutdown(&pool) == NTW_POOL_OK, "registry-map pool drains");
     ++cases;
@@ -3368,6 +3382,8 @@ int main(int argc, char** argv) {
     const bool recovery = argc == 3 && !std::strcmp(argv[2], "--identity-recovery");
     if (argc != 2 && !benchmark && !tail && !order && !recovery) { std::fprintf(stderr, "usage: native_collision_solver_oracle Napoleon.exe [--bench-native-audit|--bench-tail|--bench-order|--identity-recovery]\n"); return 2; }
     Map(argv[1]); ownerThread = GetCurrentThreadId(); vtable[0x44 / 4] = Fn(&Contact);
+    if (argc == 2) RegistryMapReuseCase(false, false);
+    kntwr_attribution::enabled = true;
     if (benchmark || tail || order || recovery) {
         if (recovery) FullIdentityCases();
         else if (order) { SlotOrderCases(true); PacketRowCases(true); ProjectionCases(true); }
@@ -3376,8 +3392,8 @@ int main(int argc, char** argv) {
         Require(VirtualFree(image, 0, MEM_RELEASE) != 0, "release private image");
         return 0;
     }
-    RegistryMapReuseCase(false);
-    RegistryMapReuseCase(true);
+    RegistryMapReuseCase(false, true);
+    RegistryMapReuseCase(true, true);
     RegistryMapMutationCases();
     RegistryMapFailureCases();
     RegistryMapIdentityCase();

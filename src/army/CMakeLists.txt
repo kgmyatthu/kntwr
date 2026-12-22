@@ -5,6 +5,7 @@ kntwr_runtime_sources(
   native_formation_queue.cpp
   native_unit_neighbors.cpp
   native_army_private.cpp
+  kntwr_army_loss.cpp
   kntwr_mounted_officer.cpp
   native_cavalry_orbit.cpp
   native_cavalry_runtime.cpp

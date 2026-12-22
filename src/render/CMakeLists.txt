@@ -8,6 +8,8 @@ kntwr_runtime_sources(
   native_weighted_render_list.cpp
   native_render_diagnostics.cpp
   native_frame_phases.cpp
+  native_memory_trace.cpp
+  native_vegetation_trace.cpp
   native_impostor_draw.cpp
   native_cloth_stream.cpp
   native_effect_erase.cpp

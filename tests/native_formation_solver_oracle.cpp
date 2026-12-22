@@ -16,7 +16,7 @@
 //     (observation only; removed again for the timing runs).
 // Build: CMake target native_formation_solver_oracle (MSVC x86, /MT).
 // Run:   native_formation_solver_oracle.exe --image "<Napoleon.exe>" --table native-formation-angle-table-28252.bin
-//            [--cases 2000] [--seed 20261018] [--bench 1]
+//            [--cases 2000] [--seed 20261018] [--bench 1] [--bounded 1]
 #include <windows.h>
 #include <bcrypt.h>
 #include <intrin.h>
@@ -34,6 +34,8 @@
 #include <unordered_set>
 #include <vector>
 #include "native_formation_solver.h"
+#include "core/kntwr_capacity_probe.h"
+#include "core/kntwr_attribution.h"
 #include "native_image_relocation.h"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -674,6 +676,7 @@ int CompareCase(const Fixture& f, ntw_solver::Workspace& ws, Stats& st, int& pri
              r.ctr.removals != first.ctr.removals || r.ctr.iterations != first.ctr.iterations ||
              (HasDistinct(k) && r.ctr.distinct != first.ctr.distinct)))
             fail("counters: policy disagrees with the census run");
+        if (kntwr_attribution::enabled != (r.ctr.totalTicks != 0)) fail("counters: totalTicks does not reflect attribution mode");
         if (r.ctr.totalTicks < r.ctr.gatherTicks + r.ctr.loopTicks) fail("counters: totalTicks < gather + loop");
         if (!Packed(k) && r.ctr.fillTicks != 0) fail("counters: fillTicks set outside the packed kSimd loop");
         if (r.ctr.fillTicks > r.ctr.loopTicks) fail("counters: fillTicks > loopTicks");
@@ -1036,6 +1039,130 @@ Fixture Blank(uint32_t m, const std::string& label, uint16_t angle) {
     return f;
 }
 
+int WorkspaceTests(ntw_solver::Workspace& worker) {
+    namespace ns = ntw_solver;
+    namespace probe = kntwr_capacity;
+    int bad = 0;
+    auto check = [&](bool ok, const char* msg) {
+        if (!ok) { ++bad; std::fprintf(stderr, "FAIL workspace: %s\n", msg); }
+    };
+    auto* owner = ns::CreateTargetWorkspace();
+    if (!owner) {
+        std::fprintf(stderr, "FAIL target workspace allocation\n");
+        return 1;
+    }
+    const uint32_t csr = _mm_getcsr();
+    ApplyMxcsr(0);
+    auto env = MakeEnv();
+    const float ctx[] = {0, FLT_MAX};
+    probe::Probe p{};
+    probe::active = &p;
+    probe::Bind(0, owner, static_cast<uint32_t>(ns::TargetWorkspaceBytes()), ns::kMaxTargets);
+    probe::Bind(1, &worker, static_cast<uint32_t>(ns::WorkspaceBytes()), ns::kMaxM);
+    const auto& lane = p.data[probe::Matrix+1];
+    const auto& main = p.data[probe::Matrix];
+    check(lane.bytes==ns::WorkspaceBytes() && lane.last[1]==8*804*804 &&
+          main.bytes==ns::TargetWorkspaceBytes() && main.last[1]==8*2404*2404,
+          "probe omitted table capacity at creation");
+    auto f = Blank(ns::kMaxTargets, "workspace", 0);
+    for (uint32_t i=0; i<f.m; ++i) f.mx[i] = f.px[i] = static_cast<float>(i+10);
+    f.mx[0] = f.px[0] = 0;
+    f.mx.back() = f.px.back() = 1;
+    World world;
+    BuildWorld(f, world);
+    std::swap(world.init[0].man, world.init[1].man);
+    env.spatialSeed = env.jointSeed = env.steep = true;
+    env.searchGroups = [](void*, ns::Workspace& w, uint32_t groups) {
+        for (uint32_t i=0; i<groups; ++i) ns::SearchGroup(w,i,groups);
+    };
+    auto formation = [&](uint32_t n, ns::Policy policy) {
+        std::vector<Entry12> rows(world.init.begin(), world.init.begin()+n);
+        uint32_t eax = 0;
+        ns::Counters c{};
+        const auto out = ns::SolveWith(policy, false, worker, env, ctx, rows.data(), rows.data()+n, 0, FLT_MAX, &eax, &c);
+        check(out==ns::kSolved && (eax&1) && c.compactPairs==env.compactPairs &&
+              (n<384 || (c.seeded && c.grouped)), "unexpected formation path");
+        for (uint32_t i=0; i<n; ++i) if (rows[i].man!=reinterpret_cast<uint32_t>(world.men[i]) ||
+            rows[i].slot!=world.init[i].slot || rows[i].cost!=0) {
+            check(false,"formation assignment changed"); break;
+        }
+    };
+    const auto bytes = static_cast<size_t>(ns::WorkspaceBytes());
+    void* memory = _aligned_malloc(bytes,ns::WorkspaceAlignment());
+    auto* bound = ns::BindWorkspace(memory,bytes);
+    check(bound && !ns::BindWorkspace(memory,bytes-1),"borrowed workspace sizing");
+    if (bound) {
+        const ns::Snapshot snapshot{f.mx.data(),f.mz.data(),f.mang.data(),f.px.data(),f.pz.data(),
+                                    env.angleTable,env.zero,env.one,env.pairWeight};
+        uint16_t oldCw, ownedCw = 0x027f;
+        __asm fnstcw oldCw
+        __asm fldcw ownedCw
+        for (bool owned : {false,true}) {
+            Entry12 rows[] = {{2,1,-1},{1,2,-1}};
+            uint32_t eax = 0;
+            const auto out = owned ?
+                ns::SolveGatheredOwned(*bound,snapshot,2,2,ctx,rows,rows+2,0,FLT_MAX,&eax,nullptr,nullptr,nullptr) :
+                ns::SolveGathered(*bound,snapshot,ctx,rows,rows+2,0,FLT_MAX,&eax,nullptr);
+            check(out==ns::kSolved && (eax&1) && rows[0].man==1 && rows[1].man==2 &&
+                  !rows[0].cost && !rows[1].cost,"borrowed gathered assignment changed");
+        }
+        __asm fldcw oldCw
+    }
+    _aligned_free(memory);
+    formation(16,ns::kDirect);
+    env.compactPairs = true;
+    formation(384,ns::kIndexed);
+    check(lane.last[6] && !lane.last[5] && lane.last[1]==8*804*804, "compact table occupancy");
+    env.compactPairs = false;
+    formation(384,ns::kIndexed);
+    check(lane.last[5]==8*388*388 && lane.last[9]==lane.base+lane.last[10], "formation table extent");
+    probe::workspaces[1] = nullptr;
+
+    SetupList(ns::kMaxTargets);
+    uint32_t unit[0xdc0/4+1]{};
+    unit[0xdc0/4] = 14;
+    for (auto* man : world.men) {
+        Put(man,0x388,reinterpret_cast<uint32_t>(man));
+        Put(man,0x1f0,reinterpret_cast<uint32_t>(unit));
+        Put(man,0x66c,1.f);
+    }
+    uint32_t eax = 0;
+    check(ns::SolveTargets(ns::kIndexed,*owner,env,ctx,nullptr,nullptr,&eax,nullptr)==ns::kSolved &&
+          eax==1,"empty target solve failed");
+    auto ranged = [&](uint32_t n, uint32_t shooters, bool seed) {
+        env.spatialSeed = seed;
+        std::vector<Entry12> rows(n);
+        for (uint32_t i=0; i<n; ++i) {
+            const auto man = reinterpret_cast<uint32_t>(world.men[i]);
+            rows[i] = {i<shooters ? man : 0, man, -1};
+        }
+        std::swap(rows[0].slot,rows[n-1].slot);
+        ns::Counters c{};
+        const auto out = ns::SolveTargets(ns::kIndexed,*owner,env,ctx,rows.data(),rows.data()+n,&eax,&c);
+        check(out==ns::kSolved && (eax&1) && c.grouped==seed, "ranged path failed");
+        for (uint32_t i=0; i<n; ++i) {
+            const uint32_t source = i==0 ? n-1 : i==n-1 ? 0 : i;
+            const auto expected = reinterpret_cast<uint32_t>(world.men[source]);
+            if (rows[i].slot!=expected || rows[i].man!=(source<shooters ? expected : 0) || rows[i].cost!=0) {
+                check(false,"wrong target or cost after transpose reshape"); break;
+            }
+        }
+    };
+    ranged(128,128,false);
+    ranged(ns::kMaxTargets,3,false);
+    check(main.last[1]==8*2404*2404 && main.last[5]==8*4*2404, "rectangular table occupancy");
+    ranged(ns::kMaxTargets,20,true);
+    check(main.last[5]==8*24*2404, "seeded target table occupancy");
+    ranged(ns::kMaxTargets,ns::kMaxTargets,false);
+    check(main.last[5]==main.last[1] && main.last[9]==main.base+main.last[10], "full target table extent");
+    probe::workspaces[0] = nullptr;
+    probe::active = nullptr;
+    ns::DestroyWorkspace(owner);
+    TeardownList();
+    _mm_setcsr(csr);
+    return bad;
+}
+
 int DeterministicCases(ntw_solver::Workspace& ws, Stats& st, int& printed) {
     int bad = 0, cases = 0;
     auto expect = [&](bool ok, const std::string& label, const char* what) {
@@ -1239,19 +1366,21 @@ int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::string image, tablePath;
     int cases = 2000, bench = 1, reps = 15;
+    bool bounded = false;
     uint32_t seed = 20261018;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string a = argv[i];
         if (a == "--image") image = argv[i + 1];
         else if (a == "--table") tablePath = argv[i + 1];
         else if (a == "--cases") cases = std::atoi(argv[i + 1]);
+        else if (a == "--bounded") bounded = std::atoi(argv[i + 1]) != 0;
         else if (a == "--seed") seed = (uint32_t)std::strtoul(argv[i + 1], nullptr, 10);
         else if (a == "--bench") bench = std::atoi(argv[i + 1]);   // 0 none, 1 legacy micro-benchmark (default), 2 ONLY the policy A/B bench (no suite), 3 suite + both
         else if (a == "--reps") reps = std::atoi(argv[i + 1]) < 3 ? 3 : std::atoi(argv[i + 1]);
     }
     std::vector<uint8_t> file, table;
     if (image.empty() || tablePath.empty() || !ReadAll(image, file) || !ReadAll(tablePath, table)) {
-        std::fprintf(stderr, "usage: --image Napoleon.exe --table angle-table.bin [--cases N] [--seed S] [--bench 0|1|2|3] [--reps N]\n");
+        std::fprintf(stderr, "usage: --image Napoleon.exe --table angle-table.bin [--cases N] [--seed S] [--bench 0|1|2|3] [--reps N] [--bounded 1]\n");
         return 2;
     }
     if (Sha256(file.data(), file.size()) != kImageSha) { std::fprintf(stderr, "image SHA-256 mismatch\n"); return 2; }
@@ -1272,7 +1401,25 @@ int main(int argc, char** argv) {
                 (unsigned long long)ntw_solver::WorkspaceBytes());
     Rng rng{seed ? seed : 1};
     Stats st;
-    int failures = 0, printed = 0;
+    int failures = WorkspaceTests(*ws), printed = 0;
+    if (bounded) {
+        for (int m : {0, 1, 3, 7, 128, 257, 800}) {
+            auto f = MakeFixture(rng, 800000+m, m);
+            f.limit = 0;
+            failures += CompareCase(f, *ws, st, printed);
+            if (m == 128) {
+                kntwr_attribution::enabled = true;
+                failures += CompareCase(f, *ws, st, printed);
+                kntwr_attribution::enabled = false;
+            }
+        }
+        for (int i=0; i<cases; ++i) failures += CompareCase(MakeFixture(rng, i), *ws, st, printed);
+        ntw_solver::DestroyWorkspace(ws);
+        std::printf("bounded native-vs-kernel: cases=%llu kernel-runs=%llu failures=%d\n",
+                    (unsigned long long)st.cases, (unsigned long long)st.runs, failures);
+        return failures ? 1 : 0;
+    }
+    kntwr_attribution::enabled = true;
     {   // fixed edge fixtures first
         const int fixed[] = {0, 1, 2, 3, 7, 60};
         for (int m : fixed)

@@ -19,6 +19,7 @@
 #include "native_image_relocation.h"
 #include "kntwr_runtime.h"
 #include "ai/kntwr_planner_search.h"
+#include "core/kntwr_attribution.h"
 #pragma comment(lib,"bcrypt.lib")
 #pragma fenv_access(on)
 using U=uint32_t;
@@ -57,6 +58,11 @@ static void Map(const char* path) {
 }
 using Native=B(__fastcall*)(void*,void*,void*);
 static Native native;
+static U nativeCalls;
+static B __fastcall CountNative(void* s,void*,void* p) {
+    ++nativeCalls;
+    return native(s,nullptr,p);
+}
 struct Vertex { U v[13]; };
 static std::vector<Vertex> verts;
 static U shape[18];
@@ -237,9 +243,29 @@ int main(int argc,char** argv) {
     // Poisoned OBB field 2 is ignored by the kernel: still served, identical.
     { float s[9]={50,50,0,2,2,1,0,0,1}; SetShape(s); shape[3]=0x7fc00000u; SetPolygon({{0,0},{4,0},{4,4},{0,4}});
       Require(Compare(kCsr,true,"OBB word +8 is not an input")==kntwr_poly::Served,"+8 ignored"); }
+    { // A refusal at the sampling boundary must not consume the next served comparison.
+        kntwr_poly::Configure(CountNative,kntwr_poly::ModeLive);
+        const volatile U* w=kntwr_poly::words;
+        float s[9]={0,0,0,2,2,1,0,0,1}; SetShape(s); SetPolygon({{-5,-5},{5,-5},{5,5},{-5,5}});
+        for(U i=0;i<65;++i) {
+            const U csr=i==31 ? 0x1f80u : kCsr;
+            ResetFp(csr); const B n=native(shape,nullptr,verts.data()); ResetFp(csr);
+            Require(kntwr_poly::Gate(shape,nullptr,verts.data())==n,"untimed gate equals native");
+            const U refused=i>=31, served=i+1-refused;
+            Require(w[3]==served && w[5]==refused && w[8]==served/32 && nativeCalls==refused+served/32,
+                    "untimed gate still calls native on refusals and every 32nd served call");
+        }
+        Require(!w[9] && !w[10] && !w[11],"untimed shadow comparisons match");
+        kntwr_poly::NoteObserver(true); kntwr_poly::NoteObserver(false);
+        for(U i=12;i<=24;++i) Require(!w[i],"no hit, vertex or observer census by default");
+        for(U i=26;i<=31;++i) Require(!w[i],"no gate timing or calibration by default");
+    }
+    kntwr_attribution::enabled=true;
     {
         constexpr U mode=kntwr_poly::ModeLive;
         kntwr_poly::Configure(native,mode);
+        kntwr_poly::NoteObserver(true); kntwr_poly::NoteObserver(false);
+        Require(kntwr_poly::words[19]==1 && kntwr_poly::words[20]==1,"attributed observer routing");
         for(U round=0;round<60;++round) for(U v:classes) {
             Star(v,R(-20,20),R(-20,20),10,60,round&1); RandomShape(R(-70,70),R(-70,70),!(round&2),round&1);
             ResetFp(); const B n=native(shape,nullptr,verts.data()); ResetFp(); const B g=kntwr_poly::Gate(shape,nullptr,verts.data());

@@ -64,8 +64,9 @@ extern "C" {
 #define KNTWR_TIMER_STREAM 0x40u /* scheduling_flags: --timer-stream timers.ntt9, observation-only ABI9 timer transport; requires PROFILE. */
 #define KNTWR_SAMPLE_STREAM 0x80u /* scheduling_flags: --sample-ring samples.nts1, real sampled IP/context transport; requires PROFILE and a receipt. */
 #define KNTWR_RENDER_DIAGNOSTICS 0x100u /* --render-diagnostics disables impostor upload reuse; no frame or image capture. */
+#define KNTWR_ATTRIBUTION 0x200u /* Opt-in tick, worker and stage attribution; --attribution or --tick-log. PROFILE also enables it. */
 #define KNTWR_ARMY_SAMPLES 0x40000000u
-#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_ARMY_SAMPLES)
+#define KNTWR_SCHEDULING_FLAGS_VALID (KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM | KNTWR_RENDER_DIAGNOSTICS | KNTWR_ATTRIBUTION | KNTWR_ARMY_SAMPLES)
 #define KNTWR_VA_WATCH_FLAGS_VALID (KNTWR_VA_WATCH | KNTWR_ARMY_SOLVER_MEMO | KNTWR_ARENA_RELEASE | KNTWR_ALLOC_FIX | KNTWR_MOUNTED_OFFICER | KNTWR_VA_FLOOR_MASK | KNTWR_VA_HOLE_MASK)
 #define KNTWR_ARMY_SOLVER_MEMO 0x10u /* kntwr_config::va_watch_flags bit: bit-exact memoised flag=1 formation slot solver (src/army/native_army_solver.h). Inside a routed tick on the tick owner the R1/R2 assignment-command slots 0x1331E74 / 0x1332110 / 0x1325474 run a dedicated SOLVER clone chain whose 0x502770 calls (18F12AA and the 18F0D00 trampoline path) enter ntw_solver::Solve instead of the native pair-swap solver; any out-of-contract input falls back to the native solver. Entries, EAX and the allocator call sequence are bit-identical to native. Requires a routed tick (a kManagerRouted feature such as KNTWR_PROFILE) and main_thread_id. */
 #define KNTWR_ARENA_RELEASE 0x80u /* kntwr_config::va_watch_flags bit (shipping): pose/scene 1 MB arena release at battle teardown + 600-frame high-water tail trim (arena_words, src/render/kntwr_arena_release.*). */
@@ -810,7 +811,7 @@ typedef struct kntwr_status {
        2 max interval ms, 3..9 histogram (<=20,<=50,<=100,<=200,<=500,<=1000,>1000 ms), 10 max ticks per change,
        11 last interval ms, 12 observed ms. */
     uint32_t tick_words[16];
-    /* Simulation tick timing measured inside the tick gate (QPC; needs a simulation feature or profile): 0 ticks,
+    /* Simulation tick timing measured inside the tick gate (QPC; requires ATTRIBUTION or PROFILE): 0 ticks,
        1 sum duration us, 2 max duration us, 3..9 duration histogram (<=1,<=2,<=5,<=10,<=20,<=50,>50 ms),
        10 sum interval us, 11 max interval us, 12 intervals >150 ms, 13 tick thread id, 14 intervals >250 ms,
        15 ticks routed through the private clone. */
@@ -1596,7 +1597,7 @@ typedef struct kntwr_trace_entry {
     uint32_t path_us;
     uint32_t thread_id;
     uint32_t flags;       /* bit0: private tick clone, bit1: sub-phase gates, bit2: inclusive site timings.
-                             Tick core census (routed ticks on a host whose CPU set topology was read; always on, observation only):
+                             Tick core census (routed ticks with ATTRIBUTION or PROFILE and available CPU topology; observation only):
                              bit3: census valid; bit4: the gate was entered on an E-core (lower efficiency class), before placement;
                              bit5: the last census sample was on an E-core; bits6..7: reserved;
                              bits 8..15: E-core share of the tick body 0..255; bits 16..23: E-core share of site 6 0..255
@@ -1911,7 +1912,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&
               KNTWR_LOCO_SPATIAL_WORDS == 24u &&
               KNTWR_TICK_SPIN_WORDS == 16u && KNTWR_POOL_CENSUS_WORDS == 437u && KNTWR_SNAPSHOT_WORKERS_WORDS == 16u &&
-              KNTWR_SCHEDULING_FLAGS_VALID == 0x400001c0u &&
+              KNTWR_SCHEDULING_FLAGS_VALID == 0x400003c0u &&
               KNTWR_DRAG_LADDER_WORDS == 16u && KNTWR_DRAG_LADDER == 0x1u &&
               KNTWR_WOUNDED_WORDS == 16u && KNTWR_WOUNDED == 0x2u && KNTWR_WOUNDED_PCT_MASK == 0x7F00u &&
               KNTWR_CRASH_DUMPS == 0x40000u && KNTWR_GAMEPLAY_FLAGS_VALID == 0x47f07u &&

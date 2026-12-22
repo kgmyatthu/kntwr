@@ -10,6 +10,8 @@
 #include "native_contact.h"
 #include "native_query_identity.h"
 #include "../worker/kntwr_pool_observer.h"
+#include "../core/kntwr_attribution.h"
+#include "../core/kntwr_capacity_probe.h"
 
 #pragma float_control(precise, on, push)
 namespace kntwr_collide {
@@ -395,8 +397,14 @@ int Fault(Job& j,U code) {
     Fail(j,StickyFallbacks);
     return EXCEPTION_EXECUTE_HANDLER;
 }
-ULONGLONG Clock() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
-U Micros(ULONGLONG start) { return static_cast<U>((Clock()-start)*1000000/frequency.QuadPart); }
+ULONGLONG Clock() {
+    if (!kntwr_attribution::enabled) return 0;
+    LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart;
+}
+U Micros(ULONGLONG start) {
+    if (!kntwr_attribution::enabled) return 0;
+    return static_cast<U>((Clock()-start)*1000000/frequency.QuadPart);
+}
 // Owner-only stage clock. Difference cumulative microseconds rather than
 // rounding each interval; nested dispatches are removed once, including joins.
 struct OwnerClock {
@@ -408,9 +416,13 @@ struct OwnerClock {
         pipelineWords[part]+=exclusive-mark;
         mark=exclusive;
     }
-    void Next(PipelineWord next) { Finish(Micros(start)); part=next; }
+    void Next(PipelineWord next) {
+        if (!kntwr_attribution::enabled) return;
+        Finish(Micros(start)); part=next;
+    }
 } ownerClock;
 ULONGLONG ThreadClock() {
+    if (!kntwr_attribution::enabled) return 0;
     FILETIME created,exited,kernel,user;
     if (!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) {
         _InterlockedIncrement(reinterpret_cast<volatile LONG*>(&words[ThreadClockFailures]));
@@ -422,6 +434,7 @@ ULONGLONG ThreadClock() {
 struct Timing { ULONGLONG wall,cpu,workers; };
 Timing Begin(Job& j) { return {Clock(),ThreadClock(),j.workerCpu}; }
 void End(Job& j,const Timing& t,U wall,U cpu) {
+    if (!kntwr_attribution::enabled) return;
     words[wall]+=Micros(t.wall);
     ULONGLONG now=ThreadClock();
     if (now>=t.cpu) words[cpu]+=static_cast<U>((now-t.cpu+j.workerCpu-t.workers)/10);
@@ -1199,16 +1212,18 @@ void __fastcall Chunk(void* context,U chunk) {
     bool worker=GetCurrentThreadId()!=j.owner;
     // First body entry of each participant, not a presumed lane number. A
     // helper which never claims a chunk is not counted as a participant.
-    static __declspec(thread) ULONGLONG lastLaunch;
-    j.chunkStart[chunk]=Clock();
-    j.firstClaim[chunk]=worker && lastLaunch!=j.launch;
-    lastLaunch=j.launch;
+    const ULONGLONG busy=Clock();
+    if (kntwr_attribution::enabled) {
+        static __declspec(thread) ULONGLONG lastLaunch;
+        j.chunkStart[chunk]=busy;
+        j.firstClaim[chunk]=worker && lastLaunch!=j.launch;
+        lastLaunch=j.launch;
+    }
     ULONGLONG cpu=worker?ThreadClock():0;
     bool redistribute=j.phase==ContactPlanPhase && j.overlap && chunk==0;
     bool scatter=j.phase==ContactPlanPhase && j.fold && chunk==1;
     bool plan=j.phase==ContactPlanPhase && !redistribute && !scatter;
     U index=plan && j.overlap?chunk-1-j.fold:chunk;
-    ULONGLONG busy=j.chunkStart[chunk];
     U previous=_mm_getcsr(); unsigned short cw;
     __asm { fnstcw cw }
     _mm_setcsr(j.mxcsr);
@@ -1229,13 +1244,14 @@ void __fastcall Chunk(void* context,U chunk) {
         _mm_setcsr(previous);
         __asm { fldcw cw }
     }
+    j.chunkWorker[chunk]=worker;
+    if (!kntwr_attribution::enabled) return;
     if (plan || j.phase==PacketPhase) {
         j.chunkPlanEnd[index]=Clock();
         j.chunkBusy[index]=j.chunkPlanEnd[index]-busy;
     }
     ULONGLONG end=worker?ThreadClock():0;
     j.chunkCpu[chunk]=end>=cpu?end-cpu:0;
-    j.chunkWorker[chunk]=worker;
     j.chunkEnd[chunk]=Clock();
 }
 void Dispatch(Job& j,U phase) {
@@ -1246,6 +1262,13 @@ void Dispatch(Job& j,U phase) {
     if (binding.workers) binding.dispatch(binding.pool,Address(reinterpret_cast<const void*>(&Chunk)),chunks,&j);
     else for (U n=0;n<chunks;++n) Chunk(&j,n); // mandatory high-ID safety without an optional pool
     const auto end=Clock(),ownerEnd=ThreadClock();
+    ++pipelineWords[Dispatches];
+    U* detail=pipelineWords+DispatchDetail+3*phase;
+    ++detail[0]; detail[2]+=chunks;
+    if (!kntwr_attribution::enabled) {
+        for (U n=0;n<chunks;++n) ++words[j.chunkWorker[n]?WorkerChunks:InlineChunks];
+        return;
+    }
     auto lastOwner=begin,lastBody=begin,lastWake=begin;
     ULONGLONG bodies=0,longestBody=0;
     U* const stalls=stageStalls+phase*StallStride;
@@ -1265,7 +1288,6 @@ void Dispatch(Job& j,U phase) {
     // GetThreadTimes is in 100 ns units, quantized across many dispatches.
     const U cpu=ownerEnd>=ownerCpu?static_cast<U>((ownerEnd-ownerCpu+j.workerCpu-workers)/10):0;
     orderWords[DispatchCpu+phase]+=cpu;
-    ++pipelineWords[Dispatches];
     const U elapsed=static_cast<U>((end-begin)*1000000/frequency.QuadPart);
     pipelineWords[DispatchUs]+=elapsed;
     const U helpers=stalls[StallLanes]-priorLanes, ordinal=stageRecord[4]++;
@@ -1274,8 +1296,7 @@ void Dispatch(Job& j,U phase) {
         U* const row=stageRecord+6+ordinal*4;
         row[0]=phase; row[1]=helpers; row[2]=elapsed; row[3]=chunks;
     }
-    U* detail=pipelineWords+DispatchDetail+3*phase;
-    ++detail[0]; detail[1]+=elapsed; detail[2]+=chunks;
+    detail[1]+=elapsed;
     // Owner tail includes the pool join/return. If no chunk ran inline the
     // entire dispatch was spent waiting/launching from the owner's viewpoint.
     const U tail=static_cast<U>((end-lastOwner)*1000000/frequency.QuadPart);
@@ -2372,8 +2393,10 @@ void Apply(Job& j) {
         contactStage.fold=false;
         ULONGLONG end=wall,busy=0,deferred=0;
         for (U n=0;n<j.planChunks;++n) {
-            end=(std::max)(end,j.chunkPlanEnd[n]);
-            busy+=j.chunkBusy[n];
+            if (kntwr_attribution::enabled) {
+                end=(std::max)(end,j.chunkPlanEnd[n]);
+                busy+=j.chunkBusy[n];
+            }
             if (j.contact && j.chunkDeferred[n]) {
                 if (!deferred) deferred=Clock();
                 const U* rows=j.sparse+PlanStart(j,n);
@@ -2394,8 +2417,9 @@ void Apply(Job& j) {
             phaseWords[DeferredUs]+=static_cast<U>(deferred*1000000/frequency.QuadPart);
         }
         planRows=j.acceptedTotal;
-        kntwr_contact::AddPlanTime(static_cast<U>((end-wall+deferred)*1000000/frequency.QuadPart),
-            static_cast<U>((busy+deferred)*1000000/frequency.QuadPart));
+        if (kntwr_attribution::enabled)
+            kntwr_contact::AddPlanTime(static_cast<U>((end-wall+deferred)*1000000/frequency.QuadPart),
+                static_cast<U>((busy+deferred)*1000000/frequency.QuadPart));
     }
     // Approved split-pass visibility: all supported callbacks see final sums,
     // velocities, conditional labels and processed bytes.
@@ -2539,7 +2563,7 @@ bool Start(const Binding& value) {
     faulted=false; diagnosticClaim=0; rebuildGuards=0;
     registryMapBuilds=registryMapHits=0;
     kntwr_contact::Start(binding.image_delta,binding.contact_mode);
-    QueryPerformanceFrequency(&frequency);
+    if (kntwr_attribution::enabled) QueryPerformanceFrequency(&frequency);
     kntwr_pool_observer::Name(&Chunk, "contact");
     return true;
 }
@@ -2661,13 +2685,15 @@ const kntwr_contact::Plan* ContactPlans(U& rows,U& predicted) {
 namespace {
 U StageImpl(void* manager,bool nativeOnly) {
     ++words[Calls]; ULONGLONG start=Clock(); Job job={};
-    memset(stageStalls,0,sizeof stageStalls);
-    memset(stageInline,0,sizeof stageInline);
-    stageRecord[4]=stageRecord[5]=0;
+    const bool timed=kntwr_attribution::enabled;
     U before[PipelineWordCount];
-    memcpy(before,pipelineWords,sizeof(before));
-    const U dispatchBefore=pipelineWords[DispatchUs];
-    ownerClock={start,dispatchBefore,0,OwnerOther};
+    if (timed) {
+        memset(stageStalls,0,sizeof stageStalls);
+        memset(stageInline,0,sizeof stageInline);
+        stageRecord[4]=stageRecord[5]=0;
+        memcpy(before,pipelineWords,sizeof(before));
+        ownerClock={start,before[DispatchUs],0,OwnerOther};
+    }
     planRows=planPredicted=0; ResetDiagnostic(); bool auditRetried=false;
     job.fullIdentity=At<U>(manager,0x1f0)>65536; job.forceNative=nativeOnly;
     if (At<U>(manager,0x1f0)>kntwr_contact::kAvoidSerialCap) {
@@ -2713,11 +2739,20 @@ U StageImpl(void* manager,bool nativeOnly) {
         ++sourceWords[job.owned?OwnedStages:NativeStages];
         words[MaxPairs]=(std::max)(words[MaxPairs],job.totalPairs);
         words[MaxRecords]=(std::max)(words[MaxRecords],job.workCount);
+        if (kntwr_capacity::active) {
+            kntwr_capacity::Record(kntwr_capacity::Collision,allocation,storageBytes-contactBytes,
+                kPrimary,kRecords,kMembers,kCells,kHash,kLanes,job.primaryCount,job.workCount,job.count,
+                job.owned ? job.view->cells : arena->occupiedCount,
+                job.owned ? job.view->memberships : static_cast<U>(job.auditVisits),
+                job.owned,job.rows!=nullptr,job.prepareStream);
+            // ContactLayout places outgoing immediately after the carved packet array.
+            const U packetCapacity=(reinterpret_cast<U>(arena->outgoing)-reinterpret_cast<U>(arena->packets))/sizeof(Packet);
+            kntwr_capacity::Record(kntwr_capacity::Contacts,contactAllocation,contactBytes,
+                kContacts,packetCapacity,sizeof(Packet),2*sizeof(U),contactPlansReserved ? sizeof(kntwr_contact::Plan) : 0,
+                job.acceptedTotal,job.contactCount,planRows,job.fold,job.totalPairs);
+        }
     }
-    U elapsed=Micros(start); words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
-    ownerClock.Finish(elapsed);
-    pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-dispatchBefore);
-    U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
+    const U elapsed=Micros(start);
     ++packetWords[job.rows && !job.failure?RowUses:RowFallbacks];
     ++foldWords[job.fold && !job.failure?FoldUses:FoldFallbacks];
     ++reciprocalWords[job.reciprocal && !job.failure?ReciprocalUses:ReciprocalFallbacks];
@@ -2730,6 +2765,11 @@ U StageImpl(void* manager,bool nativeOnly) {
         if (job.direct) projectionWords[ProjectedPlans]+=job.acceptedTotal;
     }
     if (job.fold && !job.failure) foldWords[FoldContacts]+=job.acceptedTotal;
+    if (!timed) return result;
+    words[StageUs]+=elapsed; words[MaxUs]=(std::max)(words[MaxUs],elapsed);
+    ownerClock.Finish(elapsed);
+    pipelineWords[BetweenUs]+=elapsed-(pipelineWords[DispatchUs]-before[DispatchUs]);
+    U* cohort=stallWords+(elapsed>18000?StallWordCount/2:0);
     if (stageTick>=2502 && stageTick<=4001) {
         ++packetWords[MiddleStages];
         for (U i=0;i<13;++i) for (U field=0;field<3;++field)

@@ -24,6 +24,12 @@ worker threads. Nothing on disk is modified: your game files stay stock.
 (ordinary infantry spacing), cavalry orbit, and drag-out formations rounded down to multiples of 60 files
 above 60. Wounded animations for shot casualties are disabled.
 
+The native army-loss morale penalty applies to players and AI when their alliance has at most 20% of its
+starting weighted strength left and the opposing alliances together have at least three times its current
+weighted strength. Only this check excludes broken and routing units from both sides’ current strength.
+Rallied units count again on the next simulation tick. Starting strength and the scores used for AI and
+rally checks stay unchanged. The game still determines the penalty and how units respond.
+
 **Multiplayer requires every player to use the same KNTWR build and simulation settings.** Stock replays can diverge.
 Matching settings are necessary, not a guarantee of cross-machine determinism.
 
@@ -47,7 +53,8 @@ no longer accepted. Run `KNTWR.exe --console --help` to see the available option
 | Monitoring | `--receipt FILE` writes JSON status and outcome; `--tick-log FILE` records observed ticks with 10 ms polling (up to 200,000 entries); `--va-watch` samples virtual address space |
 | Timing | `--inject-timeout N` sets the loader timeout in seconds (5–3600, default 120); `--observe-seconds N` limits monitoring (0–604800, 0 means until exit) |
 | Shutdown | `--exit-game-after-observe` requires a positive observation limit and closes only the game it launched, forcibly if necessary |
-| Profiling | `--profile` enables profiling; `--profile-site N` restricts sampling without enabling it |
+| Attribution | `--attribution` collects tick timing, CPU cycles, page faults and foreign module/driver VA usage without statistical sampling |
+| Profiling | `--profile` enables attribution and statistical sampling; `--profile-site N` restricts sampling without enabling it |
 | Streams | `--timer-stream PATH` and `--sample-ring PATH` require profiling and filenames `timers.ntt9` and `samples.nts1` respectively; the sample ring also requires a receipt |
 | Tracing | `--tick-digest[=end\|sites:N]` and `--unit-order-trace` require a receipt and write CSV files alongside it |
 | Rendering | `--render-diagnostics` records submission and draw counters, not pixels |
@@ -58,8 +65,14 @@ Writing a dump can cause a hitch even if the game continues: qualifying first-ch
 capture before the game can handle them. Multiplayer peers need not match this diagnostic setting.
 The receipt's `crash_dumps` field reports whether writing was enabled, not whether a dump was written.
 
-Profiling and render diagnostics are off by default. Both add work and can distort timings. Render diagnostics
-or `KNTWR_FRAME_PHASES=1` also disable impostor upload reuse; `KNTWR_EFFECT_ELIGIBILITY_TRACE=1` disables
+Attribution is off by default. `--receipt` alone records status and health counters, not tick timing.
+`--tick-log FILE` also enables attribution, but only `--profile` starts statistical sampling.
+`--va-watch` includes the foreign module/driver report without enabling tick timing.
+
+Memory and rendering traces are separate opt-ins. Set `KNTWR_MEMORY_TRACE=1` to trace memory and include
+the foreign module/driver report; add `KNTWR_HEAP_CALLERS=1` to record heap callers.
+`KNTWR_CAPACITY_PROBE=1` enables the capacity probe. `KNTWR_FRAME_PHASES=1` traces frame phases and,
+like `--render-diagnostics`, disables impostor upload reuse. `KNTWR_EFFECT_ELIGIBILITY_TRACE=1` disables
 effect compaction. Leave instrumentation off when measuring normal play.
 
 Receipts report the runtime configuration and counters for supported features. Removed experiments no longer

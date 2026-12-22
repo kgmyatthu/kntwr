@@ -1,4 +1,5 @@
 #include "native_unit_neighbors.h"
+#include "../core/kntwr_capacity_probe.h"
 #include "clones/kntwr_clones.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -25,6 +26,15 @@ Arena* arena;
 SRWLOCK lock = SRWLOCK_INIT;
 volatile LONG owners;
 U resetResult;
+U liveEntries;
+
+void ObserveList(U before, U after) {
+    liveEntries = liveEntries - before + after;
+    const U issued = arena ? arena->used : 0;
+    kntwr_capacity::Record(kntwr_capacity::Neighbors, arena, arena ? ReservationBytes() : 0,
+        arena ? sizeof(Arena) : 0, kCapacity, sizeof(arena->lists[0]), issued, owners, liveEntries,
+        after, (liveEntries + static_cast<U>(owners)) * sizeof(U), issued * sizeof(arena->lists[0]));
+}
 
 U* Update(U owner, U* source, U operation) {
     U* link = &arena->heads[(owner >> 4) % kCapacity];
@@ -39,6 +49,7 @@ U* Update(U owner, U* source, U operation) {
             slot.next = arena->recycled;
             arena->recycled = index;
             _InterlockedDecrement(&owners);
+            if (kntwr_capacity::active) ObserveList(arena->lists[index - 1][kCapacity], 0);
         }
         return &resetResult;
     }
@@ -60,6 +71,7 @@ U* Update(U owner, U* source, U operation) {
     U* const list = arena->lists[index - 1];
     // No callback under this lock. A nested replacement must update the same
     // address an outer native iterator already holds, including its live count.
+    const U before = kntwr_capacity::active && *link ? list[kCapacity] : 0;
     if (count) memmove(list, operation ? source : native, count * sizeof(U));
     list[kCapacity] = count;
     if (!*link) {
@@ -68,6 +80,7 @@ U* Update(U owner, U* source, U operation) {
         *link = index;
         _InterlockedIncrement(&owners);
     }
+    if (kntwr_capacity::active) ObserveList(before, count);
     return list;
 }
 }
@@ -77,13 +90,17 @@ uint32_t StorageBytes() { return arena ? ReservationBytes() : 0; }
 bool Start() {
     if (arena) return false;
     arena = static_cast<Arena*>(VirtualAlloc(nullptr, ReservationBytes(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    return arena != nullptr;
+    if (!arena) return false;
+    liveEntries = 0;
+    if (kntwr_capacity::active) ObserveList(0, 0);
+    return true;
 }
 bool HasOwners() { return _InterlockedCompareExchange(&owners, 0, 0) != 0; }
 bool Stop() {
     if (!arena) return true;
     if (HasOwners() || !VirtualFree(arena, 0, MEM_RELEASE)) return false;
     arena = nullptr;
+    if (kntwr_capacity::active) ObserveList(0, 0);
     return true;
 }
 uint32_t* __cdecl Retain(uint32_t owner, uint32_t* source, uint32_t operation) {

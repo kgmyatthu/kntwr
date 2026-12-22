@@ -1,5 +1,6 @@
 #pragma once
 #include "kntwr_runtime.h"
+#include "../core/kntwr_attribution.h"
 #include <windows.h>
 #include <atomic>
 #include <initializer_list>
@@ -166,6 +167,10 @@ struct Claims {
 };
 inline void DispatchMeasured(Dispatch dispatch,U pool,BodyFn body,U n,void* context,Team team) {
     if (!n) return;
+    if (!kntwr_attribution::enabled) {
+        dispatch(pool,reinterpret_cast<U>(body),n,context);
+        return;
+    }
     Claims c;
     if (n>_countof(c.tid) || cost.dispatches>=teamLimit) {
         Accumulate(Overflow);
@@ -289,15 +294,17 @@ inline U DetailIndex(U va) {
 inline uint64_t Clock() { LARGE_INTEGER now; QueryPerformanceCounter(&now); return now.QuadPart; }
 inline void BeginUnit() {
     insideUnit=true;
+    if (!kntwr_attribution::enabled) return;
     memset(current,0,sizeof current);
     memset(detailTime,0,sizeof detailTime);
 }
 inline void UnitDuration(uint64_t q, U va, U men, uint64_t solver) {
+    insideUnit=false;
+    if (!kntwr_attribution::enabled) return;
     const auto scaled = q * 10000;
     const U i = scaled < frequency ? 0 : scaled < frequency*10 ? 1 : scaled < frequency*100 ? 2 : scaled < frequency*500 ? 3 : 4;
     ++calls[i];
     duration[i] += q;
-    insideUnit=false;
     ++cost.n;
     cost.units+=q;
     if (q>cost.longest) { cost.longest=q; cost.va=va; }
@@ -433,9 +440,11 @@ inline uint16_t control;
 inline bool Start(U imageDelta, bool enabled) {
     for (auto& c : counts) c.store(0, std::memory_order_relaxed);
     delta = imageDelta;
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    frequency = hz.QuadPart;
+    if (kntwr_attribution::enabled) {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        frequency = hz.QuadPart;
+    }
     memset(calls, 0, sizeof calls);
     memset(duration, 0, sizeof duration);
     memset(slow, 0, sizeof slow);

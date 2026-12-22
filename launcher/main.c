@@ -260,7 +260,7 @@ typedef struct Options {
     uint32_t mask;
     uint32_t workers;
     uint32_t profile_site;    /* 0 = sampler gated on the whole tick; else timed site index + 1 */
-    BOOL steam, va_watch, render_diagnostics, unit_order_trace, crash_dumps;
+    BOOL steam, attribution, va_watch, render_diagnostics, unit_order_trace, crash_dumps;
     uint32_t observe_s;       /* 0 = until the game exits */
     uint32_t inject_timeout_s;
     BOOL validate_only;
@@ -370,6 +370,18 @@ typedef struct Run {
 
 static Run g_run;
 static volatile LONG g_stop;
+
+static BOOL attribution_enabled(const Run *r)
+{
+    return (r->cfg.scheduling_flags & KNTWR_ATTRIBUTION) || (r->cfg.enabled_mask & KNTWR_PROFILE);
+}
+
+static BOOL overlay_requested(const Run *r)
+{
+    wchar_t value[2];
+    return attribution_enabled(r) || r->opt.va_watch ||
+           (GetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE", value, 2) == 1 && value[0] == L'1');
+}
 
 static BOOL WINAPI ctrl_handler(DWORD type)
 {
@@ -1167,6 +1179,7 @@ static void print_overlay_report(const Run *r);
 static void capture_overlay_report(Run *r, BOOL print)
 {
     DWORD err = 0;
+    if (!overlay_requested(r)) return;
     memset(r->overlay_words, 0, sizeof r->overlay_words);
     r->overlay_mod_count = 0;
     r->overlay_words[KNTWR_OVL_VERSION] = 1u;
@@ -1533,13 +1546,15 @@ static void print_ai_ctrl(const kntwr_status *s, uint32_t ai_ctrl_flags)
     say(L"\n");
 }
 static double pct(uint32_t part, uint32_t whole) { return whole ? 100.0 * (double)part / (double)whole : 0.0; }
-static void print_ai_poly(const uint32_t *w, uint32_t thinks)
+static void print_ai_poly(const uint32_t *w, uint32_t thinks, BOOL attribution)
 {
     unsigned i;
     if (!w[0]) return;
-    say(L"  ai_poly: mode=live calls=%lu served=%.1f%% fallback kind=%lu fp_state=%lu domain=%lu walk_cap=%lu busy=%lu mean_vertices=%.1f max_vertices=%lu",
+    say(L"  ai_poly: mode=live calls=%lu served=%.1f%% fallback kind=%lu fp_state=%lu domain=%lu walk_cap=%lu busy=%lu",
         (unsigned long)w[2], pct(w[3], w[2]), (unsigned long)w[4], (unsigned long)w[5], (unsigned long)w[6],
-        (unsigned long)w[7], (unsigned long)w[25], w[3] ? (double)w[13] / w[3] : 0.0, (unsigned long)w[14]);
+        (unsigned long)w[7], (unsigned long)w[25]);
+    if (!attribution) { say(L"\n"); return; }
+    say(L" mean_vertices=%.1f max_vertices=%lu", w[3] ? (double)w[13] / w[3] : 0.0, (unsigned long)w[14]);
     /* Within-run gain estimate (rdtsc kilocycles): native cost of the served calls = served_fast * sampled_native / sampled_fast. */
     if (w[26] && w[28] && w[29] && w[31]) {
         const double est_native = (double)w[26] * (double)w[27] / (double)w[28];
@@ -1555,14 +1570,16 @@ static void print_ai_poly(const uint32_t *w, uint32_t thinks)
         if (w[i]) say(L" %hs=%lu", k_ai_poly_metrics[i], (unsigned long)w[i]);
     say(L"\n");
 }
-static void print_ai_record_test(const uint32_t *w)
+static void print_ai_record_test(const uint32_t *w, BOOL attribution)
 {
     unsigned i;
     if (!w[0]) return;
-    say(L"  ai_record_test: mode=live slot_routed=%lu slot_unrouted=%lu calls=%lu served=%.1f%% fallback kind=%lu fp_state=%lu domain=%lu walk_cap=%lu busy=%lu"
-        L" mean_records=%.1f max_records=%lu",
-        (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[4], pct(w[5], w[4]), (unsigned long)w[6], (unsigned long)w[7],
-        (unsigned long)w[8], (unsigned long)w[9], (unsigned long)w[10], w[5] ? (double)w[16] / w[5] : 0.0, (unsigned long)w[17]);
+    say(L"  ai_record_test: mode=live calls=%lu served=%.1f%% fallback kind=%lu fp_state=%lu domain=%lu walk_cap=%lu busy=%lu",
+        (unsigned long)w[4], pct(w[5], w[4]), (unsigned long)w[6], (unsigned long)w[7],
+        (unsigned long)w[8], (unsigned long)w[9], (unsigned long)w[10]);
+    if (!attribution) { say(L"\n"); return; }
+    say(L" slot_routed=%lu slot_unrouted=%lu mean_records=%.1f max_records=%lu",
+        (unsigned long)w[2], (unsigned long)w[3], w[5] ? (double)w[16] / w[5] : 0.0, (unsigned long)w[17]);
     if (w[23]) {
         const double ms_per_kc = 1024.0 / ((double)w[23] * 1000.0);
         if (w[18] && w[20] && w[21]) {
@@ -1605,7 +1622,7 @@ static uint64_t tail_us(const uint32_t *p, uint64_t frequency)
 #define SOLVER_SOLVE_TABLE 268u
 #define SOLVER_ENTRY_WORDS 13u
 #define SOLVER_SOLVE_WORDS 16u
-static void print_army_solver(const uint32_t *w)
+static void print_army_solver(const uint32_t *w, BOOL attribution)
 {
     unsigned i;
     if (!w[0]) return;
@@ -1614,6 +1631,7 @@ static void print_army_solver(const uint32_t *w)
         (unsigned long)w[0], w[1] == 1u ? L"memo" : L"forward", (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[4],
         (unsigned long)w[5], (unsigned long)w[6], (unsigned long)w[7], (unsigned long)w[8], (unsigned long)w[9], (unsigned long)w[10],
         (unsigned long)w[11], (unsigned long)w[12], (unsigned long)w[13]);
+    if (!attribution) return;
     say(L"  route: assign_calls=%lu r1=%lu r1b=%lu r2=%lu shim_suppressed=%lu shim_forwarded=%lu | native_us=%lu kernel_us=%lu observer_us=%lu | "
         L"evals=%I64u distinct=%I64u iterations=%I64u swaps=%lu removals=%lu | max_m=%lu max_formation=%lu members_sum=%lu | "
         L"m hist 1-16=%lu 17-64=%lu 65-128=%lu 129-256=%lu 257-512=%lu >512=%lu\n",
@@ -1741,8 +1759,10 @@ static void print_wounded(const uint32_t *w)
     for (i = 0; i < KNTWR_WOUNDED_WORDS; ++i) say(L" %hs=%lu", names[i], (unsigned long)w[i]);
     say(L"\n");
 }
-static void print_module_words(const kntwr_status *s, uint32_t ai_ctrl_flags)
+static void print_module_words(const Run *r)
 {
+    const kntwr_status *s = &r->last;
+    const BOOL attribution = attribution_enabled(r);
     const struct { const wchar_t *name; const uint32_t *words; unsigned count; } rows[] = {
         { L"tick_cadence", s->tick_words, _countof(s->tick_words) },
         { L"sim_tick", s->sim_words, _countof(s->sim_words) },
@@ -1772,11 +1792,12 @@ static void print_module_words(const kntwr_status *s, uint32_t ai_ctrl_flags)
     };
     unsigned i, j;
     for (i = 0; i < _countof(rows); ++i) {
+        if (!attribution && (rows[i].words == s->tick_words || rows[i].words == s->sim_words)) continue;
         say(L"  %ls words:", rows[i].name);
         for (j = 0; j < rows[i].count; ++j) say(L" %lu", (unsigned long)rows[i].words[j]);
         say(L"\n");
     }
-    {
+    if (attribution) {
         const uint32_t *q = s->planner_walk_words;
         say(L"  planner walks (7C7DC0 route only; think = site-34 scope): scopes=%lu walks/think=%.3f "
             L"nodes/walk=%.3f interests/walk=%.3f filters/walk=%.3f gather/walk-time=%.3f%% "
@@ -1787,7 +1808,7 @@ static void print_module_words(const kntwr_status *s, uint32_t ai_ctrl_flags)
             q[7] ? 100.0*q[9]/q[7] : 0.0,
             (unsigned long)q[12], (unsigned long)q[13], (unsigned long)q[14]);
     }
-    {
+    if (attribution) {
         const uint32_t *a=s->ai_completion_words;
         say(L"  ai_async: same-tick completion; dispatched=%lu completed=%lu max_planner_us=%lu "
             L"barriers=%lu max_barrier_us=%lu event_errors=%lu worker_tid=%lu\n",
@@ -1797,7 +1818,9 @@ static void print_module_words(const kntwr_status *s, uint32_t ai_ctrl_flags)
         for (i=0;i<KNTWR_AI_COMPLETION_WORDS;++i)
             say(L"  %hs=%lu%ls",k_ai_completion_metrics[i],(unsigned long)a[i],(i+1)%3 ? L" " : L"\n");
     }
-    print_army_solver(s->army_solver_words);
+    else say(L"  ai_async: dispatched=%lu completed=%lu event_errors=%lu\n",
+             (unsigned long)s->ai_words[0], (unsigned long)s->ai_completion_words[0], (unsigned long)s->ai_words[10]);
+    print_army_solver(s->army_solver_words, attribution);
     if (s->alloc_census_words[0]) {
         const uint32_t *w = s->alloc_census_words;
         say(L"  alloc_fix: hook_faults=%u fix_freed_blocks=%u fix_freed_bytes=%u fix_active_sites=%u\n",
@@ -1809,19 +1832,20 @@ static void print_module_words(const kntwr_status *s, uint32_t ai_ctrl_flags)
     print_anim_guard(s->anim_guard_words);
     print_drag_ladder(s->drag_ladder_words);
     print_wounded(s->wounded_words);
-    print_ai_ctrl(s, ai_ctrl_flags);
-    print_ai_poly(s->ai_prepass_words, s->ai_completion_words[0] ? s->ai_completion_words[0] : s->planner_walk_words[0]);
-    print_ai_record_test(s->ai_prepass_words + KNTWR_AI_POLY_WORDS);
+    print_ai_ctrl(s, r->cfg.ai_ctrl_flags);
+    print_ai_poly(s->ai_prepass_words, s->ai_completion_words[0] ? s->ai_completion_words[0] : s->planner_walk_words[0], attribution);
+    print_ai_record_test(s->ai_prepass_words + KNTWR_AI_POLY_WORDS, attribution);
     print_ai_claim_once(s->ai_ctrl_reuse_words);
     print_brain_target_cull(s->ai_ctrl_reuse_words);
     if (s->requested_mask & KNTWR_VISUAL) {
         const uint32_t *v = s->visual_words;
-        say(L"  visual: calls=%lu sharded=%lu inline_fallbacks=%lu items_sum=%lu chunks=%lu "
-            L"sum_us_sharded=%lu sum_us_inline=%lu max_us=%lu faults=%lu "
+        say(L"  visual: calls=%lu sharded=%lu inline_fallbacks=%lu items_sum=%lu chunks=%lu ",
+            (unsigned long)v[0], (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3], (unsigned long)v[4]);
+        if (attribution) say(L"sum_us_sharded=%lu sum_us_inline=%lu max_us=%lu ",
+                             (unsigned long)v[5], (unsigned long)v[6], (unsigned long)v[7]);
+        say(L"faults=%lu "
             L"last_fault_eip=0x%08lX last_fault_address=0x%08lX last_fault_item=0x%08lX "
             L"last_fault_index=%lu slot_va=0x%08lX arena_epochs=%lu arena_busy_fallbacks=%lu\n",
-            (unsigned long)v[0], (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3],
-            (unsigned long)v[4], (unsigned long)v[5], (unsigned long)v[6], (unsigned long)v[7],
             (unsigned long)v[8], (unsigned long)v[9], (unsigned long)v[10], (unsigned long)v[11],
             (unsigned long)v[12], (unsigned long)v[13], (unsigned long)v[14], (unsigned long)v[15]);
     }
@@ -3042,8 +3066,10 @@ static void sb_loco(Sb *b, const Run *r)
         sb_fmt(b, "}, \"worst_grid_capture\": {\"stage\": %u, \"capture_us\": %u, \"full_builds\": %u, "
                   "\"stage_process_faults\": %u, \"faults_valid\": %u, \"stage_tick_cpu_us\": %u}",
                stalls[33], stalls[34], stalls[35], stalls[36], stalls[37], stalls[38]);
-        sb_loco_clocks(b, r->last.loco_clock_words);
-        sb_loco_worst(b, r->last.loco_worst_words);
+        if (attribution_enabled(r)) {
+            sb_loco_clocks(b, r->last.loco_clock_words);
+            sb_loco_worst(b, r->last.loco_worst_words);
+        }
         sb_fmt(b, "}, \"tail\": {\"slow_clamps\": %u, \"slow_opaque\": %u, \"slow_full_grids\": %u, \"slow_participant_cpu_us\": %u, \"phases\": {",
                tail[1], tail[2], tail[3], tail[4]);
         static const char *phases[] = {
@@ -3576,7 +3602,8 @@ static BOOL write_receipt(Run *r, int exit_code)
            r->game_terminated ? "true" : "false", (unsigned long)r->game_stop_error);
     sb_trace(&b, r->trace);
     sb_tick_log(&b, r);
-    sb_tick_clocks(&b, r);
+    if (attribution_enabled(r)) sb_tick_clocks(&b, r);
+    else sb_fmt(&b, "  \"tick_clocks\": {\"enabled\":false},\n");
     if (r->opt.profile_site)
         sb_fmt(&b, "  \"profile_site\": %lu,\n", (unsigned long)(r->opt.profile_site - 1));
     sb_profile_modules(&b, r);
@@ -4100,7 +4127,7 @@ static BOOL write_receipt(Run *r, int exit_code)
                status_u64(node_words), status_u64(node_words + 2));
         sb_fmt(&b, "},\n");
     }
-    if (r->have_status) {
+    if (r->have_status && attribution_enabled(r)) {
 #define KNTWR_REMAINDER_LABEL(name) #name,
         static const char *const parts[] = { KNTWR_TICK_REMAINDER_ITEMS(KNTWR_REMAINDER_LABEL) };
 #undef KNTWR_REMAINDER_LABEL
@@ -4245,17 +4272,20 @@ static BOOL write_receipt(Run *r, int exit_code)
         unsigned poly_index;
         sb_fmt(&b, "  \"ai_poly\": {\"flags\": %lu", (unsigned long)r->cfg.ai_prepass_flags);
         for (poly_index = 0; poly_index < KNTWR_AI_POLY_WORDS; ++poly_index)
-            if (poly_index < 8 || poly_index > 11)
+            if (poly_index < 8 || poly_index == 25 || (attribution_enabled(r) && poly_index > 11))
                 sb_fmt(&b, ", \"%s\": %lu", k_ai_poly_metrics[poly_index], (unsigned long)r->last.ai_prepass_words[poly_index]);
         sb_fmt(&b, "},\n");
     } else sb_fmt(&b, "  \"ai_poly\": null,\n");
     if (r->have_status && (r->cfg.ai_prepass_flags & KNTWR_AI_RECORD_TEST)) {
         unsigned rt_index;
         const uint32_t *rt = r->last.ai_prepass_words + KNTWR_AI_POLY_WORDS;
-        sb_fmt(&b, "  \"ai_record_test\": {\"flags\": %lu, \"mode_name\": \"%s\", \"served_fast_us\": %.1f", (unsigned long)r->cfg.ai_prepass_flags,
-               rt[1] == 2 ? "live" : "off", rt[23] ? (double)rt[18] * 1024.0 / (double)rt[23] : 0.0);
+        sb_fmt(&b, "  \"ai_record_test\": {\"flags\": %lu, \"mode_name\": \"%s\"",
+               (unsigned long)r->cfg.ai_prepass_flags, rt[1] == 2 ? "live" : "off");
+        if (attribution_enabled(r))
+            sb_fmt(&b, ", \"served_fast_us\": %.1f", rt[23] ? (double)rt[18] * 1024.0 / (double)rt[23] : 0.0);
         for (rt_index = 0; rt_index < KNTWR_AI_RECORD_TEST_WORDS; ++rt_index)
-            if (rt_index < 11 || rt_index > 14)
+            if (rt_index < 2 || (rt_index >= 4 && rt_index <= 10) ||
+                (attribution_enabled(r) && (rt_index < 4 || rt_index > 14)))
                 sb_fmt(&b, ", \"%s\": %lu", k_ai_record_test_metrics[rt_index], (unsigned long)rt[rt_index]);
         sb_fmt(&b, "},\n");
     } else sb_fmt(&b, "  \"ai_record_test\": null,\n");
@@ -4345,8 +4375,10 @@ static BOOL write_receipt(Run *r, int exit_code)
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "soldier_link_words", s->soldier_link_words, KNTWR_SOLDIER_LINK_WORDS);
             sb_fmt(&b, ",\n    ");
-            sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
-            sb_fmt(&b, ",\n    ");
+            if (attribution_enabled(r)) {
+                sb_u32_array(&b, "tick_remainder_words", s->tick_remainder_words, KNTWR_TICK_REMAINDER_WORDS);
+                sb_fmt(&b, ",\n    ");
+            }
             sb_u32_array(&b, "avoidance_words", s->avoidance_words, KNTWR_AVOIDANCE_WORDS);
             sb_fmt(&b, ",\n    ");
             sb_u32_array(&b, "avoidance_refusal_words", s->avoidance_refusal_words, KNTWR_AVOIDANCE_REFUSAL_WORDS);
@@ -4843,7 +4875,7 @@ static int finish(Run *r, int code, const wchar_t *outcome)
 {
     r->outcome = outcome;
     finalize_trace(r);
-    if (!write_trace(r) && (code == EXIT_OK || code == EXIT_INTERRUPTED)) code = EXIT_RECEIPT;
+    if (r->trace && !write_trace(r) && (code == EXIT_OK || code == EXIT_INTERRUPTED)) code = EXIT_RECEIPT;
     if (!write_tick_log(r) && (code == EXIT_OK || code == EXIT_INTERRUPTED)) code = EXIT_RECEIPT;
     if (r->orders.stream && (!order_drain(&r->orders) || r->orders.stream->dropped || r->orders.stream->faults)
         && (code == EXIT_OK || code == EXIT_INTERRUPTED)) code = EXIT_RECEIPT;
@@ -5531,10 +5563,12 @@ static int monitor(Run *r)
     const wchar_t *why = L"";
     wchar_t rq[192];
 
-    r->trace = (TickTrace *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *r->trace);
-    if (!r->trace) {
-        errsay(L"unable to allocate the tick trace capture buffers.\n");
-        return EXIT_RECEIPT;
+    if (attribution_enabled(r)) {
+        r->trace = (TickTrace *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *r->trace);
+        if (!r->trace) {
+            errsay(L"unable to allocate the tick trace capture buffers.\n");
+            return EXIT_RECEIPT;
+        }
     }
     r->outcome = L"observing";
     mask_str(r->opt.mask, rq, 192);
@@ -5550,7 +5584,7 @@ static int monitor(Run *r)
             read_profile(r);
             last_profile = now_ms();
         }
-        if (r->active_generations && (r->opt.tick_log[0] || !last_trace || now_ms() - last_trace >= 1000)) {
+        if (r->trace && r->active_generations && (r->opt.tick_log[0] || !last_trace || now_ms() - last_trace >= 1000)) {
             read_trace(r);
             last_trace = now_ms();
         }
@@ -5589,7 +5623,7 @@ static int monitor(Run *r)
             r->observation_complete = TRUE;
             say(L"Observation bound (%lu s) reached (game pid %lu).\n",
                 (unsigned long)r->opt.observe_s, (unsigned long)r->pid);
-            if (r->have_status) { print_status(&r->last, r->opt.mask); print_counters(&r->last); print_module_words(&r->last, r->cfg.ai_ctrl_flags); }
+            if (r->have_status) { print_status(&r->last, r->opt.mask); print_counters(&r->last); print_module_words(r); }
             if (!read_profile(r)) say(L"Final profile read unavailable; using the last complete periodic copy if retained.\n");
             profile_ok = write_profile(r);
             if (r->opt.exit_game_after_observe) {
@@ -5617,7 +5651,7 @@ static int monitor(Run *r)
             if (r->game_exit != 0) say(L"  (non-zero exit: the runtime state above is the last snapshot taken before exit)\n");
             if (r->opt.mask & KNTWR_PROFILE)
                 say(L"Game exited before final capture; using the last periodic profile snapshot (normally <=1.2 s old).\n");
-            if (r->active_generations)
+            if (r->trace && r->active_generations)
                 say(L"Game exited before final tick capture; using the last complete periodic tick trace.\n");
             if (!write_profile(r)) return EXIT_RECEIPT;
             if (r->game_exit == KNTWR_CAPACITY_FATAL_EXCEPTION) return EXIT_RUNTIME_FAILED;
@@ -5739,9 +5773,112 @@ static BOOL query_peb32_image_base(HANDLE proc, uint32_t *out)
     return ReadProcessMemory(proc, (LPCVOID)(peb + 8), out, 4, &rd) && rd == 4 && *out != 0;
 }
 
+static BOOL memory_trace_publish(const wchar_t *path, const char *json, int n)
+{
+    DWORD wrote;
+    HANDLE file;
+    BOOL ok;
+    if (n <= 0) return FALSE;
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ok = WriteFile(file, json, (DWORD)n, &wrote, NULL) && wrote == (DWORD)n && FlushFileBuffers(file);
+    return CloseHandle(file) && ok;
+}
+
+#define MEMORY_TRACE_PATH_CAP (MAXP + _countof(L".resume.json") - 1)
+
+/* The controller needs a positive PID before even the bootstrap thread can allocate. */
+static BOOL memory_trace_gate(const PROCESS_INFORMATION *pi, DWORD timeout_ms, wchar_t *path)
+{
+    wchar_t name[80];
+    const wchar_t *nonce;
+    DWORD len, wait;
+    HANDLE ready = NULL;
+    HANDLE waits[4] = { NULL, NULL, pi->hProcess, NULL };
+    FILETIME created, ex, kt, ut, controller, launcher;
+    LARGE_INTEGER qpc, freq;
+    nt_query_proc_fn query;
+    struct { ULONG_PTR reserved[5], parent; } basic;
+    char json[384];
+    int n;
+    BOOL ok = FALSE;
+
+    SetLastError(ERROR_SUCCESS);
+    len = GetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE_GATE", path, MAXP);
+    if (!len) {
+        path[0] = 0;
+        return GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    }
+    if (len >= MAXP || len < 40 || !((path[0] >= L'A' && path[0] <= L'Z') ||
+        (path[0] >= L'a' && path[0] <= L'z')) || path[1] != L':' || path[2] != L'\\') return FALSE;
+    nonce = path + len - 37;
+    if (nonce[-1] != L'\\' || wcsspn(nonce, L"0123456789abcdefABCDEF") != 32 ||
+        wcscmp(nonce + 32, L".json")) return FALSE;
+
+    query = (nt_query_proc_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    if (!query || query(GetCurrentProcess(), 0, &basic, sizeof basic, NULL) != 0) return FALSE;
+    waits[1] = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)basic.parent);
+    /* Reject a recycled controller PID. */
+    if (!waits[1] || !GetProcessTimes(waits[1], &controller, &ex, &kt, &ut) ||
+        !GetProcessTimes(GetCurrentProcess(), &launcher, &ex, &kt, &ut) ||
+        CompareFileTime(&controller, &launcher) > 0) goto done;
+    swprintf_s(name, _countof(name), L"Local\\KNTWRMem.%.32ls.ready", nonce);
+    ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    swprintf_s(name, _countof(name), L"Local\\KNTWRMem.%.32ls.abort", nonce);
+    waits[0] = OpenEventW(SYNCHRONIZE, FALSE, name);
+    swprintf_s(name, _countof(name), L"Local\\KNTWRMem.%.32ls.resume", nonce);
+    waits[3] = OpenEventW(SYNCHRONIZE, FALSE, name);
+    if (!ready || !waits[0] || !waits[3] || !GetProcessTimes(pi->hProcess, &created, &ex, &kt, &ut) ||
+        !QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&qpc)) goto done;
+    n = sprintf_s(json, sizeof json,
+        "{\"version\":1,\"pid\":%lu,\"parent_pid\":%lu,\"controller_pid\":%lu,\"main_thread_id\":%lu,"
+        "\"created_filetime\":%llu,\"qpc\":%lld,\"qpc_frequency\":%lld}\n",
+        pi->dwProcessId, GetCurrentProcessId(), (DWORD)basic.parent, pi->dwThreadId,
+        ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime, qpc.QuadPart, freq.QuadPart);
+    if (!memory_trace_publish(path, json, n) || !SetEvent(ready)) goto done;
+    /* Lowest signalled index wins: abort, controller exit, child exit, then release. */
+    wait = WaitForMultipleObjects(_countof(waits), waits, FALSE, timeout_ms);
+    ok = wait == WAIT_OBJECT_0 + 3;
+done:
+    if (ready) CloseHandle(ready);
+    if (waits[0]) CloseHandle(waits[0]);
+    if (waits[1]) CloseHandle(waits[1]);
+    if (waits[3]) CloseHandle(waits[3]);
+    return ok;
+}
+
+static BOOL resume_game_thread(const PROCESS_INFORMATION *pi, wchar_t *trace_path)
+{
+    const BOOL tracing = *trace_path != 0;
+    LARGE_INTEGER before = {0}, after = {0}, freq = {0};
+    DWORD previous;
+    char json[320];
+    int n;
+    if (tracing && (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&before))) {
+        errsay(L"Memory trace clock unavailable before primary thread resume.\n");
+        return FALSE;
+    }
+    previous = ResumeThread(pi->hThread);
+    if (previous == (DWORD)-1) {
+        win_fail(L"ResumeThread(Napoleon.exe)", GetLastError());
+        return FALSE;
+    }
+    if (!tracing) return TRUE;
+    if (QueryPerformanceCounter(&after) && !wcscat_s(trace_path, MEMORY_TRACE_PATH_CAP, L".resume.json")) {
+        n = sprintf_s(json, sizeof json,
+            "{\"version\":1,\"pid\":%lu,\"main_thread_id\":%lu,\"qpc_before\":%lld,\"qpc_after\":%lld,"
+            "\"previous_suspend_count\":%lu,\"qpc_frequency\":%lld}\n",
+            pi->dwProcessId, pi->dwThreadId, before.QuadPart, after.QuadPart, previous, freq.QuadPart);
+        if (memory_trace_publish(trace_path, json, n)) return TRUE;
+    }
+    errsay(L"Memory trace failed after ResumeThread succeeded; game code may have run. Aborting launch.\n");
+    return FALSE;
+}
+
 static BOOL launch_game(Run *r)
 {
     static wchar_t cmd[32768];
+    wchar_t trace_path[MEMORY_TRACE_PATH_CAP];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     FILETIME ex, kt, ut;
@@ -5840,6 +5977,11 @@ static BOOL launch_game(Run *r)
             return FALSE;
         }
     }
+    if (!memory_trace_gate(&pi, 60000, trace_path)) {
+        errsay(L"Memory trace gate failed, was cancelled or timed out; aborting suspended launch.\n");
+        launch_abort(&pi);
+        return FALSE;
+    }
     {
         uint32_t base = 0;
         if (!query_peb32_image_base(pi.hProcess, &base)) {
@@ -5884,8 +6026,7 @@ static BOOL launch_game(Run *r)
                 r->dll_base = r->state_addr = 0;
                 return FALSE;
             }
-            if (ResumeThread(pi.hThread) == (DWORD)-1) {
-                win_fail(L"ResumeThread(Napoleon.exe)", GetLastError());
+            if (!resume_game_thread(&pi, trace_path)) {
                 launch_abort(&pi);
                 r->proc = NULL; r->pid = 0; r->dll_base = r->state_addr = 0;
                 return FALSE;
@@ -5939,11 +6080,12 @@ static void usage(void)
         L"  --version             print the version and exit\n"
         L"  --help                print this help and exit\n\n"
         L"Observation and diagnostics (may affect timings):\n"
-        L"  --receipt FILE        write a JSON run receipt\n"
-        L"  --tick-log FILE       drain the binary tick log throughout the run\n"
+        L"  --receipt FILE        write JSON status and outcome; does not enable attribution\n"
+        L"  --attribution         collect tick timing and memory attribution (default off)\n"
+        L"  --tick-log FILE       enable attribution and drain binary ticks without requiring profiling\n"
         L"  --observe-seconds N   stop monitoring after 1..604800 seconds (0: no limit)\n"
         L"  --exit-game-after-observe  close the launched game at a nonzero observation limit\n"
-        L"  --profile             enable profiling and sampling (default off)\n"
+        L"  --profile             enable attribution and statistical sampling (default off)\n"
         L"  --profile-site N      gate sampling on a timed site (0..%u) instead of the whole tick\n"
         L"  --timer-stream PATH   write timers.ntt9 (requires --profile)\n"
         L"  --sample-ring PATH    write samples.nts1 (requires --profile and --receipt)\n"
@@ -5953,7 +6095,9 @@ static void usage(void)
         L"  --crash-dumps         write up to two dumps per process on qualifying\n"
         L"                        first-chance exceptions (default OFF; can cause hitches)\n"
         L"  --render-diagnostics  collect renderer counters; disables impostor stream reuse\n"
-        L"  KNTWR_FRAME_PHASES=1 also disables impostor stream reuse.\n"
+        L"  Separate opt-ins: KNTWR_MEMORY_TRACE=1 traces memory; add KNTWR_HEAP_CALLERS=1 for heap callers.\n"
+        L"  KNTWR_CAPACITY_PROBE=1 enables the capacity probe.\n"
+        L"  KNTWR_FRAME_PHASES=1 traces frame phases and disables impostor stream reuse.\n"
         L"  KNTWR_EFFECT_ELIGIBILITY_TRACE=1 disables effect compaction.\n\n"
         L"exit codes: 0 active/ok, 1 usage, 2 unsupported game/runtime, 3 game already running, 4 launch failed,\n"
         L"  5 install failed, 6 runtime failed, 7 armed but never fully active, 8 interrupted (runtime stopped),\n"
@@ -6007,6 +6151,7 @@ static int parse_args(int argc, wchar_t **argv, Options *o)
         else if (!wcscmp(a, L"--allow-concurrent")) o->allow_concurrent = TRUE;
         else if (!wcscmp(a, L"--focus")) o->focus = TRUE;
         else if (!wcscmp(a, L"--exit-game-after-observe")) o->exit_game_after_observe = TRUE;
+        else if (!wcscmp(a, L"--attribution")) o->attribution = TRUE;
         else if (!wcscmp(a, L"--profile")) o->mask |= KNTWR_PROFILE;
         else if (!wcscmp(a, L"--render-diagnostics")) o->render_diagnostics = TRUE;
         else if (!wcscmp(a, L"--va-watch")) o->va_watch = TRUE;
@@ -6140,6 +6285,7 @@ static void configure_runtime(Run *r)
     r->cfg.army_solver_flags = KNTWR_ARMY_QUEUE_PACK | KNTWR_ARMY_QUEUE_SLOTS |
                                (r->opt.unit_order_trace ? KNTWR_UNIT_ORDER_TRACE : 0u);
     r->cfg.scheduling_flags = KNTWR_ARMY_SAMPLES |
+                              (r->opt.attribution || r->opt.tick_log[0] ? KNTWR_ATTRIBUTION : 0u) |
                               (r->opt.render_diagnostics ? KNTWR_RENDER_DIAGNOSTICS : 0u) |
                               (r->opt.timer_stream[0] ? KNTWR_TIMER_STREAM : 0u) |
                               (r->opt.sample_stream[0] ? KNTWR_SAMPLE_STREAM : 0u);
@@ -6165,10 +6311,11 @@ static int run_main(Run *r, int argc, wchar_t **argv)
         (unsigned long)r->cfg.collide_flags, (unsigned long)r->cfg.va_watch_flags, (unsigned long)r->cfg.scheduling_flags);
     say(L"  large battle: ON (multiplayer peers must match build and settings)\n"
         L"  AI controller histogram: %ls; geometry: %ls\n"
-        L"  cavalry orbit: %ls; profile: %ls\n",
+        L"  cavalry orbit: %ls; profile: %ls; attribution: %ls\n",
         r->cfg.ai_ctrl_flags & KNTWR_AI_CTRL_HISTOGRAM ? L"ON" : L"OFF",
         r->cfg.ai_ctrl_flags & KNTWR_AI_CTRL_GEOMETRY ? L"ON" : L"OFF",
-        r->opt.mask & KNTWR_CAVALRY_ORBIT ? L"ON" : L"OFF", r->opt.mask & KNTWR_PROFILE ? L"ON" : L"OFF");
+        r->opt.mask & KNTWR_CAVALRY_ORBIT ? L"ON" : L"OFF", r->opt.mask & KNTWR_PROFILE ? L"ON" : L"OFF",
+        attribution_enabled(r) ? L"ON" : L"OFF");
     say(L"  army solver: MEMO (kernel replaces the native flag=1 solver)\n"
         L"  alloc: FIX (zero-VA pathfinder subnode reclamation)\n"
         L"  mounted officer: ON (infantry-spacing radius)\n");

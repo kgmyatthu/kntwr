@@ -19,6 +19,8 @@
 #include "native_env.h"
 #include "native_move_delta.h"
 #include "../worker/kntwr_pool_observer.h"
+#include "../core/kntwr_capacity_probe.h"
+#include "../core/kntwr_attribution.h"
 
 static_assert(sizeof(void*) == 4, "native locomotion is a Win32 x86 adapter");
 
@@ -527,8 +529,14 @@ inline U D(U address) { return *reinterpret_cast<const U*>(static_cast<uintptr_t
 inline uint8_t B(U address) { return *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(address)); }
 inline void Call(U address, U receiver) { reinterpret_cast<TC0>(address)(P(receiver)); }
 inline void Max(U word, U value) { if (g_words[word] < value) g_words[word] = value; }
-inline LONGLONG Now() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
+inline LONGLONG Now() {
+    if (!kntwr_attribution::enabled) return 0;
+    LARGE_INTEGER value;
+    QueryPerformanceCounter(&value);
+    return value.QuadPart;
+}
 inline U Microseconds(LONGLONG ticks) {
+    if (!ticks) return 0;
     return static_cast<U>((static_cast<unsigned long long>(ticks) * 1000000ull) /
                           static_cast<unsigned long long>(g_frequency.QuadPart));
 }
@@ -1091,7 +1099,7 @@ void GridBucketChunk(GridJob& job, U chunk, U begin, U end) {
 #ifdef KNTWR_LOCO_ORACLE // bench-only per-chunk CPU accounting for the oracle's --grid-bench; compiled out of the runtime
 LONGLONG g_dbg[8];
 #define GRID_PROF_MARK(v) const LONGLONG v = Now()
-#define GRID_PROF_ADD(slot, since) InterlockedExchangeAdd64(&g_dbg[slot], Now() - (since))
+#define GRID_PROF_ADD(slot, since) do { if (kntwr_attribution::enabled) InterlockedExchangeAdd64(&g_dbg[slot], Now() - (since)); } while (0)
 #else
 #define GRID_PROF_MARK(v)
 #define GRID_PROF_ADD(slot, since)
@@ -1636,6 +1644,10 @@ bool CaptureGridImpl(U manager) {
     g_gridWords[GridMemberships] += next.memberships; g_gridWords[GridCells] += next.occupied;
     g_gridWords[GridMaxRecords] = (std::max)(g_gridWords[GridMaxRecords], next.count);
     g_gridWords[GridMaxMemberships] = (std::max)(g_gridWords[GridMaxMemberships], next.memberships);
+    if (kntwr_capacity::active)
+        kntwr_capacity::Record(kntwr_capacity::Grid, s.base, s.allocBytes, s.bytes, s.cap.records,
+            s.cap.memberships, s.cap.cells, s.rowCap, s.hashSize, next.count, next.memberships,
+            next.occupied, secondary, s.incremental, job.incremental, s.chunks, job.stable);
     ++g_gridV2Words[GridV2Builds]; g_gridV2Words[GridV2Records] += next.count;
     g_gridV2Words[GridV2Memberships] += next.memberships; g_gridV2Words[GridV2Epoch] = next.epoch;
     g_gridWords[GridEpoch] = next.epoch;
@@ -1954,7 +1966,7 @@ LOCO_RECORDING_GATE(RecordWrapperQueryGate, 7, WrapperQueryGate)
 U g_relinkNative[2];
 void StagingExit();
 void __stdcall BeginStaging(U*) {
-    g_stagingActive = !g_quiet && g_stage && g_binding.use_parallel;
+    g_stagingActive = kntwr_attribution::enabled && !g_quiet && g_stage && g_binding.use_parallel;
     if (g_stagingActive) g_stagingStart = Now();
 }
 void __stdcall FinishStagingAfterReturn(U* returnSlot) {
@@ -2838,11 +2850,12 @@ void __fastcall OwnedChunk(void* context, U chunk) {
         && !g_ownedObserver
 #endif
         ;
-    const bool timed = !g_quiet;
+    const bool timed = kntwr_attribution::enabled && !g_quiet;
     const bool track = timed || !g_binding.no_stall_sampling;
-    const LONGLONG start = track || arena.fused ? Now() : 0;
-    const ULONGLONG cpuStart = timed || (arena.fused && !participant->started) ? ThreadCpu100ns() : 0;
-    if (arena.fused && !participant->started) {
+    const bool timeFused = kntwr_attribution::enabled && arena.fused;
+    const LONGLONG start = track || timeFused ? Now() : 0;
+    const ULONGLONG cpuStart = timed || (timeFused && !participant->started) ? ThreadCpu100ns() : 0;
+    if (timeFused && !participant->started) {
         participant->started = start;
         participant->firstCpu = cpuStart;
     }
@@ -2900,10 +2913,10 @@ void __fastcall OwnedChunk(void* context, U chunk) {
     participant->computed += computed; participant->refused += refused;
     ++(participant->isOwner ? participant->inlineChunks : participant->chunks);
     EndClaim();
-    if (!track && !arena.fused) return;
+    if (!track && !timeFused) return;
     const LONGLONG finish = Now();
-    const ULONGLONG cpuEnd = timed || arena.fused ? ThreadCpu100ns() : 0;
-    if (arena.fused) {
+    const ULONGLONG cpuEnd = timed || timeFused ? ThreadCpu100ns() : 0;
+    if (timeFused) {
         participant->finished = finish;
         if (cpuEnd >= participant->firstCpu) participant->runCpu = cpuEnd - participant->firstCpu;
     }
@@ -3540,7 +3553,7 @@ void PrepareOwned(U manager) {
     U minChunks = arena.chunks, maxChunks = 0, busy = 0, owner = 0;
     for (U i = 0; i < (std::min)(participants, static_cast<U>(arena.nextParticipant)); ++i) {
         const OwnedParticipant& p = *arena.participants[i];
-        computed += p.computed; refused += p.refused; chunkTimeUs += p.chunkTimeUs;
+        computed += p.computed; refused += p.refused;
         g_ground[GroundMoving] += p.groundMoving;
         g_ground[GroundStill] += p.groundStill;
         g_ground[GroundFallbacks] += p.computed + p.refused - p.groundMoving - p.groundStill;
@@ -3552,27 +3565,35 @@ void PrepareOwned(U manager) {
             g_repeat[NarrowStores] += p.narrow;
             g_repeat[NarrowFallbacks] += p.computed + p.refused - p.narrow;
         }
+        g_parallelWords[ParallelChunks] += p.chunks; g_parallelWords[ParallelInlineChunks] += p.inlineChunks;
+        if (arena.fused) {
+            minChunks = (std::min)(minChunks, p.chunks + p.inlineChunks);
+            maxChunks = (std::max)(maxChunks, p.chunks + p.inlineChunks);
+        }
+        if (!kntwr_attribution::enabled) continue;
         if (p.started) {
             const U active = Microseconds(p.finished - p.started);
             busy += active;
             if (p.isOwner) owner = active;
-            minChunks = (std::min)(minChunks, p.chunks + p.inlineChunks);
-            maxChunks = (std::max)(maxChunks, p.chunks + p.inlineChunks);
+            last = (std::max)(last, p.finished);
+            g_repeat[RepeatCpuUs] += static_cast<U>(p.runCpu / 10);
         }
-        last = (std::max)(last, p.finished);
-        g_repeat[RepeatCpuUs] += static_cast<U>(p.runCpu / 10);
-        g_parallelWords[ParallelChunks] += p.chunks; g_parallelWords[ParallelInlineChunks] += p.inlineChunks;
-        for (U b = 0; b < kOwnedHistogram; ++b) g_ownedPhase[OwnedPhaseChunkLe16 + b] += p.histogram[b];
+        if (!g_quiet) {
+            chunkTimeUs += p.chunkTimeUs;
+            for (U b = 0; b < kOwnedHistogram; ++b) g_ownedPhase[OwnedPhaseChunkLe16 + b] += p.histogram[b];
+        }
     }
+    const U lanes = (std::min)(participants, arena.chunks);
     if (arena.fused) {
+        g_repeat[PumpMinChunks] += static_cast<U>(arena.nextParticipant) < lanes ? 0 : minChunks;
+        g_repeat[PumpMaxChunks] += maxChunks;
+    }
+    if (kntwr_attribution::enabled && arena.fused) {
         const U poolUs = Microseconds(joined - kernel), workUs = Microseconds(last - kernel);
-        const U lanes = (std::min)(participants, arena.chunks);
         g_repeat[PumpCapacityUs] += lanes * poolUs;
         g_repeat[PumpIdleUs] += lanes * poolUs - busy;
         g_repeat[PumpOwnerUs] += owner;
         g_repeat[PumpOwnerIdleUs] += poolUs - owner;
-        g_repeat[PumpMinChunks] += static_cast<U>(arena.nextParticipant) < lanes ? 0 : minChunks;
-        g_repeat[PumpMaxChunks] += maxChunks;
         g_repeat[RepeatPoolUs] += workUs;
         g_repeat[RepeatBarrierUs] += poolUs - workUs;
         g_repeat[RepeatJoinUs] += elapsed - poolUs;
@@ -3583,7 +3604,7 @@ void PrepareOwned(U manager) {
     g_ownedPhase[OwnedPhaseWorkerRefused] += refused;
     g_ownedPhase[OwnedPhaseParticipantOverflow] += static_cast<U>(arena.overflow);
     g_ownedPhase[OwnedPhaseParticipantsUsed] += (std::min)(participants, static_cast<U>(arena.nextParticipant));
-    if (!g_quiet) for (U i = 0; i < participants; ++i) {
+    if (kntwr_attribution::enabled && !g_quiet) for (U i = 0; i < participants; ++i) {
         const OwnedParticipant& p = *arena.participants[i];
         const U wall = Microseconds(p.maximum);
         g_ownedWords[OwnedMaxChunkUs] = (std::max)(g_ownedWords[OwnedMaxChunkUs], wall);
@@ -3602,7 +3623,16 @@ void PrepareOwned(U manager) {
         if (!arena.fused) StoreOwned(arena, used);
         FoldStores(arena, used);
     }
-    if (arena.fused) g_repeat[RepeatFoldUs] += Microseconds(Now() - folded);
+    if (kntwr_attribution::enabled && arena.fused) g_repeat[RepeatFoldUs] += Microseconds(Now() - folded);
+    if (kntwr_capacity::active) {
+        const U events = arena.cwEvents ? static_cast<U>(arena.cwNext) : 0;
+        const U eventBytes = arena.cwEvents ? sizeof(CwEvent) : 0;
+        const U ordinals = sizeof(OwnedSlot) + sizeof(U) + 1 + (arena.cwInfo ? sizeof(U) : 0);
+        kntwr_capacity::Record(kntwr_capacity::Movement, arena.movement, arena.movementBytes,
+            arena.slotCapacity, ordinals, eventBytes, arena.count,
+            events, events > arena.slotCapacity, arena.count * ordinals + events * eventBytes,
+            computed, arena.sparse);
+    }
 }
 void CountCommitted(const OwnedSlot& slot) {
     ++g_words[Entities]; ++g_words[Admitted];
@@ -4022,7 +4052,7 @@ bool CommitOwned(OwnedArena& arena, U cursor, U index) {
         return false;
     }
     if (state != OwnedComputed && state != OwnedVerified) { ++g_ownedWords[OwnedNeedsCapacity]; return false; }
-    const bool sample = !g_quiet && !(++g_ownedReplaySeq & 15);
+    const bool sample = kntwr_attribution::enabled && !g_quiet && !(++g_ownedReplaySeq & 15);
     const LONGLONG sampleStart = sample ? Now() : 0;
     const unsigned char* const live = static_cast<const unsigned char*>(P(slot.entity));
     // The dispatch has joined. Before the first fallback, only earlier receivers and 80BAC0 children can
@@ -4180,7 +4210,7 @@ void Bind(U image_delta, U* bindings) {
 }
 bool Start(const Binding& binding) {
     if (g_started || g_stage || g_runDepth || binding.image_delta != g_delta ||
-        !QueryPerformanceFrequency(&g_frequency) || g_frequency.QuadPart <= 0) return false;
+        (kntwr_attribution::enabled && (!QueryPerformanceFrequency(&g_frequency) || g_frequency.QuadPart <= 0))) return false;
     if (binding.use_clone && (!binding.wrap_clone || !binding.move_clone ||
         !binding.selector_clone || !binding.class_wrap_clone)) return false;
     if (binding.use_parallel && !binding.use_clone) return false;
@@ -4237,6 +4267,7 @@ bool Start(const Binding& binding) {
     g_parallelWords[ParallelVersion] = 1;
     g_parallelWords[ParallelEnabled] = binding.use_parallel ? 1 : 0;
     g_binding = binding;
+    if (!kntwr_attribution::enabled) g_binding.no_stall_sampling = true;
     g_binding.grid_incremental = binding.grid_incremental && g_binding.use_grid;
     memset(g_cwWords, 0, sizeof(g_cwWords)); g_cwWords[CwVersion] = 2;
     g_cwMode = binding.use_cw_workers ? 2u : 0u;
@@ -4256,7 +4287,7 @@ bool Start(const Binding& binding) {
     memset(&g_timingTotals, 0, sizeof(g_timingTotals));
     g_timingSequence = 0;
     g_serviceDepth = 0;
-    g_timingEnabled = binding.use_clone && !g_quiet;
+    g_timingEnabled = kntwr_attribution::enabled && binding.use_clone && !g_quiet;
     g_timingWords[TimingVersion] = 1;
     g_timingWords[TimingEnabled] = g_timingEnabled ? 1u : 0u;
     memset(g_scratchFirst, 0, sizeof(g_scratchFirst));
@@ -4567,8 +4598,9 @@ U __fastcall Stage(void* manager) {
     g_stage = true;
     ++g_words[Calls];
     const LONGLONG dispatchStart = Now();
-    const U namedBefore = NamedStageUs();
-    const StageTimes tailBefore = g_binding.use_owned_services ? StageSnapshot() : StageTimes{};
+    const bool timeOwned = kntwr_attribution::enabled && g_binding.use_owned_services;
+    const U namedBefore = timeOwned ? NamedStageUs() : 0;
+    const StageTimes tailBefore = timeOwned ? StageSnapshot() : StageTimes{};
     StallStart stall{};
     g_measure = g_binding.use_owned_services && !g_binding.no_stall_sampling;
     if (g_measure) {
@@ -4695,8 +4727,9 @@ U __fastcall Stage(void* manager) {
                     if (g_parallelWords[ParallelSticky]) ++g_parallelWords[ParallelNativeFallbacks];
                     if (g_binding.use_owned_services) ++g_ownedWords[OwnedFallbackEntities];
                 }
-                const LONGLONG start = g_quiet ? 0 : Now();
-                const bool sampleFallback = !g_quiet && g_binding.use_owned_services && !(++g_ownedFallbackSeq & 15);
+                const bool timed = kntwr_attribution::enabled && !g_quiet;
+                const LONGLONG start = timed ? Now() : 0;
+                const bool sampleFallback = timed && g_binding.use_owned_services && !(++g_ownedFallbackSeq & 15);
                 const LONGLONG fallbackStart = sampleFallback ? Now() : 0;
                 LONGLONG elapsed = 0;
                 if (!reason && g_binding.use_clone && !g_parallelWords[ParallelSticky]) {
@@ -4706,7 +4739,7 @@ U __fastcall Stage(void* manager) {
                     const U frameBase = g_serviceDepth;
                     __try { Call(D(a) == V(0x132BA04) ? g_binding.class_wrap_clone : g_binding.selector_clone, a); }
                     __finally {
-                        if (!g_quiet) {
+                        if (timed) {
                             elapsed = Now() - start;
                             RecordCloneTime(elapsed);
                         }
@@ -4717,13 +4750,13 @@ U __fastcall Stage(void* manager) {
                 } else {
                     ++g_words[Native];
                     Call(D(D(a) + 0x10), a);
-                    if (!g_quiet) elapsed = Now() - start;
+                    if (timed) elapsed = Now() - start;
                 }
                 if (sampleFallback) {
                     g_replayFallbackTicks += Now() - fallbackStart;
                     g_ownedPhase[OwnedPhaseReplayFallbackEstUs] = Microseconds(g_replayFallbackTicks * 16);
                 }
-                if (!g_quiet) {
+                if (timed) {
                     const U us = Microseconds(elapsed);
                     const U sum = reason ? RejectedUs : AdmittedUs;
                     g_words[sum] += us;
@@ -4762,12 +4795,14 @@ U __fastcall Stage(void* manager) {
         const U us = Microseconds(Now() - dispatchStart);
         if (g_measure) FinishClock(us);
         if (g_binding.use_owned_services) {
-            const U named = NamedStageUs() - namedBefore;
             g_tickPass[TickStage] += entities;
-            g_tickPass[TickStageUs] += us;
             ++g_tickPass[TickOther];
-            if (us > named) g_tickPass[TickOtherUs] += us - named;
-            RecordTail(tailBefore, us, stall);
+            if (timeOwned) {
+                const U named = NamedStageUs() - namedBefore;
+                g_tickPass[TickStageUs] += us;
+                if (us > named) g_tickPass[TickOtherUs] += us - named;
+                RecordTail(tailBefore, us, stall);
+            }
         }
         g_words[DispatchUs] += us;
         Max(DispatchMaxUs, us);
@@ -4890,7 +4925,7 @@ void SampleServices(U words[ServiceWordCount]) {
         memcpy(words, g_timingWords, sizeof(g_timingWords));
         if (_InterlockedCompareExchange(&g_timingSequence, 0, 0) == before) break;
     }
-    if (g_frequency.QuadPart <= 0) return;
+    if (!words[TimingEnabled] || g_frequency.QuadPart <= 0) return;
     const auto frequency = static_cast<unsigned long long>(g_frequency.QuadPart);
     const auto us = [frequency](unsigned long long ticks) {
         return static_cast<U>((ticks / frequency) * 1000000ull + ((ticks % frequency) * 1000000ull) / frequency);

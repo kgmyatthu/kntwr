@@ -229,12 +229,15 @@ if(KNTWR_BUILD_RUNTIME)
     render/native_weighted_render_list.cpp
     render/native_render_diagnostics.cpp
     render/native_frame_phases.cpp
+    render/native_memory_trace.cpp
+    render/native_vegetation_trace.cpp
     render/native_impostor_draw.cpp
     render/native_cloth_stream.cpp
     render/native_effect_erase.cpp
     render/native_actor_frame.cpp
     render/native_far_cull.cpp
     ai/kntwr_record_test.cpp core/kntwr_alloc_census.cpp render/kntwr_arena_release.cpp
+    army/kntwr_army_loss.cpp
     army/kntwr_mounted_officer.cpp army/native_cavalry_orbit.cpp army/native_cavalry_runtime.cpp army/kntwr_cavalry_intent_hook.cpp
     animation/kntwr_clip_picker_guard.cpp animation/kntwr_wounded_hook.cpp ai/kntwr_terrain_merge_guard.cpp formation/kntwr_drag_ladder_hook.cpp)
   get_property(_kntwr_registered GLOBAL PROPERTY KNTWR_RUNTIME_DOMAIN_SOURCES)

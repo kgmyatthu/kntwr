@@ -7,6 +7,7 @@
 #include <intrin.h>
 #include <xmmintrin.h>
 #include "kntwr_target_cull.h"
+#include "../core/kntwr_attribution.h"
 #include "kntwr_runtime.h"
 
 namespace kntwr_target_cull {
@@ -186,7 +187,9 @@ inline U Entry(U agent, U targetUnit, float maxDist, float* outScore, bool flag,
 U __fastcall Search(U list, U, U agent, U targetUnit) {
     if (mode == ModeOff) return reinterpret_cast<NativeSearch>(static_cast<uintptr_t>(t.search))(list, 0, agent, targetUnit);
     LARGE_INTEGER start{};
-    if (tick) { QueryPerformanceCounter(&start); ++tick->searches; }
+    const bool timed = tick && kntwr_attribution::enabled;
+    if (timed) QueryPerformanceCounter(&start);
+    if (tick) ++tick->searches;
     U ranges = 0;
     // 0x553423..0x553487: flag = settings.+0x231 && !(*(owner+0x40)+0xBC) for the agent's 0x659480 owner (the +0xC pointer).
     U bestCandidate = 0, bestInt = 0xFFFFFFFFu;
@@ -235,12 +238,12 @@ U __fastcall Search(U list, U, U agent, U targetUnit) {
         }
     }
     Publish();
-    if (tick) {
+    if (timed) {
         LARGE_INTEGER end;
         QueryPerformanceCounter(&end);
         searchQpc += end.QuadPart - start.QuadPart;
-        if (cached == -1) ++tick->cache_overflows;
     }
+    if (tick && cached == -1) ++tick->cache_overflows;
     return bestCandidate;
 }
 

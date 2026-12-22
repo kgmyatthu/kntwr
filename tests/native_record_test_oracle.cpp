@@ -26,6 +26,7 @@
 #include "kntwr_runtime.h"
 #include "ai/kntwr_planner_search.h"
 #include "ai/kntwr_record_test.h"
+#include "core/kntwr_attribution.h"
 #pragma comment(lib,"bcrypt.lib")
 #pragma fenv_access(on)
 using U=uint32_t;
@@ -143,6 +144,23 @@ int main(int argc,char** argv) {
     RT::Configure(RT::ModeOff,Addr(&FakeClone),Addr(&FakeOriginal),2000);
     { ResetFp(); const U r=RT::Entry(5,0,6,7,8); Require(r==0x0F1Fu && originalCalls==1 && seenSelf==5 && seenA1==6 && seenA2==7 && seenA3==8 && !seenInScope && !cloneCalls,"disarmed Entry runs the original");
       bool zero=true; for(U i=0;i<RT::kWords;++i) zero=zero && !RT::words[i]; Require(zero,"row zero when off"); }
+    {
+        kntwr_poly::Configure(native,kntwr_poly::ModeLive);
+        RT::Configure(RT::ModeLive,Addr(&FakeClone),Addr(&FakeOriginal),kntwr_poly::words[31]);
+        volatile_row w=RT::words;
+        float s[9]={0,0,0,2,2,1,0,0,1}; SetShape(s); SetPolygon({{-5,-5},{5,-5},{5,5},{-5,5}});
+        for(U i=1;i<=64;++i) {
+            if(i==32) Refusal("untimed FP refusal",RT::WFallFp,0x1f80u);
+            AltCall("untimed record route equals native");
+            Require(w[RT::WServed]==i && w[RT::WShadowCompares]==i/32,"untimed shadow cadence excludes refusals");
+        }
+        Require(!w[RT::WMismatchAl] && !w[RT::WMismatchX87] && !w[RT::WMismatchMxcsr],"untimed record comparisons match");
+        RT::NoteSlot(true); RT::NoteSlot(false);
+        Require(!w[RT::WSlotRouted] && !w[RT::WSlotUnrouted] && !w[RT::WTrue] && !w[RT::WVerticesSum] &&
+                !w[RT::WVerticesMax] && !w[RT::WVerticesOver256],"no record census by default");
+        for(U i=RT::WServedFastKc;i<=RT::WEntryMaxUs;++i) Require(!w[i],"no record timing or calibration by default");
+    }
+    kntwr_attribution::enabled=true;
     // Record calls and direct polygon calls have independent counters.
     kntwr_poly::Configure(native,kntwr_poly::ModeLive);
     RT::Configure(RT::ModeLive,Addr(&FakeClone),Addr(&FakeOriginal),kntwr_poly::words[31]);

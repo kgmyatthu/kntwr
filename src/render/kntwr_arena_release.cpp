@@ -6,10 +6,12 @@
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include "render/kntwr_arena_release.h"
 #include "render/native_frame_phases.h"
 #include "core/kntwr_entry_patch.h"
 #include "core/kntwr_root_join.h"
+#include "../core/kntwr_capacity_probe.h"
 
 namespace kntwr_arena_release {
 namespace {
@@ -147,8 +149,19 @@ U AlignedOffset(const Block* block,U offset,U alignment) {
     return offset+((0u-address)&(alignment-1u));
 }
 
-// A claimed worker block's next link is not its private continuation. Only
-// the master can claim the first unclaimed successor, under the arena lock.
+// The owner rewinds or trims only after join. A worker may finish a claim on
+// an older block, but only the locked master can advance the active prefix.
+void* ClaimWorkerBytes(Block* block,U reserve,U alignment) {
+    if(!block) return nullptr;
+    std::atomic_ref<U> cursor(block->used);
+    U used=cursor.load(std::memory_order_relaxed);
+    while(used<=kArenaBlockNextOffset-reserve) {
+        if(cursor.compare_exchange_weak(used,used+reserve,std::memory_order_relaxed))
+            return block->payload+AlignedOffset(block,used,alignment);
+    }
+    return nullptr;
+}
+
 void* AllocatePose(Arena* arena,U bytes,U exponent,bool threaded) {
     if(exponent>=32) PoseFailure(0x79AF00u);
     const U alignment=1u<<exponent;
@@ -162,25 +175,42 @@ void* AllocatePose(Arena* arena,U bytes,U exponent,bool threaded) {
         using SlotIndex = U (__fastcall *)(U**,void*);
         const U index=reinterpret_cast<SlotIndex>((*arena->provider)[1])(arena->provider,nullptr);
         slot=arena->slots+index;
-    } else if(shared) {
-        EnterCriticalSection(&arena->lock);
-    }
-
-    Block* block=slot ? *slot : arena->current;
-    U offset=0;
-    bool fits=false;
-    if(block && block->used<kArenaBlockNextOffset) {
-        if(jumbo) {
-            offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
-            fits=BlockBytes(block)>=offset+bytes;
-        } else {
-            offset=AlignedOffset(block,block->used,alignment);
-            fits=reserve<=kArenaBlockNextOffset-block->used;
+        if(!jumbo) {
+            Block* current=std::atomic_ref(arena->current).load(std::memory_order_acquire);
+            if(void* p=ClaimWorkerBytes(current,reserve,alignment)) return p;
         }
     }
-    if(!fits) {
-        if(slot) EnterCriticalSection(&arena->lock);
-        Block*& link=arena->head ? arena->current->next : arena->head;
+    if(shared) EnterCriticalSection(&arena->lock);
+
+    Block* block=slot ? std::atomic_ref(arena->current).load(std::memory_order_relaxed) : arena->current;
+    U offset=0;
+    if(slot && !jumbo) {
+        // Another worker may have published a successor while we waited.
+        if(void* p=ClaimWorkerBytes(block,reserve,alignment)) {
+            LeaveCriticalSection(&arena->lock);
+            return p;
+        }
+    } else if(block) {
+        const U used=slot ? std::atomic_ref(block->used).load(std::memory_order_relaxed) : block->used;
+        if(used<kArenaBlockNextOffset && jumbo) {
+            offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
+            // Seal only after checking the tail. Concurrent prefix claims
+            // remain valid; a full cursor means this epoch cannot use the tail.
+            if(BlockBytes(block)>=offset+bytes &&
+               (!slot || std::atomic_ref(block->used).exchange(kArenaBlockNextOffset,
+                            std::memory_order_relaxed)<kArenaBlockNextOffset)) {
+                if(!slot) block->used=kArenaBlockNextOffset;
+                if(shared) LeaveCriticalSection(&arena->lock);
+                return reinterpret_cast<unsigned char*>(block)+offset;
+            }
+        } else if(used<kArenaBlockNextOffset && reserve<=kArenaBlockNextOffset-used) {
+            block->used=used+reserve;
+            if(shared) LeaveCriticalSection(&arena->lock);
+            return block->payload+AlignedOffset(block,used,alignment);
+        }
+    }
+    {
+        Block*& link=arena->head ? block->next : arena->head;
         block=link;
         // A successor becomes current with logically zero usage. Check its
         // tail before publishing anything, retaining an undersized successor.
@@ -197,25 +227,23 @@ void* AllocatePose(Arena* arena,U bytes,U exponent,bool threaded) {
                 PoseFailure(0x10D3140u);
             }
             block->next=link;
-            block->used=0;
             link=block;
             ++arena->blocks;
             if(jumbo) {
                 offset=AlignedOffset(block,kArenaBlockAllocBytes,alignment);
                 _InterlockedIncrement(&g_jumbo_allocations);
             }
-        } else {
-            block->used=0;
         }
-        arena->current=block;
+        block->used=jumbo ? kArenaBlockNextOffset : reserve;
         if(slot) {
+            // Only the claimant gets a native slot. Restored stock code must
+            // never see two private slots pointing at the same block.
             *slot=block;
-            LeaveCriticalSection(&arena->lock);
-        }
+            std::atomic_ref(arena->current).store(block,std::memory_order_release);
+        } else arena->current=block;
         if(!jumbo) offset=AlignedOffset(block,0,alignment);
     }
-    block->used=jumbo ? kArenaBlockNextOffset : block->used+reserve;
-    if(shared && !slot) LeaveCriticalSection(&arena->lock);
+    if(shared) LeaveCriticalSection(&arena->lock);
     return reinterpret_cast<unsigned char*>(block)+offset;
 }
 
@@ -761,8 +789,33 @@ U TrimArenaTail(U arena, U keep_blocks) {
     return freed;
 }
 
+// The active prefix ends at current, including partially filled worker blocks.
+// Successor offsets are stale after rewind. A jumbo sentinel cannot price its tail.
+void ObserveArena(U address, U index, U used) {
+    const auto& a = *reinterpret_cast<const Arena*>(address);
+    const Block* b = a.head;
+    bool valid = !g_jumbo_allocations && a.blocks <= UINT32_MAX / sizeof(Block) &&
+        used <= a.blocks && ((a.blocks != 0) == (b != nullptr));
+    U bytes = 0;
+    for (U i = 0; valid && i < used; ++i) {
+        valid = b && b->used <= sizeof(b->payload) && ((i+1 == used) == (b == a.current));
+        if (valid) {
+            bytes += b->used;
+            b = b->next;
+        }
+    }
+    if (!valid) {
+        _InterlockedIncrement(&kntwr_capacity::active->data[index].invalid);
+        return;
+    }
+    kntwr_capacity::Record(index, &a, a.blocks*sizeof(Block), a.blocks, used, bytes,
+        a.blocks*kArenaBlockNextOffset, used*kArenaBlockNextOffset, reinterpret_cast<U>(a.head),
+        reinterpret_cast<U>(a.current));
+}
+
 void CheckTrimArena(U arena, U slot_idx, U used_blocks, U window_evals) {
     if (!(g_flags & KNTWR_ARENA_RELEASE) || !arena || slot_idx >= 4u) return;
+    if (kntwr_capacity::active) ObserveArena(arena, kntwr_capacity::Scene + slot_idx, used_blocks);
     const U cnt = *reinterpret_cast<const U*>(static_cast<uintptr_t>(arena + 8u));
     if (used_blocks + kTrimMarginBlocks < cnt) {
         if (used_blocks > g_trim_hw[slot_idx]) g_trim_hw[slot_idx] = used_blocks;
@@ -943,6 +996,12 @@ void* __fastcall RenderRootDtorGate(void* render_root, void* edx, U flags) {
 }
 
 } // namespace
+
+#ifdef KNTWR_POSE_SCRATCH_ORACLE
+uint32_t ReleaseForOracle(uint32_t arena,uint32_t keep) {
+    return keep ? TrimArenaTail(arena,keep) : FreeAllArenaBlocks(arena);
+}
+#endif
 
 uint32_t EmptySystemCallAddress() {
     return static_cast<U>(reinterpret_cast<uintptr_t>(&EmptySystemCall));

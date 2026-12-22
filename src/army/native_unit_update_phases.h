@@ -89,7 +89,7 @@ inline void RunQueue(void* queue, kntwr_formation_queue::EraseFn erase, kntwr_fo
     }
 }
 inline U __fastcall Queue(void* queue, void*) {
-    const kntwr_formation_queue::Probe probe{&QueueEnd};
+    const kntwr_formation_queue::Probe probe{kntwr_attribution::enabled ? &QueueEnd : nullptr};
     RunQueue(queue, reinterpret_cast<kntwr_formation_queue::EraseFn>(kntwr_formation_queue::kNativeEraseVa + imageDelta), probe);
     return 0; // EAX dead at 580B7F.
 }
@@ -668,10 +668,10 @@ inline void __fastcall Resolve(U manager) {
     __try {
         if (!++generation) { memset(entries,0,sizeof entries); ++generation; }
         hits=misses=0;
-        const auto start=samples::Clock();
+        const auto start=kntwr_attribution::enabled ? samples::Clock() : 0;
         if (samples::projected) samples::Note(Prime(manager) ? samples::BidBatch : samples::BidSerial);
         reinterpret_cast<ResolveFn>(resolve)(manager);
-        samples::Note(samples::PlannerResolve,U(samples::Micros(samples::Clock()-start)));
+        if (kntwr_attribution::enabled) samples::Note(samples::PlannerResolve,U(samples::Micros(samples::Clock()-start)));
         samples::Count(samples::ResolveCalls);
         samples::Count(samples::BidHits,hits);
         samples::Count(samples::BidMiss,misses);
@@ -693,15 +693,15 @@ inline U __fastcall Plan(U manager) {
     return result;
 }
 template<U Va,samples::Projection Metric> U __fastcall Phase(U self) {
-    const auto begin=samples::Clock();
+    const auto begin=kntwr_attribution::enabled ? samples::Clock() : 0;
     if constexpr (Va==0x7492A0) {
         corridor::End();
-        samples::Note(samples::PlannerGenerate,U(samples::Micros(begin-started)));
+        if (kntwr_attribution::enabled) samples::Note(samples::PlannerGenerate,U(samples::Micros(begin-started)));
     }
     const U result=reinterpret_cast<U (__thiscall*)(U)>(imageDelta+Va)(self);
-    const auto end=samples::Clock();
+    const auto end=kntwr_attribution::enabled ? samples::Clock() : 0;
     if constexpr (Va==0x7C53F0) { started=end; corridor::Begin(); }
-    samples::Note(Metric,U(samples::Micros(end-begin)));
+    if (kntwr_attribution::enabled) samples::Note(Metric,U(samples::Micros(end-begin)));
     return result;
 }
 constexpr U bytes=0x220+0x6A8;
@@ -731,12 +731,14 @@ inline void Bind(uint8_t* base) {
     resolve=reinterpret_cast<U>(inner.copy);
     outer.Redirect(0x7DB415,reinterpret_cast<U>(&Phase<0x7C53F0,samples::PlannerReset>));
     outer.Redirect(0x7DB43D,reinterpret_cast<U>(&Phase<0x7492A0,samples::PlannerLocked>));
-    outer.Redirect(0x7DB44B,reinterpret_cast<U>(&Phase<0x76D9E0,samples::PlannerValidate>));
-    outer.Redirect(0x7DB456,reinterpret_cast<U>(&Phase<0x75CBB0,samples::PlannerOrders>));
-    outer.Redirect(0x7DB45D,reinterpret_cast<U>(&Phase<0x752190,samples::PlannerOrders>));
+    if (kntwr_attribution::enabled) {
+        outer.Redirect(0x7DB44B,reinterpret_cast<U>(&Phase<0x76D9E0,samples::PlannerValidate>));
+        outer.Redirect(0x7DB456,reinterpret_cast<U>(&Phase<0x75CBB0,samples::PlannerOrders>));
+        outer.Redirect(0x7DB45D,reinterpret_cast<U>(&Phase<0x752190,samples::PlannerOrders>));
+    }
     sum=0;
     planner=reinterpret_cast<U>(outer.copy);
-    entry=reinterpret_cast<U>(&Plan);
+    entry=kntwr_attribution::enabled ? reinterpret_cast<U>(&Plan) : planner;
 }
 } // namespace bids
 
@@ -787,7 +789,7 @@ template<U Site, class... Args> struct Call {
     static bool Bind(const Body& body, U entry = 0) {
         if (body.copy[Site - body.va] != 0xE8) return false;
         target = reinterpret_cast<TargetFn>(entry ? entry : body.Target(Site));
-        body.Redirect(Site, reinterpret_cast<U>(&Gate));
+        body.Redirect(Site, reinterpret_cast<U>(kntwr_attribution::enabled ? &Gate : target));
         return true;
     }
 };
@@ -824,9 +826,9 @@ constexpr U helperOffset = pathOffset + 0x70, applyOffset = helperOffset + 0x40,
 // including the live transition, exit, enter and tick methods.
 inline U __fastcall CommandTick(void* command) {
     const U p = reinterpret_cast<U>(command);
-    const auto begin = Clock();
+    const auto begin = kntwr_attribution::enabled ? Clock() : 0;
     const U result = reinterpret_cast<Native>(imageDelta + 0x10FBBD0)(reinterpret_cast<void*>(p + 0x18));
-    child.Note(0x10FBBD0, Clock() - begin);
+    if (kntwr_attribution::enabled) child.Note(0x10FBBD0, Clock() - begin);
     const uint8_t done = !static_cast<uint8_t>(result);
     *reinterpret_cast<uint8_t*>(p + 0xC) = done;
     return (result & ~255u) | done;
@@ -860,15 +862,18 @@ inline U __fastcall ObserveOrder(void* command) {
     return result;
 }
 inline U TimedEntry(U callback) {
-    queueStart = solves;
-    queueChildren = samples::current[samples::Slots]+samples::current[samples::Reissue];
-    child = {};
-    membersBegin = 0;
-    queueMen = samples::D(queueFormation + 0x18);
-    queueType = callback==reinterpret_cast<U>(&ObserveOrder) ? 0x5819D0 : callback-imageDelta;
-    if (queueType == 0x564870) return reinterpret_cast<U>(&CommandTick);
-    if (queueType == 0x5819D0 && samples::projected) return reinterpret_cast<U>(&FindOrder);
-    if (queueType == 0x581200) {
+    const U type = callback==reinterpret_cast<U>(&ObserveOrder) ? 0x5819D0 : callback-imageDelta;
+    if (kntwr_attribution::enabled) {
+        queueStart = solves;
+        queueChildren = samples::current[samples::Slots]+samples::current[samples::Reissue];
+        child = {};
+        membersBegin = 0;
+        queueMen = samples::D(queueFormation + 0x18);
+        queueType = type;
+    }
+    if (type == 0x564870) return reinterpret_cast<U>(&CommandTick);
+    if (type == 0x5819D0 && samples::projected) return reinterpret_cast<U>(&FindOrder);
+    if (type == 0x581200) {
         kntwr_army_queue_slots::Invalidate(queueFormation);
         return reinterpret_cast<U>(code + relayoutOffset);
     }
@@ -878,6 +883,7 @@ using Generator = U (__fastcall*)(void*,void*,U,U,U,U);
 inline Generator consume;
 inline U __fastcall Generate(void* layout, void* edx, U out, U container, U width, U men) {
     const auto generator = consume ? consume : (*reinterpret_cast<Generator**>(layout))[9];
+    if (!kntwr_attribution::enabled) return generator(layout, edx, out, container, width, men);
     const uint64_t begin = Clock();
     const U result = generator(layout, edx, out, container, width, men);
     const auto elapsed = Clock() - begin;
@@ -900,13 +906,15 @@ inline float __fastcall RelayoutThreshold(U unit) {
 }
 inline U __fastcall RelayoutGenerate(void* layout, void* edx, U out, U container, U width, U men) {
     const auto fn = (*reinterpret_cast<Generator**>(layout))[9];
-    const auto start = Clock();
+    const auto start = kntwr_attribution::enabled ? Clock() : 0;
     const U result = fn(layout, edx, out, container, width, men);
     thresholdUnit=0;
     if (unit_orders::stream && men && queueFormation)
         unit_orders::Issue(queueFormation,0x13239F0,OrderRelayout,0x581353);
-    membersBegin = Clock();
-    child.Note(reinterpret_cast<U>(fn)-imageDelta, membersBegin-start);
+    if (kntwr_attribution::enabled) {
+        membersBegin = Clock();
+        child.Note(reinterpret_cast<U>(fn)-imageDelta, membersBegin-start);
+    }
     return result;
 }
 inline U __cdecl RelayoutFree(U data) {
@@ -962,11 +970,13 @@ inline __declspec(naked) void RebuildEntry() {
 constexpr U ordersOffset = relayoutOffset + 0x380;
 inline U submit, submissions, fastSubmissions;
 inline uint64_t orderBegin;
+inline bool issuingOrders;
 inline void __fastcall BeginOrders(U n) {
     samples::Add(samples::Reissues);
     samples::counts[samples::ReissueMen].fetch_add(n,std::memory_order_relaxed);
     submissions = fastSubmissions = 0;
-    orderBegin = Clock();
+    issuingOrders = true;
+    if (kntwr_attribution::enabled) orderBegin = Clock();
 }
 inline U orderDone;
 // 6533E0, 7E40F0 and 7E3A50 immediately replace a movement request.
@@ -1077,11 +1087,13 @@ inline __declspec(naked) void OrderEntry() {
     }
 }
 inline U __cdecl EndOrders(U data) {
-    if (orderBegin) {
-        const auto q = Clock()-orderBegin;
-        orderBegin = 0;
-        samples::reissueTicks += q;
-        samples::current[samples::Reissue] += q;
+    if (issuingOrders) {
+        issuingOrders = false;
+        if (kntwr_attribution::enabled) {
+            const auto q = Clock()-orderBegin;
+            samples::reissueTicks += q;
+            samples::current[samples::Reissue] += q;
+        }
         samples::counts[samples::Requests].fetch_add(submissions,std::memory_order_relaxed);
         samples::Accumulate(samples::OrderFast,fastSubmissions);
         samples::Accumulate(samples::OrderNative,submissions-fastSubmissions);
@@ -1128,7 +1140,7 @@ inline void BindOrders(const Body& r2) {
     const U first=reinterpret_cast<U>(&FirstGenerator);
     memcpy(b.copy+(0x584EF5-0x584E10),&first,4);
     orderDone=reinterpret_cast<U>(b.copy)+0x58571B-0x584E10;
-    orderBegin = 0;
+    issuingOrders = false;
     memcpy(b.copy+0x2D3,"\xE8\0\0\0\0\x90\x90",7);
     b.Redirect(0x5850E3,reinterpret_cast<U>(&OrderEntry));
     b.Redirect(0x585602,reinterpret_cast<U>(&SubmitEntry));
@@ -1195,19 +1207,21 @@ inline bool BindQueue(U solver, U forced, U distance) {
                    0x5813A9u,0x5813B4u,0x581410u,0x581417u,0x5814D0u,0x581529u,0x581544u})
         relayout.Redirect(site, relayout.Target(site));
     if (!Call<0x581235, U,U,U,U>::Bind(relayout, forced)) return false;
-    relayout.Redirect(0x581281, reinterpret_cast<U>(&Periodic));
     if (samples::stageRows) relayout.Redirect(0x5813B4,reinterpret_cast<U>(&RelayoutThreshold));
     relayout.copy[0x131] = 0x50; // mov edx,[ecx]; push eax; call [edx+24] -> push eax; call
     relayout.copy[0x132] = 0xE8;
     relayout.Redirect(0x581332, reinterpret_cast<U>(&RelayoutGenerate));
-    relayout.Redirect(0x581544, reinterpret_cast<U>(&RelayoutFree));
-    // mov eax,[ebx]; mov ecx,ebx; mov eax,[eax+38]; call eax
-    // -> nop; nop; mov ecx,ebx; call RelayoutMethod<14>
-    relayout.copy[0x34C] = relayout.copy[0x34D] = 0x90;
-    relayout.copy[0x350] = 0xE8;
-    relayout.Redirect(0x581550, reinterpret_cast<U>(&RelayoutMethod<14>));
-    relayout.copy[0x36E] = 0xE9; // private copy includes padding for the longer jump
-    relayout.Redirect(0x58156E, reinterpret_cast<U>(&RelayoutMethod<15>));
+    if (kntwr_attribution::enabled) {
+        relayout.Redirect(0x581281, reinterpret_cast<U>(&Periodic));
+        relayout.Redirect(0x581544, reinterpret_cast<U>(&RelayoutFree));
+        // mov eax,[ebx]; mov ecx,ebx; mov eax,[eax+38]; call eax
+        // -> nop; nop; mov ecx,ebx; call RelayoutMethod<14>
+        relayout.copy[0x34C] = relayout.copy[0x34D] = 0x90;
+        relayout.copy[0x350] = 0xE8;
+        relayout.Redirect(0x581550, reinterpret_cast<U>(&RelayoutMethod<14>));
+        relayout.copy[0x36E] = 0xE9; // private copy includes padding for the longer jump
+        relayout.Redirect(0x58156E, reinterpret_cast<U>(&RelayoutMethod<15>));
+    }
     r2.Redirect(0x581B38, reinterpret_cast<U>(path.copy));
     path.Redirect(0x576B7D, reinterpret_cast<U>(helper.copy));
     helper.Redirect(0x57AFF3, reinterpret_cast<U>(apply.copy));
@@ -1258,10 +1272,9 @@ inline U __fastcall Formation(void* unit) {
 using Regroup = Call<0x57F07A, U>;
 using Bounds = Call<0x57F081>;
 inline U __fastcall CheckBounds(void* unit) {
-    const uint64_t begin = Clock();
+    const uint64_t begin = kntwr_attribution::enabled ? Clock() : 0;
     if (!samples::Inside(reinterpret_cast<U>(unit))) Bounds::target(unit, nullptr);
-    const auto elapsed = Clock() - begin;
-    samples::current[samples::CheckBounds] += elapsed;
+    if (kntwr_attribution::enabled) samples::current[samples::CheckBounds] += Clock() - begin;
     return 0;
 }
 inline U __fastcall RegroupEntry(void* unit, void* edx, U arg) { return Regroup::target(unit, edx, arg); }
@@ -1828,9 +1841,11 @@ inline U Start(U resident, U delta, U solver = 0, Generator slots = nullptr, U f
     imageDelta = delta;
     ringEntry=0;
     if (samples::ringMoves && !BindRing(code+ringOffset)) { Stop(); return 0; }
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    samples::frequency = hz.QuadPart;
+    if (kntwr_attribution::enabled) {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        samples::frequency = hz.QuadPart;
+    }
     memset(peaks, 0, sizeof peaks);
     solves = {};
     consume = slots;
@@ -1862,12 +1877,14 @@ inline U Start(U resident, U delta, U solver = 0, Generator slots = nullptr, U f
     if (samples::storage) {
         const Body geo{0x53D1A0, 0x53D1A0 + delta, code + geometryOffset};
         if (!samples::BindGeometry(geo)) { Stop(); return 0; }
-        // 57F13D stores zero to [ebx+C74], 57F1F9 compares [ebx+930]
-        // before pop edi / je. Keep that comparison live across the return.
-        memcpy(prep.copy+0xCD,"\x8B\xCB\xE8\0\0\0\0\x90\x90\x90",10);
-        prep.Redirect(0x57F13F,reinterpret_cast<U>(&samples::BeginFatigue));
-        memcpy(prep.copy+0x189,"\xE8\0\0\0\0\x90\x90",7);
-        prep.Redirect(0x57F1F9,reinterpret_cast<U>(&samples::FatigueExit));
+        if (kntwr_attribution::enabled) {
+            // 57F13D stores zero to [ebx+C74], 57F1F9 compares [ebx+930]
+            // before pop edi / je. Keep that comparison live across the return.
+            memcpy(prep.copy+0xCD,"\x8B\xCB\xE8\0\0\0\0\x90\x90\x90",10);
+            prep.Redirect(0x57F13F,reinterpret_cast<U>(&samples::BeginFatigue));
+            memcpy(prep.copy+0x189,"\xE8\0\0\0\0\x90\x90",7);
+            prep.Redirect(0x57F1F9,reinterpret_cast<U>(&samples::FatigueExit));
+        }
         samples::fatigueDone = reinterpret_cast<U>(prep.copy) + 0x189;
         samples::fatigueLoop = reinterpret_cast<U>(prep.copy) + 0xF4;
         prep.copy[0xEE] = 0xE9;

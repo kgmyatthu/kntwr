@@ -389,6 +389,12 @@ kntwr_harness(native_formation_slot_harness STD 17 FP strict
   SOURCES native_formation_slot_harness.cpp
   OBJECTS kntwr_formation_slot kntwr_formation_solver
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
+kntwr_harness(native_capacity_probe_oracle STD 20 FP strict
+  SOURCES native_capacity_probe_oracle.cpp INCLUDES "${KNTWR_SRC}")
+add_test(NAME kntwr_capacity_probe COMMAND native_capacity_probe_oracle)
+set_tests_properties(kntwr_capacity_probe PROPERTIES LABELS "offline;unit" TIMEOUT 10)
+kntwr_note_registered(kntwr_capacity_probe)
+
 kntwr_harness(native_army_solver_workers_oracle STD 20 FP strict
   SOURCES native_army_solver_workers.cpp OBJECTS kntwr_formation_slot kntwr_formation_solver
   INCLUDES "${KNTWR_SRC}/formation" LIBS bcrypt)
@@ -515,6 +521,9 @@ kntwr_harness(native_cavalry_runtime_oracle STD 20 FP strict
 add_test(NAME kntwr_cavalry_runtime COMMAND native_cavalry_runtime_oracle)
 set_tests_properties(kntwr_cavalry_runtime PROPERTIES LABELS "synthetic" TIMEOUT 120)
 kntwr_note_registered(kntwr_cavalry_runtime)
+kntwr_harness(native_army_loss_oracle STD 20 FP strict
+  SOURCES native_army_loss_oracle.cpp "${KNTWR_SRC}/army/kntwr_army_loss.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
 kntwr_harness(native_clip_picker_guard_oracle STD 20 FP strict
   SOURCES native_clip_picker_guard_oracle.cpp "${KNTWR_SRC}/animation/kntwr_clip_picker_guard.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
@@ -585,7 +594,7 @@ kntwr_harness(native_variant_identity_oracle STD 20 FP strict
 kntwr_harness(native_weighted_render_list_oracle STD 20 FP strict
   SOURCES native_weighted_render_list_oracle.cpp "${KNTWR_SRC}/render/native_weighted_render_list.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include" LIBS bcrypt)
-kntwr_harness(native_pose_scratch_oracle STD 20 FP strict
+kntwr_harness(native_pose_scratch_oracle STD 20 FP strict DEFINES KNTWR_POSE_SCRATCH_ORACLE
   SOURCES native_pose_scratch_oracle.cpp "${KNTWR_SRC}/render/kntwr_arena_release.cpp"
           "${KNTWR_SRC}/render/native_frame_phases.cpp"
           "${KNTWR_SRC}/render/native_impostor_draw.cpp"
@@ -596,6 +605,19 @@ kntwr_harness(native_render_diagnostics_oracle STD 20 FP strict
 add_test(NAME kntwr_render_diagnostics_oracle COMMAND native_render_diagnostics_oracle)
 set_tests_properties(kntwr_render_diagnostics_oracle PROPERTIES LABELS "render" TIMEOUT 10)
 kntwr_note_registered(kntwr_render_diagnostics_oracle)
+kntwr_harness(native_memory_trace_oracle STD 20 FP strict
+  SOURCES native_memory_trace_oracle.cpp "${KNTWR_SRC}/render/native_memory_trace.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include"
+  DEFINES KNTWR_MEMORY_TRACE_ORACLE LIBS bcrypt advapi32 d3d9 user32)
+add_test(NAME kntwr_memory_trace_oracle COMMAND native_memory_trace_oracle)
+set_tests_properties(kntwr_memory_trace_oracle PROPERTIES LABELS "render;diagnostic;d3d9" TIMEOUT 30)
+kntwr_note_registered(kntwr_memory_trace_oracle)
+kntwr_harness(native_vegetation_trace_oracle STD 20 FP strict
+  SOURCES native_vegetation_trace_oracle.cpp "${KNTWR_SRC}/render/native_vegetation_trace.cpp"
+  INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")
+add_test(NAME kntwr_vegetation_trace_oracle COMMAND native_vegetation_trace_oracle)
+set_tests_properties(kntwr_vegetation_trace_oracle PROPERTIES LABELS "render;diagnostic" TIMEOUT 10)
+kntwr_note_registered(kntwr_vegetation_trace_oracle)
 kntwr_harness(native_soldier_tail_oracle STD 20 FP strict
   SOURCES native_soldier_tail_oracle.cpp "${KNTWR_SRC}/brain2/native_soldier_tail.cpp" "${KNTWR_SRC}/brain2/native_move_guard.cpp"
           "${KNTWR_SRC}/collision/native_query_identity.cpp"
@@ -888,6 +910,9 @@ if(KNTWR_HAVE_IMAGE)
   add_test(NAME kntwr_mounted_officer COMMAND native_mounted_officer_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_mounted_officer PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_mounted_officer)
+  add_test(NAME kntwr_army_loss COMMAND native_army_loss_oracle "${KNTWR_IMAGE_ARG}")
+  set_tests_properties(kntwr_army_loss PROPERTIES LABELS "image" TIMEOUT 300)
+  kntwr_note_registered(kntwr_army_loss)
   add_test(NAME kntwr_clip_picker_guard COMMAND native_clip_picker_guard_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_clip_picker_guard PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_clip_picker_guard)
@@ -924,6 +949,9 @@ if(KNTWR_HAVE_IMAGE)
   add_test(NAME kntwr_formation_queue_oracle COMMAND native_formation_queue_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_formation_queue_oracle PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_formation_queue_oracle)
+  add_test(NAME kntwr_loco_attribution COMMAND native_loco_oracle "${KNTWR_IMAGE_ARG}" --attribution-cases)
+  set_tests_properties(kntwr_loco_attribution PROPERTIES LABELS "image;diagnostic" TIMEOUT 30)
+  kntwr_note_registered(kntwr_loco_attribution)
   add_test(NAME kntwr_loco_oracle COMMAND native_loco_oracle "${KNTWR_IMAGE_ARG}")
   set_tests_properties(kntwr_loco_oracle PROPERTIES LABELS "image" TIMEOUT 300)
   kntwr_note_registered(kntwr_loco_oracle)
@@ -966,6 +994,10 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --render-diagnostics)
     set_tests_properties(kntwr_render_diagnostics_lifecycle PROPERTIES LABELS "image;render;diagnostic" TIMEOUT 30)
     kntwr_note_registered(kntwr_render_diagnostics_lifecycle)
+    add_test(NAME kntwr_army_loss_lifecycle
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --army-loss)
+    set_tests_properties(kntwr_army_loss_lifecycle PROPERTIES LABELS "image;battle" TIMEOUT 30)
+    kntwr_note_registered(kntwr_army_loss_lifecycle)
     add_test(NAME kntwr_army_bounds_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --army-bounds)
     set_tests_properties(kntwr_army_bounds_lifecycle PROPERTIES LABELS "image;battle" TIMEOUT 30)
@@ -997,6 +1029,10 @@ if(KNTWR_HAVE_IMAGE)
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --loco-tick-pass)
     set_tests_properties(kntwr_loco_tick_pass PROPERTIES LABELS "image;battle" TIMEOUT 30)
     kntwr_note_registered(kntwr_loco_tick_pass)
+    add_test(NAME kntwr_loco_tick_default
+      COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --loco-tick-default)
+    set_tests_properties(kntwr_loco_tick_default PROPERTIES LABELS "image;battle" TIMEOUT 30)
+    kntwr_note_registered(kntwr_loco_tick_default)
     add_test(NAME native_neighbor_capacity_lifecycle
       COMMAND native_runtime_lifecycle "${KNTWR_IMAGE_ARG}" "$<TARGET_FILE:kntwr_runtime>" --neighbor-capacity)
     set_tests_properties(native_neighbor_capacity_lifecycle PROPERTIES LABELS "image;battle" TIMEOUT 30)
@@ -1056,7 +1092,7 @@ if(KNTWR_HAVE_IMAGE)
 else()
   foreach(_t ballistics_query_cache ballistics_runtime_integration formation_slot formation_batch formation_runtime
              formation_queue_oracle pose_scratch_oracle
-             formation_layout path_workspace path_runtime animation_pose animation_render_batch walk_memo ai_ctrl_geometry ai_ctrl_oracle planner_search record_test collision_solver contact_oracle loco_oracle resolve_oracle)
+             formation_layout path_workspace path_runtime animation_pose animation_render_batch walk_memo ai_ctrl_geometry ai_ctrl_oracle planner_search record_test collision_solver contact_oracle loco_oracle loco_attribution resolve_oracle)
     kntwr_note_skipped(kntwr_${_t} "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endforeach()
   kntwr_note_skipped(kntwr_va_recovery_identity "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
@@ -1081,6 +1117,7 @@ else()
     kntwr_note_skipped(kntwr_army_site_sampling "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_soldier_tail_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(kntwr_loco_tick_pass "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
+    kntwr_note_skipped(kntwr_loco_tick_default "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(native_neighbor_capacity_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
     kntwr_note_skipped(native_avoid_bitmap_lifecycle "KNTWR_TEST_IMAGE not set to an existing Napoleon.exe")
   endif()
@@ -1110,6 +1147,10 @@ if(TARGET kntwr)
               "$<TARGET_FILE:kntwr>" "$<TARGET_FILE:launcher_receipt_fixture>")
     set_tests_properties(kntwr_launcher_config PROPERTIES LABELS "native" TIMEOUT 30)
     kntwr_note_registered(kntwr_launcher_config)
+    add_test(NAME kntwr_launcher_memory_gate
+      COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_launcher_memory_gate.py" "$<TARGET_FILE:launcher_receipt_fixture>")
+    set_tests_properties(kntwr_launcher_memory_gate PROPERTIES LABELS "native" TIMEOUT 30)
+    kntwr_note_registered(kntwr_launcher_memory_gate)
     add_test(NAME kntwr_launcher_receipt
       COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_launcher_receipt.py" "$<TARGET_FILE:launcher_receipt_fixture>")
     set_tests_properties(kntwr_launcher_receipt PROPERTIES LABELS "native" TIMEOUT 30)
@@ -1123,11 +1164,13 @@ if(TARGET kntwr)
     endif()
   else()
     kntwr_note_skipped(kntwr_launcher_config "Python3 interpreter not found")
+    kntwr_note_skipped(kntwr_launcher_memory_gate "Python3 interpreter not found")
     kntwr_note_skipped(kntwr_launcher_receipt "Python3 interpreter not found")
   endif()
 else()
   kntwr_note_skipped(kntwr_launcher_version "KNTWR_BUILD_RUNTIME is OFF")
   kntwr_note_skipped(kntwr_launcher_config "KNTWR_BUILD_RUNTIME is OFF")
+  kntwr_note_skipped(kntwr_launcher_memory_gate "KNTWR_BUILD_RUNTIME is OFF")
 endif()
 
 get_property(_reg GLOBAL PROPERTY KNTWR_TESTS_REGISTERED)

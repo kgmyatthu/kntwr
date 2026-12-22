@@ -1,5 +1,6 @@
 #include "native_far_cull.h"
 #include "../core/kntwr_entry_patch.h"
+#include "../core/kntwr_capacity_probe.h"
 #include <emmintrin.h>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -58,6 +59,16 @@ struct Shard {
 };
 struct Table { Shard shards[1024]; };
 Table* volatile table;
+// Only real membership changes, not every visibility check, update these.
+volatile LONG liveNodes, peakNodes, issuedNodes, fullestShard;
+void RaisePeak(volatile LONG& peak, LONG value) {
+    LONG old = peak;
+    while (value > old) {
+        const LONG before = InterlockedCompareExchange(&peak, value, old);
+        if (before == old) break;
+        old = before;
+    }
+}
 Table* Allocate() {
 #ifdef KNTWR_FAR_CULL_ORACLE
     if (failAllocation) return nullptr;
@@ -95,13 +106,19 @@ bool Hidden(Table& state, Stripe& stats, U actor, U manager, U record, U distanc
                 *link = node->next;
                 node->next = shard.free;
                 shard.free = index;
+                if (kntwr_capacity::active) InterlockedDecrement(&liveNodes);
             }
         } else {
             if (shard.free) {
                 index = shard.free;
                 shard.free = shard.nodes[index - 1].next;
-            } else if (shard.used < 256) index = ++shard.used;
-            else {
+            } else if (shard.used < 256) {
+                index = ++shard.used;
+                if (kntwr_capacity::active) {
+                    InterlockedIncrement(&issuedNodes);
+                    RaisePeak(fullestShard, index);
+                }
+            } else {
                 shard.version = stamp + 2;
                 ++stats.refusals;
                 lastRefusal = ERROR_NOT_ENOUGH_MEMORY;
@@ -111,6 +128,7 @@ bool Hidden(Table& state, Stripe& stats, U actor, U manager, U record, U distanc
             node->actor = actor;
             node->next = 0;
             *link = index;
+            if (kntwr_capacity::active) RaisePeak(peakNodes, InterlockedIncrement(&liveNodes));
         }
         if (hide) { node->manager = manager; node->record = record; }
         shard.version = stamp + 2;
@@ -407,6 +425,12 @@ U Install(U base, U size, U clone) {
     const U append = clone ? reinterpret_cast<U>(GetProcAddress(reinterpret_cast<HMODULE>(&__ImageBase), "append_vec3")) : 0;
     Table* state = Allocate();
     if (!state) return Complete(ERROR_NOT_ENOUGH_MEMORY);
+    if (kntwr_capacity::active) {
+        liveNodes = 0;
+        peakNodes = 0;
+        issuedNodes = 0;
+        fullestShard = 0;
+    }
     image = base; imageSize = size;
     const U delta = base - Base;
     bindTail = delta + Bind + 8;
@@ -454,6 +478,12 @@ void Snapshot(volatile U* out) {
         out[CulledLo] = static_cast<U>(culled); out[CulledHi] = static_cast<U>(culled >> 32);
         out[Restored] = restored; out[StockHidden] = stock; out[StateResets] = resets;
         out[Refusals] = refused; out[Failures] = errors; out[LastRefusal] = reason;
+        if (kntwr_capacity::active && table) {
+            const U live = liveNodes;
+            kntwr_capacity::Record(kntwr_capacity::FarCull, table, sizeof(Table),
+                1024, 256, sizeof(Node), sizeof(Table)-1024*256*sizeof(Node),
+                live, peakNodes, issuedNodes, fullestShard, live*sizeof(Node));
+        }
         return;
     }
 }

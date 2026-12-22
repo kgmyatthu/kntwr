@@ -4,6 +4,7 @@
 #include "native_soldier_tail.h"
 #include "native_brain_hot_helpers.h"
 #include "native_move_guard.h"
+#include "../core/kntwr_attribution.h"
 #include "../collision/native_query_identity.h"
 #include "../worker/native_worker_dispatch.h"
 #include "../worker/kntwr_pool_observer.h"
@@ -334,7 +335,7 @@ void RecordWindow(const ModeTotals& row) {
         orderedTotals[window][i].count += work.ordered[i].count;
         orderedTotals[window][i].ticks += work.ordered[i].ticks;
     }
-    const auto us = [](uint64_t q) { return q * 1000000 / frequency; };
+    const auto us = [](uint64_t q) { return q ? q * 1000000 / frequency : 0; };
     const auto& melee = work.serial[KNTWR_TAIL_node_1333e3c];
     const auto& watcher = work.serial[KNTWR_TAIL_watcher_begin];
     const uint64_t fields[]{1, us(row.stage), us(row.phaseA), us(row.duplicateCheck), us(row.phaseB), us(row.phaseC),
@@ -456,6 +457,7 @@ U Group(const guard::Result& result, U a, U delta) {
 bool running;
 
 uint64_t Qpc() {
+    if (!kntwr_attribution::enabled) return 0;
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return t.QuadPart;
@@ -1370,7 +1372,7 @@ U Reselect(U a, U other, U scratch, U best, float& distance) {
 }
 
 U ConsumeSearch(const Search& s, U node) {
-    const bool split = !(afterSequence & 15);
+    const bool split = kntwr_attribution::enabled && !(afterSequence & 15);
     const bool parts = split || classStart;
     const auto entered = parts ? Qpc() : 0;
     const U delta = nodeDelta, a = s.actor, neighbors = delta + 0x14525a4, scratch = delta + 0x14525b8;
@@ -1432,7 +1434,7 @@ U ConsumeSearch(const Search& s, U node) {
     float distance = 0;
     if (replay) ++commit[s.expand ? KNTWR_COMMIT_expanded : KNTWR_COMMIT_reselected];
     const auto checked = parts ? Qpc() : 0;
-    ++afterSequence;
+    if (kntwr_attribution::enabled) ++afterSequence;
     RememberDestination(node, a, delta);
     auto marked = checked;
     if (s.mask) {
@@ -2598,7 +2600,7 @@ void ApplyEffects(EffectGroup& group, bool ordered) {
 
 std::vector<EffectGroup*> effectHeads;
 void __fastcall PublishOwner(void*, U index) {
-    effectHeads[index]->thread = GetCurrentThreadId();
+    if (kntwr_attribution::enabled) effectHeads[index]->thread = GetCurrentThreadId();
     for (auto* p = effectHeads[index]; p; p = p->next) {
         ApplyEffects(*p, false);
         if (p->resume != p->effects.size()) break;
@@ -2650,7 +2652,7 @@ void PublishMelee(U pool, const Job& job) {
     if (!effectHeads.empty()) ntw_pool_dispatch(pool, reinterpret_cast<U>(&PublishOwner), stageMelee.groups, nullptr);
     U attempts = 0;
     for (auto* head : effectHeads) {
-        work.effects.Add(head->thread);
+        if (kntwr_attribution::enabled) work.effects.Add(head->thread);
         for (auto* p = head; p; p = p->next) {
             if (p->resume != p->effects.size()) {
                 ++stageMelee.growth;
@@ -3401,7 +3403,7 @@ __declspec(naked) void __fastcall FinishRider(U /*a*/, U /*delta*/) {
 }
 
 bool ConsumeBegin(U a, U delta, const Begin& b, const RequestBatch& batch) {
-    const bool sample = !(linkedSequence++ & 15);
+    const bool sample = kntwr_attribution::enabled && !(linkedSequence++ & 15);
     const auto start = sample ? Qpc() : 0;
     // 6533E0 gives each replacement descriptor a fresh ID. Earlier
     // callbacks can also move this actor without replacing its watcher.
@@ -4255,7 +4257,7 @@ void __fastcall Compute(void* context, U chunk) {
     FollowDispatch pursue{};
     PriorContact prior[256];
     auto& output = byChunk[chunk];
-    output.thread[classify ? 0 : 1] = GetCurrentThreadId();
+    if (kntwr_attribution::enabled) output.thread[classify ? 0 : 1] = GetCurrentThreadId();
     if constexpr (classify) {
         std::memset(output.burst, 0, sizeof(output.burst));
         std::memset(output.counts, 0, sizeof(output.counts));
@@ -4307,7 +4309,7 @@ void __fastcall Compute(void* context, U chunk) {
             if (job.admitted[i]==Native && D(a+0x22c)==job.delta+0x13487b8 && D(a+0x24c)==job.delta+0x14542f8)
                 ++output.fireTerminals;
             // Rotate within every 128-slot window, independent of worker assignment.
-            if (!((i + stageId) & 127)) {
+            if (kntwr_attribution::enabled && !((i + stageId) & 127)) {
                 const U field = WorkerClass(a, job.delta, job.admitted[i]);
                 if (QueryThreadCycleTime(GetCurrentThread(), &cpuStart)) sample = field;
             }
@@ -4947,6 +4949,7 @@ void GroupStep(U a, U delta, const Fire* shot) {
 // Windows charges user + kernel time in 100 ns units, with coarse
 // accounting quanta. Compare only aggregates, not individual stages.
 uint64_t TeamCpu(const ntw_pool* team) {
+    if (!kntwr_attribution::enabled) return UINT64_MAX;
     uint64_t total = 0;
     for (U i = 0; i <= (team ? team->workers : 0); ++i) {
         HANDLE thread = i ? reinterpret_cast<HANDLE>(team->slots[i-1].thread) : GetCurrentThread();
@@ -5166,12 +5169,14 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
     units.clear();
     for (U chunk = 0; chunk < chunks; ++chunk) {
         const auto& output = byChunk[chunk];
-        work.a.Add(output.thread[0]);
+        if (kntwr_attribution::enabled) {
+            work.a.Add(output.thread[0]);
+            if (row.admitted) work.b.Add(output.thread[1]);
+        }
         stageRows.moves += output.moves;
         stageRows.moveFallbacks += output.moveCandidates - output.moves;
         stageRows.fireTerminals += output.fireTerminals;
         stageRows.fireFallbacks += output.fireFallbacks-output.fireTerminals;
-        if (row.admitted) work.b.Add(output.thread[1]);
         work.reissues += output.reissues;
         work.ordered[KNTWR_ORDERED_attack_uses].count += output.attacks;
         work.recovery.lostUses += output.recovered;
@@ -5333,7 +5338,8 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             Byte(a + 0x2c4) == 1 && !Byte(a + 0x234) && D(a + 0x230) == a &&
             D(a + 0x240) == D(a + 0x28) && D(D(a + 0x28) + 8) == job.streams.model;
         // Never charge an overlap, append or replacement to a stale phase-A refusal.
-        const bool sample = !(++serialSteps & 63) && i < count && job.admitted[i] == Refused &&
+        ++serialSteps;
+        const bool sample = kntwr_attribution::enabled && !(serialSteps & 63) && i < count && job.admitted[i] == Refused &&
             job.roster[i] == a && job.items[i].rejection < KNTWR_TAIL_REASON_COUNT && job.items[i].serial == serial;
         const auto before = Qpc();
         pendingReason = KNTWR_COMMIT_unprepared;
@@ -5341,7 +5347,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
             job.roster[i] == a && job.items[i].serial == serial;
         // Same population and boundaries for every part, including calls
         // that never enter the node or have to replay the stock search.
-        if (classifiedHere && job.items[i].rejection == KNTWR_TAIL_node_1333e3c && !(classSequence++ & 15))
+        if (kntwr_attribution::enabled && classifiedHere && job.items[i].rejection == KNTWR_TAIL_node_1333e3c && !(classSequence++ & 15))
             classStart = before;
         const bool watcher = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin;
         const bool melee = watcher && D(a + 0x2d4) == delta + 0x1348eec;
@@ -5351,7 +5357,7 @@ void Walk(U manager, U delta, U pool, ModeTotals& row, Samples& samples, Linked&
                 pending = &out.searches[job.items[i].search - 1];
                 work.recovery.lostFallbacks += pending->lost;
                 pendingVisits = out.visits.data();
-                if (!(afterSequence & 15)) outerStart = Qpc();
+                if (kntwr_attribution::enabled && !(afterSequence & 15)) outerStart = Qpc();
             } else pendingReason = job.items[i].timerBytes;
         }
         const bool linkedBegin = classifiedHere && job.items[i].rejection == KNTWR_TAIL_watcher_begin_13493b8_linked;
@@ -5609,7 +5615,7 @@ static void SampleAction(U node) {
 
 void __fastcall CombatStep(U node) {
     if (Byte(node + 0x71)) {
-        if (phaseC && !(actionSequence++ & 15)) return SampleAction(node);
+        if (kntwr_attribution::enabled && phaseC && !(actionSequence++ & 15)) return SampleAction(node);
         return reinterpret_cast<Step>(nodeDelta + 0x675710)(node);
     }
     const auto original = reinterpret_cast<Step>(nodeBody);
@@ -5731,7 +5737,7 @@ void Run(U manager, U delta, U pool) {
     const auto rowDelta=std::bit_cast<decltype(rowCounts)>(stageRows);
     for (U i=0;i<rowCounts.size();++i) rowCounts[i]+=rowDelta[i];
     rowTotals=std::bit_cast<RowWork>(rowCounts);
-    RecordWorst(row);
+    if (kntwr_attribution::enabled) RecordWorst(row);
     for (U j = 0; j < KNTWR_BURST_COUNT; ++j) {
         auto& total = burstTotals[slow][j];
         if (j != KNTWR_BURST_largest_unit) total += stageBurst[j];
@@ -5796,8 +5802,8 @@ void Reset() {
     std::memset(commit, 0, sizeof(commit));
     std::memset(publishedCommit, 0, sizeof(publishedCommit));
     certified.clear();
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
+    LARGE_INTEGER hz{};
+    if (kntwr_attribution::enabled) QueryPerformanceFrequency(&hz);
     frequency = hz.QuadPart;
     heavyThreshold = frequency / 25;
     ReleaseSRWLockExclusive(&lock);

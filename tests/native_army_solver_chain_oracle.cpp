@@ -50,6 +50,7 @@
 #include "clones/kntwr_clones.h"
 #include "native_image_relocation.h"
 #include "core/kntwr_gameplay_patch.h"
+#include "core/kntwr_attribution.h"
 
 #pragma comment(lib, "bcrypt.lib")
 static_assert(sizeof(void*) == 4, "x86 build required: the native code is 32-bit");
@@ -760,7 +761,7 @@ bool RefuseUnknownCacheWrapper() {
 }
 // Complete native cache consumer: stack-local assignment vector, indexed writeback and final free.
 // Wrapper-only cases exercise finite flags that 57AC10 (always flag 1) cannot supply.
-int RunCacheCases() {
+int RunCacheCases(bool bounded = false) {
     struct Scenario { Case c; U route; bool duplicateIndex; };
     std::vector<Scenario> scenarios;
     scenarios.push_back({HandCase("cache-normal", {kNormal, kNormal, kNormal}, 0, 1, -1, 0), 1, false});
@@ -772,8 +773,11 @@ int RunCacheCases() {
     scenarios.push_back({HandCase("cache-wrapper-nonboolean-finite", {kNormal, kNormal, kNormal}, 0, 2, -1, 0), 2, false});
     // No officers or anchored rows: all kMaxM+1 entries reach the native unlimited solver.
     // Broken pre-step eligibility keeps the overlay and SKIP{15} cases on the same full-size solve.
-    scenarios.push_back({HandCase("cache-overbound-native", std::vector<uint8_t>(ntw_solver::kMaxM + 1, kNormal),
-                                  0, 1, -1, 1), 1, false});
+    if (!bounded)
+        scenarios.push_back({HandCase("cache-overbound-native", std::vector<uint8_t>(ntw_solver::kMaxM + 1, kNormal),
+                                      0, 1, -1, 1), 1, false});
+    else for (U n : {33u, 9u})
+        scenarios.push_back({HandCase("cache-bounded", std::vector<uint8_t>(n,kNormal), 0, 1, -1, 1), 1, false});
     auto build = [](const Scenario& s, Mock& k) {
         Build(s.c, k);
         if (s.duplicateIndex) for (auto* man : k.men) Put<U>(man, 0x1F4, 0);
@@ -807,11 +811,16 @@ int RunCacheCases() {
         }
     }
     if (!InstallHooks(false)) return failures + 1;
-    for (const as::Mode mode : {as::ModeOff, as::ModeMemo}) {
+    for (const auto [mode, timed] : {std::pair{as::ModeOff, false}, std::pair{as::ModeMemo, false}, std::pair{as::ModeMemo, true}}) {
+        if (!bounded && mode == as::ModeMemo && !timed) continue;
+        kntwr_attribution::enabled = timed;
         if (mode != as::ModeOff) {
             const as::Binding binding{static_cast<U>(g_delta), mode, g_clones.entries[KNTWR_CLONE_SOLVER_18F0A00],
                                       g_clones.entries[KNTWR_CLONE_SOLVER_5373F0]};
             if (!as::Start(binding)) return failures + 1;
+        }
+        if (mode == as::ModeMemo && as::StorageBytes() != ntw_solver::WorkspaceBytes()) {
+            ++failures; std::fprintf(stderr, "FAIL army start workspace size\n");
         }
         Stats st;
         U finite = 0;
@@ -827,12 +836,14 @@ int RunCacheCases() {
             }
             std::string why = Diff(native[i].r, result);
             as::TickEnd(777); // publish top-solve rows before checking their cache-origin flags
+            as::TickEnd(778); // an empty tick must not inherit the previous solve
             U w[as::kWords]; as::Snapshot(w);
             if (mode == as::ModeOff) {
                 if (w[as::AssignCalls] || w[as::CacheAssignCalls] || w[as::SolvesSeen] || w[as::CacheSolvedKernel] || as::StorageBytes())
                     why = "off-state cache passthrough acquired counters or workspace";
             } else if (why.empty()) {
                 if (!CheckCounters(s.c, native[i], w, why, st, true)) why = "counters: " + why;
+                if (as::StorageBytes() != ntw_solver::WorkspaceBytes()) why = "army cache workspace size changed";
                 if (s.route == 2) {
                     finite += w[as::Flag0Native];
                     if (!w[as::Flag0Native] || w[as::SolvesFlag1] || w[as::SolvedKernel])
@@ -845,8 +856,13 @@ int RunCacheCases() {
                         w[as::MaxM] != s.c.n)
                         why = "overbound cache assignment did not preserve native-only solve/fallback accounting";
                 }
-                if ((w[as::SolvedKernel] || w[as::FbTooLarge]) && !(w + as::SolveTable)[as::SFlags])
+                const bool solved = w[as::SolvedKernel] || w[as::FbTooLarge];
+                if (w[as::Ticks] != U(solved) || w[as::TimedSolves] != (timed ? w[as::SolvedKernel] : 0))
+                    why = "cache solve tick reset or timed count disagrees with attribution mode";
+                if (timed && solved && (!(w + as::SolveTable)[as::SFlags] || w[as::TickTable + as::TTick] != 777))
                     why = "cache solve missing from published receipt";
+                if (!timed && std::any_of(w + as::TickTable, w + as::kWords, [](U word) { return word != 0; }))
+                    why = "cache timing rankings collected without attribution";
                 for (U row = 0; row < as::kTop; ++row) {
                     const U* e = w + as::SolveTable + row * as::kSolveWords;
                     if (e[as::SFlags] && !(e[as::SFlags] & (1u << 9))) why = "cache solve lacks origin bit 9";
@@ -860,10 +876,13 @@ int RunCacheCases() {
         if (mode == as::ModeMemo && !st.kernel) {
             ++failures; std::fprintf(stderr, "FAIL cache kernel coverage is vacuous in mode %u\n", static_cast<U>(mode));
         }
-        std::printf("cache mode %u: kernel=%d fallbacks=%d finite_native=%u\n",
-                    static_cast<U>(mode), st.kernel, st.fallbacks, finite);
-        as::Stop();
+        std::printf("cache mode %u timed=%u: kernel=%d fallbacks=%d finite_native=%u\n",
+                    static_cast<U>(mode), U(timed), st.kernel, st.fallbacks, finite);
+        if (!as::Stop() || as::StorageBytes()) {
+            ++failures; std::fprintf(stderr, "FAIL cache workspace not released\n");
+        }
     }
+    kntwr_attribution::enabled = false;
     std::printf("cache chain: %zu scenarios x off/memo, overlay=%s, failures=%d\n",
                 scenarios.size(), g_skipCacheOverlay ? "SKIP{15}" : "ALL", failures);
     return failures;
@@ -1046,6 +1065,7 @@ int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::string image, tablePath;
     int cases = 300;
+    bool bounded = false;
     U seed = 1;
     U overbound = 0;                       // 0: kMaxM + 100; a value reproduces an older case list (the size of the two 'm > kMaxM' cases)
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -1053,6 +1073,7 @@ int main(int argc, char** argv) {
         if (a == "--image") image = argv[i + 1];
         else if (a == "--table") tablePath = argv[i + 1];
         else if (a == "--cases") cases = std::atoi(argv[i + 1]);
+        else if (a == "--bounded") bounded = std::atoi(argv[i + 1]) != 0;
         else if (a == "--seed") seed = (U)std::strtoul(argv[i + 1], nullptr, 10);
         else if (a == "--skip-cache-overlay") g_skipCacheOverlay = std::atoi(argv[i + 1]) != 0;
         else if (a == "--overbound") overbound = (U)std::strtoul(argv[i + 1], nullptr, 10);
@@ -1060,13 +1081,14 @@ int main(int argc, char** argv) {
     }
     std::vector<uint8_t> file, table;
     if (image.empty() || tablePath.empty() || !ReadAll(image, file) || !ReadAll(tablePath, table)) {
-        std::fprintf(stderr, "usage: --image <stock Napoleon.exe> --table angle-table.bin [--cases N] [--seed S] [--overbound N] [--skip-cache-overlay 1]\n");
+        std::fprintf(stderr, "usage: --image <stock Napoleon.exe> --table angle-table.bin [--cases N] [--seed S] [--overbound N] [--skip-cache-overlay 1] [--bounded 1]\n");
         return 2;
     }
     if (Sha256(file.data(), file.size()) != kImageSha) { std::fprintf(stderr, "image SHA-256 mismatch\n"); return 2; }
     if (table.size() != 65536 * 8 || Sha256(table.data(), table.size()) != kTableSha) { std::fprintf(stderr, "angle table mismatch\n"); return 2; }
     if (!MapImage(file, table)) return 2;
     if (!RefuseUnknownCacheWrapper()) return 2;
+    if (bounded) return RunCacheCases(true) ? 1 : 0;
 
     // case list: a size/flag/layout/mod matrix (including m > kMaxM) plus random cases
     Rng rng{seed ? seed : 1};

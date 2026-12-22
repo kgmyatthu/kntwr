@@ -2018,12 +2018,16 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
     army[0xF0/4]=count; army[0xF4/4]=Addr(roster);
     sm::Prepare(Addr(army)); sm::settled=true;
     sm::cost={};
+    const bool timed=kntwr_attribution::enabled;
+    const U prepared=sm::stageWords[sm::Prepared], published=sm::stageWords[sm::Published];
     const auto start=phases::Clock();
     as::PrepareSettled(&ntw_pool_dispatch,callerOnly ? 0 : Addr(&pool));
     const auto barrier=phases::Clock();
     const U expected=n>800 ? 0 : count;
-    Check(sm::cost.prepared==expected,"settled direct, queued and path layouts solved at stage entry");
-    if (expected) Check(sm::cost.dispatches==1 && (!callerOnly || sm::cost.teams[0]==(sm::SettledTeam<<6)),
+    Check(sm::stageWords[sm::Prepared]==prepared+expected && sm::cost.prepared==(timed ? expected : 0),
+          "settled direct, queued and path layouts solved independently of attribution");
+    if (!timed) Check(!sm::cost.dispatches && !sm::cost.solveBatch,"untimed dispatch has no team or batch timing");
+    if (timed && expected) Check(sm::cost.dispatches==1 && (!callerOnly || sm::cost.teams[0]==(sm::SettledTeam<<6)),
                         "busy-pool equivalent recorded with zero helpers");
     uint64_t owner=0,reference=0;
     for (U i=0;i<count;++i) {
@@ -2070,13 +2074,13 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
         }
         DumpResult a,b;
         reference+=stock.Run(Addr(phases::code+phases::relayoutOffset),a,true);
-        sm::insideUnit=true;
+        sm::BeginUnit();
         owner+=f.Run(Addr(phases::code+phases::relayoutOffset),b,true);
         sm::insideUnit=false;
         const auto diff=Diff(a,b);
         Check(diff.empty(),diff.c_str());
     }
-    printf("settled workers=%u men=%u inline=%u stale=%u used=%u baseline_us=%llu batch_us=%llu owner_us=%llu compact=%u lanes=%u\n",
+    if (timed) printf("settled workers=%u men=%u inline=%u stale=%u used=%u baseline_us=%llu batch_us=%llu owner_us=%llu compact=%u lanes=%u\n",
         workers,n,U(callerOnly),U(stale),sm::cost.published,sm::Micros(reference),sm::Micros(barrier-start),sm::Micros(owner),
         U(sm::compact),kntwr_army_settled::batch->lanes);
     const U hits=stale ? 0 : expected;
@@ -2084,7 +2088,8 @@ void Settled(ntw_pool& pool,U workers,U n,bool callerOnly,bool stale) {
           sm::issueWords[sm::SurfacePublished]==surfaces+(hits!=0) &&
           sm::issueWords[sm::PendingPublished]==completed+(hits==16),
           "ready orders, pending paths and cell-bearing nodes only publish after validation");
-    Check(sm::cost.published==(stale ? 0u : expected),"only pristine solves published");
+    Check(sm::stageWords[sm::Published]==published+hits && sm::cost.published==(timed ? hits : 0),
+          "only pristine solves published independently of attribution");
     as::EndSettled(); sm::End(); sm::settled=false;
 }
 // Execute the installed 810C9C call with 555EA0's exact three stack
@@ -2154,7 +2159,7 @@ void CursorBurst(U workers) {
     sm::insideUnit=false;
     g_cmdTickOwner=0; g_cmdEpochMask=0;
 }
-void Stage(U workers, bool search=false,bool migrate=false,bool limits=false,bool approaches=false) {
+void Stage(U workers, bool search=false,bool migrate=false,bool limits=false,bool approaches=false,bool bounded=false) {
     alignas(NTW_POOL_ALIGN) ntw_pool pool{};
     ntw_pool_config cfg{NTW_POOL_ABI, workers, 0, {
         reinterpret_cast<U>(&CreateEventW), reinterpret_cast<U>(&CloseHandle),
@@ -2186,8 +2191,17 @@ void Stage(U workers, bool search=false,bool migrate=false,bool limits=false,boo
     Check(phases::Start(NativeAddress(0x581F30), g_delta, g_clones.entries[KNTWR_CLONE_SOLVER_581AE0],
                         &qs::Generate, reinterpret_cast<U>(&qs::Forced), reinterpret_cast<U>(&qs::Distance),
                         migrate ? g_clones.entries[KNTWR_CLONE_SOLVER_617510] : 0) != 0, "private routes");
-    if (migrate) {
-        if (approaches) {
+    if (migrate || bounded) {
+        if (bounded) {
+            auto* b = kntwr_army_settled::batch;
+            const auto bytes = sizeof(*b) + b->lanes*ntw_solver::WorkspaceBytes();
+            Check(as::StorageBytes()==bytes, "settled startup counts owner once");
+            for (bool compact : {true,false}) {
+                sm::compact=b->env.compactPairs=compact;
+                Settled(pool,workers,200,false,false);
+                Check(as::StorageBytes()==bytes, "settled storage changed during solve");
+            }
+        } else if (approaches) {
             for (auto kind:{March::Crossing,March::Replace}) Migrate(pool,workers,kind);
         } else if (limits) {
             // The 801-row cases intentionally run the entire native search.
@@ -2345,10 +2359,11 @@ int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::vector<uint8_t> file, table;
     const bool search=argc==4 && !strcmp(argv[3],"--search");
+    const bool bounded=argc==4 && !strcmp(argv[3],"--bounded");
     const bool limits=argc==4 && !strcmp(argv[3],"--move-limits");
     const bool approaches=argc==4 && !strcmp(argv[3],"--migrate-approaches");
     const bool migrate=limits || approaches || (argc==4 && !strcmp(argv[3],"--tick-digest-migrate"));
-    Check((argc==3 || search || migrate) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
+    Check((argc==3 || search || migrate || bounded) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
           Sha256(file.data(), file.size()) == kImageSha && Sha256(table.data(), table.size()) == kTableSha &&
           MapImage(file, table), "pinned image and angle table");
     PatchJump(0xFF7F20, reinterpret_cast<const void*>(&TrackAlloc));
@@ -2363,6 +2378,7 @@ int main(int argc, char** argv) {
     PatchJump(0x564190, reinterpret_cast<const void*>(&SideSize));
     PatchJump(0x544220, reinterpret_cast<const void*>(&MarkNearby));
     PatchJump(0x564420, reinterpret_cast<const void*>(&FirstNearby));
+    kntwr_attribution::enabled=!bounded;
     sm::compact=true;
     auto binding = CommandBinding(as::ModeMemo, true);
     binding.pathAssignments = true;
@@ -2385,6 +2401,16 @@ int main(int argc, char** argv) {
             Check(as::Start(binding) && as::StartSettled(workers),"migrated owner and helper workspaces");
             Stage(workers,false,true,limits,approaches);
             Check(as::Stop() && CheckCall(0x810C9C,0x555EA0),"migrated solver restores the cursor call");
+            qs::solverRows={};
+        }
+        return 0;
+    }
+    if (bounded) {
+        for (bool timed : {false,true}) {
+            kntwr_attribution::enabled=timed;
+            Check(as::Start(binding) && as::StartSettled(3),"bounded per-lane solver workspace");
+            Stage(3,false,false,false,false,true);
+            Check(as::Stop() && !as::StorageBytes(),"owner and settled helper storage released");
             qs::solverRows={};
         }
         return 0;

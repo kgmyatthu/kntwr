@@ -30,6 +30,21 @@ static int check_config(void)
     CHECK(c->loco_flags == (KNTWR_LOCO_CLONE | KNTWR_LOCO_PARALLEL | KNTWR_LOCO_OWNED_SERVICES | KNTWR_LOCO_QUIET |
                             KNTWR_LOCO_GRID | KNTWR_LOCO_GRID_INCREMENTAL | KNTWR_LOCO_CW_WORKERS));
 
+    CHECK(!attribution_enabled(&g_run));
+    CHECK(SetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE", L"01"));
+    PARSE(L"--receipt", L"run.json");
+    CHECK(!attribution_enabled(&g_run) && !overlay_requested(&g_run));
+    CHECK(SetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE", L"1"));
+    CHECK(overlay_requested(&g_run) && !attribution_enabled(&g_run));
+    CHECK(SetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE", L"0"));
+    PARSE(L"--va-watch");
+    CHECK(overlay_requested(&g_run) && !attribution_enabled(&g_run));
+    PARSE(L"--attribution");
+    CHECK(attribution_enabled(&g_run) && overlay_requested(&g_run) && c->enabled_mask == mask);
+    PARSE(L"--tick-log", L"ticks.bin");
+    CHECK(attribution_enabled(&g_run) && c->enabled_mask == mask);
+    PARSE(L"--profile");
+    CHECK(attribution_enabled(&g_run) && c->enabled_mask == (mask | KNTWR_PROFILE));
     PARSE(L"--crash-dumps");
     CHECK(c->gameplay_flags == (KNTWR_DRAG_LADDER | KNTWR_LARGE_BATTLE | KNTWR_CRASH_DUMPS));
     PARSE(L"--setup");
@@ -45,7 +60,7 @@ static int check_config(void)
           L"--receipt", L"run.json", L"--profile", L"--unit-order-trace", L"--va-watch", L"--tick-log", L"ticks.bin");
     CHECK(c->workers == 16 && o->observe_s == 604800 && o->exit_game_after_observe && o->inject_timeout_s == 3600);
     CHECK(c->profile_site == KNTWR_PROFILE_SITE_COUNT && c->enabled_mask == (mask | KNTWR_PROFILE));
-    CHECK(c->scheduling_flags == (KNTWR_ARMY_SAMPLES | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM));
+    CHECK(c->scheduling_flags == (KNTWR_ARMY_SAMPLES | KNTWR_ATTRIBUTION | KNTWR_TIMER_STREAM | KNTWR_SAMPLE_STREAM));
     CHECK(c->army_solver_flags == (army | KNTWR_UNIT_ORDER_TRACE) && c->va_watch_flags == (va | KNTWR_VA_WATCH));
     CHECK(!wcscmp(o->tick_log, L"ticks.bin") && !wcscmp(o->receipt, L"run.json"));
     PARSE(L"--tick-digest", L"--receipt=run.json");
@@ -69,12 +84,52 @@ static int check_config(void)
     return 0;
 }
 
+static int gate_fixture(const wchar_t *exe, const wchar_t *marker, DWORD timeout_ms, BOOL deny_resume)
+{
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi;
+    wchar_t cmd[32768], trace_path[MEMORY_TRACE_PATH_CAP];
+    DWORD code;
+    si.cb = sizeof si;
+    if (_snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%ls\" mark \"%ls\"", exe, marker) < 0 ||
+        !CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) return 2;
+    if (!memory_trace_gate(&pi, timeout_ms, trace_path)) {
+        launch_abort(&pi);
+        return 3;
+    }
+    if (deny_resume) {
+        HANDLE restricted;
+        if (!DuplicateHandle(GetCurrentProcess(), pi.hThread, GetCurrentProcess(), &restricted, SYNCHRONIZE, FALSE, 0)) {
+            launch_abort(&pi);
+            return 2;
+        }
+        CloseHandle(pi.hThread);
+        pi.hThread = restricted;
+    }
+    if (!resume_game_thread(&pi, trace_path) || WaitForSingleObject(pi.hProcess, 3000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(pi.hProcess, &code)) {
+        launch_abort(&pi);
+        return 4;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 ? 0 : 5;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     static kntwr_trace_storage copy;
     Options *o = &g_run.opt;
     if (!SetEnvironmentVariableW(L"KNTWR_FRAME_PHASES", L"0")) return 1;
     if (!SetEnvironmentVariableW(L"KNTWR_EFFECT_ELIGIBILITY_TRACE", L"0")) return 1;
+    if (argc == 4 && !wcscmp(argv[1], L"gate"))
+        return gate_fixture(argv[0], argv[2], wcstoul(argv[3], NULL, 10), FALSE);
+    if (argc == 4 && !wcscmp(argv[1], L"deny-resume"))
+        return gate_fixture(argv[0], argv[2], wcstoul(argv[3], NULL, 10), TRUE);
+    if (argc == 3 && !wcscmp(argv[1], L"mark")) {
+        HANDLE marker = CreateFileW(argv[2], GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        return marker != INVALID_HANDLE_VALUE && CloseHandle(marker) ? 0 : 1;
+    }
     if (argc == 2 && !wcscmp(argv[1], L"config")) return check_config();
     if (argc != 3 && argc != 4) return 1;
 
@@ -88,6 +143,22 @@ int wmain(int argc, wchar_t **argv)
             !write_receipt(&g_run, 0)) return 1;
     }
     g_run.have_status = TRUE;
+    {
+        wchar_t path[MAXP];
+        wchar_t *args[] = {L"kntwr", L"--receipt", path};
+        uint32_t *poly = g_run.last.ai_prepass_words, *record = poly + KNTWR_AI_POLY_WORDS;
+        poly[0] = record[0] = 1;
+        poly[1] = record[1] = 2;
+        poly[2] = record[4] = 10;
+        poly[3] = record[5] = 9;
+        poly[25] = record[10] = 1;
+        if (swprintf_s(path, _countof(path), L"%ls.plain", argv[1]) < 0 ||
+            parse_args((int)_countof(args), args, o)) return 1;
+        configure_runtime(&g_run);
+        g_hout = GetStdHandle(STD_OUTPUT_HANDLE);
+        print_module_words(&g_run);
+        if (!write_receipt(&g_run, 0)) return 1;
+    }
     for (int i = 1; i <= 2; ++i) {
         wchar_t log_path[MAXP];
         wchar_t *args[] = {L"kntwr", L"--receipt", argv[i], L"--tick-log", log_path,
@@ -377,6 +448,7 @@ int wmain(int argc, wchar_t **argv)
         if (!write_receipt(&g_run, 0)) return 1;
         if (i == 1) {
             o->tick_log[0] = 0;
+            o->attribution = TRUE;
             o->mask &= ~(KNTWR_EFFECT_ERASE | KNTWR_ACTOR_FRAME | KNTWR_FAR_CULL);
             configure_runtime(&g_run);
             /* No --tick-log: retain clocks across polls, cap the ranking, and

@@ -1,5 +1,7 @@
 #include "kntwr_planner_search.h"
 #include "kntwr_record_test.h"
+#include "../core/kntwr_attribution.h"
+#include "../core/kntwr_capacity_probe.h"
 #include <emmintrin.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -156,7 +158,12 @@ Reason Evaluate(const void* shape, const void* polygon, unsigned char* result, u
         const U* node = static_cast<const U*>(polygon);
         U n = 0;
         do {
-            if (n == kMaxVertices) return FallWalkCap;
+            if (n == kMaxVertices) {
+                if (kntwr_capacity::active)
+                    kntwr_capacity::Record(kntwr_capacity::Planner,gBuffer,2*kStride*sizeof(float),
+                        kMaxVertices,kStride,n,n,2*n*sizeof(float),1);
+                return FallWalkCap;
+            }
             p.x[n] = Flt(node[3]); p.z[n] = Flt(node[4]); ++n;
             node = reinterpret_cast<const U*>(node[2]);
         } while (node != static_cast<const U*>(polygon));
@@ -164,6 +171,9 @@ Reason Evaluate(const void* shape, const void* polygon, unsigned char* result, u
         p.n = n; p.padded = (n + 3) & ~3u;
         p.x[n] = p.x[0]; p.z[n] = p.z[0];
         for (U i = n + 1; i < p.padded + 8; ++i) { p.x[i] = 0; p.z[i] = 0; }
+        if (kntwr_capacity::active)
+            kntwr_capacity::Record(kntwr_capacity::Planner,gBuffer,2*kStride*sizeof(float),
+                kMaxVertices,kStride,n,p.padded+8,2*(p.padded+8)*sizeof(float),0);
         __m128i bad = _mm_setzero_si128();
         for (U i = 0; i < p.padded; i += 4)
             bad = _mm_or_si128(bad, _mm_or_si128(OutsideG(_mm_load_ps(p.x + i)), OutsideG(_mm_load_ps(p.z + i))));
@@ -190,6 +200,7 @@ inline void Bump(uint32_t i) { words[i] = words[i] + 1; }
 inline void Account(Reason why, uint32_t vertices, unsigned char result) {
     if (why == Served) {
         Bump(3);
+        if (!kntwr_attribution::enabled) return;
         if (result) Bump(12);
         words[13] = words[13] + vertices;
         if (vertices > words[14]) words[14] = vertices;
@@ -212,11 +223,11 @@ void Configure(Native native, uint32_t mode) {
     if (mode == ModeOff) { Release(); return; }
     words[0] = 1; words[1] = mode;
     gServedFast = gSampledNative = gSampledFast = gFallbackNative = 0; gSampled = gServedCount = 0;
-    Calibrate();
+    if (kntwr_attribution::enabled) Calibrate();
     if (!gBuffer) gBuffer = static_cast<float*>(VirtualAlloc(nullptr, 2u * kStride * sizeof(float), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (gBuffer) _InterlockedExchange(&gBusy, 0); // a failed allocation leaves the module locked: every call is a counted native FallBusy
 }
-void NoteObserver(bool routed) { if (gMode) Bump(routed ? 19 : 20); }
+void NoteObserver(bool routed) { if (kntwr_attribution::enabled && gMode) Bump(routed ? 19 : 20); }
 namespace {
 // Timing (rdtsc, no QPC per call; the calibration at Configure is the only QPC use and changes no behaviour). 64-bit accumulators,
 // published >> 10 (kilocycles, modulo 2^32). Row words: 26 served fast kcycles, 27/28 sampled native/fast kcycles, 29 sampled calls,
@@ -238,43 +249,51 @@ unsigned char __fastcall Gate(void* shape, void*, void* polygon) {
     // Inside kntwr_record_test::Entry (the alternate placement delegate 0x13376AC route, --ai-record-test*) the call is accounted into that
     // module's row and follows ITS mode; everything else (the default observer route, R2/R3 walk sites) keeps this module's row and mode.
     const bool alt = kntwr_record_test::InScope();
+    const bool timed = kntwr_attribution::enabled;
     if (!alt) Bump(2);
     unsigned char fast = 0; uint32_t v = 0;
     // Compare every 32nd served call from identical FP state, then restore the fast result.
     const bool sample = (((alt ? kntwr_record_test::NextServedIndex() : gServedCount) + 1) & 31u) == 0;
     alignas(16) unsigned char initial[512], afterFast[512], afterNative[512];
     if (sample) _fxsave(initial);
-    const unsigned __int64 t0 = __rdtsc();
-    const Reason why = Evaluate(shape, polygon, &fast, &v);
-    const unsigned __int64 t1 = __rdtsc();
+    const unsigned __int64 t0 = timed ? __rdtsc() : 0;
+    const Reason why = Evaluate(shape, polygon, &fast, timed ? &v : nullptr);
+    const unsigned __int64 t1 = timed ? __rdtsc() : 0;
     if (alt) kntwr_record_test::Account(static_cast<uint32_t>(why), v, fast); else Account(why, v, fast);
     if (why != Served) {
         if (sample) _fxrstor(initial);
+        if (!timed) return nativeKernel(shape, nullptr, polygon);
         const unsigned __int64 t2 = __rdtsc();
         const unsigned char native = nativeKernel(shape, nullptr, polygon);
         if (alt) { kntwr_record_test::NoteFallbackNative(__rdtsc() - t2); kntwr_record_test::Publish(); }
         else { gFallbackNative += __rdtsc() - t2; Publish(); }
         return native;
     }
-    if (alt) kntwr_record_test::NoteServed(t1 - t0); else { ++gServedCount; gServedFast += t1 - t0; }
-    if (!sample) { if (!alt) Publish(); return fast; }
+    if (!alt) ++gServedCount;
+    if (timed) {
+        if (alt) kntwr_record_test::NoteServed(t1 - t0);
+        else { gServedFast += t1 - t0; if (!sample) Publish(); }
+    }
+    if (!sample) return fast;
     _fxsave(afterFast);
     _fxrstor(initial);
-    const unsigned __int64 t2 = __rdtsc();
+    const unsigned __int64 t2 = timed ? __rdtsc() : 0;
     const unsigned char native = nativeKernel(shape, nullptr, polygon);
-    const unsigned __int64 t3 = __rdtsc();
+    const unsigned __int64 t3 = timed ? __rdtsc() : 0;
     _fxsave(afterNative);
     if (alt) {
         kntwr_record_test::NoteCompare(native != fast, memcmp(afterFast, afterNative, 5) != 0, memcmp(afterFast + 24, afterNative + 24, 4) != 0,
                                       t3 - t2, t1 - t0);
-        kntwr_record_test::Publish();
+        if (timed) kntwr_record_test::Publish();
     } else {
         Bump(8);
         if (native != fast) Bump(9);
         if (memcmp(afterFast, afterNative, 5)) Bump(10);
         if (memcmp(afterFast + 24, afterNative + 24, 4)) Bump(11);
-        gSampledNative += t3 - t2; gSampledFast += t1 - t0; ++gSampled;
-        Publish();
+        if (timed) {
+            gSampledNative += t3 - t2; gSampledFast += t1 - t0; ++gSampled;
+            Publish();
+        }
     }
     _fxrstor(afterFast);
     return fast;

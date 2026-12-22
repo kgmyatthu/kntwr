@@ -1,4 +1,5 @@
 #include "kntwr_record_test.h"
+#include "../core/kntwr_attribution.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -32,18 +33,20 @@ void Configure(U mode, U entry, U original, U tscPerUs) {
     Reset();
     gOriginal = original;
     if (mode == ModeOff || !entry) return;
-    gEntry = entry; gTscPerUs = tscPerUs;
-    words[WVersion] = 1; words[WMode] = mode; words[WTscPerUs] = tscPerUs;
+    gEntry = entry; gTscPerUs = kntwr_attribution::enabled ? tscPerUs : 0;
+    words[WVersion] = 1; words[WMode] = mode; words[WTscPerUs] = gTscPerUs;
     gArmed = true;
 }
 
-void NoteSlot(bool routed) { if (gArmed) Bump(routed ? WSlotRouted : WSlotUnrouted); }
+void NoteSlot(bool routed) { if (kntwr_attribution::enabled && gArmed) Bump(routed ? WSlotRouted : WSlotUnrouted); }
 U NextServedIndex() { return gServedCount; }
 
 void Account(U why, U vertices, unsigned char result) {
     Bump(WCalls);
     if (why == 0) {
         Bump(WServed);
+        ++gServedCount;
+        if (!kntwr_attribution::enabled) return;
         if (result) Bump(WTrue);
         words[WVerticesSum] = words[WVerticesSum] + vertices;
         if (vertices > words[WVerticesMax]) words[WVerticesMax] = vertices;
@@ -52,14 +55,16 @@ void Account(U why, U vertices, unsigned char result) {
         Bump(static_cast<Word>(WFallKind + why - 1)); // Reason FallKind..FallBusy (1..5) -> words 6..10
     }
 }
-void NoteServed(uint64_t fastTicks) { ++gServedCount; gServedFast += fastTicks; }
+void NoteServed(uint64_t fastTicks) { gServedFast += fastTicks; }
 void NoteFallbackNative(uint64_t nativeTicks) { gFallbackNative += nativeTicks; }
 void NoteCompare(bool al, bool x87, bool mxcsr, uint64_t nativeTicks, uint64_t fastTicks) {
     Bump(WShadowCompares);
     if (al) Bump(WMismatchAl);
     if (x87) Bump(WMismatchX87);
     if (mxcsr) Bump(WMismatchMxcsr);
-    gSampledNative += nativeTicks; gSampledFast += fastTicks; ++gSampled;
+    if (kntwr_attribution::enabled) {
+        gSampledNative += nativeTicks; gSampledFast += fastTicks; ++gSampled;
+    }
 }
 void Publish() {
     words[WServedFastKc] = static_cast<U>(gServedFast >> 10);
@@ -74,10 +79,12 @@ void Publish() {
 U __fastcall Entry(U self, U, U a1, U a2, U a3) {
     if (!gArmed) return reinterpret_cast<Entry3>(static_cast<uintptr_t>(gOriginal))(self, 0, a1, a2, a3);
     ++scopeDepth;
-    const unsigned __int64 t0 = __rdtsc();
+    const bool timed = kntwr_attribution::enabled;
+    const unsigned __int64 t0 = timed ? __rdtsc() : 0;
     const U result = reinterpret_cast<Entry3>(static_cast<uintptr_t>(gEntry))(self, 0, a1, a2, a3);
-    const uint64_t ticks = __rdtsc() - t0;
     --scopeDepth;
+    if (!timed) return result;
+    const uint64_t ticks = __rdtsc() - t0;
     gEntryTicks += ticks;
     if (gTscPerUs) {
         const uint64_t us = ticks / gTscPerUs;

@@ -4,6 +4,9 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
 `project(kntwr VERSION X.Y.Z)` in `CMakeLists.txt`.
 
 ## [Unreleased]
+- For players and AI, the native army-loss morale penalty now requires an alliance to have at most 20% of
+  its starting weighted strength left and opponents to have at least three times its current weighted strength combined.
+  Only this check excludes broken and routing units on both sides. Rallied units count again next tick.
 - Crash dump writing is now off by default. Use `--crash-dumps` to capture up to two dumps per process.
   Qualifying first-chance exceptions can cause a hitch while a dump is written, even if the game continues.
 - Run `KNTWR.exe` without flags for large battles, eight workers, mounted officers with normal infantry spacing,

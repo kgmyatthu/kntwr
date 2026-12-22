@@ -27,7 +27,7 @@ def main():
         options = set(re.findall(r'--[a-z][a-z-]*', help_text))
         assert options == set('''--help --version --game --setup --check --no-launch --replay --workers
             --no-steam --console --no-console --focus --allow-concurrent --receipt --tick-log --observe-seconds
-            --exit-game-after-observe --inject-timeout --profile --profile-site --timer-stream --sample-ring
+            --exit-game-after-observe --inject-timeout --attribution --profile --profile-site --timer-stream --sample-ring
             --tick-digest --render-diagnostics --va-watch --unit-order-trace --crash-dumps'''.split()), help_text
         assert 'KNTWR ' in run(0, '--receipt', receipt, '--version')
         assert not receipt.exists()
@@ -42,6 +42,13 @@ def main():
         assert not {'formation_rank', 'formation_rank_admission_census', 'army_parallel', 'brain2'} & data.keys()
         assert data['ai_ctrl_flags'] == 0x906 and data['army_solver_flags'] == 0x30
         assert data['scheduling_flags'] == 0x40000000
+        assert 'attribution: OFF' in output and data['tick_clocks'] == {'enabled': False}
+        assert data['tick_trace'] is None and data['overlay'] is None and 'tick_log' not in data
+        for flag in ('--attribution', '--profile'):
+            output = run(2, '--check', flag, '--receipt', receipt)
+            requested = json.loads(receipt.read_text(encoding='utf-8-sig'))
+            assert 'attribution: ON' in output and requested['tick_clocks']['enabled'] is True
+            assert bool(requested['requested_mask'] & 0x20) == (flag == '--profile')
         assert data['crash_dumps'] is False and not data['gameplay_flags'] & 0x40000
         output = run(2, '--check', '--crash-dumps', '--receipt', receipt)
         assert 'crash dumps: ON' in output

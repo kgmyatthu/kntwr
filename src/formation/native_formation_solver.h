@@ -28,11 +28,9 @@
 //     ev_e8f472cc7abb8379 (80E9D0), ev_2b9a08f879b9c890 (7F4950)]; slot pose objects are generator records valid for the whole solve;
 //   * Env constants are the bit patterns the caller verified at Start.
 // Anything else (m > kMaxM, count != 0 list, guard not initialised, malformed range, bad Env; kSimd: unmasked MXCSR
-// exceptions or an out-of-contract ctx/pairWeight) returns kFallback BEFORE any write: entries, the global list and the heap
-// are untouched and the caller runs the native 0x502770.
-//
-// No allocation inside Solve (the only allocator traffic is the replicated list growth through Env::alloc/release),
-// no MXCSR / x87 control-word change, no x87 arithmetic, no global state besides Env::listGlobal.
+// exceptions or an out-of-contract ctx/pairWeight) returns kFallback before publishing entries, EAX or native list/heap
+// changes. Workspaces are fully allocated before Solve; the only allocator traffic is replicated list growth
+// through Env::alloc/release. No MXCSR / x87 control-word change.
 #pragma once
 #include <cstdint>
 
@@ -40,9 +38,7 @@ namespace ntw_solver {
 
 // Largest m (entries per solve) the workspace holds; above it Solve returns kFallback (kReasonTooLarge, native runs).
 // Live capture 28252: 88 units, max 404 men; user battles have units of 500-800 men, so the bound is 800 (user decision
-// 2026-10-18; larger formations fall back to the exact native solver). The workspace is allocated ONCE (CreateWorkspace at
-// activation, never per solve) and is ~5.2 MiB (see WorkspaceBytes(); the two eager cost tables of (kMaxM+4) x (kMaxM+4)
-// floats dominate).
+// 2026-10-18; larger formations fall back to the exact native solver).
 constexpr uint32_t kMaxM = 800;
 // Ranged rows count the larger of two lists, not the firing formation.
 constexpr uint32_t kMaxTargets = 3*kMaxM;
@@ -118,13 +114,14 @@ enum FallbackReason : uint32_t {
     kReasonShape = 9,          // owned gathered ids exceed the declared snapshot bounds
 };
 
+// Each workspace includes both full cost tables. Creation returns nullptr on allocation failure.
+Workspace* CreateWorkspace();
 Workspace* CreateTargetWorkspace(); // only the owner of 502C50 needs wider tables
+uint64_t WorkspaceBytes();
 uint64_t TargetWorkspaceBytes();
-Workspace* CreateWorkspace();  // nullptr if the allocation fails
-void DestroyWorkspace(Workspace*);
-uint64_t WorkspaceBytes();     // sizeof(Workspace) (~11.4 MiB)
+void DestroyWorkspace(Workspace*); // created workspaces only
 
-// Caller-owned storage: no allocation, CPU query or destruction/free is performed by binding. The returned workspace
+// Caller-owned WorkspaceBytes() storage includes full tables. Binding never allocates, queries the CPU or frees. The workspace
 // lives until that storage is reused; never pass it to DestroyWorkspace. nullptr means insufficient/misaligned storage.
 uint32_t WorkspaceAlignment();
 Workspace* BindWorkspace(void* memory, uint64_t bytes);

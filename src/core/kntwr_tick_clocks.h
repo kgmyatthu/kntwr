@@ -13,6 +13,7 @@ inline bool Faults(U& count) {
     return true;
 }
 inline void Begin(kntwr_tick_clock& c) {
+    c={};
     if(Faults(c.faults)) c.valid|=KNTWR_CLOCK_FAULTS;
     if(QueryThreadCycleTime(GetCurrentThread(),&c.cycles)) c.valid|=KNTWR_CLOCK_CYCLES;
 }

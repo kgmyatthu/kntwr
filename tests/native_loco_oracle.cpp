@@ -31,6 +31,7 @@
 #include "../include/kntwr_runtime.h"
 #include "clones/kntwr_clones.h"
 #include "collision/native_collision_solver.h"
+#include "core/kntwr_attribution.h"
 #include "native_loco.h"
 #include "worker/native_worker_dispatch.h"
 #include "native_sweep.h"
@@ -4180,6 +4181,58 @@ struct ContendedMix {
         CloseHandle(holder);
     }
 };
+static void AttributionCases() {
+    StageGatherPatch gather;
+    currentCase = "attribution leaves fused movement and grid publication unchanged";
+    const Scenario sc = WorldMix(128, false);
+    for (bool quiet : {true, false}) {
+        std::vector<U> baseline;
+        U stored = 0;
+        for (bool enabled : {false, true}) {
+            kntwr_attribution::enabled = enabled;
+            Pool pool(1);
+            World world(sc);
+            GridRegistry registry(world);
+            Register(registry, world);
+            auto binding = MakeBinding();
+            binding.use_parallel = binding.use_owned_services = binding.use_cw_workers = true;
+            binding.use_quiet = quiet;
+            binding.use_grid = binding.grid_incremental = true;
+            binding.dispatch = &ntw_pool_dispatch; binding.pool = A(&pool.value); binding.workers = 1;
+            Require(loco::Start(binding) && loco::ActivateOwned(world.model.p(), FixtureCapacity(world, 128)),
+                "attribution fixture activates");
+            StepWorldMix(world, 0);
+            CheckGridMode(registry, true);
+            CheckServices(Services(), enabled && !quiet);
+            U phase[loco::OwnedPhaseWordCount]{}, tick[loco::TickPassWordCount]{}, fusion[loco::FusionWordCount]{};
+            U repeat[loco::RepeatWordCount]{}, stalls[loco::StallWordCount]{};
+            loco::SampleOwnedPhase(phase, nullptr, tick, fusion, repeat);
+            loco::SampleStalls(stalls);
+            EqU("all records stepped", tick[loco::TickStage], 128);
+            Require(fusion[loco::FusionStored] && repeat[loco::PumpMaxChunks], "fused stores and chunks executed");
+            EqU("stall sampling requires attribution", stalls[loco::StallSamples], enabled);
+            EqU("stage timing requires attribution", tick[loco::TickStageUs] != 0, enabled);
+            EqU("grid timing requires attribution", GridV2Status()[loco::GridV2BuildUs] != 0, enabled);
+            EqU("fused timing requires attribution", repeat[loco::RepeatPoolUs] != 0, enabled);
+            U histogram = 0;
+            for (U i = loco::OwnedPhaseChunkLe16; i <= loco::OwnedPhaseChunkGt1024; ++i) histogram += phase[i];
+            EqU("quiet suppresses detailed chunk timing", histogram, enabled && !quiet ? phase[loco::OwnedPhaseChunks] : 0);
+            auto bytes = Canon(world);
+            const auto grid = GridCanonical(world, *loco::ReadGrid(), false);
+            bytes.insert(bytes.end(), grid.begin(), grid.end());
+            if (!enabled) {
+                EqU("disabled activation and CPU timing", OwnedLoad()[loco::OwnedLoadUs] | repeat[loco::RepeatCpuUs] |
+                    repeat[loco::PumpCapacityUs] | phase[loco::OwnedPhaseReplaySamples], 0);
+                stored = fusion[loco::FusionStored];
+                baseline = std::move(bytes);
+            } else {
+                EqU("same fused store count", fusion[loco::FusionStored], stored);
+                Require(bytes == baseline, "same movement bytes, grid links and ordered CSR");
+            }
+            CallStop(); ++cases;
+        }
+    }
+}
 static void WorldMixBench() {
     StageGatherPatch gather;
     constexpr U count = 32768, stages = 16;
@@ -4623,8 +4676,14 @@ static void WorkerStoreCases() {
 } // namespace movement
 
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--owned-restart | --movement-cases | --owned-service-cases | --world-mix-bench | --geometry-admission-case | --grid-cases | --grid-bench [lanes [stages [moving%%]]]]\n"); return 2; }
+    if (argc < 2 || argc > 6) { std::fprintf(stderr, "usage: native_loco_oracle Napoleon.exe [--attribution-cases | --owned-restart | --movement-cases | --owned-service-cases | --world-mix-bench | --geometry-admission-case | --grid-cases | --grid-bench [lanes [stages [moving%%]]]]\n"); return 2; }
     Map(argv[1]); InstallHostSlots();
+    if (argc == 3 && !std::strcmp(argv[2], "--attribution-cases")) {
+        movement::AttributionCases();
+        std::printf("PASS attribution cases=%u checks=%u\n", cases, checks);
+        return 0;
+    }
+    kntwr_attribution::enabled = true; // Service oracles and benchmarks explicitly collect timings.
     if (argc == 3 && !std::strcmp(argv[2], "--world-mix-bench")) {
         movement::WorldMixBench();
         return 0;
@@ -4685,6 +4744,7 @@ int main(int argc, char** argv) {
     GridLifecycleCases(); GridNumericCases(); GridV2Cases(); GridSpreadCases(); GridCapacityCases(); ParallelStageCases(); ParallelFaultCases();
     OwnedServiceCases(); OwnedAdmissionCases(); SplitReplayCases(); OwnedParticipantOverflowCases(); OwnedFaultCases(); OwnedActivationCases();
     movement::WorkerStoreCases();
+    movement::AttributionCases();
     OwnedCapacityStorageCases(); OwnedFootprintLayoutCases(); OwnedFootprintMutationCases();
     GeometryAdmissionCase();
     RotatedGeometryAdmissionCase();

@@ -26,6 +26,7 @@
 #include "native_image_relocation.h"
 #include "kntwr_runtime.h"
 #include "brain/kntwr_target_cull.h"
+#include "core/kntwr_attribution.h"
 #pragma comment(lib,"bcrypt.lib")
 using U=uint32_t;
 using B=unsigned char;
@@ -251,7 +252,8 @@ static void SearchCase(bool big=false) {
     Require(W(tc::WCalls)==(big ? eligible : distinct),"only live cached searches deduplicate");
     Require(work.cache_overflows==(big && eligible!=0) && work.cached_visits==(big ? 0 : W(tc::WCandidates)),"overflow fallback excluded from cached visits");
     Require(work.predicates==W(tc::WPredicates) && work.predicates==aliveCalls,"mirror predicate count includes overflow");
-    if(big && eligible) Require(elapsed>0,"overflow search included in elapsed QPC");
+    if(!kntwr_attribution::enabled) Require(!elapsed,"unattributed search excludes QPC");
+    else if(big && eligible) Require(elapsed>0,"overflow search included in elapsed QPC");
     Require(aliveCalls<=nativeAlive,"live search evaluates no more predicates than native");
     totalCandidates+=W(tc::WCandidates);
 }
@@ -331,6 +333,7 @@ int main(int argc,char** argv) {
     constexpr U kSearchCases=30000;
     gPhase=2;
     for(U i=0;i<kSearchCases;++i) { gCase=i; SearchCase(); }
+    kntwr_attribution::enabled=true;
     for(U i=0;i<400;++i) { gCase=i; SearchCase(true); }
     RepeatedRangesCase(false);
     RepeatedRangesCase(true);

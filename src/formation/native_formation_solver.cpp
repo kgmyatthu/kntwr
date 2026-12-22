@@ -5,6 +5,8 @@
 //   RunSimd    limit == 0 first-improvement solver over eager cost tables, list-order SoA, packed candidate scans (AVX2 8 lanes with
 //              runtime dispatch, else SSE 4 lanes) and a tournament tree for the worst-cost scan
 #include "native_formation_solver.h"
+#include "../core/kntwr_capacity_probe.h"
+#include "../core/kntwr_attribution.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -121,7 +123,9 @@ StepResult LimitedStep(StepRow* rows, const float* xz, uint32_t n, const float* 
 }
 
 constexpr uint32_t kPad = kMaxTargets + 8;
-constexpr uint32_t kS = (kMaxTargets + 4u) & ~3u;
+constexpr uint32_t Padded(uint32_t n) { return (n + 4u) & ~3u; } // include the null sentinel
+constexpr uint32_t TableBytes(uint32_t rows) { return 2u * sizeof(float) * Padded(rows) * Padded(rows); }
+constexpr uint32_t kS = Padded(kMaxTargets);
 constexpr uint32_t kP = 4096;                   // leaves of the worst-scan tournament tree
 static_assert(kP >= kMaxTargets && (kP & (kP - 1)) == 0, "tournament tree capacity");
 static_assert(kMaxM < 65535u, "list positions / tournament-tree entries are uint16_t");
@@ -151,28 +155,21 @@ struct Workspace {
     uint8_t hasSlot[kMaxTargets];
     uint16_t list[kMaxM];         // private copy of the 0x14A40AC list (entry positions), scalar loop
     uint32_t valid[(kMaxM * kMaxM + 31u) / 32u];   // census: distinct-pair bitset, key = a * m + s (scalar loop)
-    // Keep the two dense tables immediately after this header. Ordinary
-    // worker workspaces retain the 800-row budget.
     float *table, *tableT;
     uint32_t capacity;
-    void BindTables(uint32_t maxRows) {
-        capacity = maxRows;
-        table = reinterpret_cast<float*>(this+1);
-        const uint32_t stride = (maxRows+4u) & ~3u;
-        tableT = table + stride*stride;
-    }
     // Immutable row-fill description while the synchronous dispatcher is running.
-    uint32_t rowM, rowStride, rowBlocks, nullMan;
+    uint32_t rowM, rowStride, manStride, rowBlocks, nullMan;
     float rowZero, rowOne, rowWeight, rowDefault;
     bool rowOwned, targets, compact;
     float facing[kMaxTargets];
     uint8_t moved[(kMaxTargets+7)/8]; // list blocks whose slot order changed on swap-removal
     uint8_t rowDone[kS / 4];
+
+    Workspace(uint32_t rows, bool avx)
+        : avx2(avx), table(reinterpret_cast<float*>(this+1)), tableT(table + Padded(rows)*Padded(rows)),
+          capacity(rows), rowBlocks(0) {}
 };
-constexpr size_t Bytes(uint32_t rows) {
-    const uint32_t stride = (rows+4u)&~3u;
-    return sizeof(Workspace) + 2*sizeof(float)*stride*stride;
-}
+constexpr size_t Bytes(uint32_t rows) { return sizeof(Workspace) + TableBytes(rows); }
 static_assert(Bytes(kMaxM) <= 12u * 1024u * 1024u, "workspace budget");
 static_assert(alignof(Workspace) <= 64, "caller workspace alignment");
 
@@ -189,12 +186,7 @@ bool Avx2Supported() {
 
 static Workspace* Create(uint32_t capacity) {
     void* p = _aligned_malloc(Bytes(capacity), 64);
-    if (!p) return nullptr;
-    Workspace* w = new (p) Workspace;
-    w->avx2 = Avx2Supported() ? 1u : 0u;
-    w->BindTables(capacity);
-    w->rowBlocks = 0;
-    return w;
+    return p ? new (p) Workspace(capacity, Avx2Supported()) : nullptr;
 }
 void DestroyWorkspace(Workspace* w) { _aligned_free(w); }
 Workspace* CreateWorkspace() { return Create(kMaxM); }
@@ -207,11 +199,7 @@ Workspace* BindWorkspace(void* memory, uint64_t bytes) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(memory);
     if (!memory || bytes < Bytes(kMaxM) || (address & (WorkspaceAlignment() - 1u)) != 0 ||
         address > std::numeric_limits<uintptr_t>::max() - Bytes(kMaxM)) return nullptr;
-    Workspace* w = new (memory) Workspace;
-    w->avx2 = 0;  // Binding never queries hardware; the owned path is always SSE2.
-    w->BindTables(kMaxM);
-    w->rowBlocks = 0;
-    return w;
+    return new (memory) Workspace(kMaxM, false);
 }
 
 bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
@@ -261,10 +249,10 @@ bool FillCostRowBlocks(Workspace& w, uint32_t beginBlock, uint32_t endBlock) {
             __m128 r2 = _mm_load_ps(T + static_cast<size_t>(rb + 2) * S + cb);
             __m128 r3 = _mm_load_ps(T + static_cast<size_t>(rb + 3) * S + cb);
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 0) * S + rb, r0);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 1) * S + rb, r1);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 2) * S + rb, r2);
-            _mm_store_ps(TT + static_cast<size_t>(cb + 3) * S + rb, r3);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 0) * w.manStride + rb, r0);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 1) * w.manStride + rb, r1);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 2) * w.manStride + rb, r2);
+            _mm_store_ps(TT + static_cast<size_t>(cb + 3) * w.manStride + rb, r3);
         }
         w.rowDone[block] = 1;
     }
@@ -592,14 +580,15 @@ __declspec(noinline) uint32_t ScanAvx2(const Workspace& w, const float* rowT, co
 
 // Prepare immutable SoA once on the owner before dispatching disjoint four-row blocks.
 void PrepareCostRows(Workspace& w, const Env& env, float def, uint32_t m, bool owned) {
-    const uint32_t S = (m + 1u + 3u) & ~3u;
+    const uint32_t S = Padded(m);
     w.rowM = m;
     w.rowStride = S;
     // Ranged callers pad the shooter tail to the target count. One sentinel
     // column in TT represents every absent shooter, even in a wide solve.
     w.nullMan = m;
     if (w.targets) while (w.nullMan && !w.manPtr[w.nullMan-1]) --w.nullMan;
-    w.rowBlocks = w.nullMan / 4u + 1;
+    w.manStride = Padded(w.nullMan);
+    w.rowBlocks = w.manStride / 4u;
     w.rowZero = env.zero;
     w.rowOne = env.one;
     w.rowWeight = env.pairWeight;
@@ -685,7 +674,7 @@ static SeedResult Seed(Workspace& w, uint32_t m, bool joint) {
         // Select the n target slots with lowest attainable cost. The
         // unselected slots remain eligible partners in the stock scan.
         for (uint32_t i=0;i<m;++i) {
-            const auto* row=w.tableT+i*w.rowStride;
+            const auto* row=w.tableT+i*w.manStride;
             float best=FLT_MAX;
             for (uint32_t k=0;k<n;++k) if (row[men[k]]<best) best=row[men[k]];
             w.cost[i]=best;
@@ -778,7 +767,7 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
     uint32_t* const lhasMan = w.lhasMan; uint32_t* const lhasSlot = w.lhasSlot;
     uint16_t* const tree = w.tree;
     float* const T = w.table; float* const TT = w.tableT;
-    const uint32_t S = (m + 1u + 3u) & ~3u;                  // table stride == rows (>= m + 1, multiple of 4)
+    const uint32_t S = w.rowStride;
     uint32_t evals = 0;
 
 
@@ -858,8 +847,8 @@ void RunSimd(Workspace& w, const Env& env, const float def, const float nos, con
         bool swapped = false;
         if (thr > cA) {                                      // 0x502910 first-improvement pass
             leff[widx] = kPosInf;                            // the worst is not its own candidate; rewritten below however the iteration ends
-            float* const rowT = T + static_cast<size_t>(wm) * S;
-            const float* const rowTT = TT + static_cast<size_t>(W) * S;    // man a at slot W (row of def when W has no slot)
+            const float* const rowT = T + static_cast<size_t>(wm) * S;
+            const float* const rowTT = TT + static_cast<size_t>(W) * w.manStride;
             uint32_t oPos = kNoAccept;
             uint32_t first = 0;
             float directA=0,directB=0;
@@ -999,11 +988,26 @@ FallbackReason Check(const Env& env, const float* ctx, const Entry12* begin, con
     return kReasonNone;
 }
 
+// Only army-owned workspaces are registered. Partial writes from failed dispatches do not count as occupancy.
+void RecordTables(const Workspace& w, uint32_t m, bool simd, uint32_t filledRows, bool completed) {
+    for (uint32_t lane=0; lane<32; ++lane) if (kntwr_capacity::workspaces[lane]==&w) {
+        const uint32_t bytes=TableBytes(w.capacity);
+        const uint32_t index=kntwr_capacity::Matrix+lane;
+        if (!completed) _InterlockedIncrement(&kntwr_capacity::active->data[index].invalid);
+        kntwr_capacity::Record(index,&w,sizeof(Workspace)+bytes,
+            w.capacity,bytes,m,filledRows,simd ? w.rowStride : 0,
+            filledRows ? 8*filledRows*w.rowStride : 0,simd && w.compact,w.targets,completed,
+            reinterpret_cast<uint32_t>(w.table),sizeof(Workspace));
+        break;
+    }
+}
+
 Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, const float* ctx, Entry12* begin,
                   Entry12* end, uint32_t limit, float thr, uint32_t* eax, Counters* counters,
                   const Snapshot* snapshot = nullptr,
                   CostRowDispatcher dispatch = nullptr, void* dispatchContext = nullptr, bool owned = false, bool targets = false) {
-    const uint64_t t0 = __rdtsc();
+    const bool timed = kntwr_attribution::enabled && counters;
+    const uint64_t t0 = timed ? __rdtsc() : 0;
     const bool census = counters && counters->profile != 0;
     const bool tel = counters && counters->telemetry != 0;   // INPUT flag: survives the clear below
     if (counters) {
@@ -1043,31 +1047,36 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         if (!simd || !GatherTargets(w,env,begin,m)) return Fail(counters,kReasonEnv);
     } else if (snapshot) GatherSnapshot(w, *snapshot, begin, m);
     else Gather(w, env, begin, m);
-    const uint64_t t1 = __rdtsc();
+    const uint64_t t1 = timed ? __rdtsc() : 0;
     Totals tot;
+    uint32_t filledRows = 0;
     if (simd) {
-        const uint64_t f0 = __rdtsc();
+        const uint64_t f0 = timed ? __rdtsc() : 0;
         PrepareCostRows(w, env, def, m, owned);
         w.compact=env.compactPairs && !targets && !owned && !snapshot && !dispatch && !env.rows && !tel &&
             policy==kIndexed && m>=128 && def==0 && thr==FLT_MAX && env.one==1.f && !(_mm_getcsr()&0xE040u);
         if (w.compact) for (uint32_t i=0;i<m;++i) if (!w.manPtr[i] || !w.hasSlot[i]) { w.compact=false; break; }
-        if (w.compact) {
-            w.rowBlocks=0;
-            if (counters) counters->compactPairs=true;
-        }
         if (env.rows && !owned && !snapshot && m >= 128) {
             dispatch = env.rows;
             dispatchContext = env.rowContext;
         }
-        bool filled = w.compact || (dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks));
+        if (w.compact || (!m && !dispatch)) {
+            w.rowBlocks = 0;
+            if (counters) counters->compactPairs = w.compact;
+        }
+        bool filled = !w.rowBlocks || (dispatch ? dispatch(dispatchContext, w, w.rowBlocks) : FillCostRowBlocks(w, 0, w.rowBlocks));
         if (filled) {
             for (uint32_t block = 0; block < w.rowBlocks; ++block)
                 if (!w.rowDone[block]) { filled = false; break; }
         }
+        filledRows = w.rowBlocks * 4u;
         w.rowBlocks = 0;
         if (owned && !CanonicalOwnedFp()) return Fail(counters, kReasonFpEnv);
-        if (!filled) return Fail(counters, kReasonDispatch);
-        tot.fillTicks = __rdtsc() - f0;
+        if (!filled) {
+            if (kntwr_capacity::active) RecordTables(w, m, true, 0, false);
+            return Fail(counters, kReasonDispatch);
+        }
+        if (timed) tot.fillTicks = __rdtsc() - f0;
         if (env.spatialSeed && !owned && !snapshot && m>=128 && def==0 && thr==FLT_MAX) {
             const auto seed=Seed(w,m,env.jointSeed);
             if (counters) {
@@ -1099,7 +1108,8 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
     }
     else if (census) RunScalar<true>(w, env, def, nos, m, limit, thr, tot);
     else RunScalar<false>(w, env, def, nos, m, limit, thr, tot);
-    const uint64_t t2 = __rdtsc();
+    const uint64_t t2 = timed ? __rdtsc() : 0;
+    if (kntwr_capacity::active) RecordTables(w, m, simd, filledRows, true);
 
     if (replicate) ReplicateListGrowth(env, m);              // same allocator calls, same order as the native pushes
     for (uint32_t i = 0; i < m; ++i) {                       // commit: slots never change
@@ -1116,10 +1126,12 @@ Outcome SolveImpl(Policy policy, bool replicate, Workspace& w, const Env& env, c
         counters->steep = env.steep && !targets && simd && m>=128 && tot.swaps>m;
         counters->removals = tot.removals;
         counters->scans = tot.scans;
-        counters->gatherTicks = t1 - t0;
-        counters->fillTicks = tot.fillTicks;
-        counters->loopTicks = t2 - t1;                       // kSimd: includes its table fill
-        counters->totalTicks = __rdtsc() - t0;
+        if (timed) {
+            counters->gatherTicks = t1 - t0;
+            counters->fillTicks = tot.fillTicks;
+            counters->loopTicks = t2 - t1;                   // kSimd: includes its table fill
+            counters->totalTicks = __rdtsc() - t0;
+        }
     }
     return kSolved;
 }
@@ -1163,7 +1175,7 @@ void SearchGroup(Workspace& w,uint32_t group,uint32_t groups) {
         const auto a=w.curMan[i];
         if (a<0 || !w.hasSlot[i]) continue;
         const auto* row=w.table+a*stride;
-        const auto* column=w.tableT+i*stride;
+        const auto* column=w.tableT+i*w.manStride;
         const float cost=row[i];
         if (!(cost>0 && cost<FLT_MAX)) continue;
         float gain=0;

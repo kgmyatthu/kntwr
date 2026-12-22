@@ -21,13 +21,12 @@ inline void Dispatch(U command, U vtable, U slot, const Probe* probe) {
     const Callback callback = reinterpret_cast<Callback>(static_cast<uintptr_t>(At<U>(vtable + slot)));
     void* const self = reinterpret_cast<void*>(static_cast<uintptr_t>(command));
     void* const table = reinterpret_cast<void*>(static_cast<uintptr_t>(vtable));
-    if (!probe) {
-        callback(self, table);
-        return;
-    }
     Callback target = callback;
-    if (probe->timedEntry) {
+    if (probe && probe->timedEntry)
         target = reinterpret_cast<Callback>(probe->timedEntry(reinterpret_cast<U>(callback)));
+    if (!probe || !probe->end) {
+        target(self, table);
+        return;
     }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);

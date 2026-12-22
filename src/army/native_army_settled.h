@@ -929,6 +929,7 @@ inline bool ForcedPath(U f) {
         D(f+0x4A8)!=qs::delta+0x1452404) return false;
     const U source=D(f+0x4B0) ? D(f+0x4B0) : D(f+0x4D8);
     if (!source || !Byte(source+0x8C)) return false;
+    if (!kntwr_attribution::enabled) return true;
     const U owner=D(f+0x510);
     for (U i=0;i<batch->entryCount;++i) {
         const auto& e=batch->entry[i];
@@ -970,7 +971,12 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         for (U i=0;i<m;++i) { begin[i].man=j.after[i].man; begin[i].cost=j.after[i].cost; }
         c=j.counters; eax=j.eax;
         const bool path=j.kind==sm::LayoutHit && D(j.command+0x20)==qs::delta+0x1452404;
-        sm::Accumulate(path ? sm::PathHit : j.kind); ++sm::cost.published;
+        sm::Accumulate(path ? sm::PathHit : j.kind);
+        if (kntwr_attribution::enabled) {
+            ++sm::cost.published;
+            if (forced) ++sm::cost.forcedPublished;
+            if (j.farForced) ++sm::cost.farPublished;
+        }
         if (j.proven) sm::CountBurst(sm::CrossingUsed);
         else if (j.lazy) sm::LazyCount(j.issuer ? sm::LazyReadyPublished : sm::LazyPublished);
         else if (j.oriented) sm::Destination(path ? sm::DestPath : sm::DestLayout);
@@ -979,9 +985,8 @@ inline bool Consume(U f,const ns::Env& env,const float* ctx,ns::Entry12* begin,U
         if (j.queued) sm::Destination(sm::QueuePublished);
         if (j.r2 && j.r2->issued) sm::RecordRegen(sm::R2ForcedUsed);
         if (j.issuer) sm::NoteIssue(sm::UnitPublished);
-        if (forced) ++sm::cost.forcedPublished;
         if (j.implicit) sm::CountBurst(sm::ImplicitUsed);
-        if (j.farForced) { sm::Far(sm::FarPublished); ++sm::cost.farPublished; }
+        if (j.farForced) sm::Far(sm::FarPublished);
         else if (j.ring && !j.proven) sm::Ring(sm::RingPublished);
         if (j.pending) sm::NoteIssue(sm::PendingPublished);
         if (j.surfaces) sm::NoteIssue(sm::SurfacePublished);

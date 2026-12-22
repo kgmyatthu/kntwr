@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
 #include <dbghelp.h>
 #include <intrin.h>
 #include <xmmintrin.h>
@@ -2277,6 +2278,7 @@ static int AiCompletionFixture(kntwr_start_fn start,kntwr_stop_fn stop,
     Check(boundary!=nullptr,"AI lifecycle completion boundary export exists");
     root[0x2829c]=0; Put(model,0xB0,A(armyManager));
     config.enabled_mask=KNTWR_AI_ASYNC;
+    config.scheduling_flags=KNTWR_ATTRIBUTION;
     config.workers=0;
     Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"AI completion fixture activates in synchronous mode");
     kntwr_status modeState={};
@@ -2398,7 +2400,8 @@ static void __fastcall PlannerClaim(void* obs,void*) {
 static int PlannerInlineFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
     const auto boundary=reinterpret_cast<kntwr_timer_installed_dispatch_probe_fn>(
         GetProcAddress(runtimeModule,"kntwr_timer_installed_dispatch_probe_v9"));
-    Check(boundary!=nullptr,"installed planner boundary available");
+    const auto trace=reinterpret_cast<volatile kntwr_trace_storage*>(GetProcAddress(runtimeModule,"kntwr_trace"));
+    Check(boundary && trace,"installed planner boundary and trace available");
     root[0x2829c]=0; Put(model,0xb0,A(armyManager));
     config.enabled_mask=KNTWR_AI_ASYNC;
     config.main_thread_id=GetCurrentThreadId();
@@ -2420,6 +2423,7 @@ static int PlannerInlineFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
     Put(model,0x58,tick);
     for(U workers:{1u,3u}) {
         config.workers=workers;
+        config.scheduling_flags=workers==1 ? KNTWR_ATTRIBUTION : 0;
         Check(start(&config)==0 && WaitActive(state,config.enabled_mask),"planner scheduling activates");
         if(failures) return 1;
         nodeVt[4]=*At(0x13429b4);
@@ -2437,7 +2441,12 @@ static int PlannerInlineFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
         }
         Check(stop(nullptr)==0,"stop joins planner");
         kntwr_status snapshot{};
-        Check(ReadState(state,snapshot) && snapshot.planner_tail_words[0]==repeats && !snapshot.planner_tail_words[1] &&
+        const U traced=workers==1 ? repeats : 0;
+        Check(trace->trace.written==traced && trace->trace.head==traced &&
+              trace->clock_thread.id==(traced ? GetCurrentThreadId() : 0) &&
+              (trace->trace.qpc_freq_lo || trace->trace.qpc_freq_hi)==(traced!=0),
+              "restart without attribution clears prior trace metadata and publishes no new clocks");
+        Check(ReadState(state,snapshot) && snapshot.planner_tail_words[0]==traced && !snapshot.planner_tail_words[1] &&
               !snapshot.ai_completion_words[0] && !snapshot.ai_completion_words[3] &&
               snapshot.ai_ctrl_reuse_words[24]==repeats && snapshot.ai_ctrl_reuse_words[25]==2*repeats,
               "inline claims execute without worker handoff or completion barrier");
@@ -4852,6 +4861,55 @@ static U __fastcall BoundsTick(void* current,void*,U out,U) {
     memset(reinterpret_cast<void*>(out),0,3);
     return out;
 }
+static int ArmyLossFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+    const uint8_t stock[]={0x83,0xEC,0x0C,0x53,0x56,0x8B,0xF1,0x8B,0x5E,0x04};
+    auto* entry=At(0x532000);
+    const auto predicate=reinterpret_cast<bool (__thiscall*)(void*)>(entry);
+    struct Alliance { U prefix[4],index,pad[3],count,armies,rest[14]; float initial,current; };
+    Alliance sides[2]{};
+    U alliances[]={A(&sides[0]),A(&sides[1])};
+    uint8_t manager[0x2708]{},army[2][0xf8]{},unit[3][0xc30]{};
+    U armies[]={A(army[0]),A(army[1])},members[]={A(unit[0]),A(unit[1]),A(unit[2])};
+    const float strength[3][2]={{12,8},{4,6},{25,35}};
+    for(U i=0;i<2;++i) {
+        sides[i].index=i; sides[i].count=1; sides[i].armies=A(&armies[i]);
+        sides[i].initial=100.f; sides[i].current=i ? 60.f : 30.f;
+        Put(army[i],0xd8,alliances[i]); Put(army[i],0xf0,i ? 1 : 2); Put(army[i],0xf4,A(&members[2*i]));
+    }
+    for(U i=0;i<3;++i) {
+        Put(unit[i],0x1ec,armies[i/2]); Put(unit[i],0xc00,A(root)); Put(unit[i],0xc04,members[i]);
+        memcpy(unit[i]+0xbe8,strength[i],8);
+        Put(unit[i],0xc28,i==1 ? 6 : 2);
+    }
+    Put(model,0xb0,A(manager)); Put(model,0x58,7);
+    Put(manager,0,A(root)); Put(manager,8,A(model)); Put(manager,0x14,2);
+    Put(manager,0x84,2); Put(manager,0x88,A(alliances)); manager[0x2704]=1;
+    auto* controller=unit[0]+0xc00;
+    root[0x2829c]=1;
+    Check(!memcmp(entry,stock,sizeof stock) && !predicate(controller),"stock rejects the raw 30% remaining");
+    Check(start(&config)==0 && WaitActive(state),"army loss runtime activates without a gameplay flag");
+    Check(*reinterpret_cast<uint8_t*>(entry)==0xE9 && predicate(controller),"ignoring the broken unit admits exactly 20% against 3x");
+    Put(unit[1],0xc28,2);
+    Check(predicate(controller),"the first result survives a same-tick rally");
+    Put(model,0x58,8);
+    Check(!predicate(controller),"next tick counts the rallied unit");
+    kntwr_status snapshot{};
+    Put(model,0,0);
+    Check(WaitFor(state,snapshot,[](const kntwr_status& s){ return s.phase==KNTWR_WAITING_BATTLE; }),
+          "army loss world deactivates");
+    Put(unit[1],0xc28,6);
+    Put(model,0,A(root));
+    Check(WaitActive(state) && predicate(controller),"world replacement at identical addresses and tick forgets prior strength");
+    Check(stop(nullptr)==0,"army loss runtime stops cleanly");
+    Check(!memcmp(entry,stock,sizeof stock) && !predicate(controller),"stop restores stock army loss bytes and behavior");
+    Put(unit[1],0xc28,2);
+    Check(start(&config)==0 && WaitActive(state) && *reinterpret_cast<uint8_t*>(entry)==0xE9 && !predicate(controller),
+          "reinstall does not reuse a stopped battle's snapshot at the same tick");
+    Put(unit[1],0xc28,7); Put(model,0x58,9);
+    Check(predicate(controller),"reinstalled runtime filters shattered units");
+    Check(stop(nullptr)==0 && !memcmp(entry,stock,sizeof stock),"second stop restores stock entry");
+    return failures ? 1 : 0;
+}
 static int ArmyBoundsFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
     const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
     const auto ring=reinterpret_cast<const uint8_t*>(GetProcAddress(runtimeModule,"kntwr_timers_v9"));
@@ -5187,6 +5245,15 @@ static BOOL WINAPI NeighborProtect(void* address,SIZE_T size,DWORD protection,DW
     }
     return ok;
 }
+// Between the monitor's two VA samples, fail the reservation or fragment the remaining space.
+static bool refuseNeighborArena;
+static LPVOID WINAPI NeighborStartupAllocation(LPVOID address,SIZE_T bytes,DWORD type,DWORD protect) {
+    if(virtualMemoryCalls==1 && protect==PAGE_READWRITE) {
+        if(refuseNeighborArena) { SetLastError(ERROR_COMMITMENT_LIMIT); return nullptr; }
+        InterlockedExchange(&virtualHoleCapBytes,63<<20);
+    }
+    return VirtualAlloc(address,bytes,type,protect);
+}
 static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn stop,
                            volatile kntwr_status* state,kntwr_config config) {
     neighborCallee=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
@@ -5209,7 +5276,8 @@ static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn s
     };
     const bool clean=!strcmp(mode,"--neighbor-clean"), cas=!strcmp(mode,"--neighbor-cas"),
                late=!strcmp(mode,"--neighbor-late"), foreign=!strcmp(mode,"--neighbor-foreign");
-    if(!clean && !cas && !late && !foreign && strcmp(mode,"--neighbor-retained")) return 2;
+    const bool budget=!strncmp(mode,"--neighbor-budget-",18);
+    if(!clean && !cas && !late && !foreign && !budget && strcmp(mode,"--neighbor-retained")) return 2;
     if(clean) {
         Check(begin() && snapshot.phase==KNTWR_WAITING_BATTLE && *At(0x1320E60)!=A(At(0x5472C0)) &&
               NeighborEntries(0),"ordinary guard installation leaves every high-only neighbor span stock");
@@ -5219,6 +5287,43 @@ static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn s
     config.gameplay_flags=KNTWR_LARGE_BATTLE;
     Check(BootstrapLargeRender()==0,"bootstrap the large renderer before neighbor installation");
     if(failures) return 1;
+    if(budget || clean) {
+        U* memory=ModuleImport(runtimeModule,"GlobalMemoryStatusEx");
+        if(!memory || !Replace(memory,A(reinterpret_cast<void*>(&TestMemoryStatus)))) return 1;
+        InterlockedExchange64(&virtualAvailOverride,2ll<<30);
+    }
+    if(budget) {
+        const char* pressure=mode+18;
+        const bool post=!strncmp(pressure,"post-",5);
+        const bool hole=!strcmp(post ? pressure+5 : pressure,"hole");
+        refuseNeighborArena=!strcmp(pressure,"alloc");
+        if(hole) {
+            U* query=ModuleImport(runtimeModule,"VirtualQuery");
+            if(!query || !Replace(query,A(reinterpret_cast<void*>(&TestVirtualQuery)))) return 1;
+            if(!post) InterlockedExchange(&virtualHoleCapBytes,63<<20);
+        } else if(!refuseNeighborArena) {
+            if(post) InterlockedExchange(&virtualLowAfter,2);
+            else InterlockedExchange64(&virtualAvailOverride,128ll<<20);
+        }
+        if(refuseNeighborArena || (post && hole)) {
+            U* alloc=ModuleImport(runtimeModule,"VirtualAlloc");
+            if(!alloc || !Replace(alloc,A(reinterpret_cast<void*>(&NeighborStartupAllocation)))) return 1;
+        }
+        Check(begin() && snapshot.phase==KNTWR_FAILED && !snapshot.active_mask && !snapshot.storage_bytes &&
+              NeighborEntries(0),"startup refusal leaves no neighbor entries or retained storage");
+        if(refuseNeighborArena) {
+            Check(snapshot.error==12 && snapshot.error_detail==ERROR_COMMITMENT_LIMIT &&
+                  !snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS],"neighbor startup preserves the allocation error");
+        } else {
+            Check(snapshot.error==KNTWR_ERROR_VA_BUDGET && snapshot.error_detail==(hole ? 63u : post ? 127u : 128u) &&
+                  snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS]==1 &&
+                  snapshot.memory_words[KNTWR_MEM_LATCH_REASON]==(hole ? KNTWR_LATCH_REASON_HOLE : KNTWR_LATCH_REASON_TOTAL),
+                  "neighbor startup latches the failing VA sample");
+        }
+        Check(snapshot.memory_words[KNTWR_MEM_SAMPLES]>=(post ? 2u : 1u) && stop(nullptr)==0,
+              "failed neighbor admission drains cleanly");
+        return failures ? 1 : 0;
+    }
     auto& last=neighborPins[kNeighborPinCount-1];
     if(cas || late) {
         U* cell=ModuleImport(runtimeModule,"VirtualProtect");
@@ -5244,7 +5349,8 @@ static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn s
               "rollback restores earlier guards and page protections without clobbering foreign bytes");
         return failures ? 1 : 0;
     }
-    Check(begin() && snapshot.phase==KNTWR_WAITING_BATTLE,"large neighbor schema installs before the first world");
+    Check(begin() && snapshot.phase==KNTWR_WAITING_BATTLE && snapshot.storage_bytes &&
+          snapshot.memory_words[KNTWR_MEM_SAMPLES]>=2,"neighbor arena passes both budget checks before the first world");
     const U base=NeighborBase();
     Check(base && NeighborEntries(base),"all 38 relocated entries jump to their exact clones with intact instruction tails and RX pages");
     if(failures) return 1;
@@ -5272,6 +5378,10 @@ static int NeighborFixture(const char* mode,kntwr_start_fn start,kntwr_stop_fn s
             retain(A(owner),nullptr,2);
             Check(stop(nullptr)==0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_STOPPED &&
                   NeighborEntries(0),"last owner release permits clean restoration of every original span");
+            Check(!snapshot.storage_bytes && U(virtualMemoryCalls)==snapshot.memory_words[KNTWR_MEM_SAMPLES] &&
+                  !snapshot.memory_words[KNTWR_MEM_BUDGET_REFUSALS] &&
+                  !snapshot.memory_words[KNTWR_MEM_LATCH_REASON] && !snapshot.memory_words[KNTWR_MEM_ERROR],
+                  "stop releases neighbor storage and all VA checks belong to the monitor");
             return failures ? 1 : 0;
         }
         Check(stop(nullptr)!=0 && ReadState(state,snapshot) && snapshot.phase==KNTWR_FAILED &&
@@ -5460,8 +5570,28 @@ static DWORD WINAPI LocoDuringVisual(void*) {
     SetEvent(arenaTickDone);
     return result;
 }
-static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config) {
+static volatile LONG cycleQueries,faultQueries;
+static decltype(&GetProcessMemoryInfo) processMemoryInfo;
+static BOOL WINAPI CountCycles(HANDLE thread,PULONG64 cycles) {
+    InterlockedIncrement(&cycleQueries);
+    return QueryThreadCycleTime(thread,cycles);
+}
+static BOOL WINAPI CountFaults(HANDLE process,PPROCESS_MEMORY_COUNTERS counters,DWORD bytes) {
+    InterlockedIncrement(&faultQueries);
+    return processMemoryInfo(process,counters,bytes);
+}
+static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntwr_status* state,kntwr_config config,bool measured) {
     const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
+    const auto trace=reinterpret_cast<volatile kntwr_trace_storage*>(GetProcAddress(runtimeModule,"kntwr_trace"));
+    U* cycles=ModuleImport(runtimeModule,"QueryThreadCycleTime");
+    U* faults=ModuleImport(runtimeModule,"K32GetProcessMemoryInfo");
+    if(!faults) faults=ModuleImport(runtimeModule,"GetProcessMemoryInfo");
+    if(!trace || !cycles || !faults) return 1;
+    const U originalCycles=*cycles,originalFaults=*faults;
+    processMemoryInfo=reinterpret_cast<decltype(processMemoryInfo)>(originalFaults);
+    if(!Replace(cycles,A(reinterpret_cast<void*>(&CountCycles))) ||
+       !Replace(faults,A(reinterpret_cast<void*>(&CountFaults)))) return 1;
+    if(measured) config.scheduling_flags=KNTWR_ATTRIBUTION;
     root[0x2829C]=1;
     Put(armyManager,8,A(model));
     uint8_t soft[sizeof locoGrid],terrain[sizeof locoGrid],record[0x700]={};
@@ -5524,6 +5654,23 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     }
     Check(stop(nullptr)==0,"installed quiet movement drains");
     ReleaseVisualArena();
+    Check(Replace(cycles,originalCycles) && Replace(faults,originalFaults),"restore clock query imports");
+    Check(!cells[725] && cells[726]==A(nodes) && nodes[0][6]==A(cells+726),"tile relink moves the actual cell head");
+    Check(state->sim_words[15]==4 && state->memory_words[KNTWR_MEM_SAMPLES] &&
+          state->memory_words[KNTWR_MEM_FLOOR_BYTES] && !state->error,
+          "four routed ticks keep memory budget monitoring live");
+    if(!measured) {
+        Check(!cycleQueries && !faultQueries && !trace->trace.written && !trace->trace.head && !trace->clock_thread.id,
+              "ordinary ticks and contested dispatches take no cycle or page fault samples and publish no trace");
+        Check(!state->sim_words[1] && !state->sim_words[2] && !state->pool_tail_words[0] && !state->pool_busy_words[0] &&
+              !state->pool_busy_words[7] && !state->loco_stall_words[3] && !state->loco_clock_words[0] && !state->loco_worst_words[0],
+              "ordinary movement omits tick timing, worker tails, busy observations and movement stalls");
+        for(U word:state->tick_remainder_words) Check(!word,"ordinary movement records no tick remainder timings");
+        return failures ? 1 : 0;
+    }
+    Check(cycleQueries && faultQueries && trace->trace.written==4 && trace->trace.head==4 &&
+          trace->trace.ring[0].site_calls[13] && trace->clocks[0].valid==(KNTWR_CLOCK_CYCLES|KNTWR_CLOCK_FAULTS),
+          "explicit attribution publishes movement sites with matching cycle and fault clocks");
     const volatile U* tail=state->pool_tail_words;
     bool observedVisual=false;
     for(U i=0;i<tail[0];++i) {
@@ -5541,7 +5688,6 @@ static int LocoTickFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kntw
     Check(state->loco_worst_words[0]==state->loco_stall_words[9] && state->loco_worst_words[8]==1 &&
           state->loco_worst_words[19] && state->loco_worst_words[3*72] && !state->loco_worst_words[4*72],
           "ranked installed movement retains owner kernel cycles and exactly four stages");
-    Check(!cells[725] && cells[726]==A(nodes) && nodes[0][6]==A(cells+726),"tile relink moves the actual cell head");
     Check(state->loco_tail_words[5]==4 && !state->loco_tail_words[6] && state->loco_tail_words[7]==1,
           "installed quiet head batch finds a same-count move and skips three unchanged pairs");
     Check(state->loco_stall_words[3]==4 && state->loco_stall_words[10]==state->loco_tail_words[8] &&
@@ -6376,6 +6522,8 @@ static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
     root[0x2829C]=1; Put(armyManager,8,A(model)); Put(model,0x58,1);
     config.enabled_mask=KNTWR_COLLIDE; config.workers=!strcmp(mode,"--tick-digest-1") ? 1 : 3; config.main_thread_id=GetCurrentThreadId();
     if(digest) config.enabled_mask|=KNTWR_SOLDIER_TAIL;
+    const bool attributed=!cancel && (!digest || config.workers!=1);
+    if(attributed) config.scheduling_flags=KNTWR_ATTRIBUTION;
     if(recover || cancel) config.enabled_mask|=KNTWR_BATCH64;
     config.collide_flags=KNTWR_COLLIDE_CONTACT_WORKERS;
     uint8_t soft[sizeof locoGrid],terrain[sizeof locoGrid];
@@ -6492,7 +6640,7 @@ static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
     if(!collisionSite || ((fused || digest) && !locoTickStage)) return 1;
     BitmapJump(base+SystemCloneOffset(KNTWR_CLONE_TICK),A(reinterpret_cast<void*>(&CollisionTick)));
     uint8_t out[3]{};
-    Check(!SyncTaskCall(model,out),"installed collision tick drains with diagnostics off");
+    Check(!SyncTaskCall(model,out),"installed collision tick drains");
     if(digest) {
         Check(pending[0]==roster.unit && pending[1]==1,"high serial counts despite a marked low alias");
         Put(model,0x58,2);
@@ -6519,8 +6667,10 @@ static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
     Check(ReadState(state,snapshot) && snapshot.collide_words[1]==1 && snapshot.collide_words[10]==contacts,
           "installed solver runs exactly one stage and selects all contacts");
     if(digest) {
-        Check(snapshot.pool_tail_words[0] && snapshot.pool_tail_words[1+6] && snapshot.pool_tail_words[1+7],
-              "installed digest tick publishes owner and team dispatch evidence");
+        if(attributed) Check(snapshot.pool_tail_words[0] && snapshot.pool_tail_words[1+6] && snapshot.pool_tail_words[1+7],
+                             "attributed digest tick publishes owner and team dispatch evidence");
+        else Check(!snapshot.pool_tail_words[0] && !snapshot.sim_words[1],
+                   "tick digests do not require dispatch observations or tick clocks");
         Check(snapshot.loco_motion_words[0]==2 && !snapshot.loco_motion_words[1] &&
               snapshot.loco_motion_words[2]>0,"warm movement retains footprints after owner migration");
         Check(snapshot.loco_stream_words[0]==2 && !snapshot.loco_stream_words[1],
@@ -6600,8 +6750,10 @@ static int CollisionFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile knt
         dispatchWall+=d[2]; helperless+=!d[1];
         Check(d[0]<13 && d[1]<=config.workers && d[1]<=d[3],"each participant claimed at least one dispatch chunk");
     }
-    Check(worst[3]==contacts && worst[4]==pipeline[6] && worst[5]==helperless && dispatchWall==wall,
-          "retained dispatch prefix accounts for the complete installed solver call");
+    if(attributed) Check(worst[3]==contacts && worst[4]==pipeline[6] && worst[5]==helperless && dispatchWall==wall,
+                         "retained dispatch prefix accounts for the complete installed solver call");
+    else Check(!wall && !between && !joined && !worst[3] && !worst[4] && dispatches && chunks,
+               "ordinary solver dispatches chunks without timing or ranking them");
     Check(pipeline[0]==1 && !pipeline[1] && pipeline[4]<contacts &&
           pipeline[7]+pipeline[9]==snapshot.collide_words[16] && pipeline[8]<=pipeline[7] &&
           pipeline[13]==(fused?0u:contacts) && pipeline[14]==(fused?contacts:0u),
@@ -6919,6 +7071,7 @@ static int TickRemainderFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile
         stop(nullptr);
         return failures ? 1 : 0;
     }
+    if(!config.workers) config.scheduling_flags=KNTWR_ATTRIBUTION;
     const auto site=reinterpret_cast<kntwr_site_callee_fn>(GetProcAddress(runtimeModule,"kntwr_site_callee"));
     const auto trace=reinterpret_cast<volatile kntwr_trace_ring*>(GetProcAddress(runtimeModule,"kntwr_trace"));
     if(!site || !trace) return 1;
@@ -7084,6 +7237,9 @@ int main(int argc,char** argv) {
         for(const char* mode:{"--neighbor-clean","--neighbor-cas","--neighbor-late","--neighbor-foreign",
                               "--neighbor-retained","--neighbor-live"})
             Check(RunChild(argv[1],argv[2],mode),mode);
+        for(const char* mode:{"--neighbor-budget-total","--neighbor-budget-hole","--neighbor-budget-alloc",
+                              "--neighbor-budget-post-total","--neighbor-budget-post-hole"})
+            Check(RunChild(argv[1],argv[2],mode),mode);
         printf("native neighbor lifecycle: scenarios=%u failures=%u\n",checks,failures);
         return failures ? 1 : 0;
     }
@@ -7158,9 +7314,9 @@ int main(int argc,char** argv) {
         BindOwnedImage(import);
         return failures ? 1 : CollisionFixture(start,stop,state,config,argv[3]);
     }
-    if(child && !strcmp(argv[3],"--loco-tick-pass")) {
+    if(child && (!strcmp(argv[3],"--loco-tick-pass") || !strcmp(argv[3],"--loco-tick-default"))) {
         BindOwnedImage(import);
-        return failures ? 1 : LocoTickFixture(start,stop,state,config);
+        return failures ? 1 : LocoTickFixture(start,stop,state,config,!strcmp(argv[3],"--loco-tick-pass"));
     }
     if(child && (!strcmp(argv[3],"--unit-order-trace") || !strcmp(argv[3],"--unit-large-1") || !strcmp(argv[3],"--unit-large-3"))) {
         const U workers=!strcmp(argv[3],"--unit-large-1") ? 1 : !strcmp(argv[3],"--unit-large-3") ? 3 : 0;
@@ -7168,6 +7324,10 @@ int main(int argc,char** argv) {
             Check(RunChild(argv[1],argv[2],mode),mode);
         BindOwnedImage(import);
         return failures ? 1 : UnitOrderFixture(start,stop,state,config,workers);
+    }
+    if(child && !strcmp(argv[3],"--army-loss")) {
+        BindOwnedImage(import);
+        return failures ? 1 : ArmyLossFixture(start,stop,state,config);
     }
     if(child && !strcmp(argv[3],"--army-bounds")) {
         BindOwnedImage(import);

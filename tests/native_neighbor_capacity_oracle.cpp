@@ -7,15 +7,18 @@
 #include <emmintrin.h>
 #include <malloc.h>
 #include <algorithm>
+#include <barrier>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <thread>
 #include <vector>
 #include "army/native_unit_neighbors.h"
 #include "clones/kntwr_clones.h"
+#include "core/kntwr_capacity_probe.h"
 #include "../include/kntwr_runtime.h"
 #include "native_image_relocation.h"
 #pragma fenv_access(on)
@@ -369,9 +372,24 @@ U __fastcall Position(void* self, void*) {
     }
     return Addr(listener + 4);
 }
+kntwr_capacity::Probe probe{};
+void NoRetainedUse() {
+    kntwr_capacity::active = &probe;
+    const auto& row = probe.data[kntwr_capacity::Neighbors];
+    Require(retained::Start() && !retained::Start() && retained::StorageBytes() == retained::ReservationBytes() &&
+            row.samples && row.base && row.bytes == retained::StorageBytes() && row.last[1] == cap &&
+            row.last[2] == (cap + 1) * sizeof(U) && !row.last[3], "startup reserves the empty arena");
+    Collectors(); Roots();
+    owner[0x248 / 4] = poison;
+    Require(retained::Retain(Addr(owner), nullptr, 2) && owner[0x248 / 4] == poison &&
+            !retained::HasOwners() && retained::Stop() && !retained::Retain(Addr(owner), nullptr, 2) &&
+            !row.bytes && row.peakBytes == retained::ReservationBytes(), "unused arena released at stop");
+}
 void Owners() {
     site = 0x585EC0;
-    Require(retained::Start() && !retained::HasOwners(), "start retained storage");
+    Require(retained::Start() && !retained::HasOwners(), "restart retained storage");
+    const auto& row = probe.data[kntwr_capacity::Neighbors];
+    const U base = row.base;
     owner[1] = Addr(context); owner[2] = Addr(actor); owner[0x58 / 4] = Addr(extent);
     owner[0x44 / 4] = owner[0x48 / 4] = Addr(owner + 0x4C / 4);
     const U key = Addr(owner);
@@ -381,9 +399,20 @@ void Owners() {
             "refuse corrupt inline state before adoption");
     inlineCount = 100;
     std::memcpy(owner + 0xB8 / 4, source, 100 * sizeof(U));
+    expanded.list[cap] = cap + 1;
+    Require(!retained::Retain(key, expanded.list, 1) && !retained::HasOwners() && inlineCount == 100 &&
+            !std::memcmp(owner + 0xB8 / 4, source, 100 * sizeof(U)), "invalid list changed native ownership");
+    std::barrier start(2);
+    U* other = nullptr;
+    std::thread peer([&] { start.arrive_and_wait(); other = retained::Retain(key, nullptr, 0); });
+    start.arrive_and_wait();
     U* first = retained::Retain(key, nullptr, 0);
-    Require(first && first[cap] == 100 && !std::memcmp(first, source, 100 * sizeof(U)) && !inlineCount,
-            "adopt pre-activation native list");
+    peer.join();
+    Require(first && first == other && first[cap] == 100 &&
+            !std::memcmp(first, source, 100 * sizeof(U)) && !inlineCount &&
+            retained::StorageBytes() == retained::ReservationBytes() && base && row.base == base &&
+            row.bytes == retained::StorageBytes() && row.last[3] == 1 && row.last[4] == 1 && row.last[5] == 100,
+            "concurrent adoption must publish one stable list and one reservation");
     Require(!retained::Stop(), "must not discard a live owner on stop");
     for (U n : {cap, 0u, 115u}) {
         SetCount(n);
@@ -424,7 +453,16 @@ void Owners() {
     }
     Require(!retained::Retain(Addr(units[cap]), nullptr, 0), "refuse owner table overflow");
     for (U i = 0; i < cap; ++i) Require(retained::Retain(Addr(units[i]), nullptr, 2) != nullptr, "release owner");
-    Require(!retained::HasOwners() && retained::Stop() && !retained::StorageBytes(), "drained stop");
+    Require(!retained::HasOwners() && retained::Stop() && !retained::StorageBytes() &&
+            !row.base && !row.bytes && !row.last[3] && row.peak[3] == cap &&
+            row.peakBytes == retained::ReservationBytes(), "drained stop preserves peaks but releases storage");
+    Require(retained::Start() && retained::StorageBytes() == retained::ReservationBytes() &&
+            row.base && !row.last[3], "restart after release");
+    expanded.list[0] = source[0]; expanded.list[cap] = 1;
+    U* fresh = retained::Retain(key, expanded.list, 1);
+    Require(fresh && fresh[cap] == 1 && fresh[0] == source[0] &&
+            retained::Retain(key, nullptr, 0) == fresh && retained::Retain(key, nullptr, 2) && retained::Stop(),
+            "first replacement after restart must publish a fresh row");
 }
 } // namespace
 
@@ -432,7 +470,7 @@ int main(int argc, char** argv) {
     const bool red = argc == 3 && !std::strcmp(argv[1], "--stock-overflow-probe");
     Require(argc == 2 || red, "usage: native_neighbor_capacity_oracle [--stock-overflow-probe] <approved-patched.exe>");
     Map(argv[argc - 1], red); Setup(); StockOverflow(red);
-    Emit(); Collectors(); Roots(); Owners();
+    Emit(); NoRetainedUse(); Owners();
     VirtualFree(clones.allocation, 0, MEM_RELEASE); VirtualFree(image, 0, MEM_RELEASE);
     std::puts("PASS native_neighbor_capacity_oracle: 10 emitted collectors, stock 101 overwrite, 115/200/2048 ordered, "
               "2049 refused before mutation, stack-probed crash root, local and retained owners");
