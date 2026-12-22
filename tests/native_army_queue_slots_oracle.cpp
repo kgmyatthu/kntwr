@@ -6,6 +6,7 @@
 #include "army/native_unit_update_phases.h"
 #include "worker/native_worker_dispatch.h"
 #include <array>
+#include <cmath>
 #include <map>
 
 extern "C" {
@@ -1068,6 +1069,106 @@ __declspec(naked) void __fastcall Issue(U loop, U command, U force) {
         mov dword ptr [esp+0x70],42
         jmp ecx
     }
+}
+// The second getter returns with ECX still pointing at the formation. Check both
+// governor exits, including the registers saved around the new class/role test.
+void SpeedAbi(U f,U owner,float expected) {
+    const U getter=NativeAddress(0x5650E0);
+    U before,after,a,c,d,savedEsi;
+    uint16_t swBefore,swAfter;
+    float speed;
+    __asm {
+        mov before,esp
+        fnstsw swBefore
+        mov esi,0x0BADBEE5
+        mov ecx,f
+        mov edx,0x0DEDEDED
+        push 0
+        push 1
+        call getter
+        fstp speed
+        fnstsw swAfter
+        mov a,eax
+        mov c,ecx
+        mov d,edx
+        mov savedEsi,esi
+        mov after,esp
+        mov esp,before
+    }
+    Check(before==after && a==owner && c==f && d==0x0DEDEDED && savedEsi==0x0BADBEE5 &&
+          !((swBefore^swAfter)&0x3800) && speed==expected,"width getter registers, stack and x87 result");
+}
+void WidthSpeeds() {
+    Check(qs::Start(static_cast<U>(g_delta),false,0),"width getter mapping");
+    Fixture fixture;
+    fixture.Init(1,true);
+    auto& m=fixture.m;
+    const U f=fixture.formation,owner=Addr(m.unit);
+    uint8_t army[0x218]{},ring[0x60]{},speed[0x30]{};
+    Put<U>(m.men[0],0x1E8,Addr(speed));
+    Put<float>(speed,0x1C,2.f); Put<float>(speed,0x20,4.f); Put<float>(speed,0x2C,8.f);
+    Put<U>(m.unit,0x384,Addr(m.layout));
+    Put<float>(m.formation,0x2780,1.5f);
+    Put<float>(ring,0x5C,.75f);
+    using Getter=float (__thiscall*)(U,U,U);
+    const auto byMode=reinterpret_cast<Getter>(NativeAddress(0x565030));
+    const auto byRun=reinterpret_cast<Getter>(NativeAddress(0x5650E0));
+    auto exercise=[&](U category,U subtype,bool eligible) {
+        Put<U>(m.side,0x1C,category); Put<U>(m.side,0x20,subtype);
+        for (bool primary : {false,true}) {
+            Put<U>(m.unit,0xADC,primary ? f : 0);
+            for (float width : {0.f,20.f,160.f,249.99998f,250.f,250.00002f,251.f,300.f,350.f,375.f,
+                                400.f,450.f,499.99997f,500.f,500.00003f,10000.f}) {
+                const double factor=!eligible || width<=250 ? 1. : width>=500 ? .65 : 1.-.35*(width-250.)/250.;
+                Put<float>(fixture.path,0x54,width);
+                for (U mode : {0u,1u,2u,3u}) {
+                    const float raw=mode==0 ? 2.f : mode==2 ? 8.f : 4.f;
+                    const float expected=static_cast<float>(raw*(primary ? 1.125 : 1.)*factor);
+                    // Predict before the new width and ring order scale have been published.
+                    Put<float>(m.layout,0x24,0.f); Put<float>(m.unit,0xAF0,.25f);
+                    const float predicted=qs::InitialSpeed(f,mode,Addr(ring),Addr(fixture.path+0x54));
+                    Put<float>(m.layout,0x24,width); Put<float>(m.unit,0xAF0,.75f);
+                    const float actual=byMode(f,mode,0);
+                    // The native divisor and floor are floats; the ideal linear curve can differ by one ULP.
+                    Check((actual==expected || (factor<1. && std::nextafter(expected,actual)==actual)) &&
+                          predicted==actual && qs::InitialSpeed(f,mode,0,0)==actual,
+                          "mode getter and ring/no-ring predictions match class, role, width and scale");
+                    Check(byMode(f,mode,1)==raw,"raw mode bypasses both scales and width");
+                    if (mode<2) {
+                        const float run=byRun(f,mode,0);
+                        Check(run==actual && byRun(f,mode,1)==raw,"walk/run getter and raw bypass");
+                        if (primary && mode && width==375.f) SpeedAbi(f,owner,actual);
+                    }
+                }
+            }
+        }
+    };
+    // 767C80 dispatches every defined units.class through 0x16 (skirmishers).
+    for (U id=0;id<=0x16;++id) exercise(2,id,id==0x0F || id==0x11 || id==0x12);
+    for (U id : {0x17u,0x10Fu,0x10011u,0x80000012u,0xFFFFFFFFu}) exercise(2,id,false);
+    Put<U>(m.unit,0x1EC,Addr(army));
+    for (U id : {0x0Fu,0x11u,0x12u}) {
+        for (U category : {0u,1u,3u,4u,0x102u}) exercise(category,id,false);
+        Put<U>(army,0x214,owner); Put<U>(army,0x1B0,0x100);
+        exercise(2,id,true); // only the low byte is the general flag
+        Put<uint8_t>(army,0x1B0,2);
+        exercise(2,id,false);
+        Put<U>(army,0x214,Addr(m.men[0]));
+        exercise(2,id,true);
+    }
+    // Non-dyadic input products expose an intermediate float store before the taper.
+    Put<float>(speed,0x1C,3.7f); Put<float>(m.formation,0x2780,.91f);
+    Put<float>(ring,0x5C,.73f); Put<float>(m.unit,0xAF0,.73f);
+    for (float w : {250.00002f,297.1f,395.3f,499.99997f,500.00003f}) {
+        Put<float>(m.layout,0x24,w);
+        const float expected=byMode(f,0,0);
+        Check(qs::InitialSpeed(f,0,Addr(ring),Addr(&w))==expected,"ring preserves x87 products until final store");
+    }
+    Put<float>(speed,0x1C,2.f); Put<float>(m.formation,0x2780,1.5f); Put<float>(ring,0x5C,.75f);
+    Put<U>(m.unit,0x2C,0);
+    exercise(2,0x12,false);
+    qs::Stop();
+    std::puts("width penalty: native getters, ABI and initial speed predictions passed");
 }
 void InitialOrders(ntw_pool& pool,U workers,U n,bool stale) {
     Fixture f;
@@ -2358,14 +2459,17 @@ void Stage(U workers, bool search=false,bool migrate=false,bool limits=false,boo
 int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::vector<uint8_t> file, table;
+    const bool width=argc==4 && !strcmp(argv[3],"--width-penalty");
     const bool search=argc==4 && !strcmp(argv[3],"--search");
     const bool bounded=argc==4 && !strcmp(argv[3],"--bounded");
     const bool limits=argc==4 && !strcmp(argv[3],"--move-limits");
     const bool approaches=argc==4 && !strcmp(argv[3],"--migrate-approaches");
     const bool migrate=limits || approaches || (argc==4 && !strcmp(argv[3],"--tick-digest-migrate"));
-    Check((argc==3 || search || migrate || bounded) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
+    Check((argc==3 || width || search || migrate || bounded) && ReadAll(argv[1], file) && ReadAll(argv[2], table) &&
           Sha256(file.data(), file.size()) == kImageSha && Sha256(table.data(), table.size()) == kTableSha &&
           MapImage(file, table), "pinned image and angle table");
+    if (width || argc==3) WidthSpeeds();
+    if (width) return 0;
     PatchJump(0xFF7F20, reinterpret_cast<const void*>(&TrackAlloc));
     PatchJump(0xFF7EF0, reinterpret_cast<const void*>(&TrackFree));
     SetUnitPredicate(0);

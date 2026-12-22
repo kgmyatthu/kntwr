@@ -162,20 +162,29 @@ inline bool Terrain(Job& j,U height) {
     j.input.terrain = &h;
     return true;
 }
+// Same units.class gate as the staged .sq4 governor, independent of skirmish mode.
+inline bool WidthPenalty(U owner) {
+    const U info=D(owner+0x2C);
+    if (!info || D(info+0x1C)!=2) return false;
+    const U subtype=D(info+0x20);
+    if (subtype!=0x0F && subtype!=0x11 && subtype!=0x12) return false; // grenadiers, light, line
+    const U army=D(owner+0x1EC);
+    return !army || D(army+0x214)!=owner || !*reinterpret_cast<const uint8_t*>(army+0x1B0); // 55AC40
+}
 // 550A10 installs the ring order's multiplier *before* 584E2D reads
 // 565030. Use the unscaled getter and preserve the x87 product until
-// the final store. The patched type-2 width governor uses the new width.
+// the final store. The governor uses the new width.
 inline float InitialSpeed(U f,U type,U ring,U width) {
     const auto get=reinterpret_cast<float (__thiscall*)(U,U,U)>(delta+0x565030);
     if (!ring) return get(f,type,0);
-    const U owner=D(f+0x510),info=D(owner+0x2C);
+    const U owner=D(f+0x510);
     const float raw=get(f,type,1),scale=kntwr_army_samples::F(ring+0x5C);
     const float multiplier=kntwr_army_samples::F(f+0x2780);
-    const float w=info && D(info+0x1C)==2 ? kntwr_army_samples::F(width) : 0.f;
-    const float start=20.f, span=400.f, floorFactor=.65f;
+    const float w=WidthPenalty(owner) ? kntwr_army_samples::F(width) : 0.f;
+    const float start=250.f, end=500.f, span=(end-start)/.35f, floorFactor=.65f;
     float result;
     const bool primary=D(owner+0xADC)==f;
-    const bool taper=w>20 && w<160, floor=w>=160;
+    const bool taper=w>start && w<end, floor=w>=end;
     __asm {
         fld raw
         cmp primary,0

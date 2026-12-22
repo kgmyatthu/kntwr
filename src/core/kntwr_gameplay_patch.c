@@ -512,6 +512,59 @@ static int gp_expand_impostor_tasks(const uint8_t *stock, uint8_t *sections, gp_
     return 0;
 }
 
+/* Both speed getters call .sq4+6F5 with the scaled speed in ST0. Keep its null/category
+   checks, x87 instructions and saved registers. Divert the layout load into RX padding
+   and retune the curve operands in place. See also InitialSpeed's ring prediction. */
+static int gp_restrict_width_penalty(uint8_t *sections, const gp_hdr *sh, const gp_hdr *ph,
+                                     const gp_fix *fix, kntwr_gp_report *rep)
+{
+    enum { sq4 = 0x14EB000, site = 0x70F, pad = 0x7C8, end = 0x800 };
+    static const uint8_t original[] = {
+        0x50,0x51,0x52, 0x8B,0x86,0x10,0x05,0,0, 0x85,0xC0,0x74,0x61,
+        0x8B,0x50,0x2C, 0x85,0xD2,0x74,0x5A, 0x83,0x7A,0x1C,0x02,0x75,0x54,
+        0x8B,0x90,0x84,0x03,0,0, 0x85,0xD2,0x74,0x4A
+    };
+    static const uint8_t jump[] = {0xE9,0xB4,0,0,0,0x90}; /* +70F -> +7C8 */
+    static const uint8_t empty[end - pad] = {0};
+    static const uint8_t gate[end - pad] = {
+        0x8B,0x4A,0x20,                  /* mov ecx,[edx+20h]   units.class (dword) */
+        0x83,0xF9,0x0F, 0x74,0x0A,      /* grenadiers -> role */
+        0x83,0xE9,0x11, 0x83,0xF9,1,    /* light or line: unsigned(class - 11h) <= 1 */
+        0x76,0x02,                       /* jbe role */
+        0xEB,0x89,                       /* exempt: jmp +763 (pop edx/ecx/eax; ret) */
+        0x8B,0x88,0xEC,0x01,0,0,         /* role: mov ecx,[eax+1ECh]   army */
+        0x85,0xC9, 0x74,0x11,            /* no army -> layout */
+        0x39,0x81,0x14,0x02,0,0,         /* cmp [ecx+214h],eax */
+        0x75,0x09,                       /* jne layout */
+        0x80,0xB9,0xB0,0x01,0,0,0,       /* cmp byte [ecx+1B0h],0 */
+        0x75,0xE3,                       /* attached general -> exempt (55AC40) */
+        0x8B,0x90,0x84,0x03,0,0,         /* layout: displaced mov edx,[eax+384h] */
+        0xE9,0x15,0xFF,0xFF,0xFF         /* jmp +715; +719 overwrites ECX before use */
+    };
+    const gp_sec *s;
+    const size_t k = gp_lower_bound(fix, sq4 + 0x6F5 - 3);
+    if (sh->soi != sq4 || ph->nsec <= sh->nsec || !sections)
+        return gp_error(rep, KNTWR_GP_E_LAYOUT, "missing Napoleon width governor section");
+    s = &ph->sec[sh->nsec];
+    if (s->va != sq4 || s->vsize != pad || s->rawsize != end || s->rawptr != 0x1111000 ||
+        s->chars != 0x60000020 || (k < fix->n && fix->v[k] < sq4 + end) ||
+        memcmp(sections + 0x6F5, original, sizeof original) ||
+        rd32u(sections + 0x72A) != 0x41A00000 || rd32u(sections + 0x732) != 0x43200000 || /* 20, 160 */
+        rd32u(sections + 0x739) != 0x41A00000 || rd32u(sections + 0x746) != 0x43C80000 || /* 20, 400 */
+        rd32u(sections + 0x759) != 0x3F266666 || /* .65f floor */
+        memcmp(sections + 0x763, "\x5A\x59\x58\xC3", 4) ||
+        memcmp(sections + pad - 5, "\xE9\xA7\xFF\xFF\xFF", 5) ||
+        memcmp(sections + pad, empty, sizeof empty))
+        return gp_error(rep, KNTWR_GP_E_LAYOUT, "unexpected Napoleon width governor or padding");
+    memcpy(sections + site, jump, sizeof jump);
+    memcpy(sections + pad, gate, sizeof gate);
+    wr32u(sections + 0x72A, 0x437A0000); /* compare width <= 250 */
+    wr32u(sections + 0x732, 0x43FA0000); /* compare width >= 500 */
+    wr32u(sections + 0x739, 0x437A0000); /* subtract 250 */
+    wr32u(sections + 0x746, 0x44329249); /* divide by (500 - 250) / .35 */
+    return 0;
+}
+
 static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t preferred, const uint8_t *blob, uint32_t blob_size,
                          const kntwr_gp_filter *filter, kntwr_gp_report *rep)
 {
@@ -519,7 +572,7 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
     gp_hdr sh, ph;
     uint8_t hdr_live[GP_HDR_READ], hdr_new[GP_HDR_READ];
     uint8_t *rbuf = NULL, *pbuf = NULL, *secbuf = NULL, *imgbuf = NULL;
-    int rollback_armed = 0;
+    int rollback_armed = 0, napoleon;
     gp_fix stock_fix = {0}, patched_fix = {0};
     gp_write *plan = NULL;
     uint32_t plan_n = 0, i, delta = base - preferred, app_total = 0, app_runs = 0;
@@ -553,7 +606,8 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
     /* The pinned runs ride with the Napoleon patch (runs_total keeps counting the blob's runs; the overlay is reported
        through runs_applied/bytes_applied and GP_RUN_PINNED in fail_run).  Inserted in file-offset
        order so the run list stays ordered (the oracle's whole-image comparison proves they do not collide with blob runs). */
-    if (memcmp(b.stock_sha, gp_hs_stock_sha, 32) == 0) {
+    napoleon = memcmp(b.stock_sha, gp_hs_stock_sha, 32) == 0;
+    if (napoleon) {
         gp_run *grown = (gp_run *)realloc(b.runs, (size_t)(b.run_count + GP_HS_RUNS) * sizeof(gp_run));
         if (!grown) { rc = gp_error(rep, KNTWR_GP_E_NOMEM, "out of memory (pinned runs)"); goto done; }
         b.runs = grown;
@@ -786,6 +840,8 @@ static int gp_apply_impl(const kntwr_gp_memory *mem, uint32_t base, uint32_t pre
             rep->section_fixups++;
         }
     }
+
+    if (napoleon && (rc = gp_restrict_width_penalty(secbuf, &sh, &ph, &patched_fix, rep)) != 0) goto done;
 
     /* Proof points for live read-back: the first run that becomes a jump into an appended section, and the first section bytes. */
     for (i = 0; i < b.run_count; ++i) {

@@ -277,6 +277,21 @@ static const struct { uint32_t rva; uint32_t len; const uint8_t* bytes; } kHsOve
 static const uint32_t kHsOverlayCount = static_cast<uint32_t>(sizeof(kHsOverlay) / sizeof(kHsOverlay[0]));
 static void PokeHsOverlay(Bytes* image) {
     for (const auto& o : kHsOverlay) std::memcpy(image->data() + o.rva, o.bytes, o.len);
+    // These edits are in the appended section, not additional stock runs.
+    static const uint8_t gate[] = {
+        0x8B,0x4A,0x20,0x83,0xF9,0x0F,0x74,0x0A,0x83,0xE9,0x11,0x83,0xF9,1,0x76,2,
+        0xEB,0x89,0x8B,0x88,0xEC,1,0,0,0x85,0xC9,0x74,0x11,0x39,0x81,0x14,2,
+        0,0,0x75,9,0x80,0xB9,0xB0,1,0,0,0,0x75,0xE3,0x8B,0x90,0x84,
+        3,0,0,0xE9,0x15,0xFF,0xFF,0xFF
+    };
+    static_assert(sizeof gate == 0x38);
+    std::memcpy(image->data() + 0x14EB70F, "\xE9\xB4\0\0\0\x90", 6);
+    std::memcpy(image->data() + 0x14EB7C8, gate, sizeof gate);
+    constexpr float start=250.f, end=500.f, divisor=(end-start)/.35f;
+    std::memcpy(image->data() + 0x14EB72A, &start, sizeof start);
+    std::memcpy(image->data() + 0x14EB732, &end, sizeof end);
+    std::memcpy(image->data() + 0x14EB739, &start, sizeof start);
+    std::memcpy(image->data() + 0x14EB746, &divisor, sizeof divisor);
 }
 static void RequireHsOverlayLive(const uint8_t* live, const char* where) {
     for (const auto& o : kHsOverlay)
@@ -469,6 +484,8 @@ static void RunNegatives(const Case& c, uint32_t base) {
                 "wrong stock hash cannot authorize the native root detour");
         const uint8_t empty[sizeof kRootJoin] = {};
         Require(std::memcmp(m.base + 0xF068FC, empty, sizeof empty) == 0, "wrong stock hash leaves root-join padding untouched");
+        Require(std::memcmp(m.base + 0x14EB70F, c.patched.data() + 0x111170F, 0x800 - 0x70F) == 0,
+                "wrong stock hash leaves the width governor and padding untouched");
         Unmap(&m);
     }
 }
@@ -771,6 +788,27 @@ static int FmRemalloc(void* c, uint32_t va, uint32_t o, uint32_t n, const uint8_
     return f->inner.remalloc(f->inner.ctx, va, o, n, hdr, hl, d);
 }
 static int FmProtect(void* c, uint32_t va, uint32_t s, uint32_t p) { auto f = static_cast<FaultMem*>(c); return f->inner.protect(f->inner.ctx, va, s, p); }
+
+static void RunWidthPreflight(const Case& c, uint32_t base) {
+    Mapping m;
+    Require(MapStock(c.stock, c.sp, c.pp, base, &m), "map stock for width preflight");
+    FaultMem fm;
+    FmInit(&fm, 0, 0);
+    kntwr_gp_memory mem = {&fm, FmRead, FmWrite, FmRemalloc, FmProtect};
+    Bytes altered(c.blob, c.blob + c.blobSize);
+    // NTWPATCH ends with the appended file bytes, then a 32-byte digest.
+    auto* sq4 = altered.data() + altered.size() - 32 - (c.patched.size() - c.pp.sec[c.sp.nsec].PointerToRawData);
+    for (unsigned offset : {0x6F6u, 0x709u, 0x70Fu, 0x714u, 0x72Au, 0x732u, 0x739u, 0x746u, 0x759u,
+                            0x763u, 0x7C3u, 0x7C8u, 0x7FFu}) {
+        sq4[offset] ^= 1;
+        kntwr_gp_report rep{};
+        const int rc = kntwr_gp_apply(&mem, base, c.sp.base, altered.data(), c.blobSize, &rep);
+        RequireF(rc == KNTWR_GP_E_LAYOUT && !rep.phase && !fm.writes && !rep.rollback,
+                 "changed width governor at .sq4+%#x refused before remap", offset);
+        sq4[offset] ^= 1;
+    }
+    Unmap(&m);
+}
 
 // Malformed/truncated blobs are refused by the parser before any out-of-bounds decode (run-header guard included).
 static void RunBlobNegatives(const Case& c) {
@@ -1554,6 +1592,7 @@ int main(int argc, char** argv) {
     std::printf("napoleon: %u private bases verified byte-identical%s\n", used, delta0 ? " (incl. delta 0)" : " (delta 0 base not free here)");
     Require(windowSeen, "at least one patch run overlaps a relocation fixup (the relocation arithmetic was exercised)");
     RunNegatives(nap, firstNonZero);
+    RunWidthPreflight(nap, firstNonZero);
     RunDoubleApply(nap, firstNonZero);
     RunFilter(nap, firstNonZero);
     RunImpostorTasks(nap, firstNonZero);

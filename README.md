@@ -24,6 +24,14 @@ worker threads. Nothing on disk is modified: your game files stay stock.
 (ordinary infantry spacing), cavalry orbit, and drag-out formations rounded down to multiples of 60 files
 above 60. Wounded animations for shot casualties are disabled.
 
+The formation-width speed penalty applies only to the game's line infantry, grenadier and light infantry
+classes. All other classes are exempt, including skirmishers, cavalry, militia and elite infantry.
+Generals are exempt even when attached to an otherwise eligible unit. Classification follows the unit's
+database class, not its name: elite-class Grenadier Guards are exempt. Eligible units have no width
+penalty through 250 game units, then a linear reduction to 65% speed at width 500, with no further
+reduction for wider formations. The active order's width determines the penalty, including during
+reforming; other movement modifiers remain unchanged.
+
 The native army-loss morale penalty applies to players and AI when their alliance has at most 20% of its
 starting weighted strength left and the opposing alliances together have at least three times its current
 weighted strength. Only this check excludes broken and routing units from both sides’ current strength.
