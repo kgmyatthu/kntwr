@@ -406,23 +406,56 @@ void Drain(IDirect3DDevice9* device) {
     m::CaptureForTest();
     Check(events==after,"no events after Stop");
 }
+void Refused(bool started) {
+    Check(!started && m::ClosedForTest() && !m::Begin(1,2,3) && m::Stop() && !events,
+          "unsupported D3D9 refused without admission or observations");
+}
 } // namespace
 
-int main() {
-    auto* api = Direct3DCreate9(D3D_SDK_VERSION);
-    Check(api!=nullptr,"real x86 Direct3D9");
+int main(int argc, char** argv) {
+    const bool admission = argc==3 && !std::strcmp(argv[1],"--admission");
+    const bool supported = argc==1 || (admission && !std::strcmp(argv[2],"supported"));
+    Check(supported || (admission && !std::strcmp(argv[2],"unsupported")),
+          "usage: native_memory_trace_oracle [--admission supported|unsupported]");
     d3d = reinterpret_cast<U>(GetModuleHandleW(L"d3d9.dll"));
     Check(d3d!=0,"D3D9 loaded");
-    for (U i=0;i<6;++i) {
-        std::memcpy(original[i].bytes,Address(calls[i]),5);
-        original[i].protection = Protection(calls[i]);
-    }
     m::ObserveForTest(Observe);
     SetEnvironmentVariableW(L"KNTWR_HEAP_CALLERS",L"1");
     SetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE",L"10");
     Check(!m::Requested() && m::Start(0) && !m::Begin(1,2,3) && !events,"exact opt-in");
     SetEnvironmentVariableW(L"KNTWR_MEMORY_TRACE",L"1");
     SetEnvironmentVariableW(L"KNTWR_HEAP_CALLERS",L"10");
+    Check(m::Requested(),"memory trace requested");
+    if (!supported) {
+        Refused(m::Start(0));
+        return 0;
+    }
+    if (admission) {
+        // Change only the private mapped PE header, not the DLL on disk.
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(d3d);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(d3d+dos->e_lfanew);
+        auto& stamp = nt->FileHeader.TimeDateStamp;
+        DWORD old, unused;
+        Check(VirtualProtect(&stamp,sizeof(stamp),PAGE_READWRITE,&old)!=0,"open timestamp fixture");
+        stamp ^= 1;
+        const bool started = m::Start(0);
+        stamp ^= 1;
+        Check(VirtualProtect(&stamp,sizeof(stamp),old,&unused)!=0,"restore timestamp page");
+        Refused(started);
+    }
+    // Authenticate the loaded module even for a direct invocation or stale CMake build.
+    Check(m::Start(0) && coverage.stage==m::Ready && coverage.sites==0x3f && !m::ClosedForTest(),
+          "pinned D3D9 admitted");
+    Check(m::Stop() && coverage.stage==m::Final && m::ClosedForTest(),"admission stopped");
+    if (admission) return 0;
+
+    events = 0;
+    auto* api = Direct3DCreate9(D3D_SDK_VERSION);
+    Check(api!=nullptr,"real x86 Direct3D9");
+    for (U i=0;i<6;++i) {
+        std::memcpy(original[i].bytes,Address(calls[i]),5);
+        original[i].protection = Protection(calls[i]);
+    }
     for (U rva : {0xf3f60u,0x5adf0u}) {
         Toggle(rva);
         Check(!m::Start(0) && m::Stop() && !events,"foreign CALL or allocator pin refused");

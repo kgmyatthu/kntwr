@@ -609,9 +609,27 @@ kntwr_harness(native_memory_trace_oracle STD 20 FP strict
   SOURCES native_memory_trace_oracle.cpp "${KNTWR_SRC}/render/native_memory_trace.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include"
   DEFINES KNTWR_MEMORY_TRACE_ORACLE LIBS bcrypt advapi32 d3d9 user32)
-add_test(NAME kntwr_memory_trace_oracle COMMAND native_memory_trace_oracle)
-set_tests_properties(kntwr_memory_trace_oracle PROPERTIES LABELS "render;diagnostic;d3d9" TIMEOUT 30)
-kntwr_note_registered(kntwr_memory_trace_oracle)
+# Match Authenticate() in src/render/native_memory_trace.cpp before scheduling fixed-RVA fixtures.
+set(_d3d9 "$ENV{SystemRoot}/SysWOW64/d3d9.dll")
+if(NOT IS_DIRECTORY "$ENV{SystemRoot}/SysWOW64")
+  set(_d3d9 "$ENV{SystemRoot}/System32/d3d9.dll")
+endif()
+set(_d3d9_hash "")
+if(EXISTS "${_d3d9}")
+  file(SHA256 "${_d3d9}" _d3d9_hash)
+endif()
+if(_d3d9_hash STREQUAL "da332f721a59dc73f8fdb32acd6755dd0ddae726f78342d8d73c32b14abb21e5")
+  set(_admission supported)
+  add_test(NAME kntwr_memory_trace_oracle COMMAND native_memory_trace_oracle)
+  set_tests_properties(kntwr_memory_trace_oracle PROPERTIES LABELS "render;diagnostic;d3d9" TIMEOUT 30)
+  kntwr_note_registered(kntwr_memory_trace_oracle)
+else()
+  set(_admission unsupported)
+  kntwr_note_skipped(kntwr_memory_trace_oracle "requires pinned x86 d3d9.dll")
+endif()
+add_test(NAME kntwr_memory_trace_admission COMMAND native_memory_trace_oracle --admission ${_admission})
+set_tests_properties(kntwr_memory_trace_admission PROPERTIES LABELS "render;diagnostic;d3d9" TIMEOUT 10)
+kntwr_note_registered(kntwr_memory_trace_admission)
 kntwr_harness(native_vegetation_trace_oracle STD 20 FP strict
   SOURCES native_vegetation_trace_oracle.cpp "${KNTWR_SRC}/render/native_vegetation_trace.cpp"
   INCLUDES "${KNTWR_SRC}" "${CMAKE_SOURCE_DIR}/include")

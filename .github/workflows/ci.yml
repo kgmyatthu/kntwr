@@ -3,7 +3,6 @@ name: CI
 # Quoted so YAML 1.1 parsers (PyYAML) do not turn this key into boolean true.
 "on":
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
