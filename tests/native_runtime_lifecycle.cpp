@@ -249,7 +249,7 @@ static_assert(offsetof(kntwr_status,memory_words)+KNTWR_MEMORY_WORDS*sizeof(uint
               offsetof(kntwr_status,actor_frame_words)+KNTWR_ACTOR_FRAME_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,effect_compact_words) &&
               offsetof(kntwr_status,effect_compact_words)+KNTWR_EFFECT_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,far_cull_words) &&
               offsetof(kntwr_status,far_cull_words)+KNTWR_FAR_CULL_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
-              KNTWR_FAR_CULL_WORDS==12 && KNTWR_FAR_CULL==0x10000000u &&
+              KNTWR_FAR_CULL_WORDS==4 && KNTWR_FAR_CULL==0x10000000u &&
               (KNTWR_VALID_MASK&KNTWR_FAR_CULL) && !(KNTWR_ALL&KNTWR_FAR_CULL) &&
               KNTWR_EFFECT_COMPACT_WORDS==16 && KNTWR_EFFECT_COMPACT==0x08000000u &&
               (KNTWR_VALID_MASK&KNTWR_EFFECT_COMPACT) && !(KNTWR_ALL&KNTWR_EFFECT_COMPACT) &&
@@ -3004,12 +3004,12 @@ static int EffectStopFixture(kntwr_start_fn start,kntwr_stop_fn stop,volatile kn
 static int FrameCandidatesFixture(U conflict,kntwr_start_fn start,kntwr_stop_fn stop,
                                   volatile kntwr_status* state,kntwr_config config) {
     constexpr U effects=KNTWR_EFFECT_ERASE|KNTWR_EFFECT_COMPACT, all=KNTWR_ACTOR_FRAME|effects|KNTWR_FAR_CULL;
-    struct Site { U bit,va,len; uint8_t stock[10]; };
+    struct Site { U bit,va,len; uint8_t stock[8]; };
     Site sites[]={{KNTWR_EFFECT_ERASE,0x124B241,6,{}},{KNTWR_EFFECT_ERASE,0x11F4420,5,{}},
                   {effects,0x124B200,8,{}},{KNTWR_EFFECT_COMPACT,0x11B1F50,5,{}},
                   {KNTWR_ACTOR_FRAME,0x78BF70,8,{}},{KNTWR_ACTOR_FRAME,0x1340F60,4,{}},
-                  {KNTWR_ACTOR_FRAME,0x1340F88,4,{}},{KNTWR_FAR_CULL,0x789C25,10,{}},
-                  {KNTWR_FAR_CULL,0x78B900,8,{}},{KNTWR_FAR_CULL,0x73A970,5,{}}};
+                  {KNTWR_ACTOR_FRAME,0x1340F88,4,{}},{KNTWR_FAR_CULL,0x772600,8,{}},
+                  {KNTWR_FAR_CULL,0x7727D8,6,{}}};
     for(auto& site:sites) memcpy(site.stock,At(site.va),site.len);
     auto checkSites=[&](U mask) {
         for(const auto& site:sites)
@@ -3027,17 +3027,13 @@ static int FrameCandidatesFixture(U conflict,kntwr_start_fn start,kntwr_stop_fn 
     checkSites(0);
     if(conflict) {
         auto& site=sites[conflict-1];
-        if(site.bit==KNTWR_FAR_CULL) {
-            // Build the resident clone from intact bytes before contesting the stock gate.
-            config.enabled_mask=KNTWR_BATCH64;
-            Check(start(&config)==0 && WaitActive(state) && stop(nullptr)==0,"prime stock batch clone");
-        }
         site.stock[0]^=1;
         config.enabled_mask=all;
         const bool actor=site.bit==KNTWR_ACTOR_FRAME;
         Check(CavalryPatchBytes(site.va,site.stock,1) && start(&config)==0 && CavalryWaitFailed(state,s) &&
               s.error==kSlotConflict && !s.active_mask && s.error_detail &&
-              (site.bit==KNTWR_FAR_CULL ? s.far_cull_words[11]==site.va && s.error_detail==site.va :
+              (site.bit==KNTWR_FAR_CULL ? s.far_cull_words[0]==2 && s.far_cull_words[2]==1 &&
+                                         s.far_cull_words[3]==site.va && s.error_detail==site.va :
                actor ? s.actor_frame_words[7]==s.error_detail && s.error_detail==(site.va==0x78BF70 ? 0x78BF43 : site.va)
                      : s.effect_erase_words[7]==s.error_detail && s.effect_compact_words[14]==s.error_detail) &&
               !s.actor_frame_words[1] && !s.effect_erase_words[1] && !s.effect_compact_words[1] && !s.far_cull_words[1],
@@ -3055,8 +3051,8 @@ static int FrameCandidatesFixture(U conflict,kntwr_start_fn start,kntwr_stop_fn 
         const U compact=!!(mask&KNTWR_EFFECT_COMPACT);
         const U compactRow[KNTWR_EFFECT_COMPACT_WORDS]={compact,live ? compact : 0};
         const U cull=!!(mask&KNTWR_FAR_CULL);
-        const U cullRow[KNTWR_FAR_CULL_WORDS]={cull,live ? cull : 0};
-        Check(!memcmp(s.far_cull_words,cullRow,sizeof cullRow),"far cull owns only this start's gates and counters");
+        const U cullRow[KNTWR_FAR_CULL_WORDS]={2*cull,live ? cull : 0};
+        Check(!memcmp(s.far_cull_words,cullRow,sizeof cullRow),"far cull ownership and failures follow this start only");
         Check(!memcmp(s.actor_frame_words,actorRow,sizeof actorRow) &&
               !memcmp(s.effect_erase_words,effectRow,sizeof effectRow) &&
               !memcmp(s.effect_compact_words,compactRow,sizeof compactRow),"idle frame counters and ownership follow this start only");
@@ -7271,14 +7267,13 @@ int main(int argc,char** argv) {
         U conflict=0;
         if(!strcmp(argv[3],"--frame-candidates")) {
             Check(RunChild(argv[1],argv[2],"--effect-stop"),"effect stop drains or times out with ownership intact");
-            for(U i=1;i<=10;++i) {
+            for(U i=1;i<=9;++i) {
                 char mode[32];
                 sprintf_s(mode,"--frame-refuse-%u",i);
                 Check(RunChild(argv[1],argv[2],mode),mode);
             }
         } else {
-            if(!strcmp(argv[3]+15,"10")) conflict=10;
-            else if(argv[3][15]>='1' && argv[3][15]<='9' && !argv[3][16]) conflict=argv[3][15]-'0';
+            if(argv[3][15]>='1' && argv[3][15]<='9' && !argv[3][16]) conflict=argv[3][15]-'0';
             else return 2;
         }
         BindOwnedImage(import);

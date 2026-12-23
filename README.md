@@ -159,10 +159,11 @@ frame target is still not reached.
 
 ### Distant actors
 
-Individual actors beyond 1400 world units from the camera are hidden. They become eligible to draw again below
-1330 units, subject to the game's visibility rules. The gap prevents repeated switching near the cutoff.
-This affects drawing, not movement or combat. The receipt's `far_cull.checks` and `far_cull.culled`
-count evaluations, not distinct actors.
+Native actor visibility hides individual actors beyond 1400 world units from the camera. Actors at or inside
+1400 units are eligible to draw, subject to the game's visibility rules. There is no separate return threshold
+or fade, so crossing the cutoff can visibly pop actors in or out and hovering near it can repeatedly switch them.
+This affects drawing, not movement or combat. The receipt's `far_cull` block reports installation and failures,
+not per-actor evaluation counts.
 
 ### Frame checkpoint: visual worker rejoin
 

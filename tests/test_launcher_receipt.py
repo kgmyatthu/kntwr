@@ -63,12 +63,10 @@ def main():
         assert solo['effect_erase'] == dict(requested=True, have_status=False, installed=None)
         assert solo['effect_compact'] == dict(requested=False, have_status=False, installed=None)
         assert solo['far_cull'] == dict(requested=False, have_status=False, installed=None)
-        cull_counts = dict(requested=True, have_status=True, version=1, checks=(3 << 32) + 15,
-                           culled=(2 << 32) + 0x80000001, restored=9, stock_hidden=6,
-                           state_resets=7, refusals=8, failures=4, last_refusal=13)
         assert 'far-cull' not in probe['requested'] and not probe['requested_mask'] & 0x10000000
         assert 'far_cull_words' not in probe['last_status']
-        assert probe['far_cull'] == dict(dict.fromkeys(cull_counts, 0), requested=False, have_status=True, installed=False)
+        assert probe['far_cull'] == dict(requested=False, have_status=True, version=0, installed=False,
+                                          failures=0, last_refusal=0)
         compact = json.loads(Path(str(paths[0]) + '.compact').read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_fields)
         assert compact['requested'] == ['effect-compact'] and compact['requested_mask'] == 0x08000000
         assert compact['effect_compact'] == dict(requested=True, have_status=False, installed=None)
@@ -184,9 +182,9 @@ def main():
             assert 'effect-compact' in receipt['requested'] and receipt['requested_mask'] & 0x08000000
             assert receipt['effect_compact'] == dict(compact_counts, installed=not flags)
             assert 'far-cull' in receipt['requested'] and receipt['requested_mask'] & 0x10000000
-            assert receipt['far_cull'] == dict(cull_counts, installed=not flags)
-            assert receipt['last_status']['far_cull_words'] == [
-                1, 1 - flags, 15, 3, 0x80000001, 2, 9, 6, 7, 8, 4, 13]
+            assert receipt['far_cull'] == dict(requested=True, have_status=True, version=2, installed=not flags,
+                                                failures=4, last_refusal=13)
+            assert receipt['last_status']['far_cull_words'] == [2, 1 - flags, 4, 13]
             assert receipt['last_status']['effect_compact_words'] == [
                 1, 1 - flags, 77, 31, 106, 0x80000001, 4, 9, 2, 5, 46, 7, 3, 2, 13, 0]
             phases = receipt['collide']['phases']

@@ -435,7 +435,7 @@ int wmain(int argc, wchar_t **argv)
         memcpy(g_run.last.effect_erase_words, erase_words, sizeof erase_words);
         const uint32_t compact_words[] = {1, i == 1, 77, 31, 106, 0x80000001u, 4, 9, 2, 5, 46, 7, 3, 2, ERROR_INVALID_DATA, 0};
         memcpy(g_run.last.effect_compact_words, compact_words, sizeof compact_words);
-        const uint32_t cull_words[] = {1, i == 1, 15, 3, 0x80000001u, 2, 9, 6, 7, 8, 4, ERROR_INVALID_DATA};
+        const uint32_t cull_words[] = {2, i == 1, 4, ERROR_INVALID_DATA};
         memcpy(g_run.last.far_cull_words, cull_words, sizeof cull_words);
 
         const uint32_t cloth_words[] = {1, i == 1, 9, 40, 30, 10, 2, 3, 4, 17, 2, 0};

@@ -7,7 +7,7 @@
 namespace kntwr_capacity {
 using U = uint32_t;
 enum Index : U { Movement, Grid, Collision, Contacts, Queue, Samples, Settled, Neighbors,
-                 FarCull, Planner, Scene, Pose0, Pose1, Scratch, Matrix, Count = Matrix + 32 };
+                 Planner, Scene, Pose0, Pose1, Scratch, Matrix, Count = Matrix + 32 };
 struct Row {
     volatile long sequence;
     U samples, base, bytes, peakBytes, changes, generation;
@@ -20,7 +20,7 @@ struct Probe {
     volatile long drops;
     Row data[Count];
 };
-static_assert(sizeof(Row) == 144 && sizeof(Probe) == 6656);
+static_assert(sizeof(Row) == 144 && sizeof(Probe) == 6512);
 inline Probe* active;
 
 // Owner after join, existing serialized mutation, or a distinct workspace per

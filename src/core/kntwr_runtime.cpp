@@ -87,7 +87,7 @@ using Tick = U (__fastcall *)(void*, void*, U, U); // original 57DF40: ECX=model
 extern "C" {
 __declspec(dllexport) volatile kntwr_status kntwr_state = {0, KNTWR_ABI, sizeof(kntwr_status)};
 __declspec(dllexport) kntwr_capacity::Probe kntwr_capacity_probe = {
-    0x3150434Bu, 1, sizeof(kntwr_capacity::Probe), sizeof(kntwr_capacity::Row), kntwr_capacity::Count
+    0x3150434Bu, 2, sizeof(kntwr_capacity::Probe), sizeof(kntwr_capacity::Row), kntwr_capacity::Count
 };
 __declspec(dllexport) kntwr_trace_storage kntwr_trace = {{KNTWR_TRACE_ABI, sizeof(kntwr_trace_ring), KNTWR_TRACE_ENTRIES}};
 U __stdcall kntwr_start(void*);
@@ -5989,6 +5989,7 @@ void PublishActorFrame() {
     StateBegin(); kntwr_actor_frame::Snapshot(kntwr_state.actor_frame_words); StateEnd();
 }
 void PublishFarCull() {
+    static_assert(kntwr_far_cull::Words==KNTWR_FAR_CULL_WORDS);
     StateBegin(); kntwr_far_cull::Snapshot(kntwr_state.far_cull_words); StateEnd();
 }
 U DrainRenderGate(U (*removeGate)(),void (*publish)()) {
@@ -6152,8 +6153,7 @@ DWORD WINAPI Monitor(void*) {
     }
     const bool farAttempted=!failure && (config.enabled_mask&KNTWR_FAR_CULL);
     if (farAttempted) {
-        const U entry=(config.enabled_mask&KNTWR_BATCH64) ? clones.entries[KNTWR_CLONE_BATCH_CALLEE] : 0;
-        const U refused=kntwr_far_cull::Install(imageBase,imageSize,entry);
+        const U refused=kntwr_far_cull::Install(imageBase,imageSize);
         if (refused) RecordError(SlotConflict,refused);
         PublishFarCull();
     }
@@ -6186,7 +6186,6 @@ DWORD WINAPI Monitor(void*) {
         if (clothAttempted) PublishClothStream();
         if (effectsAttempted) PublishEffects();
         if (actorAttempted) PublishActorFrame();
-        if (farAttempted) PublishFarCull();
         if (Load(&enabled)) {
             // Both synchronous calls and TASK enter the same route; +2829C
             // selects native scheduling, not world identity. No assumption
@@ -6218,7 +6217,7 @@ DWORD WINAPI Monitor(void*) {
     _InterlockedAnd(&bitmapMode,kBitmapHooks); // also closes issuance on asynchronous failure
     const U farRefusal=farAttempted ? DrainRenderGate(kntwr_far_cull::Remove,PublishFarCull) : 0;
     if (farRefusal) {
-        // A parked or disputed gate may still return into the owned batch clone.
+        // Keep the runtime resident while the render patch may still be in use.
         RecordError(farRefusal==ERROR_BUSY || farRefusal==ERROR_TIMEOUT ? StopTimeout : SlotConflict,farRefusal);
         _InterlockedExchange(&quiesced,0);
         Phase(KNTWR_FAILED); _InterlockedExchange(&life,Failed); return 0;

@@ -406,7 +406,7 @@ enum kntwr_memory_word {
 #define KNTWR_EFFECT_COMPACT 0x08000000u /* Shipping guarded effect compaction except with KNTWR_EFFECT_ELIGIBILITY_TRACE=1. */
 #define KNTWR_EFFECT_COMPACT_WORDS 16u
 #define KNTWR_FAR_CULL 0x10000000u /* Shipping distant actor culling. */
-#define KNTWR_FAR_CULL_WORDS 12u
+#define KNTWR_FAR_CULL_WORDS 4u
 /* Every feature bit the runtime accepts in kntwr_config::enabled_mask. */
 #define KNTWR_VALID_MASK (KNTWR_PATH | KNTWR_FORMATION | KNTWR_BALLISTICS | KNTWR_AI_ASYNC | KNTWR_BATCH64 | KNTWR_VISUAL | KNTWR_PROFILE | KNTWR_BRAIN | KNTWR_COLLIDE | KNTWR_LOCO | KNTWR_CAVALRY_ORBIT | KNTWR_SOLDIER_TAIL | KNTWR_CLOTH_STREAM_REUSE | KNTWR_EFFECT_ERASE | KNTWR_IMPOSTOR_STREAM_REUSE | KNTWR_ACTOR_FRAME | KNTWR_EFFECT_COMPACT | KNTWR_FAR_CULL)
 #define KNTWR_AI_DEFERRED_WORDS 64u /* Reserved ABI 3 row. */
@@ -1906,7 +1906,7 @@ static_assert(offsetof(kntwr_status,ai_prepass_census_words) + KNTWR_AI_PREPASS_
               offsetof(kntwr_status,actor_frame_words)+KNTWR_ACTOR_FRAME_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,effect_compact_words) &&
               offsetof(kntwr_status,effect_compact_words)+KNTWR_EFFECT_COMPACT_WORDS*sizeof(uint32_t)==offsetof(kntwr_status,far_cull_words) &&
               offsetof(kntwr_status,far_cull_words)+KNTWR_FAR_CULL_WORDS*sizeof(uint32_t)==sizeof(kntwr_status) &&
-              KNTWR_FAR_CULL_WORDS==12u && KNTWR_FAR_CULL==0x10000000u &&
+              KNTWR_FAR_CULL_WORDS==4u && KNTWR_FAR_CULL==0x10000000u &&
               KNTWR_EFFECT_COMPACT_WORDS==16u && KNTWR_EFFECT_COMPACT==0x08000000u &&
 
               KNTWR_AI_CTRL_GEOMETRY_WORDS == 11u &&

@@ -3886,11 +3886,8 @@ static BOOL write_receipt(Run *r, int exit_code)
            r->opt.mask & KNTWR_FAR_CULL ? "true" : "false", r->have_status ? "true" : "false");
     if (r->have_status) {
         const uint32_t *w = r->last.far_cull_words;
-        sb_fmt(&b, ",\"version\":%u,\"installed\":%s,\"checks\":%I64u,\"culled\":%I64u,"
-               "\"restored\":%u,\"stock_hidden\":%u,\"state_resets\":%u,\"refusals\":%u,"
-               "\"failures\":%u,\"last_refusal\":%u",
-               w[0], w[1] ? "true" : "false", status_u64(w + 2), status_u64(w + 4),
-               w[6], w[7], w[8], w[9], w[10], w[11]);
+        sb_fmt(&b, ",\"version\":%u,\"installed\":%s,\"failures\":%u,\"last_refusal\":%u",
+               w[0], w[1] ? "true" : "false", w[2], w[3]);
     } else sb_fmt(&b, ",\"installed\":null");
     sb_fmt(&b, "},\n");
     sb_fmt(&b, "  \"impostor_stream_reuse\": {\"requested\":%s,\"have_status\":%s",

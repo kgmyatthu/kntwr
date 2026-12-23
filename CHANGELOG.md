@@ -25,8 +25,10 @@ All notable changes are recorded here. Versions follow `X.Y.Z`; the single sourc
   omissions at the old limit. This adds 8.25 MiB per manager; range capacity is unchanged.
 - Oversized impostor batches are split into index-safe draws instead of wrapping 16-bit indices and repeating
   earlier soldiers in place of later ones.
-- `visual` and `all` now hide individual actors beyond 1400 world units from the camera and allow them to
-  reappear below 1330 units. Use `--no-far-cull` to opt out.
+- Distant-actor hiding now uses the native visibility path with one 1400-world-unit cutoff instead of a separate
+  actor-tracking table. Actors can reappear at 1400 units rather than below 1330, subject to native visibility.
+  There is no fade or hysteresis; crossing or hovering near the cutoff can cause visible popping.
+  The `far_cull` receipt block now reports installation and failures without per-actor counters.
 - Identical impostor vertex uploads are now reused within a frame by default with `VISUAL` or `--features all`.
   Use `--no-impostor-stream-reuse` to opt out or run frame or render diagnostics. One fixed replay measured 1.78%
   lower average frame time (27.34 → 26.85 ms); outliers remain. See the README for measurement limits.

@@ -3,12 +3,8 @@
 
 namespace kntwr_far_cull {
 using U = uint32_t;
-enum Word : U {
-    Version, Installed, ChecksLo, ChecksHi, CulledLo, CulledHi, Restored,
-    StockHidden, StateResets, Refusals, Failures, LastRefusal, Words
-};
-// Counts are cumulative submission evaluations, not counts of unique actors.
-U Install(U imageBase, U imageSize, U clonedVisibleManEntry);
+enum Word : U { Version, Installed, Failures, LastRefusal, Words };
+U Install(U imageBase, U imageSize);
 U Remove();
 void Snapshot(volatile U* words);
 } // namespace kntwr_far_cull
